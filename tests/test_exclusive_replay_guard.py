@@ -23,7 +23,7 @@ class ExclusiveGuardTests(unittest.TestCase):
     def test_query_is_bounded(self):
         with patch.object(guard.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout='')) as run:
             guard.census()
-        self.assertEqual(run.call_args.kwargs['timeout'], 3)
+        self.assertEqual(run.call_args.kwargs['timeout'], 10)
         self.assertTrue(run.call_args.kwargs['check'])
 
     def invoke(self, directory, census, command=None, timeout='10'):

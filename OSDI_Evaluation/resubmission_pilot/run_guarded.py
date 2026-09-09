@@ -15,7 +15,10 @@ import signal
 import subprocess
 import time
 
-QUERY_TIMEOUT_S = 3
+# H100 host CLI queries normally take about 2.5 seconds; three seconds left
+# insufficient scheduling margin and caused a preserved pre-output refusal.
+# This bounds each query, without changing the declared acquisition deadline.
+QUERY_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 3600
 
 
