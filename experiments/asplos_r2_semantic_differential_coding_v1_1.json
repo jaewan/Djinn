@@ -1,0 +1,118 @@
+{
+  "schema": "djinn-r2-semantic-differential-v1.1",
+  "protocol": "experiments/asplos_r2_semantic_differential_protocol_v1_1.md",
+  "protocol_commit": "fba8a42",
+  "reducer_commit": "2d49e21",
+  "coding_date": "2026-08-20",
+  "correction": "V1 wrongly coded three unobserved field classes as irrelevant. V1.1 preserves artifact coding and marks the unobserved relevance values unknown.",
+  "units": [
+    {
+      "id": "alibaba_gentd26_socc25",
+      "baseline_identity_complete": true,
+      "fields": {
+        "artifact_validity": {
+          "decision_relevant": true,
+          "natural_field_available": true,
+          "source_physical_link": true,
+          "semantic_action_changes": true,
+          "baseline_equivalent": true,
+          "equal_access_difference": false,
+          "natural_occurrence_evidence": true,
+          "plant_named": true,
+          "evidence": "Natural requests and load records name base-model versions, LoRA and ControlNet; a content/version-complete explicit controller makes the same identity distinction.",
+          "plant": "reuse one component key with different content/version"
+        },
+        "storage_topology": {
+          "decision_relevant": null,
+          "natural_field_available": false,
+          "source_physical_link": null,
+          "semantic_action_changes": null,
+          "baseline_equivalent": true,
+          "equal_access_difference": null,
+          "natural_occurrence_evidence": false,
+          "plant_named": true,
+          "evidence": "Measured footprint and explicit base/add-on sharing are available, but the release does not expose natural tied/view topology or a topology-conditioned cache action.",
+          "plant": "synthetic tied-storage unique-byte accounting"
+        },
+        "effects_and_versions": {
+          "decision_relevant": null,
+          "natural_field_available": false,
+          "source_physical_link": null,
+          "semantic_action_changes": null,
+          "baseline_equivalent": true,
+          "equal_access_difference": null,
+          "natural_occurrence_evidence": false,
+          "plant_named": true,
+          "evidence": "The source does not expose tensor mutation effects or committed storage versions; absence in the trace is not proof of irrelevance.",
+          "plant": "synthetic stale storage publication"
+        },
+        "execution_validity": {
+          "decision_relevant": null,
+          "natural_field_available": false,
+          "source_physical_link": null,
+          "semantic_action_changes": null,
+          "baseline_equivalent": true,
+          "equal_access_difference": null,
+          "natural_occurrence_evidence": false,
+          "plant_named": true,
+          "evidence": "No compiled-artifact or guard identity is present in the trace, so its natural action relevance cannot be decided.",
+          "plant": "synthetic guard-domain mismatch"
+        }
+      }
+    },
+    {
+      "id": "roboflow_inference_issue_2448",
+      "baseline_identity_complete": true,
+      "fields": {
+        "artifact_validity": {
+          "decision_relevant": true,
+          "natural_field_available": true,
+          "source_physical_link": true,
+          "semantic_action_changes": true,
+          "baseline_equivalent": true,
+          "equal_access_difference": false,
+          "natural_occurrence_evidence": true,
+          "plant_named": true,
+          "evidence": "The incident names a 12-model/version working set and explicit block loads; a content/version-complete block controller makes the same identity distinction.",
+          "plant": "reuse one model/version key with different content"
+        },
+        "storage_topology": {
+          "decision_relevant": null,
+          "natural_field_available": false,
+          "source_physical_link": null,
+          "semantic_action_changes": null,
+          "baseline_equivalent": true,
+          "equal_access_difference": null,
+          "natural_occurrence_evidence": false,
+          "plant_named": true,
+          "evidence": "The incident reports approximate model footprints but no natural cross-block PyTorch storage topology; relevance cannot be inferred from silence.",
+          "plant": "synthetic shared-storage unique-byte accounting"
+        },
+        "effects_and_versions": {
+          "decision_relevant": null,
+          "natural_field_available": false,
+          "source_physical_link": null,
+          "semantic_action_changes": null,
+          "baseline_equivalent": true,
+          "equal_access_difference": null,
+          "natural_occurrence_evidence": false,
+          "plant_named": true,
+          "evidence": "No natural mutable tensor-state effect/version record is exposed; immutable-workload framing does not establish universal irrelevance.",
+          "plant": "synthetic stale model-state version"
+        },
+        "execution_validity": {
+          "decision_relevant": null,
+          "natural_field_available": false,
+          "source_physical_link": null,
+          "semantic_action_changes": null,
+          "baseline_equivalent": true,
+          "equal_access_difference": null,
+          "natural_occurrence_evidence": false,
+          "plant_named": true,
+          "evidence": "The issue exposes workflow-block identity but no compiled specialization or guard record, leaving natural guard relevance unknown.",
+          "plant": "synthetic compiled-guard mismatch"
+        }
+      }
+    }
+  ]
+}

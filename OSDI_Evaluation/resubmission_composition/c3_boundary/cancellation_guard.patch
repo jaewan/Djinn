@@ -1,0 +1,42 @@
+diff --git a/djinn/server/server.py b/djinn/server/server.py
+--- a/djinn/server/server.py
++++ b/djinn/server/server.py
+@@ -2851,13 +2851,31 @@
+             async with gpu_execution_guard(phase="state_program"):
+-                return await asyncio.to_thread(
+-                    executor_fn,
+-                    store=get_persistent_state_store(),
+-                    executor=self._get_subgraph_executor(),
+-                    request=request,
+-                    publication_guard=lambda: session_manager.publication_guard(
+-                        session_id, request["epoch"]
++                worker = asyncio.create_task(
++                    asyncio.to_thread(
++                        executor_fn,
++                        store=get_persistent_state_store(),
++                        executor=self._get_subgraph_executor(),
++                        request=request,
++                        publication_guard=lambda: session_manager.publication_guard(
++                            session_id, request["epoch"]
++                        ),
+                     ),
+                 )
++                try:
++                    return await asyncio.shield(worker)
++                except asyncio.CancelledError as cancellation:
++                    # Cancelling to_thread's awaiter does not stop its thread.
++                    # Preserve this task as a join handle and keep the GPU guard
++                    # until work finishes, even under repeated caller cancellation.
++                    joined = asyncio.gather(worker, return_exceptions=True)
++                    while not joined.done():
++                        try:
++                            await asyncio.shield(joined)
++                        except asyncio.CancelledError:
++                            pass
++                    # Retrieve a possible worker error without replacing the
++                    # caller's cancellation. This is completion, not immediate abort.
++                    joined.result()
++                    raise cancellation
+         except StateVersionConflict as exc:
+             return {
+                 "status": "error",

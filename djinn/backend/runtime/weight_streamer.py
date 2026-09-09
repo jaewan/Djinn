@@ -1,0 +1,759 @@
+"""
+Async Weight Streamer: Dual-stream pipelining for weight streaming
+
+Implements the evaluation plan's async pipelining architecture:
+- Stream A (Prefetcher): High-priority copy stream (Host → Device)
+- Stream B (Compute): Kernel execution stream
+
+Key principle: ZERO CPU blocking in the hot path. All synchronization
+happens via GPU events (stream.wait_event()).
+
+Architecture:
+┌─────────────────────────────────────────────────────────────────┐
+│ Host Memory (pinned)        │ GPU VRAM (ring buffer)             │
+│ [Layer N weights]           │ [Ring Buffer]                      │
+└─────────────────────────────────────────────────────────────────┘
+            ↓ (async copy via prefetch_stream)
+    Layer N+1 arrives              Layer N executes (compute_stream)
+            ↓                                ↓
+    Event N+1 ready         ←→         Wait for Event N+1
+            ↓                                ↓
+    Record on prefetch_stream    compute_stream.wait_event()
+                              
+Timeline:
+  T0: Prefetch Layer N into ring[offset0]  (Stream A)
+  T0: Compute Layer N-3 using ring[offset0-3]  (Stream B)
+  ...
+  T1: Prefetch Layer N+1 into ring[offset1]  (Stream A)
+  T1: Compute Layer N-2 using ring[offset1-2]  (Stream B, waits for Layer N+1 ready)
+  
+By the time compute needs a layer, prefetch is 3 layers ahead.
+No CPU blocking. All coordination via GPU events.
+"""
+
+import logging
+import torch
+import threading
+from typing import Dict, Optional, List, Callable
+from dataclasses import dataclass
+from enum import Enum
+from collections import deque
+import time
+
+logger = logging.getLogger(__name__)
+
+
+class RingPrefetchError(RuntimeError):
+    """A block cannot be supplied; executing with an old slot is forbidden."""
+
+    code = "RING_PREFETCH_FAILED"
+
+    def __init__(self, message: str):
+        super().__init__(f"{self.code}: {message}")
+
+
+class PrefetchState(Enum):
+    """State of a prefetch operation."""
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    READY = "ready"
+    FAILED = "failed"
+
+
+@dataclass
+class PrefetchJob:
+    """A pending weight prefetch job."""
+    model_id: str
+    layer_idx: int
+    layer_name: str
+    weights: torch.Tensor
+    state: PrefetchState = PrefetchState.PENDING
+    created_at: float = 0.0
+    completed_at: float = 0.0
+    error_msg: Optional[str] = None
+
+
+class WeightStreamer:
+    """
+    Async dual-stream weight pipelining engine.
+    
+    Manages prefetching weights for next layers while GPU computes current layers.
+    All GPU-GPU synchronization via events (zero CPU blocking).
+    """
+    
+    def __init__(
+        self,
+        ring_buffer,  # WeightRingBuffer instance
+        device: torch.device = None,
+        prefetch_queue_size: int = 16,
+        chunk_size_bytes: int = None,
+    ):
+        """
+        Initialize weight streamer.
+        
+        Args:
+            ring_buffer: WeightRingBuffer instance for storing weights
+            device: CUDA device
+            prefetch_queue_size: Max pending prefetch jobs
+            chunk_size_bytes: Chunk size for prefetch operations (default: full layer)
+        """
+        if device is None:
+            device = torch.device('cuda:0')
+        
+        self.ring_buffer = ring_buffer
+        self.device = device
+        self.prefetch_queue_size = prefetch_queue_size
+        self.chunk_size_bytes = chunk_size_bytes or 64 * 1024 * 1024  # Default 64MB
+        
+        # Create high-priority prefetch stream (only on GPU devices)
+        # Handle both torch.device objects and string device names
+        device_type = device.type if hasattr(device, 'type') else str(device).split(':')[0]
+        
+        if device_type == 'cuda':
+            try:
+                # Priority -1 is higher priority on NVIDIA GPUs
+                self.prefetch_stream = torch.cuda.Stream(device=device, priority=-1)
+                logger.info(f"✅ High-priority prefetch stream created on {device}")
+            except Exception as e:
+                logger.warning(f"Failed to create high-priority stream: {e}, using default")
+                self.prefetch_stream = torch.cuda.Stream(device=device)
+            
+            # Compute stream is just the current stream (typically default)
+            self.compute_stream = torch.cuda.current_stream(device=device)
+        else:
+            # For CPU device, streams are not applicable - set to None
+            self.prefetch_stream = None
+            self.compute_stream = None
+            logger.warning("WeightStreamer on CPU device - async pipelining disabled")
+        
+        # Job queue and state (use deque for O(1) popleft instead of list pop(0) which is O(n))
+        self.prefetch_queue: deque = deque(maxlen=prefetch_queue_size)
+        self.queue_lock = threading.Lock()
+        self.prefetch_thread: Optional[threading.Thread] = None
+        self.should_stop = False
+        self._region_slots = {}
+        
+        # Statistics
+        self.stats = {
+            'total_prefetch_jobs': 0,
+            'prefetch_success': 0,
+            'prefetch_failed': 0,
+            'total_bytes_prefetched': 0,
+            'total_prefetch_time_ms': 0.0,
+            'avg_prefetch_latency_ms': 0.0,
+        }
+    
+    def start(self) -> None:
+        """Start the background prefetch thread."""
+        if self.prefetch_thread is not None:
+            logger.warning("Prefetch thread already running")
+            return
+        
+        self.should_stop = False
+        self.prefetch_thread = threading.Thread(
+            target=self._prefetch_worker,
+            daemon=True,
+            name="WeightStreamer-Prefetcher"
+        )
+        self.prefetch_thread.start()
+        logger.info("✅ Weight streamer started")
+    
+    def stop(self, timeout_secs: float = 10.0) -> None:
+        """Stop the background prefetch thread."""
+        self.should_stop = True
+        
+        if self.prefetch_thread:
+            self.prefetch_thread.join(timeout=timeout_secs)
+            if self.prefetch_thread.is_alive():
+                logger.warning("Prefetch thread did not stop within timeout")
+            self.prefetch_thread = None
+        
+        logger.info("✅ Weight streamer stopped")
+    
+    def prefetch_block(self, model_id: str, block_idx: int) -> None:
+        """
+        Trigger prefetch of an entire transformer block into a streaming slot.
+        
+        This is the NEW block-granularity interface. Entire transformer blocks
+        are the atomic unit of streaming.
+        
+        For resident blocks: no-op (already in buffer)
+        For streamed blocks: async H2D copy of concatenated block buffer into slot
+        
+        Args:
+            model_id: Model ID
+            block_idx: Block index (0-based)
+        """
+        registration = self.ring_buffer.registrations.get(model_id)
+        if not registration:
+            raise RingPrefetchError(f"model {model_id!r} is not registered")
+        
+        # Check if block exists
+        if not 0 <= block_idx < len(registration.blocks):
+            raise RingPrefetchError(f"block {block_idx} is out of range")
+        
+        block = registration.blocks[block_idx]
+        
+        # If block is resident, no prefetch needed
+        if block.is_resident:
+            return
+        
+        # Check if already prefetched
+        if block_idx in registration.block_to_slot:
+            slot_id = registration.block_to_slot[block_idx]
+            if (not 0 <= slot_id < len(registration.streaming_slots)
+                    or registration.streaming_slots[slot_id].current_block_idx != block_idx):
+                raise RingPrefetchError(f"block {block_idx} has a stale slot mapping")
+            return
+        
+        # Get slot for this block, round-robin over STREAMED order (see
+        # ModelRegistration.slot_for_block: raw block_idx collides and wastes slots)
+        if not registration.streaming_slots:
+            raise RingPrefetchError(f"no streaming slots for block {block_idx}")
+        
+        region_slots = self._region_slots.get(model_id)
+        if region_slots is not None:
+            if block_idx not in region_slots:
+                raise RingPrefetchError(f'block {block_idx} is outside the active execution region')
+            slot_id = region_slots[block_idx]
+        else:
+            slot_id = registration.slot_for_block(block_idx, len(registration.streaming_slots))
+        slot = registration.streaming_slots[slot_id]
+
+        # Validate before invalidating the previous occupant or touching bytes.
+        # A logged error followed by a return let the hook run with stale .data.
+        host = block.host_buffer
+        if (host is None or host.dtype != torch.uint8 or host.device.type != 'cpu'
+                or not host.is_contiguous() or host.numel() != block.total_bytes):
+            raise RingPrefetchError(f"block {block_idx} has missing/invalid host backing")
+        if (block.total_bytes > slot.capacity_bytes or slot.offset < 0
+                or slot.offset + block.total_bytes > self.ring_buffer.buffer.numel()):
+            raise RingPrefetchError(f"block {block_idx} does not fit its slot")
+        
+        # WAR guard: this prefetch H2D copy is about to OVERWRITE the slot, so it
+        # must not begin until the compute stream has finished READING whatever
+        # block previously occupied it. slot.done_event is recorded on the
+        # compute stream by the post-forward hook (record_block_done); make the
+        # prefetch stream wait on it GPU-side (zero CPU blocking in the hot path).
+        # On a slot's first-ever use the event was never recorded, so the wait is
+        # a harmless no-op. Also drop the previous occupant's stale block->slot
+        # mapping so a later decode pass re-streams that block instead of reading
+        # the bytes we are about to overwrite.
+        prev_block_idx = slot.current_block_idx
+        if prev_block_idx is not None and prev_block_idx != block_idx:
+            if registration.block_to_slot.get(prev_block_idx) == slot_id:
+                del registration.block_to_slot[prev_block_idx]
+        slot.current_block_idx = None  # A failed copy must not publish readiness.
+        if slot.done_event is not None:
+            if self.prefetch_stream is not None:
+                self.prefetch_stream.wait_event(slot.done_event)
+            else:
+                slot.done_event.synchronize()
+        
+        # Create byte view into slot
+        slot_view = self.ring_buffer.buffer[
+            slot.offset : slot.offset + block.total_bytes
+        ]
+        
+        # Async copy on prefetch stream
+        if self.prefetch_stream is not None:
+            with torch.cuda.stream(self.prefetch_stream):
+                slot_view.copy_(host, non_blocking=True)
+                slot.ready_event.record(self.prefetch_stream)
+        else:
+            # CPU fallback
+            slot_view.copy_(host)
+        
+        # Update slot tracking
+        slot.current_block_idx = block_idx
+        registration.block_to_slot[block_idx] = slot_id
+        
+        self.stats['total_prefetch_jobs'] += 1
+        self.stats['prefetch_success'] += 1
+        self.stats['total_bytes_prefetched'] += block.total_bytes
+        
+        logger.debug(
+            f"Prefetched block {block_idx} ({block.block_name}, {block.total_bytes / 1024**2:.1f}MB) "
+            f"into slot {slot_id}"
+        )
+    
+    def record_block_done(self, model_id: str, block_idx: int) -> None:
+        """
+        Record, on the compute stream, that compute has finished READING a
+        streamed block's weights from its slot.
+        
+        Called from the post-forward hook. The recorded slot.done_event is what a
+        later prefetch_block() waits on before overwriting the slot (WAR guard).
+        No-op on CPU devices or if the block is not currently mapped to a slot.
+        """
+        if self.compute_stream is None:
+            return
+        
+        registration = self.ring_buffer.registrations.get(model_id)
+        if not registration:
+            return
+        
+        slot_id = registration.block_to_slot.get(block_idx)
+        if slot_id is None:
+            return
+        
+        slot = registration.streaming_slots[slot_id]
+        if slot.done_event is not None:
+            # Record on the stream that actually ran the forward kernels (the
+            # current stream), matching where the block's compute was enqueued.
+            slot.done_event.record(torch.cuda.current_stream())
+    
+    def begin_pass(self, model_id: str, block_order=None) -> None:
+        """
+        Reset per-pass streaming bookkeeping at the start of a decode pass.
+        
+        block_to_slot maps a block to the slot it was streamed into DURING THE
+        CURRENT PASS only. If it is carried across passes, decode token #2 sees a
+        block as "already resident" in a slot whose bytes were long ago
+        overwritten by another block sharing that slot (block_idx % num_slots),
+        and binds params to stale weights. Clearing it forces every pass to
+        re-stream. slot.done_event objects are preserved so the WAR guard in
+        prefetch_block still waits for the previous pass's compute to drain
+        before the slot is reused.
+        """
+        registration = self.ring_buffer.registrations.get(model_id)
+        if not registration:
+            return
+        if block_order is None:
+            self._region_slots.pop(model_id, None)
+        else:
+            order = tuple(block_order)
+            if len(set(order)) != len(order) or any(type(i) is not int or not 0 <= i < len(registration.blocks) for i in order):
+                raise RingPrefetchError('invalid execution-region block order')
+            streamed = [i for i in order if not registration.blocks[i].is_resident]
+            if streamed and not registration.streaming_slots:
+                raise RingPrefetchError('streamed region has no slots')
+            # A suffix/tail need not follow registration order (OPT final norm).
+            # Assign slots by THIS region's streamed ordinal, not raw indices or
+            # a global ordinal whose gaps can collide in a short region.
+            self._region_slots[model_id] = {i: n % len(registration.streaming_slots) for n, i in enumerate(streamed)}
+        
+        registration.block_to_slot.clear()
+        for slot in registration.streaming_slots:
+            slot.current_block_idx = None
+        
+        # Generation counter keyed per (block_idx, pass_id): bumped each pass so
+        # bookkeeping from a previous generation is never treated as current.
+        self._pass_id = getattr(self, '_pass_id', 0) + 1
+
+    def assert_retirement_idle(self, model_id: str) -> None:
+        """Reject hidden producers before the service's synchronous retirement.
+
+        The current block path issues copies inline and uses no background
+        worker. Supporting queued/background legacy prefetch during turnover
+        would require a drain/stop protocol; this bounded path refuses it.
+        CUDA completion is separately fenced by retire_ring_streaming.
+        """
+        with self.queue_lock:
+            if self.prefetch_thread is not None and self.prefetch_thread.is_alive():
+                raise RuntimeError('RING_RETIREMENT_BUSY: background prefetch is active')
+            if any(job.model_id == model_id for job in self.prefetch_queue):
+                raise RuntimeError('RING_RETIREMENT_BUSY: model has queued prefetch jobs')
+            if model_id in self._region_slots:
+                raise RuntimeError('RING_RETIREMENT_BUSY: execution region is active')
+
+    def forget_retired_model(self, model_id: str) -> None:
+        """Discard only metadata after admission exclusion and a CUDA fence."""
+        self.assert_retirement_idle(model_id)
+        self._region_slots.pop(model_id, None)
+    
+    def prefetch_layer(self, model_id: str, layer_idx: int, layer_name: str) -> None:
+        """
+        LEGACY: Trigger prefetch of a specific layer into streaming slots.
+        
+        This is kept for backward compatibility. New code should use prefetch_block().
+        
+        For resident layers: no-op (already in buffer)
+        For streamed layers: async H2D copy into next available slot
+        
+        Args:
+            model_id: Model ID
+            layer_idx: Layer index
+            layer_name: Layer name (can be parameter name or module name)
+        """
+        registration = self.ring_buffer.registrations.get(model_id)
+        if not registration:
+            logger.warning(f"Model {model_id} not registered in ring buffer")
+            return
+        
+        # Check if layer_name is a parameter name
+        allocation = registration.layer_allocations.get(layer_name)
+        if allocation:
+            # Direct parameter name - prefetch this single parameter
+            self._prefetch_single_param(registration, layer_name, allocation)
+            return
+        
+        # Not a parameter name - try as module name
+        # Use module_to_params mapping to find all parameters for this module
+        param_names = registration.module_to_params.get(layer_name, [])
+        if not param_names:
+            # Also try with common suffixes
+            for suffix in ['.weight', '.bias']:
+                param_name = layer_name + suffix
+                if param_name in registration.layer_allocations:
+                    allocation = registration.layer_allocations[param_name]
+                    self._prefetch_single_param(registration, param_name, allocation)
+            return
+        
+        # Prefetch all parameters of this module
+        for param_name in param_names:
+            allocation = registration.layer_allocations.get(param_name)
+            if allocation:
+                self._prefetch_single_param(registration, param_name, allocation)
+    
+    def _prefetch_single_param(self, registration, param_name: str, allocation) -> None:
+        """Prefetch a single parameter into a streaming slot."""
+        if allocation.is_resident:
+            # Layer is permanently resident, no prefetch needed
+            return
+        
+        # Layer needs streaming - check if already in a slot
+        if param_name in registration.layer_to_slot:
+            # Already prefetched
+            return
+        
+        # Layer not yet streamed - find or allocate a slot
+        slot = self._get_available_slot(registration, param_name)
+        if slot is None:
+            logger.warning(f"No available slot for {param_name}, inference may block")
+            return
+        
+        # Async copy from pinned host memory to slot
+        host_tensor = registration.host_weights.get(param_name)
+        if host_tensor is None:
+            logger.error(f"No host weight found for streamed layer {param_name}")
+            return
+        
+        # Create view into the slot
+        slot_view = self.ring_buffer.buffer[
+            slot.offset : slot.offset + allocation.size_bytes
+        ].view(allocation.dtype).view(allocation.shape)
+        
+        # Async copy on prefetch stream
+        if self.prefetch_stream is not None:
+            with torch.cuda.stream(self.prefetch_stream):
+                slot_view.copy_(host_tensor, non_blocking=True)
+                slot.ready_event.record(self.prefetch_stream)
+        else:
+            # CPU fallback (should not happen in practice)
+            slot_view.copy_(host_tensor)
+        
+        # Update slot tracking
+        slot.current_layer = param_name
+        registration.layer_to_slot[param_name] = slot.slot_id
+        
+        self.stats['total_prefetch_jobs'] += 1
+        self.stats['prefetch_success'] += 1
+        self.stats['total_bytes_prefetched'] += allocation.size_bytes
+        
+        logger.debug(
+            f"Prefetched {param_name} ({allocation.size_bytes / 1024**2:.1f}MB) "
+            f"into slot {slot.slot_id}"
+        )
+    
+    def _get_available_slot(self, registration, layer_name):
+        """
+        Find a free slot or evict LRU slot.
+        
+        Returns:
+            StreamingSlot or None if no slots available
+        """
+        if not registration.streaming_slots:
+            return None
+        
+        # Check if layer already in a slot
+        if layer_name in registration.layer_to_slot:
+            slot_id = registration.layer_to_slot[layer_name]
+            return registration.streaming_slots[slot_id]
+        
+        # Find a free slot
+        for slot in registration.streaming_slots:
+            if slot.current_layer is None:
+                return slot
+        
+        # All slots occupied - evict LRU (first slot for simplicity)
+        # Wait for its done_event to ensure compute is finished
+        slot = registration.streaming_slots[0]
+        
+        if slot.done_event is not None:
+            # This is a CPU-side sync, but should be rare and brief
+            # since we're evicting the oldest slot
+            slot.done_event.synchronize()
+        
+        # Evict
+        if slot.current_layer:
+            old_layer = slot.current_layer
+            if old_layer in registration.layer_to_slot:
+                del registration.layer_to_slot[old_layer]
+            slot.current_layer = None
+            logger.debug(f"Evicted {old_layer} from slot {slot.slot_id}")
+        
+        return slot
+    
+    def queue_prefetch(
+        self,
+        model_id: str,
+        layer_idx: int,
+        layer_name: str,
+        weights: torch.Tensor
+    ) -> PrefetchJob:
+        """
+        Queue a weight for prefetching.
+        
+        Non-blocking - returns immediately. Actual prefetch happens
+        asynchronously on background thread.
+        
+        Args:
+            model_id: Model ID
+            layer_idx: Layer index in model
+            layer_name: Layer name
+            weights: Tensor with weights (CPU or GPU)
+        
+        Returns:
+            PrefetchJob for tracking
+        
+        Raises:
+            RuntimeError: If queue is full
+        """
+        with self.queue_lock:
+            if len(self.prefetch_queue) >= self.prefetch_queue_size:
+                raise RuntimeError(
+                    f"Prefetch queue full ({self.prefetch_queue_size} jobs)"
+                )
+            
+            job = PrefetchJob(
+                model_id=model_id,
+                layer_idx=layer_idx,
+                layer_name=layer_name,
+                weights=weights,
+                created_at=time.time()
+            )
+            self.prefetch_queue.append(job)
+            self.stats['total_prefetch_jobs'] += 1
+            
+            logger.debug(
+                f"Queued prefetch: {layer_name} (job {self.stats['total_prefetch_jobs']}, "
+                f"queue depth: {len(self.prefetch_queue)})"
+            )
+            
+            return job
+    
+    def wait_for_layer(
+        self,
+        model_id: str,
+        layer_idx: int
+    ) -> bool:
+        """
+        Wait for a layer's weights to be ready in the ring buffer.
+        
+        This makes the compute stream wait on the layer_ready_event,
+        ensuring weights have been copied to GPU before compute uses them.
+        All synchronization happens on GPU (zero CPU blocking).
+        
+        Args:
+            model_id: Model ID
+            layer_idx: Layer index
+        
+        Returns:
+            True if successful, False on error
+        """
+        try:
+            # On CPU devices, there's no async pipelining - just return
+            if self.compute_stream is None:
+                return True
+            
+            # Get the ready event from ring buffer
+            ready_event = self.ring_buffer.get_ready_event(model_id, layer_idx)
+            if ready_event is None:
+                return True  # No event on CPU device
+            
+            # Make compute stream wait on this event
+            # This is GPU-side synchronization - zero CPU blocking
+            self.compute_stream.wait_event(ready_event)
+            
+            logger.debug(f"Compute stream now waiting for layer {layer_idx} ready event")
+            return True
+            
+        except Exception as e:
+            logger.error(f"Failed to wait for layer {layer_idx}: {e}")
+            return False
+    
+    def signal_layer_done(
+        self,
+        model_id: str,
+        layer_idx: int
+    ) -> None:
+        """
+        Signal that compute is done with a layer.
+        
+        This records an event on the compute stream, which the prefetcher
+        can then wait on before reusing the ring buffer slot for the next layer.
+        No-op on CPU devices.
+        
+        Args:
+            model_id: Model ID
+            layer_idx: Layer index
+        """
+        # On CPU devices, there's no async pipelining
+        if self.compute_stream is None:
+            return
+        
+        try:
+            self.ring_buffer.record_done(model_id, layer_idx, self.compute_stream)
+            logger.debug(f"Signaled layer {layer_idx} done")
+        except Exception as e:
+            logger.error(f"Failed to signal layer {layer_idx} done: {e}")
+    
+    def _prefetch_worker(self) -> None:
+        """Background thread that processes prefetch jobs."""
+        logger.info("Prefetch worker thread started")
+        
+        while not self.should_stop:
+            # Get next job (O(1) with deque)
+            job: Optional[PrefetchJob] = None
+            with self.queue_lock:
+                if self.prefetch_queue:
+                    job = self.prefetch_queue.popleft()  # O(1) vs O(n) with list.pop(0)
+            
+            if job is None:
+                # No work, sleep briefly
+                time.sleep(0.001)
+                continue
+            
+            # Process the job
+            self._execute_prefetch_job(job)
+    
+    def _execute_prefetch_job(self, job: PrefetchJob) -> None:
+        """Execute a single prefetch job with optional chunking."""
+        job.state = PrefetchState.IN_PROGRESS
+        start_time = time.time()
+        
+        try:
+            # Determine if we should chunk this transfer
+            total_bytes = job.weights.numel() * job.weights.element_size()
+            should_chunk = total_bytes > self.chunk_size_bytes and self.chunk_size_bytes > 0
+            
+            if should_chunk:
+                # Transfer in chunks for better pipelining
+                logger.debug(
+                    f"Chunking {job.layer_name}: {total_bytes / 1024**2:.1f}MB "
+                    f"into {self.chunk_size_bytes / 1024**2:.1f}MB chunks"
+                )
+                self._execute_prefetch_chunked(job)
+            else:
+                # Transfer entire layer at once
+                self._execute_prefetch_monolithic(job)
+            
+            job.state = PrefetchState.READY
+            job.completed_at = time.time()
+            
+            elapsed_ms = (job.completed_at - job.created_at) * 1000.0
+            transfer_bytes = job.weights.numel() * job.weights.element_size()
+            
+            self.stats['prefetch_success'] += 1
+            self.stats['total_bytes_prefetched'] += transfer_bytes
+            self.stats['total_prefetch_time_ms'] += elapsed_ms
+            self.stats['avg_prefetch_latency_ms'] = (
+                self.stats['total_prefetch_time_ms'] / self.stats['prefetch_success']
+            )
+            
+            # Calculate throughput: bytes/ms * 1000 = bytes/s, then /1e9 for GB/s
+            throughput_gbs = (transfer_bytes / max(elapsed_ms, 0.001)) * 1000 / (1024**3)
+            
+            logger.debug(
+                f"✅ Prefetch {job.layer_name} ({transfer_bytes / 1024**2:.1f}MB): "
+                f"{elapsed_ms:.1f}ms, throughput {throughput_gbs:.1f}GB/s"
+            )
+            
+        except Exception as e:
+            job.state = PrefetchState.FAILED
+            job.error_msg = str(e)
+            job.completed_at = time.time()
+            
+            self.stats['prefetch_failed'] += 1
+            logger.error(
+                f"❌ Prefetch {job.layer_name} failed: {e}"
+            )
+    
+    def _execute_prefetch_monolithic(self, job: PrefetchJob) -> None:
+        """Transfer entire layer at once."""
+        if self.prefetch_stream is not None:
+            with torch.cuda.stream(self.prefetch_stream):
+                self.ring_buffer.load_layer_weights(
+                    job.model_id,
+                    job.layer_name,
+                    job.weights,
+                    stream=self.prefetch_stream
+                )
+                
+                self.ring_buffer.record_ready(
+                    job.model_id,
+                    job.layer_idx,
+                    self.prefetch_stream
+                )
+        else:
+            self.ring_buffer.load_layer_weights(
+                job.model_id,
+                job.layer_name,
+                job.weights,
+                stream=None
+            )
+    
+    def _execute_prefetch_chunked(self, job: PrefetchJob) -> None:
+        """Transfer weights in chunks for better latency hiding."""
+        # Reshape weight tensor to 1D for easier chunking
+        flat_weights = job.weights.flatten()
+        total_elements = flat_weights.numel()
+        chunk_elements = self.chunk_size_bytes // flat_weights.element_size()
+        
+        # Transfer each chunk
+        for start_idx in range(0, total_elements, chunk_elements):
+            end_idx = min(start_idx + chunk_elements, total_elements)
+            chunk = flat_weights[start_idx:end_idx]
+            
+            # For chunked transfer, we send chunks but ring buffer still expects full layer
+            # This is a simplified implementation - full chunking would require ring buffer changes
+            if start_idx == 0:
+                # First chunk: send as usual, which will trigger allocation
+                if self.prefetch_stream is not None:
+                    with torch.cuda.stream(self.prefetch_stream):
+                        self.ring_buffer.load_layer_weights(
+                            job.model_id,
+                            job.layer_name,
+                            job.weights,  # Still send full weights
+                            stream=self.prefetch_stream
+                        )
+                        self.ring_buffer.record_ready(
+                            job.model_id,
+                            job.layer_idx,
+                            self.prefetch_stream
+                        )
+                else:
+                    self.ring_buffer.load_layer_weights(
+                        job.model_id,
+                        job.layer_name,
+                        job.weights,
+                        stream=None
+                    )
+                break  # For now, simplification: send full weights anyway
+            
+            # TODO: Implement true chunked copy that doesn't require full layer at once
+            logger.debug(f"  Chunk {start_idx//chunk_elements + 1}: {chunk.numel() * chunk.element_size() / 1024**2:.1f}MB")
+    
+    def get_stats(self) -> Dict:
+        """Get streamer statistics."""
+        with self.queue_lock:
+            queue_depth = len(self.prefetch_queue)
+        
+        return {
+            **self.stats,
+            'queue_depth': queue_depth,
+            'success_rate': (
+                self.stats['prefetch_success'] / max(self.stats['total_prefetch_jobs'], 1)
+            ),
+        }

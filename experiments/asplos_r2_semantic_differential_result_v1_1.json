@@ -1,0 +1,17 @@
+{
+  "r3_authorized": false,
+  "unknown_relevant": [
+    "alibaba_gentd26_socc25/effects_and_versions/relevance",
+    "alibaba_gentd26_socc25/execution_validity/relevance",
+    "alibaba_gentd26_socc25/storage_topology/relevance",
+    "roboflow_inference_issue_2448/effects_and_versions/relevance",
+    "roboflow_inference_issue_2448/execution_validity/relevance",
+    "roboflow_inference_issue_2448/storage_topology/relevance"
+  ],
+  "unmatched_relevant": [],
+  "verdict": "INDETERMINATE_S_EVIDENCE",
+  "winners": {
+    "alibaba_gentd26_socc25": [],
+    "roboflow_inference_issue_2448": []
+  }
+}

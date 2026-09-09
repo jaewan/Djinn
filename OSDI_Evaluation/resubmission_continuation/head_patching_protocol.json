@@ -1,0 +1,45 @@
+{
+  "schema": "r9j-head-patching-study/1",
+  "model": "gpt2",
+  "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+  "snapshot": "/home/anna_yoon/.cache/huggingface/hub/models--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e",
+  "architecture": "gpt2",
+  "layers": 12,
+  "heads": 12,
+  "reference_dtype": "float32",
+  "attention": "eager",
+  "use_cache": false,
+  "development": {
+    "names": [["Peter", "Susan"], ["Robert", "Helen"], ["Mark", "Lisa"], ["Paul", "Jane"], ["George", "Carol"], ["Thomas", "Linda"]],
+    "templates": ["When {a} and {b} went to the market, {subject} handed a book to", "After {a} and {b} entered the office, {subject} gave a note to"]
+  },
+  "confirmation": {
+    "names": [["Richard", "Patricia"], ["Charles", "Barbara"], ["Edward", "Nancy"], ["Henry", "Grace"], ["William", "Diana"], ["Joseph", "Julia"]],
+    "templates": ["While {a} and {b} were at the cafe, {subject} passed a cup to", "Yesterday {a} and {b} visited the library, and {subject} lent a book to"]
+  },
+  "name_orders": "both, within every pair and template; no filtering on model behavior",
+  "intervention": "Replace selected concatenated attention-head output slices at the final input position, immediately before attn.c_proj. Donor is the clean prompt; each intervention uses a fresh original corrupted computation.",
+  "effect": "(logit[A]-logit[B]) patched minus original corrupted, in natural-log units",
+  "selector": "Rank all layer/head pairs by mean individual development effect, descending; ties lexicographic. Select exactly three. No confirmation data enters selection.",
+  "selected_head_count": 3,
+  "controls": {
+    "identity": "no patch",
+    "deepest": "three highest-mean development heads restricted to the deepest layer",
+    "random": "three distinct layer/head pairs sampled uniformly using seed 60908 before execution"
+  },
+  "random_seed": 60908,
+  "scientific_screen": {
+    "minimum_case_effect": 0.5,
+    "minimum_confirmation_fraction": 0.75,
+    "minimum_mean_advantage_over_each_control": 0.5,
+    "interpretation": "Chosen prospectively for this screen: 0.5 nat is an odds-multiplier of exp(0.5), not a fitted tolerance or universal scientific threshold. This screens a transferable component intervention, not a complete/necessary/minimal circuit or a systems advantage. Boundary cases may be unresolved under later numerical qualification."
+  },
+  "precision": {
+    "reference_repeat": "exact full-output same-input repeat on first development and first confirmation case",
+    "future_algorithm_effect_resolution": 0.05,
+    "interpretation": "A prospective tenfold separation from the 0.5-nat task threshold, not a certified floating-point error bound. A future algorithm outside this envelope is unresolved, not automatically wrong. Same-backend mechanism controls remain separate."
+  },
+  "limits": {"context_tokens": 64, "gpu_live_gib": 2, "host_hwm_gib": 16, "timeout_s": 1200},
+  "decision": "Preserve every case. A screen failure prevents automatic public head-patching integration; no criterion changes after observing confirmation. A pass permits bounded interface/baseline qualification, not scientific promotion or a speedup claim.",
+  "provenance": "New controlled IOI-shaped prompts inspired by the established head-intervention task (https://arxiv.org/abs/2211.00593), not the original paper dataset or circuit reproduction."
+}

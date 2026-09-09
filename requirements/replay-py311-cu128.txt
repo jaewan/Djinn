@@ -1,0 +1,27 @@
+# Observed direct dependencies of the September 9 replay environment.
+# This is not a complete transitive lock or a tested fresh-install guarantee.
+# Install torch/torchvision from the explicit cu128 index first; see REPRODUCING.md.
+# Do not combine this environment with vLLM/LMCache/FlexGen dependency changes.
+torch==2.8.0+cu128
+torchvision==0.23.0+cu128
+numpy==2.4.6
+PyYAML==6.0.3
+tqdm==4.70.0
+transformers==4.44.2
+accelerate==1.14.0
+huggingface-hub==0.36.2
+tokenizers==0.19.1
+safetensors==0.8.0
+psutil==7.2.2
+xxhash==3.8.1
+pynvml==13.0.1
+nvidia-ml-py==13.610.43
+requests==2.34.2
+packaging==26.3
+fastapi==0.141.1
+uvicorn==0.52.1
+prometheus-client==0.26.0
+pydantic==2.13.4
+networkx==3.6.1
+pytest==9.1.1
+pytest-asyncio==1.4.0

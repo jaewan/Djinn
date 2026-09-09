@@ -1,0 +1,78 @@
+{
+  "schema": "r9e-comparison/1",
+  "packet": "R9-I",
+  "qualification_copy_observer": true,
+  "status": "prospective bounded common-ceiling headroom and one-slot trade-off; no optimality or application-value claim",
+  "operation": "Unchanged six full outputs, independent retained-state incumbent, same exact oracle and phases/closes.",
+  "gpu_ceiling_gib": 40,
+  "host_ceiling_gib": 112,
+  "baseline_opt_ring_gib": 40,
+  "initial_blocks": 3,
+  "measured_case_ids": [0, 1, 2, 3, 4],
+  "timeout_per_arm_s": 2400,
+  "host_telemetry": {"interval_s": 1.0, "gpu_interval_s": 5.0},
+  "worker_environment_defaults": {
+    "GENIE_VMU_TEXT_RATIO": "0.5", "GENIE_VMU_DATA_RATIO": "0.35", "GENIE_VMU_STACK_RATIO": "0.15",
+    "GENIE_VMU_TEXT_CAP_GB": null, "GENIE_VMU_RING_BUFFER_GB": "0", "GENIE_VMU_RING_THRESHOLD": "0.8",
+    "DJINN_RING_RESIDENCY_POLICY": "registration", "DJINN_RING_STREAMING_SLOTS": "2",
+    "DJINN_RING_SLOT_SIZING": "exact", "DJINN_PREFETCH_LOOKAHEAD": null
+  },
+  "configurations": {
+    "opt": {
+      "djinn_tail29": {
+        "arm": "djinn",
+        "worker_environment": {
+          "GENIE_VMU_TEXT_RATIO": "0.9", "GENIE_VMU_DATA_RATIO": "0.075", "GENIE_VMU_STACK_RATIO": "0.025",
+          "GENIE_VMU_TEXT_CAP_GB": "37", "GENIE_VMU_RING_BUFFER_GB": "37",
+          "DJINN_RING_RESIDENCY_POLICY": "tail_layers", "DJINN_RING_STREAMING_SLOTS": "2"
+        },
+        "expected_text_cap_gib": 37, "expected_ring_gib": 37, "expected_slots": 2,
+        "resident_layer_count": 29, "residency_direction": "tail"
+      },
+      "djinn_tail31": {
+        "arm": "djinn",
+        "worker_environment": {
+          "GENIE_VMU_TEXT_RATIO": "0.96", "GENIE_VMU_DATA_RATIO": "0.03", "GENIE_VMU_STACK_RATIO": "0.01",
+          "GENIE_VMU_TEXT_CAP_GB": "39.5", "GENIE_VMU_RING_BUFFER_GB": "39.5",
+          "DJINN_RING_RESIDENCY_POLICY": "tail_layers", "DJINN_RING_STREAMING_SLOTS": "2"
+        },
+        "expected_text_cap_gib": 39.5, "expected_ring_gib": 39.5, "expected_slots": 2,
+        "resident_layer_count": 31, "residency_direction": "tail"
+      },
+      "djinn_tail32_one": {
+        "arm": "djinn",
+        "worker_environment": {
+          "GENIE_VMU_TEXT_RATIO": "0.96", "GENIE_VMU_DATA_RATIO": "0.03", "GENIE_VMU_STACK_RATIO": "0.01",
+          "GENIE_VMU_TEXT_CAP_GB": "39.5", "GENIE_VMU_RING_BUFFER_GB": "39.5",
+          "DJINN_RING_RESIDENCY_POLICY": "tail_layers", "DJINN_RING_STREAMING_SLOTS": "1"
+        },
+        "expected_text_cap_gib": 39.5, "expected_ring_gib": 39.5, "expected_slots": 1,
+        "resident_layer_count": 32, "residency_direction": "tail"
+      },
+      "nn_tail33": {
+        "arm": "retained_stepwise", "baseline_backend": "nnsight", "offload_policy": "pinned_no_clear",
+        "qualification_case_ids": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        "worker_python": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-nnsight-py313-20260818/bin/python",
+        "placement_policy": "tail_layers", "resident_layer_count": 33, "residency_direction": "tail",
+        "baseline_opt_ring_gib": 40
+      }
+    }
+  },
+  "arm_orders": {"opt": [
+    ["djinn_tail29", "nn_tail33", "djinn_tail31", "djinn_tail32_one"],
+    ["djinn_tail32_one", "djinn_tail31", "nn_tail33", "djinn_tail29"],
+    ["nn_tail33", "djinn_tail32_one", "djinn_tail29", "djinn_tail31"]
+  ]},
+  "contrasts": {"opt": [
+    ["djinn_tail31", "djinn_tail29", "additional legal weight headroom; reduced Data/Stack budgets"],
+    ["djinn_tail32_one", "djinn_tail31", "same ring capacity; one extra resident layer versus lost prefetch overlap"],
+    ["djinn_tail29", "nn_tail33", "fresh current-control versus informed incumbent"],
+    ["djinn_tail31", "nn_tail33", "common resource ceilings, not equal allocations"],
+    ["djinn_tail32_one", "nn_tail33", "common ceilings; no universal frontier claim"]
+  ]},
+  "matched_placement_pairs": [],
+  "warmup": "One complete case-0 episode per cut; cut order rotated by block, no cache flushing.",
+  "numerical_contract": "Unchanged independent exact six-output fp16/eager references, all 16 cases x three cuts for qualification. Same traffic, visit, close, resource and source checks. No tolerance relaxation.",
+  "setup": "Report worker start through first completed episode separately; all load/setup peaks retained. HWM sum is not simultaneous unique host RAM.",
+  "decision": "Four full qualifications must pass before the complete three-block pilot. Retain failures and slow blocks. No tuning beyond declared arms or application acceptance. Telemetry is observational, not a filter or complete isolation proof. Timed trace hooks remain; copy observers only in qualification."
+}

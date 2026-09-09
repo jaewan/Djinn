@@ -1,0 +1,371 @@
+{
+  "applications": {
+    "activation_intervention": {
+      "capture_error": 0.0,
+      "cross_prompt_error": 0.071358,
+      "identity_error": 0.0,
+      "path_proof": "worker-owned activation handle; patch effect; foreign-session refusal; closed handle",
+      "status": "supported",
+      "top5_equal": true,
+      "trial_units": 1
+    },
+    "clip_retrieval": {
+      "local_finite": true,
+      "path_proof": "ModelInterceptionError before registration or execution",
+      "remote_outcome": "refused",
+      "status": "unsupported_fail_closed",
+      "trial_units": 1
+    },
+    "explicit_state_transform": {
+      "all_correct": true,
+      "path_proof": "phase signal changes measured idle residency and worker-side as_lazy consumption",
+      "round_results_checked": 15,
+      "status": "supported",
+      "trial_units": 1
+    }
+  },
+  "client_boundary": {
+    "client_bytes": 1047279528,
+    "client_cuda_devices": 0,
+    "client_server_imports": 0,
+    "cold_start_completed": 20,
+    "cold_start_median_ms": 1220.4536199569702,
+    "cold_start_ms": [
+      1257.105827331543,
+      1217.198133468628,
+      1216.7057991027832,
+      1235.4774475097656,
+      1226.8307209014893,
+      1221.076250076294,
+      1232.2728633880615,
+      1214.6835327148438,
+      1219.672441482544,
+      1204.1466236114502,
+      1212.0585441589355,
+      1224.8268127441406,
+      1219.3245887756348,
+      1201.436996459961,
+      1223.9248752593994,
+      1225.696086883545,
+      1227.9245853424072,
+      1219.8309898376465,
+      1228.3554077148438,
+      1216.576099395752
+    ],
+    "cold_start_p95_ms": 1236.5588665008545,
+    "cold_start_trials": 20,
+    "phase_medians_ms": {
+      "connect_ms": 149.97005462646484,
+      "first_op_ms": 71.02596759796143,
+      "ghost_create_ms": 3.688931465148926,
+      "import_ms": 995.0253963470459
+    },
+    "server_bytes": 7066923082,
+    "server_to_client_ratio": 6.74788620712922,
+    "trial_success_cp95": [
+      0.8315665290169146,
+      1.0
+    ]
+  },
+  "fleet": {
+    "checkpoints": 7480,
+    "clients": 680,
+    "max_concurrent_swapped": [
+      28,
+      28,
+      27,
+      28,
+      28,
+      29,
+      30,
+      28,
+      27,
+      29,
+      30,
+      28,
+      28,
+      29,
+      27,
+      28,
+      30,
+      28,
+      26,
+      29
+    ],
+    "max_parked_host_bytes": [
+      6688972800,
+      6926745600,
+      6429081600,
+      6677913600,
+      6679756800,
+      6934118400,
+      7394918400,
+      6665011200,
+      6650265600,
+      7162675200,
+      7155302400,
+      6688972800,
+      6696345600,
+      6932275200,
+      6447513600,
+      6657638400,
+      7149772800,
+      6681600000,
+      6419865600,
+      6924902400
+    ],
+    "min_hbm_free_bytes": [
+      5645402112,
+      6064832512,
+      6043860992,
+      6295519232,
+      4911398912,
+      6188564480,
+      5517475840,
+      5918031872,
+      6442319872,
+      6083706880,
+      5139988480,
+      5372772352,
+      5813174272,
+      6209536000,
+      5666373632,
+      5582487552,
+      5454561280,
+      5959974912,
+      6882721792,
+      5729288192
+    ],
+    "overload_cleanup": true,
+    "overload_clients": 55,
+    "overload_n": 55,
+    "overload_reason": "physical_hbm_reservation",
+    "overload_typed_rejections": 55,
+    "overload_worker_survived": true,
+    "queue_p95_ms": [
+      23.393309116363522,
+      4.859411716461155,
+      22.769200801849365,
+      24.17687177658081,
+      23.920679092407227,
+      4.179835319519042,
+      25.015521049499508,
+      24.780166149139397,
+      3.733682632446288,
+      23.84697198867795,
+      2.9991149902343746,
+      23.791790008544922,
+      23.330020904541012,
+      24.74874258041382,
+      22.983479499816887,
+      22.94633388519287,
+      24.137353897094723,
+      24.56551790237426,
+      24.80926513671875,
+      23.500514030456543
+    ],
+    "resume_p95_ms": [
+      1271.0944702148433,
+      1213.7986938476563,
+      762.3279418945303,
+      944.7837280273437,
+      1280.1251220703125,
+      943.6783447265623,
+      938.8435668945306,
+      1043.4723510742176,
+      1034.3209472656247,
+      689.3395019531249,
+      838.961145019531,
+      1066.932019042968,
+      997.25546875,
+      1191.335791015625,
+      872.8071777343748,
+      1046.7014160156248,
+      883.5516845703123,
+      1091.3039428710924,
+      684.7374145507808,
+      942.5186157226561
+    ],
+    "successful_trials": 20,
+    "supported_n": 34,
+    "trial_success_cp95": [
+      0.8315665290169146,
+      1.0
+    ],
+    "trials": 20,
+    "turn_p95_ms": [
+      3670.925817871094,
+      3534.573718261718,
+      3178.0360961914057,
+      3070.3239013671873,
+      4301.715002441406,
+      3276.1401733398434,
+      3527.8772705078118,
+      3648.6495361328125,
+      3578.609094238281,
+      3456.5462890625,
+      3307.598449707031,
+      3923.568615722654,
+      3928.318554687499,
+      3853.75498046875,
+      3578.8562988281246,
+      3920.4099609375,
+      3523.6659179687495,
+      3976.695239257812,
+      3291.224902343749,
+      3601.563757324218
+    ]
+  },
+  "sources": [
+    {
+      "artifact": "a40_job2v7_sustained_n034_t00_seed2026082000_83d844b",
+      "manifest_sha256": "98f6bc0b6cf192f0dd924625658105634a9a77c15b7a7b7f7248af49625375b2"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t01_seed2026082034_83d844b",
+      "manifest_sha256": "d5e45889f9da4c87ad4d157ba4defbd4a0a301acd82c04136d24b03d96d4cd5c"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t02_seed2026082068_83d844b",
+      "manifest_sha256": "7a7ff241531f1bb43266d59b36462c0d5475d3c9079d0751f4dadc8052226ec6"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t03_seed2026082102_83d844b",
+      "manifest_sha256": "ef4db52ebe399751fc2d9741eee1e0fb457f58c3240c19f44d82e6c571ade9be"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t04_seed2026082136_83d844b",
+      "manifest_sha256": "2c214addb97749f56f9e6ea4cdf0f2d3d3ce8d13a6b65b403209fa892433590b"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t05_seed2026082170_83d844b",
+      "manifest_sha256": "49ec731a4b70da9f6cd62e14b512a58fb92eaea863e83b2467debed893914d56"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t06_seed2026082204_83d844b",
+      "manifest_sha256": "d7ca69b0bf5dd60231736bc586f2525a69f65a34c0f259777cf1216adb5ef25d"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t07_seed2026082238_83d844b",
+      "manifest_sha256": "7e526bd1a044a782f9d3ce9a9c6c847fe1924b8b9c9ebd44e212633d74f84413"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t08_seed2026082272_83d844b",
+      "manifest_sha256": "31babbc8c78bc96a042a475e25aa55972ec13aadedfe0bc566f05c684f6be4f8"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t09_seed2026082306_83d844b",
+      "manifest_sha256": "1d0aa4799356dc9f94f74fa2f13398ebc50083e4048171300664ebe34bafa04a"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t10_seed2026082340_83d844b",
+      "manifest_sha256": "2c2f3c34773e504fe964be4326fea75b5e45829181599bc6bf92ca368619a94b"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t11_seed2026082374_83d844b",
+      "manifest_sha256": "422d1d88720a7e9a0448694e6df6977e211fe3efd47993cba657f9a4934a0aa6"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t12_seed2026082408_83d844b",
+      "manifest_sha256": "0510dd0cf714cb00712d95bc3951ce100f3dc6408a5086ea20f8063a36252b01"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t13_seed2026082442_83d844b",
+      "manifest_sha256": "0b7af60f148c9a16c63cc89b0596da16b23f05e7ff3e0e59e59ceb369e8a0798"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t14_seed2026082476_83d844b",
+      "manifest_sha256": "e1e497894693c2a4f583549f98913db897b83cbec4bd9dbb41f134090e51714b"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t15_seed2026082510_83d844b",
+      "manifest_sha256": "40f99322d0990d01e8f91d9b0872c782a1186251b7246ee35955775eb1e576fd"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t16_seed2026082544_83d844b",
+      "manifest_sha256": "e2e3af1de11f71a98b008e1356f3ce7c02ea972e5d27752c111c99fc7f78d9ff"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t17_seed2026082578_83d844b",
+      "manifest_sha256": "c10893b614ceea8e38eead87e6ecac28c0c11a4ef38d8157dab7434d7cdaeef0"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t18_seed2026082612_83d844b",
+      "manifest_sha256": "801fd3198a304590598785acf940ab076eb7174fdf81039dbd2c51f39d109137"
+    },
+    {
+      "artifact": "a40_job2v7_sustained_n034_t19_seed2026082646_83d844b",
+      "manifest_sha256": "74daa614e447e7b472ac3915c77a6273fb978241bf9f5ed6da05c6ef83980c69"
+    },
+    {
+      "artifact": "a40_job6_state_baselines_t00_20260811_c3a651e",
+      "manifest_sha256": "8f1773661ccc7fd68e0e5d41bcf6ec09d3596f7682479214aa0bda3e0446e2ce"
+    },
+    {
+      "artifact": "a40_job6_state_baselines_t01_20260811_c3a651e",
+      "manifest_sha256": "cc3b19d7d6583691427599bfbd1a77a3f7a9d3c0f4900fc353e21563884db83c"
+    },
+    {
+      "artifact": "a40_job6_state_baselines_t02_20260811_c3a651e",
+      "manifest_sha256": "03a6b11a73af78621144b9a24ba5f90352153261904de9512df19fc0751eece4"
+    },
+    {
+      "artifact": "a40_job6_state_baselines_t03_20260811_c3a651e",
+      "manifest_sha256": "cf252c26c631b1af9df5a72f9f2b1dc50dbb0c7360fbe50d811abf56a4245964"
+    },
+    {
+      "artifact": "a40_job6_state_baselines_t04_20260811_c3a651e",
+      "manifest_sha256": "69dd8f43641d17952f60418d1547c226359803a6b056acb47657ecd0c403a688"
+    },
+    {
+      "artifact": "a40_job2v7_overload_n055_seed2026081099_83d844b",
+      "manifest_sha256": "df5280f3389555333c88cd9c80cf3a1802dfe4b94c26e09c76779bde36aec710"
+    },
+    {
+      "artifact": "a40_job6_client_footprint_20260811_31ba3f0",
+      "manifest_sha256": "924357fa9bba38de8102ffeb502431c02908613082e656ddd2691cb80f1c7dc9"
+    },
+    {
+      "artifact": "a40_job6_coldstart_gpt2xl_t20_20260811_31ba3f0",
+      "manifest_sha256": "6db07d63f1ceacc346f965f106e999ed02eeda927b564e11c02982f466019274"
+    },
+    {
+      "artifact": "a40_job5_activation_intervention_20260811_b9509b0",
+      "manifest_sha256": "1b926c9237a4db7f0ad2b07284259f472bdd163759f47c87badf227d333b3dab"
+    },
+    {
+      "artifact": "a40_job5_streaming_state_64mib_20260811_b9509b0",
+      "manifest_sha256": "d177f950ac9298a03fb909a88f5ee6a0b2fe838821e323fea299e08c70454ec5"
+    },
+    {
+      "artifact": "a40_job5_clip_failclosed_retry1_20260811_b9509b0",
+      "manifest_sha256": "2a425ebad27f3e6f87fc20898a524e27362487100306b0177fb8b3a5ddf29472"
+    }
+  ],
+  "state_baselines": {
+    "client_offload": {
+      "client_bytes": 738197504,
+      "idle_state_mib": 0.0,
+      "restore_ms": 684.536,
+      "resume_ms": 1128.583,
+      "trials": 5,
+      "wall_seconds": 21.853
+    },
+    "djinn_park": {
+      "client_bytes": 67108864,
+      "idle_state_mib": 0.0,
+      "restore_ms": 12.739,
+      "resume_ms": 450.42,
+      "trials": 5,
+      "wall_seconds": 14.797
+    },
+    "resident": {
+      "client_bytes": 67108864,
+      "idle_state_mib": 64.0,
+      "restore_ms": 0.003,
+      "resume_ms": 459.648,
+      "trials": 5,
+      "wall_seconds": 15.232
+    }
+  }
+}

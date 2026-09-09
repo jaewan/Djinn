@@ -1,0 +1,83 @@
+{
+  "packet": "C3-bounded-repair",
+  "backup_verified": true,
+  "backup": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z",
+  "capture_count": 8,
+  "captures": [
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/audit_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/audit_v1",
+      "manifest_sha256": "7905f6f69135dbe366d813734bea274052bbdee34e832b86a5d3e3b1deb9b3c6"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/audit_v2",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/audit_v2",
+      "manifest_sha256": "0d73a95208fb56725c40e251b8801e87bf16862a38051b1ebd1164c863a71178"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/cpu_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/cpu_v1",
+      "manifest_sha256": "8d99d1320f1b2c0269859f7997f56881674f1940f2e1f64589c8f750254d8261"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/cpu_v2",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/cpu_v2",
+      "manifest_sha256": "488116fb20958627c2fddbc337a0d71a1d0d0b5102ee508d779423ee379ff5da"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/cpu_v3",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/cpu_v3",
+      "manifest_sha256": "3608ed0363b5c0b41e18fbe8db0e6302782c0928984fac016858d25b3be7e359"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/gpu_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/gpu_v1",
+      "manifest_sha256": "88eefac7cc569a4b273c21ca8e07e6a8303fcf7eb3a01c157ccbb6b82ba7142b"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/prework_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/prework_v1",
+      "manifest_sha256": "804117ab19b89bfae7d9ba00f1eb40d9ba5077be0d66ca6dade53d766f83167e"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_repair/closure_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/C3_REPAIR_20260909T101118Z/closure_v1",
+      "manifest_sha256": "4f11bf944d381d3c026f40fdb74b991fbe1eb93dc0852712da983cb1ca39ab1c"
+    }
+  ],
+  "scope": {
+    "head": "3d4e6b7fb740779758253cd46df1bd323e3ab11d",
+    "runtime_sources": 286,
+    "changed_runtime": [
+      "djinn/core/persistent_state.py",
+      "djinn/server/persistent_state_store.py",
+      "djinn/server/server.py",
+      "djinn/server/state_program_effects.py",
+      "djinn/server/state_program_executor.py",
+      "djinn/server/subgraph_executor.py"
+    ],
+    "changed_preexisting": [
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/DJINN_RESUBMISSION_MASTER_PLAN.md",
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/OSDI_Evaluation/resubmission_composition/c3_boundary/test_cancellation_guard.py",
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/djinn/core/persistent_state.py",
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/djinn/server/persistent_state_store.py",
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/djinn/server/server.py",
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/djinn/server/state_program_executor.py",
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/djinn/server/subgraph_executor.py"
+    ],
+    "changed_tracked_patch_paths": [
+      "DJINN_RESUBMISSION_MASTER_PLAN.md",
+      "djinn/core/persistent_state.py",
+      "djinn/server/persistent_state_store.py",
+      "djinn/server/server.py",
+      "djinn/server/state_program_executor.py",
+      "djinn/server/subgraph_executor.py"
+    ],
+    "prework_manifest_sha256": "804117ab19b89bfae7d9ba00f1eb40d9ba5077be0d66ca6dade53d766f83167e"
+  },
+  "copy_only": true,
+  "independent_storage_replication": false,
+  "final_gpu_census": [],
+  "closure_manifest_sha256": "4f11bf944d381d3c026f40fdb74b991fbe1eb93dc0852712da983cb1ca39ab1c",
+  "backup_receipt_sha256": "1b942fa34bfd34ee7d17f480a11ff473e00289630d67967b0d3f0c934020c871"
+}

@@ -1,0 +1,151 @@
+"""Process-wide GPU-work serialization for the single-GPU worker.
+
+Djinn's worker serves many tenants over one GPU. HybridExecutor reuses a compute
+stream; KV eviction/restoration has separate transfer streams. GPUs can overlap
+compute and copies, but this implementation's shared scratch and allocation
+lifetimes do not currently permit arbitrary cross-request overlap safely:
+
+  * concurrent forwards interleave kernels over the shared VMU activation scratch;
+  * an evict frees a session's KV back to the VMU allocator while another
+    session's forward is being handed that same memory for activations, with the
+    D2H copy still in flight -- and host_swap_pool's ``record_stream`` guards only
+    protect torch's caching allocator, NOT the VMU-managed KV/weight memory.
+
+The historical stress run observed device-side assertions disappear with
+CUDA_LAUNCH_BLOCKING=1. This implicates ordering; it is not a proof that every
+failure was a race or that all possible overlapping schedules are unsafe.
+
+The current safety policy is therefore to serialize GPU work
+-- forward, evict, and restore -- through one mutex, so exactly one of them touches
+the GPU/VMU at a time. This module holds that single, process-wide lock, shared by
+``server._execute_model_impl`` (forward) and
+``kv_session_manager.evict_kv_to_host`` / ``restore_kv_from_host`` (copies).
+
+Serialization may reduce service throughput and inflate queueing latency; no
+zero-cost claim follows. Disabling ``DJINN_SERIALIZE_GPU_EXECUTION`` requires
+independent lifetime/scheduling qualification, including on multi-GPU workers.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import threading
+import time
+
+_lock: "asyncio.Lock | None" = None
+_lock_guard = threading.Lock()
+_owner_task = None
+
+
+def gpu_serialization_enabled() -> bool:
+    return os.environ.get("DJINN_SERIALIZE_GPU_EXECUTION", "1") not in ("0", "false", "False")
+
+
+def get_gpu_execution_lock() -> asyncio.Lock:
+    """Return the process-wide GPU-work lock (created lazily on first use).
+
+    Must be called from the worker's asyncio loop; the lock binds to the running
+    loop. All GPU-touching coroutines on that loop share this one instance.
+    """
+    global _lock
+    if _lock is None:
+        with _lock_guard:
+            if _lock is None:
+                _lock = asyncio.Lock()
+    return _lock
+
+
+def gpu_guard_owned_by_current_task() -> bool:
+    """True only for the task inside the enabled process-wide guard.
+
+    A locked mutex alone does not prove ownership: another task may hold it.
+    Used by the opt-in quiescent model-turnover boundary, not as a security token.
+    Child tasks do not inherit ownership.
+    """
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return False
+    return bool(task is not None and task is _owner_task
+                and _lock is not None and _lock.locked()
+                and gpu_serialization_enabled())
+
+
+async def _acquire_with_deadline(lock: asyncio.Lock, timeout_seconds: float) -> None:
+    """Acquire without swallowing cancellation at the completion boundary.
+
+    The pinned Python 3.11.0 ``wait_for`` can return a completed acquisition
+    after its caller was cancelled (CPython #86296). A cancelled lease-cleanup
+    task then continues forever, and server.stop() waits forever for it.
+
+    ``wait`` propagates caller cancellation. An abandoned acquisition must be
+    cancelled AND joined: it may already own the lock when cancellation or the
+    deadline arrives. Release only when this acquisition returned success, never
+    merely because some other task holds the lock. Uses APIs available on the
+    package's older supported Python versions, not asyncio.timeout (3.11+).
+    """
+    acquisition = asyncio.create_task(lock.acquire())
+    try:
+        done, _ = await asyncio.wait({acquisition}, timeout=timeout_seconds)
+        if not done:
+            raise asyncio.TimeoutError()
+        acquisition.result()
+    except BaseException as error:
+        acquisition.cancel()
+        # return_exceptions separates cancellation of the acquisition from a
+        # *new* cancellation of this caller. Shield keeps repeated caller
+        # cancellation from interrupting the join and losing lock ownership.
+        joined = asyncio.gather(acquisition, return_exceptions=True)
+        cancellation = error if isinstance(error, asyncio.CancelledError) else None
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        if joined.result()[0] is True:
+            lock.release()
+        if cancellation is not None:
+            raise cancellation
+        raise
+
+
+@contextlib.asynccontextmanager
+async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
+    """Async context manager that serializes GPU work when enabled, else a no-op.
+
+        async with gpu_execution_guard():
+            ...  # forward / evict / restore -- exactly one at a time on the GPU
+    """
+    global _owner_task
+    if not gpu_serialization_enabled():
+        yield
+        return
+
+    if timeout_seconds is None:
+        timeout_seconds = float(
+            os.environ.get("DJINN_GPU_QUEUE_TIMEOUT_SECONDS", "30")
+        )
+    timeout_seconds = float(timeout_seconds)
+    if not (timeout_seconds > 0):
+        raise ValueError("GPU queue timeout must be positive")
+
+    lock = get_gpu_execution_lock()
+    started = time.monotonic()
+    try:
+        await _acquire_with_deadline(lock, timeout_seconds)
+    except asyncio.TimeoutError as exc:
+        from .gpu_reservation import GpuQueueRejected
+
+        raise GpuQueueRejected(
+            phase=phase,
+            deadline_seconds=timeout_seconds,
+            waited_seconds=time.monotonic() - started,
+        ) from exc
+    _owner_task = asyncio.current_task()
+    try:
+        yield
+    finally:
+        _owner_task = None
+        lock.release()

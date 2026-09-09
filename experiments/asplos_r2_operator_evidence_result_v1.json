@@ -1,0 +1,13 @@
+{
+  "corpus_count": 12,
+  "inaccessible_count": 0,
+  "missing_field_rows": [],
+  "organization_histogram": {},
+  "phase_relevant_organization_count": 0,
+  "phase_relevant_qualifying_count": 0,
+  "qualifying_operator_ids": [],
+  "qualifying_operator_report_count": 0,
+  "qualifying_organization_count": 0,
+  "qualifying_public_trace_count": 0,
+  "verdict": "DEFER_O"
+}

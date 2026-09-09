@@ -1,0 +1,69 @@
+{
+  "packet": "R9-Z",
+  "backup_verified": true,
+  "backup": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z",
+  "capture_count": 8,
+  "captures": [
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_r9z/cpu_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/cpu_v1",
+      "manifest_sha256": "b0f382c3cfdf028eab877bd02d242e1fb7bcc1d7d3ea02208a77445758a7479b"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_r9z/cpu_v2",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/cpu_v2",
+      "manifest_sha256": "9e8231187aa8065cf3af027c0859df90ee6e6d362a5e02f42e463bbbe6cced29"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_r9z/lmcache_audit_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/lmcache_audit_v1",
+      "manifest_sha256": "fbf4781832826d726b94fb09a1ad4db5e19b4d0742dc91149ebfc47fb7fbdea1"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_r9z/lmcache_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/lmcache_v1",
+      "manifest_sha256": "1044796463852f765ac09400ffbedac09871eb1fa7fe1b14ee3d1784e7ebaadd"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_r9z/prework_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/prework_v1",
+      "manifest_sha256": "19ed5a2fbfaa91a3ab623a19cd699946c6df6bb7fb4d90e0d719f6f016bb82db"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_boundary_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/20260909_c3_boundary_v1",
+      "manifest_sha256": "b7a4a2d5932b992ae3617fa74af73f32509f98beb58de1a72e88795c38993373"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_c3_boundary_v2",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/20260909_c3_boundary_v2",
+      "manifest_sha256": "8e9cfcc21a8b6221f922b9c2c96bf2388cf6723840af0c63bd464e536f0852ea"
+    },
+    {
+      "source": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/artifacts/resubmission/20260909_r9z/closure_v1",
+      "copy": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/R9Z_20260909T094550Z/closure_v1",
+      "manifest_sha256": "4c1fb2e597cf6eed5fd861a2a0e1c8c4d0991d8a5f59156fa2d4dd9172d028ee"
+    }
+  ],
+  "scope": {
+    "head": "3d4e6b7fb740779758253cd46df1bd323e3ab11d",
+    "runtime_sources": 285,
+    "all_runtime_unchanged": true,
+    "preexisting_sources": 1826,
+    "changed_preexisting": [
+      "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos/DJINN_RESUBMISSION_MASTER_PLAN.md"
+    ],
+    "tracked_patch_changes": [
+      "DJINN_RESUBMISSION_MASTER_PLAN.md"
+    ],
+    "prework_manifest_sha256": "19ed5a2fbfaa91a3ab623a19cd699946c6df6bb7fb4d90e0d719f6f016bb82db"
+  },
+  "copy_only": true,
+  "independent_storage_replication": false,
+  "final_gpu_census": [],
+  "closure_source_binding": {
+    "source_manifest_sha256": "dd72fd56f858ad2fd024c250e060b0924b65286307fbacbdf6b8e42fd346205c",
+    "current_sources_verified": 534
+  },
+  "backup_receipt_sha256": "2eaa61f5c44ec804d6a6cc663a5c724b71ede9b40f3eccb617a8d357ea99a2a1"
+}

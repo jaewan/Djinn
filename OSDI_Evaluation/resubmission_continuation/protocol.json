@@ -1,0 +1,42 @@
+{
+  "schema": "r9-continuation-protocol/1",
+  "packets": ["R9-0", "R9-1"],
+  "authorization": "2026-09-07 owner: go ahead, then work as planned; CPU and sequential idle-A40 qualification before the R9-2 scientific checkpoint",
+  "scope": "Independent references and capable retained-state baseline; no Djinn runtime changes or comparative Djinn performance claim",
+  "environment": {"python": "3.11.0", "torch": "2.8.0+cu128", "transformers": "4.44.2", "threads": 1},
+  "model": {"name": "gpt2", "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e", "attention": "eager", "gpu_dtype": "float16", "cpu_dtype": "float32", "use_cache": false},
+  "case_source": "OSDI_Evaluation/resubmission_pilot/native_quality.py:cases",
+  "case_ids": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "cuts_zero_based": [3, 6, 9],
+  "tiny": {"architectures": ["gpt2", "llama", "opt"], "seeds": [7, 19], "cuts_zero_based": [0, 1, 2], "recipient_ids": [1, 4, 9, 2, 8, 3, 10], "donor_ids": [1, 4, 9, 6, 8, 3, 10]},
+  "operation": {
+    "recipient": "corrupt prompt; full module-output tensor at the selected cut",
+    "donor": "clean prompt; only the last-token hidden vector is retained",
+    "updates": ["identity", "donor_all_channels", "donor_first_half_channels"],
+    "replacement_position": -1,
+    "second_channel_range": "[0, hidden_width // 2)",
+    "resume_semantics": "Every update starts from the SAME immutable original recipient checkpoint, never from the previous resume",
+    "endpoint": "Complete forward logits at every sequence position, with matching shape and dtype",
+    "schedule": ["donor_forward", "recipient_full_capture", "park", "B_full_forward", "resume_identity", "park", "resume_donor_all_channels", "park", "resume_donor_first_half_channels", "close"],
+    "mode": "known-in-advance controlled analysis; baseline may bundle, no actual human idle distribution claimed",
+    "unsupported": ["padding", "batch>1", "KV-bearing suffix", "training", "beam search", "arbitrary model", "prefix-changing edit", "cross-owner handle", "worker restart", "automatic retry"]
+  },
+  "numerical_contract": {
+    "tiny_cpu": {"atol": 0.000001, "rtol": 0.00001, "finite": true},
+    "gpt2_gpu": {"atol": 0, "rtol": 0, "finite": true},
+    "policy": "Fixed before acquisition. Preserve failures; diagnose without widening. Argmax is diagnostic, not the oracle. Update sensitivity and task effect are separate."
+  },
+  "qualification": {
+    "tiny_rows": 18,
+    "gpt2_rows": 48,
+    "gpt2_fresh_processes": 2,
+    "performance_comparison": false,
+    "service_objective": null,
+    "delta_min": null,
+    "tau_max": null,
+    "task_effect": "Report clean/corrupt name-logit differences and both updates for ALL 16 cases/all 3 cuts; no best-layer selection or acceptance claim",
+    "publication_gate": "Owner PROCEED/NARROW/STOP after R9-1; no automatic promotion to R9-2"
+  },
+  "resources": {"gpu": "one idle A40", "gpu_ceiling_gib": 40, "host_ceiling_gib": 112, "gpu_timeout_s": 1200, "lifetime": "finite explicit-close baseline; no expiry thread", "transport": "local component and GPU-free local socket client reported separately; neither is the Djinn public path"},
+  "evidence": {"fresh_directory": true, "copied_source": true, "full_tensor_outputs": true, "independent_module_visits": true, "all_failures_preserved": true, "gpu_census": "ongoing, via existing run_guarded.py", "backup_destination": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z", "backup_limit": "same disk, not independent replication"}
+}

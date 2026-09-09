@@ -1,0 +1,60 @@
+{
+  "schema": "djinn.tensor-process-contract-record/v1",
+  "contract": "djinn.tensor-process/v0",
+  "model_version": 1,
+  "status": "repository_tracked_reference_contract",
+  "guarantee_scope": "Exactly-once publication and acknowledgement-loss replay of committed tensor state inside the Djinn protocol. Arbitrary Python and external effects are outside scope.",
+  "identity_fields": [
+    "process_id",
+    "session_id",
+    "worker_id",
+    "worker_generation",
+    "worker_process_epoch",
+    "program_digest",
+    "artifact_digest",
+    "runtime_digest",
+    "configuration_digest",
+    "capability_manifest_digest",
+    "storage_id",
+    "storage_version",
+    "request_id",
+    "request_digest"
+  ],
+  "tensor_descriptor_fields": [
+    "storage_id",
+    "dtype",
+    "shape",
+    "stride",
+    "storage_offset"
+  ],
+  "lifecycle_states": [
+    "new",
+    "active",
+    "quiescent",
+    "parked",
+    "migrating",
+    "closed"
+  ],
+  "transitions": [
+    "activate",
+    "begin",
+    "stage",
+    "publish",
+    "abort",
+    "quiesce",
+    "park",
+    "restore",
+    "prepare_migration",
+    "abort_migration",
+    "commit_migration",
+    "authorize_resource_action",
+    "close"
+  ],
+  "resource_actions": [
+    "immutable_artifact_residency",
+    "mutable_storage_placement"
+  ],
+  "unknown_policy": "refuse_claim_bearing_operation",
+  "implementation": "djinn/core/tensor_process.py",
+  "tests": "tests/test_tensor_process_reference.py"
+}

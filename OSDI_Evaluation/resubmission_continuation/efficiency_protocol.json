@@ -1,0 +1,74 @@
+{
+  "schema": "r9e-comparison/1",
+  "status": "prospective bounded efficiency/attribution pilot; no numerical acceptance threshold",
+  "operation": "unchanged R9 IOI full-logit donor, capture, park, B, three independent updates with phase calls, close A/B",
+  "gpu_ceiling_gib": 40,
+  "host_ceiling_gib": 112,
+  "baseline_opt_ring_gib": 37,
+  "initial_blocks": 3,
+  "measured_case_ids": [0, 1, 2, 3, 4],
+  "episodes_per_cut_arm_block": 5,
+  "timeout_per_arm_s": 2400,
+  "qualification": "all 16 source cases/all three cuts for every configuration; unchanged independent full-forward reference; exact outputs",
+  "warmup": "one complete episode per cut, case 0; rotate cuts by block; no per-request flushing",
+  "worker_environment_defaults": {
+    "GENIE_VMU_TEXT_RATIO": "0.5", "GENIE_VMU_DATA_RATIO": "0.35", "GENIE_VMU_STACK_RATIO": "0.15",
+    "GENIE_VMU_TEXT_CAP_GB": null, "GENIE_VMU_RING_BUFFER_GB": "0", "GENIE_VMU_RING_THRESHOLD": "0.8"
+  },
+  "configurations": {
+    "gpt2": {
+      "djinn_legacy": {"arm": "djinn"},
+      "djinn_sized": {"arm": "djinn", "worker_environment": {"GENIE_VMU_TEXT_CAP_GB": "0.5"}, "expected_text_cap_gib": 0.5},
+      "retained_stepwise": {"arm": "retained_stepwise"},
+      "retained_bundled": {"arm": "retained_bundled"}
+    },
+    "opt": {
+      "djinn_legacy": {"arm": "djinn"},
+      "djinn_matched": {"arm": "djinn", "worker_environment": {
+        "GENIE_VMU_TEXT_RATIO": "0.9", "GENIE_VMU_DATA_RATIO": "0.075", "GENIE_VMU_STACK_RATIO": "0.025",
+        "GENIE_VMU_TEXT_CAP_GB": "37", "GENIE_VMU_RING_BUFFER_GB": "37"
+      }, "expected_text_cap_gib": 37, "expected_ring_gib": 37},
+      "retained_stepwise": {"arm": "retained_stepwise", "expected_ring_gib": 37},
+      "retained_bundled": {"arm": "retained_bundled", "expected_ring_gib": 37},
+      "recompute_bundled": {"arm": "recompute_bundled", "expected_ring_gib": 37}
+    }
+  },
+  "arm_orders": {
+    "gpt2": [
+      ["djinn_legacy", "djinn_sized", "retained_stepwise", "retained_bundled"],
+      ["retained_bundled", "retained_stepwise", "djinn_sized", "djinn_legacy"],
+      ["djinn_sized", "retained_bundled", "djinn_legacy", "retained_stepwise"]
+    ],
+    "opt": [
+      ["djinn_legacy", "djinn_matched", "retained_stepwise", "retained_bundled", "recompute_bundled"],
+      ["recompute_bundled", "retained_bundled", "retained_stepwise", "djinn_matched", "djinn_legacy"],
+      ["djinn_matched", "retained_bundled", "djinn_legacy", "recompute_bundled", "retained_stepwise"]
+    ]
+  },
+  "contrasts": {
+    "gpt2": [
+      ["djinn_legacy", "djinn_sized", "preconstruction Text-cap policy effect; all other work unchanged"],
+      ["djinn_sized", "retained_stepwise", "right-sized Djinn versus equally capable stepwise worker"],
+      ["djinn_sized", "retained_bundled", "right-sized Djinn versus bundled worker"],
+      ["djinn_legacy", "retained_stepwise", "fresh legacy-policy common-envelope control"]
+    ],
+    "opt": [
+      ["djinn_legacy", "djinn_matched", "placement-policy change within Djinn under common whole-device budget"],
+      ["djinn_matched", "retained_stepwise", "same ring/block residency; remaining total service and state-policy cost, not pure RPC tax"],
+      ["djinn_matched", "retained_bundled", "same ring/block residency with known-in-advance bundled control"],
+      ["recompute_bundled", "retained_bundled", "same-placement suffix mechanism benefit; not Djinn differentiation"],
+      ["djinn_legacy", "retained_stepwise", "fresh legacy-policy common-envelope control"]
+    ]
+  },
+  "matched_placement_pairs": [
+    ["opt", "djinn_matched", "retained_stepwise"],
+    ["opt", "djinn_matched", "retained_bundled"],
+    ["opt", "djinn_matched", "recompute_bundled"]
+  ],
+  "cap_rationale": "0.5 GiB fixed Text cap exceeds GPT-2's measured ~237 MiB weights with headroom; not tuned against latency. OPT uses the capable worker's already-declared 37-GiB window; 0.9 Text ratio makes that cap feasible without exceeding the device-derived budget. Caps are physical preconstruction ceilings, not moving/dynamic slabs.",
+  "fairness": "same A40/40-GiB live/112-GiB host envelope; actual OPT ring layouts must also match for the matched-placement contrasts; no fake reservations in baseline",
+  "attribution": "report complete client steps/episodes, corresponding worker executor intervals, actual placement and weight bytes; state policies still differ. Do not subtract unrelated runs, add overlapping device spans, infer a fixed fraction from two points, or call the residual pure RPC tax.",
+  "inference": "three process blocks descriptive, not a universal overhead or significance claim; baseline shares ring code and is not unmodified SOTA; bundled is not intervention-batched",
+  "decision": "one bounded round; retain failures and all cuts; no optional reruns to obtain a win. Separate prospective >=5-block confirmation if a principal result is promoted.",
+  "E5": "not selected; small checkpoint state and no useful sharing-capacity claim"
+}

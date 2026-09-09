@@ -1,0 +1,18 @@
+{
+  "schema": "r9k-adaptive-feasibility/1",
+  "scope": "artifacts/resubmission/20260908_r9j_head_scope_v1",
+  "cohort": "all 24 existing development cases only; previously observed, not a new held-out validation",
+  "algorithm": "Forward greedy head-set selection. In each wave evaluate adding every remaining head to the already-selected set, choose the largest mean donor-directed logit margin across the whole cohort, tie-break lexicographically. Next wave depends on actual preceding results.",
+  "maximum_heads": 3,
+  "target_mean_gap_recovery": 0.9,
+  "minimum_case_effect_nat": 0.5,
+  "minimum_case_fraction": 0.75,
+  "minimum_mean_increment_nat": 0.05,
+  "effect_resolution_nat": 0.05,
+  "stopping": "Stop immediately on the recovery/fraction target, insufficient mean increment, or three selected heads. Do not force more waves to create state lifetimes. A top-two gap <= twice the resolution is reported as selection-unresolved, not tuned away.",
+  "state_question": "Quantify actual donor and recipient-prefix tensors across the global selection barrier; compare one shared candidate batch with grouping by earliest intervention layer. Both services may implement the entire known controller worker-side and retain on CPU/GPU under equal budgets.",
+  "reference": "Pinned resident GPT-2, FP32 eager, TF32 off, independent cold full-model batch oracle. Selected and runner-up sets also execute serial cold forwards; prefixes recompute in the batch oracle. Counts of hypothetical suffix work are structural counterfactuals, NOT executed savings or latency measurements.",
+  "limits": {"gpu_live_gib": 2, "host_hwm_gib": 16, "timeout_s": 1200},
+  "decision": "No automatic runtime expansion or cloud run. Adaptive dependence alone does not establish a Djinn advantage. If both implementations can retain the same small state and share the candidate batch, close this instance as NO_SELECTED_DIFFERENCE; preserve useful algorithm/precision evidence. A new service comparison requires a specific remaining difference, not a favorable recomputation-only contrast.",
+  "provenance": "Controlled extension of R9-J, not ACDC or a novel circuit algorithm. Automated conditional circuit investigation is established prior art: https://arxiv.org/abs/2304.14997. These three-head, 90%-recovery engineering choices are prospective for feasibility, not externally supplied user requirements."
+}

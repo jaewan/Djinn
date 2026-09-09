@@ -1,0 +1,21 @@
+{
+  "schema": "r9f-attribution/1",
+  "model_kinds": ["gpt2", "opt"],
+  "frontends": ["native", "nnsight"],
+  "policies": ["default", "no_clear", "pinned", "pinned_no_clear"],
+  "gpu_ceiling_gib": 40,
+  "host_ceiling_gib": 112,
+  "weight_limit_gib": 37,
+  "blocks": 3,
+  "qualification_case_ids": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+  "pilot_case_ids": [0, 1, 2, 3, 4],
+  "warmup_case_ids": [0],
+  "base_configuration_order": ["native/default", "nnsight/default", "nnsight/no_clear", "native/no_clear", "native/pinned", "nnsight/pinned", "nnsight/pinned_no_clear", "native/pinned_no_clear"],
+  "order_rule": "block 0 base; block 1 reversed; block 2 rotate base by four. Separate process per model/frontend/policy/block. No reruns to improve ratios.",
+  "endpoint": "local complete ordinary clean-input forward, full logits on CPU; no socket, capture, checkpoint, tool or continuation. Timing ends after CPU materialization and synchronization; reference validation and storage excluded.",
+  "precision": "fp16/eager/no KV, same model snapshots and original native_B complete-output exact reference; no threshold adjustment",
+  "instrumentation": "actual inner block visits, weight CPU-to-CUDA .to bytes, source pin flags and cache-clear calls observed only during qualification. Native process never constructs a NNsight wrapper. Both clear policies use the same argument-setting shim. No package-file modification.",
+  "pinning": "pin only offloaded CPU tensors, preserving identical-view alias identity and tied-pointer mappings; reject unsupported overlapping view geometry; count setup transient and steady host state",
+  "inference": "three process blocks descriptive only. Factorial contrasts identify policy effects in this implementation; not additive latency components, pure overlap attribution, RPC performance or a publication threshold.",
+  "scope": "bounded best-effort policy comparison, not arbitrary tuning; a failed qualification/resource gate excludes dependent timing with failure preserved, not a silently missing factorial cell"
+}

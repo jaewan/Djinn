@@ -1,0 +1,123 @@
+{
+  "schema": "djinn-r2-operator-reopening-v2",
+  "protocol": "experiments/asplos_r2_operator_evidence_reopening_protocol_v2.md",
+  "protocol_commit": "fdd03fe",
+  "reducer_commit": "c048dac",
+  "coding_date": "2026-08-20",
+  "scope_note": "Existence/reopening evidence only; not a prevalence sample. Sources were discovered and read at a high level before the prospective structured-coding freeze, as disclosed by the protocol.",
+  "units": [
+    {
+      "id": "alibaba_gentd26_socc25",
+      "organization": "Alibaba AIOS",
+      "kind": "public_trace",
+      "dedup_group": "alibaba_production_diffusion_service",
+      "accessible": true,
+      "deployed_non_llm": true,
+      "natural_population": true,
+      "gpu_specific": true,
+      "immutable_residency_or_loading": true,
+      "measured_consequence": true,
+      "causal_evidence": true,
+      "incumbent_or_response": true,
+      "public_trace_records": true,
+      "natural_model_identity": true,
+      "natural_arrivals": true,
+      "gpu_residency_or_loading_outcome": true,
+      "stable_component_boundary": true,
+      "component_specific_outcome": true,
+      "whole_workflow_indivisible": false,
+      "evidence": {
+        "trace_revision": "alibaba/clusterdata@0d0f3f1efdbf1add6a7bcc63676eafbd1eb11f71",
+        "trace_url": "https://github.com/alibaba/clusterdata/tree/0d0f3f1efdbf1add6a7bcc63676eafbd1eb11f71/cluster-trace-v2026-GenAI",
+        "paper": "Lin et al., Understanding Diffusion Model Serving in Production, SoCC 2025, DOI 10.1145/3772052.3772206",
+        "natural_request_records": "lora_request_trace.csv contains timestamped production request type, execution time, anonymized base-model version and LoRA count; inspected snapshot has 26,823 released request rows and 87 model IDs.",
+        "loading_records": "Released base-model, LoRA and ControlNet archives contain timestamp, component loading latency and container identity. Inspected counts are 7,531, 27,415 and 29,221 events respectively.",
+        "gpu_records": "pod_gpu_memory_used_bytes_anon contains 161,413 timestamped samples across 144 container IDs; inspected median is 24,823,201,792 bytes and maximum 50,833,129,472 bytes.",
+        "slo_records": "pipeline_inference_data_anon contains 34,421 timestamped end-to-end latency samples across 132 container IDs; inspected median is 15,132 ms and p90 is 26,303 ms.",
+        "causal_locator": "SoCC paper pp. 3-8 connects remote transfer, component loading, GPU-memory competition and cache replacement to cold start and end-to-end latency, and reports the production-driven MLoRA response.",
+        "phase_locator": "README and trace separate base model, LoRA and ControlNet loading; the paper reports distinct component update costs and a multi-component pipeline.",
+        "file_sha256": {
+          "README.md": "389a0cb2da5212bdccbf3fc00bffd9850b6c0142a5855167dcef350083e526fe",
+          "lora_request_trace.csv": "263fb88f1095f62d360cf89ded8cfc24fa2c5d111c1b16e7aaa9ccbfc4b37d78",
+          "basemodel_update_latency_anon.tar.gz": "4a0cfd5537dc0e7e19340cc8cfc49c26d6aef0ffd85f3ed68db1f4e157811e9d",
+          "lora_update_latency_anon.tar.gz": "15fb8a51adad7d05861fdd73174642027b3d9fed821d7e762f330cf2d81e9c38",
+          "controlnet_latency_data_anon.tar.gz": "3d6fe3248084069835ee50753029800455b93e7c9037fca2068d19db096e61dd",
+          "pod_gpu_memory_used_bytes_anon.tar.gz": "662be431f2d24a003c3a0b28383155fccceefb7e83dea14f912166edc9129132",
+          "pipeline_inference_data_anon.tar.gz": "4899bd06c7089764046ae8b1ba5dfd243e47062c96d9ff34f7d344558602bbd5"
+        }
+      },
+      "limitations": [
+        "The released request-level file cannot be joined directly to container telemetry because it has no container_ip field; the public release establishes the population and correlated service-level component/resource outcomes, not a per-request residency causal estimate.",
+        "The public request CSV is a subset of the 3.5 million requests described by the paper; no prevalence or sample-completeness inference is made."
+      ]
+    },
+    {
+      "id": "roboflow_inference_issue_2448",
+      "organization": "Roboflow",
+      "kind": "operator_report",
+      "dedup_group": "roboflow_cv_workflow_fleet",
+      "accessible": true,
+      "deployed_non_llm": true,
+      "natural_population": true,
+      "gpu_specific": true,
+      "immutable_residency_or_loading": true,
+      "measured_consequence": true,
+      "causal_evidence": true,
+      "incumbent_or_response": true,
+      "public_trace_records": false,
+      "natural_model_identity": false,
+      "natural_arrivals": false,
+      "gpu_residency_or_loading_outcome": false,
+      "stable_component_boundary": true,
+      "component_specific_outcome": true,
+      "whole_workflow_indivisible": false,
+      "evidence": {
+        "url": "https://github.com/roboflow/inference/issues/2448",
+        "issue_api_sha256": "8bef8d66df938232ee942a6061f3dea6b648defe8927d25ef712e2d805783522",
+        "author_provenance": "GitHub profile for Brandon Garcia states Infrastructure @ @roboflow; issue author_association is CONTRIBUTOR.",
+        "non_llm_locator": "The repository describes itself as a computer-vision inference server; Workflows chain detection, classification, segmentation, OCR and related model blocks.",
+        "population_locator": "Issue reports sustained production traffic over roughly six workflow variants, each chaining 3-5 models, with a 12-model/version working set of roughly 600 MiB each on NVIDIA L4.",
+        "consequence_locator": "Memory-pressure eviction/reload occurs about 200-700 times/hour fleet-wide; loads take 3-19 seconds; workflow p50/p90 inflates from roughly 0.8 seconds to 4-8 seconds and produces 503 shedding while GPU duty cycle remains at or below 13%.",
+        "causal_locator": "The report localizes cold add_model execution and cache-lock holding inside model-block workers; raw infer endpoints degrade much less than workflow endpoints on the same pods.",
+        "response_locator": "Requested remedies are isolated asynchronous loading, declared prewarming/pinning, eviction hysteresis/active-use protection and cache/load telemetry.",
+        "phase_locator": "Model blocks are explicit workflow steps; a cold block loads one required model while unrelated steps contend for the shared executor. The report asks that only requests needing that model block, so the workflow is not treated as one indivisible model."
+      },
+      "limitations": [
+        "This is a detailed public operator incident, not a released trace.",
+        "It establishes explicit workflow-component cache pressure, not a need for PyTorch-automatic phase discovery."
+      ]
+    },
+    {
+      "id": "swift_diffusion_production_report",
+      "organization": "Alibaba cluster-management lineage",
+      "kind": "operator_report",
+      "dedup_group": "alibaba_production_diffusion_service",
+      "accessible": true,
+      "deployed_non_llm": true,
+      "natural_population": true,
+      "gpu_specific": true,
+      "immutable_residency_or_loading": true,
+      "measured_consequence": true,
+      "causal_evidence": true,
+      "incumbent_or_response": true,
+      "public_trace_records": false,
+      "natural_model_identity": false,
+      "natural_arrivals": false,
+      "gpu_residency_or_loading_outcome": false,
+      "stable_component_boundary": true,
+      "component_specific_outcome": true,
+      "whole_workflow_indivisible": false,
+      "evidence": {
+        "url": "https://arxiv.org/abs/2407.02031",
+        "population_locator": "Paper reports a 20-day commercial T2I trace from more than 300 nodes and up to 100k daily requests.",
+        "consequence_locator": "ControlNet and LoRA loading accounts for up to 37% of latency; two roughly 800 MiB LoRAs fetched from a distributed cache take over one second; local GPU memory cannot contain the reported 7.5k-LoRA population.",
+        "phase_locator": "ControlNet, base-model denoising and LoRA patching have explicit different execution points; SwiftDiffusion overlaps LoRA loading with early denoising and serves ControlNet separately.",
+        "deduplication_reason": "Authors overlap Alibaba cluster-management work and the public record does not establish that this operating population is independent of GenTD26; conservatively counted in the same unit."
+      },
+      "limitations": [
+        "The promised trace release could not be identified independently from the Alibaba GenTD26 release, so it cannot count as a second public-trace or organization unit.",
+        "SwiftDiffusion is itself a strong specialized explicit-component incumbent."
+      ]
+    }
+  ]
+}

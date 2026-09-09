@@ -1,0 +1,8 @@
+{
+  "schema": "replay-source-preview-origin/1",
+  "source_head": "3d4e6b7fb740779758253cd46df1bd323e3ab11d",
+  "source_root": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos",
+  "git_commit_represents_preview": false,
+  "credential_copied": false,
+  "manifest": "SOURCE_PACKET_MANIFEST.json"
+}

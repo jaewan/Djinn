@@ -1,0 +1,280 @@
+{
+  "counts": {
+    "both_raise_equivalent": 7,
+    "equivalent": 11,
+    "fail_closed_correct": 1
+  },
+  "layer": "worker-side operation dispatch (UniversalDispatcher.dispatch)",
+  "reachability_counts": {},
+  "rows": [
+    {
+      "axis": "value",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "add.ok",
+      "note": "elementwise add",
+      "operation": "aten::add",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "value",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "matmul.ok",
+      "note": "matrix product",
+      "operation": "aten::matmul",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "value",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "softmax.ok",
+      "note": "reduction with dim kwarg",
+      "operation": "aten::softmax",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "value",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "layer_norm.ok",
+      "note": "special handler",
+      "operation": "aten::layer_norm",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "value",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "linear.ok",
+      "note": "special handler",
+      "operation": "aten::linear",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "value",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "relu.ok",
+      "note": "special handler",
+      "operation": "aten::relu",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "dtype",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "mul.fp16",
+      "note": "dtype preservation",
+      "operation": "aten::mul",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "value",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "cat.ok",
+      "note": "argument preprocessor",
+      "operation": "aten::cat",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "alias",
+      "detail": {
+        "device_equal": true,
+        "djinn_shares_storage": true,
+        "dtype_equal": true,
+        "native_is_view": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "view.alias",
+      "note": "view must share storage",
+      "operation": "aten::view",
+      "reachability": "latent_requires_kwarg_form",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "alias",
+      "detail": {
+        "device_equal": true,
+        "djinn_shares_storage": true,
+        "dtype_equal": true,
+        "native_is_view": true,
+        "shape_equal": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "transpose.alias",
+      "note": "non-contiguous view",
+      "operation": "aten::transpose",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "mutation",
+      "detail": {
+        "device_equal": true,
+        "dtype_equal": true,
+        "shape_equal": true,
+        "source_mutated": true,
+        "stride_equal": true,
+        "value_equal": true
+      },
+      "id": "add_.mutation",
+      "note": "in-place must mutate the source",
+      "operation": "aten::add_",
+      "reachability": "live_ordinary_path",
+      "verdict": "equivalent"
+    },
+    {
+      "axis": "exception",
+      "detail": {
+        "djinn": "RuntimeError",
+        "native": "RuntimeError"
+      },
+      "id": "add.shape_mismatch",
+      "note": "aten raises RuntimeError",
+      "operation": "aten::add",
+      "reachability": "untested_end_to_end",
+      "verdict": "both_raise_equivalent"
+    },
+    {
+      "axis": "exception",
+      "detail": {
+        "djinn": "RuntimeError",
+        "native": "RuntimeError"
+      },
+      "id": "matmul.shape_mismatch",
+      "note": "aten raises RuntimeError",
+      "operation": "aten::matmul",
+      "reachability": "untested_end_to_end",
+      "verdict": "both_raise_equivalent"
+    },
+    {
+      "axis": "exception",
+      "detail": {
+        "djinn": "RuntimeError",
+        "native": "RuntimeError"
+      },
+      "id": "mm.dtype_mismatch",
+      "note": "aten raises RuntimeError",
+      "operation": "aten::mm",
+      "reachability": "untested_end_to_end",
+      "verdict": "both_raise_equivalent"
+    },
+    {
+      "axis": "exception",
+      "detail": {
+        "djinn": "RuntimeError",
+        "native": "RuntimeError"
+      },
+      "id": "div.zero_dim_mismatch",
+      "note": "aten raises RuntimeError",
+      "operation": "aten::div",
+      "reachability": "untested_end_to_end",
+      "verdict": "both_raise_equivalent"
+    },
+    {
+      "axis": "exception",
+      "detail": {
+        "djinn": "RuntimeError",
+        "native": "RuntimeError"
+      },
+      "id": "reshape.missing_shape",
+      "note": "aten refuses a missing shape",
+      "operation": "aten::reshape",
+      "reachability": "latent_requires_kwarg_form",
+      "verdict": "both_raise_equivalent"
+    },
+    {
+      "axis": "exception",
+      "detail": {
+        "djinn": "RuntimeError",
+        "native": "RuntimeError"
+      },
+      "id": "view.missing_size",
+      "note": "aten refuses a missing size",
+      "operation": "aten::view",
+      "reachability": "latent_requires_kwarg_form",
+      "verdict": "both_raise_equivalent"
+    },
+    {
+      "axis": "exception",
+      "detail": {
+        "djinn": "RuntimeError",
+        "native": "RuntimeError"
+      },
+      "id": "softmax.missing_dim",
+      "note": "aten refuses a missing dim",
+      "operation": "aten::softmax",
+      "reachability": "latent_requires_kwarg_form",
+      "verdict": "both_raise_equivalent"
+    },
+    {
+      "axis": "fail_closed",
+      "detail": {
+        "djinn": "UnsupportedOperatorError"
+      },
+      "id": "nonexistent.op",
+      "note": "no such operation; refusing is correct behavior",
+      "operation": "aten::djinn_not_a_real_op",
+      "reachability": "live_ordinary_path",
+      "verdict": "fail_closed_correct"
+    }
+  ],
+  "schema": "djinn-compatibility-matrix-v1",
+  "scope_caveat": "This matrix bounds the dispatch layer only. It does not exercise the client, the wire, or a real worker process, and an 'equivalent' row is not an end-to-end equivalence claim.",
+  "seed": 20260818,
+  "torch_version": "2.8.0+cu128"
+}

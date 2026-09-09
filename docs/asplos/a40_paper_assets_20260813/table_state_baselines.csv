@@ -1,0 +1,4 @@
+arm,trials,restore_ms,resume_ms,wall_seconds,idle_state_mib,client_bytes
+resident,5,0.003,459.648,15.232,64.0,67108864
+djinn_park,5,12.739,450.42,14.797,0.0,67108864
+client_offload,5,684.536,1128.583,21.853,0.0,738197504

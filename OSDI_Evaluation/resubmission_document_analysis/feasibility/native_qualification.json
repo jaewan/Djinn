@@ -1,0 +1,209 @@
+{
+ "model": "Qwen/Qwen2.5-7B-Instruct",
+ "revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+ "device": "NVIDIA A40",
+ "dtype": "torch.bfloat16",
+ "attn_impl": "sdpa",
+ "max_new_tokens": 160,
+ "doc_chars": 6000,
+ "summary": {
+  "questions": 8,
+  "retrieval_correct": 8,
+  "answer_grounded": 8,
+  "citation_correct": 8,
+  "citation_correct_on_unambiguous_only": 3,
+  "unambiguous_questions": 3,
+  "capped_not_eos": 0,
+  "generated_tokens_min": 10,
+  "generated_tokens_median": 28,
+  "generated_tokens_max": 57,
+  "prompt_tokens_median": 1437,
+  "prompt_tokens_max": 2248,
+  "tool_ms_median": 1.58
+ },
+ "rows": [
+  {
+   "qid": "q1",
+   "retrieved": "cotenancy",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": true,
+   "prompt_tokens": 1437,
+   "generated_tokens": 18,
+   "stopped_on_eos": true,
+   "tool_ms": 1.746,
+   "generate_ms": 2491.6,
+   "answer_text": "19.891 GiB/s\n\nCITATION: cotenancy",
+   "regrade": {
+    "kind": "factual",
+    "answer_ok": true,
+    "matched": "19.891",
+    "cite_parsed": "cotenancy",
+    "cite_ok": true,
+    "needs_manual_review": false
+   }
+  },
+  {
+   "qid": "q2",
+   "retrieved": "cotenancy",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": false,
+   "prompt_tokens": 1434,
+   "generated_tokens": 28,
+   "stopped_on_eos": true,
+   "tool_ms": 1.544,
+   "generate_ms": 1108.6,
+   "answer_text": "**The concurrent vs sequential, same bytes ratio is 1.0395x**.\n\nCITATION: cotenancy",
+   "regrade": {
+    "kind": "factual",
+    "answer_ok": true,
+    "matched": "1.0395",
+    "cite_parsed": "cotenancy",
+    "cite_ok": true,
+    "needs_manual_review": false
+   }
+  },
+  {
+   "qid": "q3",
+   "retrieved": "slotfix",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": false,
+   "prompt_tokens": 1335,
+   "generated_tokens": 50,
+   "stopped_on_eos": true,
+   "tool_ms": 1.58,
+   "generate_ms": 1796.9,
+   "answer_text": "The old raw-index mapping produced the following slot distribution:\n```\nslot distribution      : {slot 0: 67, slot 1: 65, slot 2: 0}\n```\nCITATION: slotfix",
+   "regrade": {
+    "kind": "factual",
+    "answer_ok": true,
+    "matched": "67",
+    "cite_parsed": "slotfix",
+    "cite_ok": true,
+    "needs_manual_review": false
+   }
+  },
+  {
+   "qid": "q4",
+   "retrieved": "isolation",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": false,
+   "prompt_tokens": 1158,
+   "generated_tokens": 10,
+   "stopped_on_eos": true,
+   "tool_ms": 1.584,
+   "generate_ms": 484.2,
+   "answer_text": "`SessionManager.close()` CITATION: isolation",
+   "regrade": {
+    "kind": "explanatory",
+    "answer_ok": null,
+    "matched": null,
+    "cite_parsed": null,
+    "cite_ok": false,
+    "needs_manual_review": true
+   }
+  },
+  {
+   "qid": "q5",
+   "retrieved": "baseline",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": true,
+   "prompt_tokens": 2248,
+   "generated_tokens": 57,
+   "stopped_on_eos": true,
+   "tool_ms": 1.599,
+   "generate_ms": 2236.8,
+   "answer_text": "The pinned revision of the distilgpt2 integration fixture is `2290a62682d06624634c1f46a6ad5be0f47f38aa`. CITATION: baseline",
+   "regrade": {
+    "kind": "factual",
+    "answer_ok": true,
+    "matched": "2290a62682d06624634c1f46a6ad5be0f47f38aa",
+    "cite_parsed": null,
+    "cite_ok": false,
+    "needs_manual_review": false
+   }
+  },
+  {
+   "qid": "q6",
+   "retrieved": "baseline",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": false,
+   "prompt_tokens": 2248,
+   "generated_tokens": 15,
+   "stopped_on_eos": true,
+   "tool_ms": 1.557,
+   "generate_ms": 819.9,
+   "answer_text": "44.45 GiB total\n\nCITATION: baseline",
+   "regrade": {
+    "kind": "factual",
+    "answer_ok": true,
+    "matched": "44.45",
+    "cite_parsed": "baseline",
+    "cite_ok": true,
+    "needs_manual_review": false
+   }
+  },
+  {
+   "qid": "q7",
+   "retrieved": "review",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": false,
+   "prompt_tokens": 1551,
+   "generated_tokens": 51,
+   "stopped_on_eos": true,
+   "tool_ms": 1.559,
+   "generate_ms": 1891.9,
+   "answer_text": "Verified, not assumed: gpt2-xl through a 1.5 GB ring (3 slots, 132 streamed blocks) fails capture with `AcceleratorError: operation failed due to a previous error during capture`. CITATION: review",
+   "regrade": {
+    "kind": "explanatory",
+    "answer_ok": null,
+    "matched": null,
+    "cite_parsed": null,
+    "cite_ok": false,
+    "needs_manual_review": true
+   }
+  },
+  {
+   "qid": "q8",
+   "retrieved": "cotenancy",
+   "retrieval_correct": true,
+   "answer_ok": true,
+   "cite_ok": true,
+   "answer_unique_to_cited_doc": true,
+   "prompt_tokens": 1434,
+   "generated_tokens": 14,
+   "stopped_on_eos": true,
+   "tool_ms": 1.534,
+   "generate_ms": 655.1,
+   "answer_text": "21.50\nCITATION: cotenancy",
+   "regrade": {
+    "kind": "factual",
+    "answer_ok": true,
+    "matched": "21.50",
+    "cite_parsed": "cotenancy",
+    "cite_ok": true,
+    "needs_manual_review": false
+   }
+  }
+ ],
+ "regrade_summary": {
+  "factual": 6,
+  "factual_ok": 6,
+  "explanatory_needing_manual_review": 2,
+  "citation_parsed_ok": 5,
+  "note": "supersedes the substring-based 8/8"
+ }
+}

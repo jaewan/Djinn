@@ -1,0 +1,43 @@
+__pycache__/
+results/
+tags
+.venv/
+*.so
+Paper/
+
+# Local credentials and assistant/session state are never experiment sources.
+.api.json
+.api.*.json
+.env
+.env.*
+!.env.example
+.claude/
+
+# Local environments and generated Python/build caches.
+.venv-*/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Raw acquisitions remain on disk and in separately verified evidence backups.
+# Ignoring them is NOT a backup. Never use git clean -fdx on an evidence worktree.
+# Already tracked historical artifacts remain tracked; none are removed here.
+/artifacts/
+/OSDI_Evaluation/**/artifacts/
+/OSDI_Evaluation/**/executed_source/
+/OSDI_Evaluation/**/capture_*/
+/OSDI_Evaluation/**/preparation_*/
+/OSDI_Evaluation/**/oracle_runs/
+/OSDI_Evaluation/**/run_logs/
+/OSDI_Evaluation/**/results_*/
+*.log
+*.memstat
+
+# This is a separate local repository, not an initialized parent submodule.
+# Do not accidentally stage it as an unusable gitlink. See REPRODUCING.md.
+/OSDI_Paper/
+/osdi_review.txt

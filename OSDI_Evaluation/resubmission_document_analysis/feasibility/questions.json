@@ -1,0 +1,110 @@
+{
+ "note": "Each answer appears VERBATIM in its cited document, verified at build time, so grading is exact-substring and not a judgement call. `also_appears_in` records where an answer is not unique, which weakens the citation test for that question rather than being hidden. Questions are typed factual/explanatory; explanatory ones are not auto-gradeable and are emitted for manual review.",
+ "grading": "answer_ok = any expect_any substring present; cite_ok = model names the cited doc_id",
+ "questions": [
+  {
+   "qid": "q1",
+   "question": "At what rate does KV restore run alone, in GiB/s, under pinned headroom?",
+   "expect_any": [
+    "19.891",
+    "19.89"
+   ],
+   "cite": "cotenancy",
+   "also_appears_in": [],
+   "kind": "factual"
+  },
+  {
+   "qid": "q2",
+   "question": "How much faster is concurrent than sequential for the same bytes? Give the ratio.",
+   "expect_any": [
+    "1.0395",
+    "3.5%",
+    "4.2%",
+    "3.5-4.2"
+   ],
+   "cite": "cotenancy",
+   "also_appears_in": [
+    "baseline",
+    "review"
+   ],
+   "kind": "factual"
+  },
+  {
+   "qid": "q3",
+   "question": "What slot distribution did the old raw-index mapping produce across three slots?",
+   "expect_any": [
+    "67",
+    "65"
+   ],
+   "cite": "slotfix",
+   "also_appears_in": [
+    "baseline"
+   ],
+   "kind": "factual"
+  },
+  {
+   "qid": "q4",
+   "question": "Which function's close() failed to release VMU session arenas, causing the ordering bug?",
+   "expect_any": [
+    "SessionManager",
+    "close()"
+   ],
+   "cite": "isolation",
+   "also_appears_in": [
+    "cotenancy",
+    "review"
+   ],
+   "kind": "explanatory"
+  },
+  {
+   "qid": "q5",
+   "question": "What is the pinned revision of the distilgpt2 integration fixture?",
+   "expect_any": [
+    "2290a62682d06624634c1f46a6ad5be0f47f38aa",
+    "2290a626"
+   ],
+   "cite": "baseline",
+   "also_appears_in": [],
+   "kind": "factual"
+  },
+  {
+   "qid": "q6",
+   "question": "What total VRAM does the A40 in the recorded environment have?",
+   "expect_any": [
+    "44.45"
+   ],
+   "cite": "baseline",
+   "also_appears_in": [
+    "cotenancy"
+   ],
+   "kind": "factual"
+  },
+  {
+   "qid": "q7",
+   "question": "Why can a streamed model not be CUDA-graph captured?",
+   "expect_any": [
+    "hook",
+    "parameter storage",
+    "mid-forward",
+    "capture"
+   ],
+   "cite": "review",
+   "also_appears_in": [
+    "baseline"
+   ],
+   "kind": "explanatory"
+  },
+  {
+   "qid": "q8",
+   "question": "What rate does a large-chunk weight stream reach, in GiB/s?",
+   "expect_any": [
+    "21.496",
+    "21.50",
+    "21.5"
+   ],
+   "cite": "cotenancy",
+   "also_appears_in": [],
+   "kind": "factual"
+  }
+ ]
+}
