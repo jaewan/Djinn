@@ -41,8 +41,10 @@ handoff needs reviewed source changes committed, that exact commit available
 on the selected remote branch, and a fresh-checkout test of that commit. A
 local PASS or evidence-backup receipt does not establish GitHub availability.
 The owner has authorized the source commit. Use **`asplos-resubmission`** as the
-single submission integration branch. The GitHub destination remains unset;
-local commit/clone verification is not a successful GitHub push.
+single submission integration branch. The owner has supplied
+`https://github.com/jaewan/Djinn` as the destination. Local commit/clone
+verification is distinct from publishing that branch; verify the remote ref
+against the exact release commit before starting an experiment.
 
 The source-import root commit is `e90d4c6d816783aff4fb353fd629398dfafa7249`.
 The clean integration checkout on this host is
@@ -145,6 +147,43 @@ value as a command-line argument or copy `.api.json` into an evidence packet.
 Run scripts from the checkout root so the `OSDI_Evaluation` namespace resolves.
 Do not reuse an editable install from the A40 worktree: it can make a broken
 clone import the original source and falsely pass.
+
+## Paths on a different machine
+
+Clone the submission branch into **any directory** and run the setup/check
+commands from that clone's root. The chosen directory name is not significant:
+
+```bash
+# After the submission branch is published to this remote:
+git clone --single-branch --branch asplos-resubmission https://github.com/jaewan/Djinn.git
+cd Djinn
+git rev-parse HEAD
+```
+
+| Path category | What to do on H100 |
+|---|---|
+| Source, setup and test paths | Relative to the clone. Selected runners derive the repository root from their own `__file__`; Python child processes use the active interpreter. |
+| Model snapshots, cache, output directories and resource locks | Select valid paths on H100 and generate fresh scopes/receipts there. Some guards require absolute paths, but these must be H100's paths, not this developer's paths. |
+| Historical result commands, source-import provenance and custody receipts | Leave their original absolute paths unchanged. They describe old executions/storage, not H100 setup commands. |
+| Older machine-specific launch/preparation helpers | Not portable as-is; inspect and adapt the selected helper before its GPU qualification. |
+
+Two concrete remaining dependencies were confirmed in the current source:
+
+- `OSDI_Evaluation/resubmission_pilot/run_guarded.py` unconditionally sets
+  `HF_HUB_CACHE=/home/anna_yoon/.cache/huggingface/hub` and opens locks below
+  `/tmp/djinn-resource-locks`, including `gpu0-a40.lock`. Setting `HF_HUB_CACHE`
+  outside that wrapper does **not** override it. Do not copy its historical
+  command onto H100 and treat it as an adapted launcher.
+- `OSDI_Evaluation/resubmission_replay/forward_overhead/acquire.py` uses that
+  user's cache as its fallback. An explicit `HF_HUB_CACHE` overrides this
+  fallback when it is not replaced by the outer wrapper.
+
+The newer bounded shared-functional guards accept `--lock-dir`, but their
+small-model/shared-resource contracts do not make them replacements for the
+actual-model exclusive timing guard. Other archival helpers intentionally bind
+old host/custody locations. No bulk path substitution or old-receipt rewriting
+is appropriate. The H100 profile/launcher work below remains an actual next
+step, not a gate already closed by importing a clone.
 
 ## Evaluation readiness after R9-AH
 

@@ -7684,3 +7684,14 @@ the required importlib mode. No full-suite or fresh-install claim follows.
 Original runtime/evidence remain in place; no original worktree reset/clean is
 selected. The source branch is locally cloneable; GitHub availability remains
 unestablished until a destination is supplied and the exact branch is pushed.
+
+**Remote/path follow-up.** The owner supplies `https://github.com/jaewan/Djinn`
+as the main repository; publish only `asplos-resubmission`, not a rewrite of
+`main` or old research history. Setup/source paths are clone-relative, but this
+does not close §14.53's new-host launcher gate. The exclusive legacy wrapper
+hardcodes the A40 HF cache and lock locations; the overhead preparer has a
+user-specific cache fallback. `REPRODUCING.md` records the exact distinction.
+Choose H100-local asset/output/lock paths, adapt the selected exclusive guard,
+and regenerate resource scopes and qualification there. Do not bulk-rewrite
+sealed historical receipts, or substitute a small shared-functional guard for
+the actual-model timing contract. This path audit is documentation-only.

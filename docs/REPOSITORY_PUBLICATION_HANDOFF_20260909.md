@@ -1,7 +1,8 @@
 # Source publication handoff — 2026-09-09
 
 Status: **source committed on `asplos-resubmission`; a real fresh local clone
-passes the bounded CPU gate; GitHub destination remains unset**.
+passes the bounded CPU gate; the owner has supplied `https://github.com/jaewan/Djinn`
+as the GitHub destination**. Remote publication must be verified separately.
 Use `REPRODUCING.md` for organization and environment boundaries, and master
 plan §§14.53–14.55 for the experiment/publication gates. The preview results
 below are historical and must not be read as a test of a later Git commit.
@@ -67,7 +68,8 @@ existing sealed experiment sources. Do not pretend the snapshot recovers missing
 historical code or that a newly committed runtime inherits old pilot admission.
 
 The owner authorized committing and kept the paper out of scope. The GitHub
-destination is still missing, so no successful push is claimed. The local
+destination was initially missing and was subsequently supplied as
+`https://github.com/jaewan/Djinn`; no push is inferred from that selection. The local
 publication step must create the branch, inspect its reachable blobs, and test
 a real fresh clone (not another directory copy) before reporting the exact
 commit. Use `smoke-checkout` for this gate; it rejects dirty source and import
@@ -122,3 +124,14 @@ the imported runtime or tests. The branch's later Git commit is the authority
 for the current documentation. An independently verified Git bundle can carry
 this single branch to the H100 host before GitHub is configured; neither a
 local branch nor a bundle is an online publication.
+
+## Path-portability follow-up
+
+The root setup/test commands and selected imports are clone-relative. Old
+captures retain absolute paths intentionally. Some actual launcher dependencies
+are still machine-specific: the exclusive wrapper overrides the HF cache with
+the A40 user's path and has fixed lock locations; the forward-overhead preparer
+has a user-specific cache fallback. `REPRODUCING.md` now separates these from
+historical provenance and explains that new H100 scopes/qualification are
+required. This follow-up changes documentation only, not runtime, guard
+semantics or evidence, and does not claim H100 launch readiness.

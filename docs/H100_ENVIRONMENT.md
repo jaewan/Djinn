@@ -47,6 +47,12 @@ support, not actual H100 numerical, memory or performance qualification.
 
 ## Limits that still matter
 
+The checkout location can differ from this machine's. Setup paths are relative;
+machine assets and launch profiles must be resolved anew on H100. See
+[path portability](../REPRODUCING.md#paths-on-a-different-machine) for confirmed
+hardcoded dependencies in older launch/preparation helpers. A passing CPU
+clone/import check is not proof that those GPU launchers are portable.
+
 - Do not interpret a working A40 profile as an H100 profile. Re-derive VMU,
   ring, host-memory, lock-directory and asset-path settings on the new host.
 - Use one exclusive GPU for publication timing. A MIG slice, shared GPU,
