@@ -167,16 +167,21 @@ git rev-parse HEAD
 | Historical result commands, source-import provenance and custody receipts | Leave their original absolute paths unchanged. They describe old executions/storage, not H100 setup commands. |
 | Older machine-specific launch/preparation helpers | Not portable as-is; inspect and adapt the selected helper before its GPU qualification. |
 
-Two concrete remaining dependencies were confirmed in the current source:
+The H100 portability follow-up adapts the selected helpers:
 
-- `OSDI_Evaluation/resubmission_pilot/run_guarded.py` unconditionally sets
-  `HF_HUB_CACHE=/home/anna_yoon/.cache/huggingface/hub` and opens locks below
-  `/tmp/djinn-resource-locks`, including `gpu0-a40.lock`. Setting `HF_HUB_CACHE`
-  outside that wrapper does **not** override it. Do not copy its historical
-  command onto H100 and treat it as an adapted launcher.
-- `OSDI_Evaluation/resubmission_replay/forward_overhead/acquire.py` uses that
-  user's cache as its fallback. An explicit `HF_HUB_CACHE` overrides this
-  fallback when it is not replaced by the outer wrapper.
+- `OSDI_Evaluation/resubmission_pilot/run_guarded.py` now requires explicit
+  `--gpu-uuid`, `--lock-dir` and `--hf-hub-cache` arguments. Use the same lock
+  directory for every cooperating launcher on the host. It retains legacy lock
+  aliases alongside the UUID lock, refuses MIG/foreign processes, bounds its
+  deadline and cleans up its own process group. Timing also requires
+  `--exclusive-host`. Historical commands need these new arguments.
+- `OSDI_Evaluation/resubmission_replay/forward_overhead/acquire.py` resolves its
+  fallback from the current user's `HF_HOME`/`XDG_CACHE_HOME`/home directory;
+  explicit `HF_HUB_CACHE` takes precedence.
+- `whitebox_13b_actual.prepare_actual` accepts `--hardware-profile` to verify
+  a live full H100 UUID, capacity, MIG state, RAM and evidence disk, then derive
+  bounded VMU ratios. Its historical default is not an H100 profile. See
+  [the bounded H100 replay procedure](docs/H100_FIRST_REPLAY.md).
 
 The newer bounded shared-functional guards accept `--lock-dir`, but their
 small-model/shared-resource contracts do not make them replacements for the
@@ -207,8 +212,8 @@ preparation receipts; do not edit sealed historical receipts to make them fit.
 1. Verify the exact published source and installed dependencies in a clean
    checkout, with no import fallback to this development machine.
 2. Materialize the selected model/input assets and verify their identities.
-3. Prepare a **new** host/device profile. The present launcher contains an A40
-   host cache path and lock-directory assumptions. VMU Data/Stack allocation
+3. Prepare a **new** host/device profile and supply explicit host paths and GPU
+   UUID to the exclusive launcher. VMU Data/Stack allocation
    scales with device capacity, so the A40 scope is not an H100 launch file.
 4. Produce same-hardware native references and qualify each selected arm's
    complete outputs, cleanup and resource use. Old admissions bind old paths,
