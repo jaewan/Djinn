@@ -7670,3 +7670,17 @@ contains sm_90, but local architecture inspection is not an H100 run. See
 `docs/H100_ENVIRONMENT.md` for official compatibility references and runtime
 versus driver limits. No model download, GPU qualification, performance result
 or additional scientific claim is produced by this publication step.
+
+**Local source gate closed.** Source-import root commit
+`e90d4c6d816783aff4fb353fd629398dfafa7249` contains1,683 tracked files, including
+the1,681 byte-matched source files and two provenance files. A fresh Git clone
+at `/home/anna_yoon/Djinn_asplos_submission` passes15 entrypoint imports
+(167 project-module paths verified) and73 focused CPU tests plus31 subtests
+(92 project-module paths verified), with CUDA uninitialized. Its largest
+reachable blob is929,770B; no legacy oversized blob is an ancestor. A
+documentation-only follow-up records these results; use the branch's actual
+HEAD for new captures. `REPRODUCING.md` has the bounded test command, including
+the required importlib mode. No full-suite or fresh-install claim follows.
+Original runtime/evidence remain in place; no original worktree reset/clean is
+selected. The source branch is locally cloneable; GitHub availability remains
+unestablished until a destination is supplied and the exact branch is pushed.

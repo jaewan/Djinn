@@ -1,7 +1,7 @@
 # Source publication handoff — 2026-09-09
 
-Status: **source-only preview tested; owner has now authorized the source commit
-on `asplos-resubmission`; GitHub destination remains unset**.
+Status: **source committed on `asplos-resubmission`; a real fresh local clone
+passes the bounded CPU gate; GitHub destination remains unset**.
 Use `REPRODUCING.md` for organization and environment boundaries, and master
 plan §§14.53–14.55 for the experiment/publication gates. The preview results
 below are historical and must not be read as a test of a later Git commit.
@@ -80,3 +80,45 @@ cover that correction. The H100 runtime/driver guidance is in
 `docs/H100_ENVIRONMENT.md`; publication does not close the separate H100 profile
 and same-hardware qualification. Model assets, raw evidence and credentials
 remain external inputs.
+
+## Executed source publication
+
+Root commit: `e90d4c6d816783aff4fb353fd629398dfafa7249`.
+It imports 1,681 source files plus two import-provenance files (1,683 tracked
+files). `SOURCE_PACKET_MANIFEST.json` is the frozen import manifest, not a
+claim about every later commit. Import-manifest SHA256:
+`c836195092ab5791890b66ea639ec78e706ed60816f4f390408d75628c116692`.
+
+All 1,681 source files were byte-checked against the preserved research tree
+before committing. Recognized-secret scans returned no findings; that is not a
+complete security proof. No credentials, raw captures, checkpoint weights or
+nested paper Git link were included. The root has no historical parents, and
+its reachable object audit found 1,681 distinct blobs, largest 929,770 bytes,
+with none over 100 MiB. The root clone's pack is approximately 6 MiB.
+
+The fresh clone was made with `git clone --no-local --single-branch --branch
+asplos-resubmission`, at `/home/anna_yoon/Djinn_asplos_submission`. This exercises
+Git object transfer rather than copying a dirty source directory or sharing
+its object store. Results at the source-import commit:
+
+- 15 entry points imported; all 167 loaded project modules came from the clone.
+- Five focused files: **73 primary tests and 31 subtests passed**, no failures
+  or skips. All 92 loaded project modules in the test process came from the clone.
+- Both checks used isolated Python import setup; CUDA stayed uninitialized.
+- The tracked checkout stayed clean. Existing environment dependencies were
+  reused; no fresh dependency installation or GPU qualification is claimed.
+
+The first clone test command omitted `--import-mode=importlib` and failed
+collection for a namespace-package relative import. Both original source and
+clone lack that package's `__init__.py`; no missing source was patched over.
+The corrected command matches the existing acquisition runners. Both XML files
+remain under `/home/anna_yoon/djinn_asplos_source_import_20260909_BySlDXhf/`
+(`clone_focused.xml` and `clone_focused_importlib.xml`). The first object-size
+audit also used unstripped object/path lines and yielded no counted blobs;
+the accepted audit passes only nonempty SHA-only input and rejects zero blobs.
+
+This follow-up records clone evidence and commands only; it does not change
+the imported runtime or tests. The branch's later Git commit is the authority
+for the current documentation. An independently verified Git bundle can carry
+this single branch to the H100 host before GitHub is configured; neither a
+local branch nor a bundle is an online publication.

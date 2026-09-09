@@ -44,6 +44,12 @@ The owner has authorized the source commit. Use **`asplos-resubmission`** as the
 single submission integration branch. The GitHub destination remains unset;
 local commit/clone verification is not a successful GitHub push.
 
+The source-import root commit is `e90d4c6d816783aff4fb353fd629398dfafa7249`.
+The clean integration checkout on this host is
+`/home/anna_yoon/Djinn_asplos_submission`; use its current `git rev-parse HEAD`,
+including any later documentation/source commits. The old evidence-bearing
+worktree deliberately stays on its original branch and is not cleaned or reset.
+
 There is also a history-size barrier. The existing HEAD reaches two ordinary
 Git blobs of 113,383,833 and 559,937,473 bytes (reused at several artifact
 paths). GitHub blocks ordinary files over 100 MiB:
@@ -90,6 +96,19 @@ python -B scripts/replay_source_packet.py smoke-checkout
 That command requires a real, clean Git checkout and checks source identity
 before and after CPU imports. Preview manifests describe the import snapshot,
 not every later commit; use Git commit identity for a changing source branch.
+
+The bounded CPU test command for this handoff is below. `--import-mode=importlib`
+is required by the replay namespace packages and matches their existing runners.
+This is not the full repository suite or a CUDA qualification.
+
+```bash
+CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  python -B -m pytest -q -p no:cacheprovider --import-mode=importlib \
+  tests/test_replay_source_packet.py tests/test_response_single_tensor_join.py \
+  tests/state_census/test_schema.py \
+  OSDI_Evaluation/resubmission_replay/original_roster/test_original_roster_service.py \
+  OSDI_Evaluation/resubmission_replay/whitebox_13b_timing/test_main.py
+```
 
 ## Environment for the selected replay
 
