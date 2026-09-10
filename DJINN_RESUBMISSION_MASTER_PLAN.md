@@ -1,5 +1,15 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Phase attribution correction, 2026-09-10:** two real warmed profiles and a CPU
+probe locate substantial critical-path cost in the evaluation shutdown observer:
+four real fsync calls around each placement copy. The actual marker takes about
+67 ms for its two fsyncs. The prior 250-ms tool expiry therefore is not a runtime
+break-even or negative application result. Source/pure-tool policy equivalence
+remains valid. See `OSDI_Evaluation/resubmission_fleet/idle_signal/PHASE_ATTRIBUTION_20260910.md`.
+Next: bounded deferred evidence persistence with separate service/durable
+endpoints and a new observer qualification, retaining fences, physical checks
+and ownership. No runtime optimization, corrected latency or speedup is claimed.
+
 **Idle-signal benchmark correction, 2026-09-10:** the owner selects testing the
 framework's advance knowledge of tool/idle phases, with hard-coded PoC signals
 allowed. Before another full ready-round comparison, bind and qualify the small
