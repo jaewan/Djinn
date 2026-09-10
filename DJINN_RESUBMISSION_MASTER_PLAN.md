@@ -1,5 +1,23 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Current execution frontier, 2026-09-10 — merged retirement diagnostic closed.**
+Source `d85990d` adds the explicit owning-response scope/guard/service/reader
+route without changing production Djinn. All six fresh A40 roles and the final
+103/103 independent checks pass. All48 public outputs and the12 baseline
+outputs match fresh repeated native references; owned receive evidence, image
+integrity, copy inventory and cleanup pass. See
+`OSDI_Evaluation/resubmission_replay/RESULTS_MERGED_RETIREMENT_20260910.md`.
+Both pairs omit46,996,494,336 trace and20,042,831,872 terminal weight-D2H bytes
+with equal33,519,663,104-byte host images. Retirement intervals fall about96%;
+response reductions are32.83% and14.37%, not a stable causal speedup: first-arm
+generation/setup variation is large and unexplained. The single native baseline
+also has slower generation; no baseline victory is established. This closes the
+owning-capture migration called pending below. Next priorities are actual70B
+Djinn correctness/resource readiness and prospectively scoped original/full200
+selected-policy/target-hardware campaigns, with generation/order variation
+accounted for before stable ratios. Do not replace those with another short-trace
+optimization sweep or new application search. No production-default change.
+
 **Current execution frontier, 2026-09-10 — merged white-box pilot completed.**
 The fresh actual13B three-arm qualification and timing block now pass: 74/74
 checks per arm per mode, with accepted source-bound cross-arm comparison.
