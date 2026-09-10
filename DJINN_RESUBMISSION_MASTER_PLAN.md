@@ -3,8 +3,11 @@
 **Fleet continuation, 2026-09-10:** fresh merged fleet qualification is selected
 in `OSDI_Evaluation/resubmission_fleet/merged_replay/WORK_ORDER.md`. The old
 decoder observer misses owning model responses; its replacement observes actual
-receive buffers and complete decoded values. CPU controls pass; the new
-one-session acquisition and independent reader precede any 80-session comparison.
+receive buffers and complete decoded values. CPU controls pass; the fresh
+one-session acquisition and independent reader now qualify source `652784b`:
+both visits, native/FP32 witnesses, 469,819,392 bytes physically parked/reclaimed,
+and clean shutdown. See `OSDI_Evaluation/resubmission_fleet/merged_replay/RESULTS_20260910.md`.
+Projected 80-session source/resource qualification and comparison remain next.
 No updated fleet performance result is available yet. Historical gates remain
 unchanged; the capable LMCache policy retains batching and its 2-GiB KV setting.
 
