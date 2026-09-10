@@ -1559,7 +1559,12 @@ class DjinnCoordinator:
             # Send data
             writer.write(data)
             await writer.drain()
-            if int(msg_type) not in _already_accounted:
+            # Match the receipt sink's opt-in before constructing its digest.
+            # A model response can contain hundreds of MiB of tensor bytes.
+            if (
+                int(msg_type) not in _already_accounted
+                and os.environ.get("DJINN_TRAFFIC_RECEIPTS_PATH")
+            ):
                 from djinn.wire.traffic_accounting import (
                     frame_payload_sha256,
                     record_application_frame,
@@ -1593,7 +1598,10 @@ class DjinnCoordinator:
             
             # Read response data
             response_data = await reader.readexactly(response_length)
-            if int(msg_type) not in _already_accounted:
+            if (
+                int(msg_type) not in _already_accounted
+                and os.environ.get("DJINN_TRAFFIC_RECEIPTS_PATH")
+            ):
                 from djinn.wire.traffic_accounting import (
                     frame_payload_sha256,
                     record_application_frame,
