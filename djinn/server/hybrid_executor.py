@@ -870,12 +870,14 @@ class HybridExecutor:
         return {key: _move(value) for key, value in inputs.items()}
 
     def _materialize_to_cpu(self, output: Any) -> Any:
-        if not torch.cuda.is_available():
-            return output
-
         def _to_cpu(t: torch.Tensor) -> torch.Tensor:
             if t.device.type == 'cpu':
-                return t
+                # CPU model outputs can alias mutable parameters, inputs, or
+                # reusable scratch. Delivery owns a snapshot through the final
+                # socket write; keeping a borrowed tensor alive is insufficient.
+                return t.detach().clone()
+            # A device-to-host conversion already creates independent backing.
+            # execute_with_lazy_outputs joins the completion event before return.
             return t.to('cpu', non_blocking=True)
 
         if isinstance(output, torch.Tensor):
@@ -909,6 +911,8 @@ class HybridExecutor:
             converted = [
                 HybridExecutor._materialize_to_cpu(self, v) for v in output
             ]
+            if isinstance(output, tuple) and hasattr(output, '_fields'):
+                return type(output)(*converted)
             return type(output)(converted)
         return output
     

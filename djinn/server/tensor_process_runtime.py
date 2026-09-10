@@ -35,6 +35,7 @@ from djinn.server.compiler_selective_capsule import (
     _r_bytes_match,
     _restore_r_bytes,
     _snapshot_r_bytes,
+    _r_representative_names,
     _storage_bytes,
     _storage_token,
 )
@@ -151,6 +152,7 @@ class TensorProcessRuntime:
         worker_id: str,
         max_replay_entries: int = 1024,
         max_replay_output_bytes: int = 256 * 1024 * 1024,
+        max_guard_snapshot_bytes: int = 1024 * 1024 * 1024,
     ) -> None:
         if type(worker_process_epoch) is not str or not worker_process_epoch:
             raise ValueError("worker_process_epoch must be a nonempty exact str")
@@ -164,6 +166,9 @@ class TensorProcessRuntime:
         self.worker_id = worker_id
         self.max_replay_entries = int(max_replay_entries)
         self.max_replay_output_bytes = int(max_replay_output_bytes)
+        if type(max_guard_snapshot_bytes) is not int or max_guard_snapshot_bytes < 0:
+            raise ValueError("guard snapshot byte limit must be a non-negative integer")
+        self.max_guard_snapshot_bytes = max_guard_snapshot_bytes
         self.graph = StorageGraphM0Worker(
             device=self.device,
             worker_generation=self.worker_generation,
@@ -507,6 +512,7 @@ class TensorProcessRuntime:
             "logical_data_versions": dict(logical_data_versions),
             "receipt_id": receipt.get("transition_id"),
             "W_bytes": receipt.get("W_bytes"),
+            "R_guard_snapshot_bytes": receipt.get("R_guard_snapshot_bytes"),
             "external_effects_covered": receipt.get("external_effects_covered", False),
         }
         if mode == "audit":
@@ -693,9 +699,7 @@ class TensorProcessRuntime:
                 name: (str(tensor.device), _storage_token(tensor))
                 for name, tensor in staged.items()
             }
-            r_snapshot = _snapshot_r_bytes(
-                staged, program.capsule._r_names, program.capsule._name_to_group,
-            )
+            r_snapshot, r_guard_bytes = self._guard_snapshot(staged, program.capsule)
             cpu_rng = torch.get_rng_state().clone()
             cuda_rng = None
             if self.device.type == "cuda":
@@ -810,6 +814,7 @@ class TensorProcessRuntime:
                             for name in sorted(program.capsule._d_names)
                         },
                         "W_bytes": int(w_bytes),
+                        "R_guard_snapshot_bytes": int(r_guard_bytes),
                         "staged_unique_bytes": int(staged_bytes),
                         "external_effects_covered": False,
                     },
@@ -837,6 +842,22 @@ class TensorProcessRuntime:
                 },
                 text_tokens=shared.tokens,
             )
+
+    def _guard_snapshot(self, staged, capsule):
+        """Admit the full defensive R image without weakening certification."""
+        names = _r_representative_names(capsule._r_names, capsule._name_to_group)
+        nbytes = sum(int(staged[name].untyped_storage().nbytes()) for name in names)
+        if nbytes > self.max_guard_snapshot_bytes:
+            raise TensorProcessError(
+                "full R guard snapshot exceeds its configured byte limit",
+                code="GUARD_SNAPSHOT_QUOTA",
+            )
+        from .gpu_reservation import device_allocation_preflight
+        with device_allocation_preflight(
+            self.device, nbytes, phase="tensor_process_guard_snapshot",
+        ):
+            snapshot = _snapshot_r_bytes(staged, capsule._r_names, capsule._name_to_group)
+        return snapshot, nbytes
 
     def _workspace_bytes(self) -> int:
         if self.device.type == "cuda" and torch.cuda.is_available():
@@ -885,6 +906,7 @@ class TensorProcessRuntime:
             unexplained = max(0, allocated - authoritative - sum(seed_tokens.values()))
         return {
             "R_bytes": int(r_bytes),
+            "guard_snapshot_limit_bytes": self.max_guard_snapshot_bytes,
             "D_bytes": int(d_bytes),
             "N_sessions": n_sessions,
             "unique_text_tokens": len(text_tokens),

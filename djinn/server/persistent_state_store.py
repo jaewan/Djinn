@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import threading
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -125,6 +126,9 @@ class PersistentStateStore:
         *,
         host_capacity_bytes: Optional[int] = None,
         session_manager: Optional[Any] = None,
+        max_receipt_entries: Optional[int] = None,
+        max_receipt_bytes: Optional[int] = None,
+        max_export_bytes: Optional[int] = None,
     ) -> None:
         if device is None:
             device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
@@ -144,7 +148,19 @@ class PersistentStateStore:
         self._export_bundles: Dict[tuple[str, int], Any] = {}
         self._committed_exports: Dict[str, Dict[str, Any]] = {}
         self._transition_receipts: Dict[tuple[str, str], Dict[str, Any]] = {}
-        self._prepared_export_sessions: set[str] = set()
+        self._prepared_export_sessions: Dict[str, int] = {}
+        def limit(value, env, default):
+            result = int(os.environ.get(env, default) if value is None else value)
+            if result < 0:
+                raise ValueError(f"{env} must be non-negative")
+            return result
+        self.max_receipt_entries = limit(max_receipt_entries, "DJINN_STATE_REPLAY_MAX_ENTRIES", 4096)
+        self.max_receipt_bytes = limit(max_receipt_bytes, "DJINN_STATE_REPLAY_MAX_BYTES", 256 * 1024**2)
+        self.max_export_bytes = limit(max_export_bytes, "DJINN_STATE_EXPORT_MAX_BYTES", self.host_capacity_bytes)
+        self._receipt_sizes: Dict[tuple[str, str, str], int] = {}
+        self._receipt_bytes = 0
+        self._export_reservations: Dict[tuple[str, int], int] = {}
+        self._export_reserved_bytes = 0
         self._lock = threading.RLock()
         self._session_manager = session_manager
         if self._session_manager is not None:
@@ -194,6 +210,7 @@ class PersistentStateStore:
             raise ValueError("state id is reserved for internal lease renewal")
 
         self._ensure_session_lease(session_id)
+        lease, epoch = self._capture_session_incarnation(session_id)
 
         with self._lock:
             existing = self._entries.get(state_id)
@@ -215,13 +232,16 @@ class PersistentStateStore:
 
         # State ids are generated uniquely by the client.  Still preserve the
         # existing replacement semantics for an idempotent/retried owner write.
+        guard = (self._session_manager.publication_guard(
+                    session_id, epoch, expected_lease=lease)
+                 if self._session_manager is not None else nullcontext())
         released_host_bytes = 0
         if existing is not None:
-            with existing.lock:
+            # Entry -> session -> store is also the CAS publication lock order.
+            with existing.lock, guard:
                 self._ensure_not_exporting(session_id)
                 if existing.draining:
                     raise StateNotFound(f"state {state_id} is being released")
-                entry.version = existing.version + 1
                 with self._lock:
                     current = self._entries.get(state_id)
                     if current is not existing:
@@ -230,10 +250,21 @@ class PersistentStateStore:
                         )
                     if existing.residency is Residency.PARKED:
                         released_host_bytes = existing.nbytes
-                    self._entries[state_id] = entry
+                    # Keep the owner of all outstanding borrow pins/events.
+                    # Replacing the StateEntry detached those old generations
+                    # from release/park and made cleanup report false quiescence.
+                    existing.device_tensor = resident
+                    existing.host_tensor = None
+                    existing.residency = Residency.RESIDENT
+                    existing.nbytes_value = entry.nbytes
+                    existing.name = name
+                    existing.version += 1
+                    existing.writes += 1
+                    existing.last_access = time.time()
+                    entry = existing
                     self._release_host_bytes_locked(released_host_bytes)
         else:
-            with self._lock:
+            with guard, self._lock:
                 if session_id in self._prepared_export_sessions:
                     raise RuntimeError(
                         f"session {session_id} has a prepared state transfer"
@@ -241,20 +272,19 @@ class PersistentStateStore:
                 raced = self._entries.get(state_id)
                 if raced is not None:
                     raise RuntimeError(f"state {state_id} was concurrently persisted")
-                self._entries[state_id] = entry
-
-        if existing is None and self._session_manager is not None:
-            if not self._session_manager.register_ref(
-                session_id,
-                state_id,
-                size_bytes=entry.nbytes,
-            ):
-                # A lease can expire between the device copy and publication.
-                # Destroy the just-published value rather than orphaning it.
-                self.release(state_id=state_id, session_id=session_id)
-                raise RuntimeError(
-                    f"session {session_id} lease expired while persisting {state_id}"
-                )
+                if self._session_manager is not None:
+                    if not self._session_manager.register_ref(
+                        session_id, state_id, size_bytes=entry.nbytes,
+                    ):
+                        raise RuntimeError(
+                            f"session {session_id} expired while persisting {state_id}"
+                        )
+                try:
+                    self._entries[state_id] = entry
+                except BaseException:
+                    if self._session_manager is not None:
+                        self._session_manager.release_ref(session_id, state_id)
+                    raise
         self._record("persist", session_id, state_id=state_id, version=entry.version)
         logger.info(
             "Persisted state %s for session %s (%s, %d bytes) on %s",
@@ -429,7 +459,9 @@ class PersistentStateStore:
                     event for event in entry.pending_borrow_events if not event.query()
                 ]
                 event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(tensor.device))
+                stream = torch.cuda.current_stream(tensor.device)
+                tensor.record_stream(stream)
+                event.record(stream)
                 entry.pending_borrow_events.append(event)
             except BaseException:
                 torch.cuda.synchronize(tensor.device)
@@ -609,6 +641,21 @@ class PersistentStateStore:
                 with self._lock:
                     if any(self._entries.get(entry.state_id) is not entry for entry in entries):
                         raise StateNotFound("state changed during conditional publication")
+                    if receipt_key is not None:
+                        # Different state sets hold different entry locks. A
+                        # concurrent request can commit this same transition ID
+                        # while our replacements are staging, so resolve replay
+                        # again at the globally serialized publication point.
+                        prior = self._transition_receipts.get(receipt_key)
+                        if prior is not None:
+                            if prior["transition_digest"] != transition_digest:
+                                raise StateTransitionCollision(
+                                    f"transition {transition_id} was reused with different bytes")
+                            return dict(prior, replayed=True)
+                        self._reserve_receipt_locked(
+                            ("transition", session_id, transition_id),
+                            {"versions": {entry.state_id: entry.version + 1 for entry in update_entries},
+                             **receipt_metadata})
                     for entry in update_entries:
                         replacement = replacements[entry.state_id]
                         entry.device_tensor = replacement
@@ -826,7 +873,12 @@ class PersistentStateStore:
 
         with entry.lock:
             self._drain_borrows_locked(entry)
-            with self._lock:
+            # Cleanup also uses this path after ACTIVE -> DEAD. Hold identity
+            # without requiring a live lease, and retire its reference before
+            # a same-ID replacement can register a new reference.
+            guard = (self._session_manager.lock
+                     if self._session_manager is not None else nullcontext())
+            with guard, self._lock:
                 current = self._entries.get(state_id)
                 if current is None:
                     return False
@@ -839,12 +891,12 @@ class PersistentStateStore:
                 del self._entries[state_id]
                 if entry.residency is Residency.PARKED:
                     self._release_host_bytes_locked(entry.nbytes)
+                if self._session_manager is not None:
+                    self._session_manager.release_ref(session_id, state_id)
             entry.device_tensor = None
             entry.host_tensor = None
 
         logger.info("Released state %s for session %s", state_id, session_id)
-        if self._session_manager is not None:
-            self._session_manager.release_ref(session_id, state_id)
         self._record("release", session_id, state_id=state_id)
         return True
 
@@ -861,6 +913,19 @@ class PersistentStateStore:
                 for key, receipt in self._transition_receipts.items()
                 if key[0] != session_id
             }
+            self._import_receipts = {key: value for key, value in self._import_receipts.items()
+                                     if value["session_id"] != session_id}
+            self._committed_exports = {key: value for key, value in self._committed_exports.items()
+                                       if value["session_id"] != session_id}
+            for key in list(self._export_reservations):
+                if key[0] == session_id and key in self._export_bundles:
+                    self._drop_export_locked(key)
+            # A still-running producer keeps its staging charge until its own
+            # finalizer sees the dead incarnation and drops that reservation.
+            self._prepared_export_sessions.pop(session_id, None)
+            for key in list(self._receipt_sizes):
+                if key[1] == session_id:
+                    self._receipt_bytes -= self._receipt_sizes.pop(key)
         self._record("close_session", session_id, released=released)
         return released
 
@@ -901,6 +966,12 @@ class PersistentStateStore:
             "host_capacity_bytes": self.host_capacity_bytes,
             "host_reserved_bytes": host_reserved_bytes,
             "max_host_reserved_bytes": max_host_reserved_bytes,
+            "receipt_entries": len(self._receipt_sizes),
+            "receipt_bytes": self._receipt_bytes,
+            "max_receipt_entries": self.max_receipt_entries,
+            "max_receipt_bytes": self.max_receipt_bytes,
+            "export_reserved_bytes": self._export_reserved_bytes,
+            "max_export_bytes": self.max_export_bytes,
         }
 
     def session_stats(self, session_id: str) -> Dict[str, int]:
@@ -954,11 +1025,19 @@ class PersistentStateStore:
         from .state_transfer import TransferState, encode_bundle
 
         self._require_live_session(session_id)
+        if self._session_manager is not None:
+            self._session_manager.accept_epoch(session_id, epoch)
+        lease, _epoch = self._capture_session_incarnation(session_id)
         key = (session_id, epoch)
-        with self._lock:
+        guard = (self._session_manager.publication_guard(
+                    session_id, epoch, expected_lease=lease)
+                 if self._session_manager is not None else nullcontext())
+        with guard, self._lock:
             existing = self._export_bundles.get(key)
             if existing is not None:
                 return existing
+            if key in self._export_reservations:
+                raise RuntimeError("state export for this incarnation is still completing")
             if session_id in self._prepared_export_sessions:
                 raise RuntimeError(
                     f"session {session_id} already has an export preparation in progress"
@@ -966,7 +1045,7 @@ class PersistentStateStore:
             # Publish the freeze before waiting for entry locks. Mutators check
             # it again after acquiring their entry lock, closing the race where
             # they passed a first check immediately before preparation.
-            self._prepared_export_sessions.add(session_id)
+            self._prepared_export_sessions[session_id] = epoch
         entries = self._session_entries(session_id)
         states = []
         # Holding every entry lock produces one session-level point-in-time
@@ -975,9 +1054,19 @@ class PersistentStateStore:
             with ExitStack() as locks:
                 for entry in entries:
                     locks.enter_context(entry.lock)
+                with self._lock:
+                    # CPU snapshots, per-state encoded chunks and joined bundle
+                    # can coexist. Reserve their peak before making any copy.
+                    peak = 3 * sum(entry.nbytes for entry in entries)
+                    if self._export_reserved_bytes + peak > self.max_export_bytes:
+                        raise MemoryError("state export backing quota exceeded")
+                    self._export_reservations[key] = peak
+                    self._export_reserved_bytes += peak
                 for entry in entries:
                     source = self._backing_tensor(entry).detach()
-                    snapshot = source.clone() if source.device.type == "cpu" else source.to("cpu")
+                    snapshot = (source.clone(memory_format=torch.contiguous_format)
+                                if source.device.type == "cpu" else
+                                source.to("cpu", memory_format=torch.contiguous_format))
                     states.append(
                         TransferState(
                             entry.state_id,
@@ -987,14 +1076,25 @@ class PersistentStateStore:
                         )
                     )
             bundle = encode_bundle(session_id, epoch, states)
-            with self._lock:
+            state_count = len(states)
+            states.clear()
+            snapshot = None
+            guard = (self._session_manager.publication_guard(
+                        session_id, epoch, expected_lease=lease)
+                     if self._session_manager is not None else nullcontext())
+            with guard, self._lock:
+                if self._prepared_export_sessions.get(session_id) != epoch:
+                    raise StateNotFound("export incarnation closed during preparation")
                 self._export_bundles[key] = bundle
+                self._export_reserved_bytes += len(bundle.payload) - self._export_reservations[key]
+                self._export_reservations[key] = len(bundle.payload)
                 self._record("export_prepare", session_id, digest=bundle.digest,
-                             epoch=epoch, states=len(states))
-                return bundle
+                             epoch=epoch, states=state_count)
+            return bundle
         except BaseException:
             with self._lock:
-                self._prepared_export_sessions.discard(session_id)
+                self._drop_export_locked(key)
+                self._unfreeze_export_locked(session_id, epoch)
             raise
 
     def commit_export(self, session_id: str, epoch: int, digest: str) -> Dict[str, Any]:
@@ -1015,32 +1115,56 @@ class PersistentStateStore:
             raise StateNotFound("prepared export no longer matches source state")
 
         host_bytes = 0
+        receipt_key = ("export", session_id, digest)
+        reserved = False
         with ExitStack() as locks:
             for entry in entries:
                 locks.enter_context(entry.lock)
-            for entry in entries:
-                self._drain_borrows_locked(entry)
             with self._lock:
-                if any(self._entries.get(entry.state_id) is not entry for entry in entries):
+                prior = self._committed_exports.get(digest)
+                if prior is not None:
+                    return dict(prior, replayed=True)
+                if any(self._entries.get(entry.state_id) is not entry or entry.draining
+                       for entry in entries):
                     raise StateNotFound("source state changed while committing export")
+                # Refuse quota before setting draining; abort remains usable.
+                reserved = self._reserve_receipt_locked(receipt_key, {})
+            try:
                 for entry in entries:
-                    del self._entries[entry.state_id]
-                    if entry.residency is Residency.PARKED:
-                        host_bytes += entry.nbytes
-                self._release_host_bytes_locked(host_bytes)
-                receipt = {
-                    "status": "success", "session_id": session_id,
-                    "epoch": epoch, "bundle_digest": digest,
-                    "released_states": len(entries), "replayed": False,
-                }
-                self._committed_exports[digest] = receipt
-                self._prepared_export_sessions.discard(session_id)
-            for entry in entries:
-                entry.device_tensor = None
-                entry.host_tensor = None
-        if self._session_manager is not None:
-            for state_id in state_ids:
-                self._session_manager.release_ref(session_id, state_id)
+                    self._drain_borrows_locked(entry)
+                guard = (self._session_manager.publication_guard(session_id, epoch)
+                         if self._session_manager is not None else nullcontext())
+                with guard, self._lock:
+                    if any(self._entries.get(entry.state_id) is not entry for entry in entries):
+                        raise StateNotFound("source state changed while committing export")
+                    for entry in entries:
+                        del self._entries[entry.state_id]
+                        if entry.residency is Residency.PARKED:
+                            host_bytes += entry.nbytes
+                    self._release_host_bytes_locked(host_bytes)
+                    receipt = {
+                        "status": "success", "session_id": session_id,
+                        "epoch": epoch, "bundle_digest": digest,
+                        "released_states": len(entries), "replayed": False,
+                    }
+                    self._committed_exports[digest] = receipt
+                    self._unfreeze_export_locked(session_id, epoch)
+                    self._drop_export_locked((session_id, epoch))
+                    if self._session_manager is not None:
+                        for state_id in state_ids:
+                            self._session_manager.release_ref(session_id, state_id)
+                for entry in entries:
+                    entry.device_tensor = None
+                    entry.host_tensor = None
+            except BaseException:
+                with self._lock:
+                    if reserved and digest not in self._committed_exports:
+                        self._receipt_bytes -= self._receipt_sizes.pop(receipt_key, 0)
+                    for entry in entries:
+                        if self._entries.get(entry.state_id) is entry:
+                            entry.draining = False
+                            entry.borrow_condition.notify_all()
+                raise
         return dict(receipt)
 
     def abort_export(self, session_id: str, epoch: int, digest: str) -> Dict[str, Any]:
@@ -1048,8 +1172,8 @@ class PersistentStateStore:
         with self._lock:
             bundle = self._export_bundles.get((session_id, epoch))
             if bundle is not None and bundle.digest == digest:
-                del self._export_bundles[(session_id, epoch)]
-                self._prepared_export_sessions.discard(session_id)
+                self._drop_export_locked((session_id, epoch))
+                self._unfreeze_export_locked(session_id, epoch)
                 return {"status": "success", "aborted": True, "bundle_digest": digest}
         if digest in self._committed_exports:
             raise StateNotFound("cannot abort an already committed export")
@@ -1084,6 +1208,9 @@ class PersistentStateStore:
             )
 
         self._ensure_session_lease(bundle.session_id)
+        if self._session_manager is not None:
+            self._session_manager.accept_epoch(bundle.session_id, bundle.epoch)
+        lease, _epoch = self._capture_session_incarnation(bundle.session_id)
         staged = []
         for item in states:
             resident = self._copy_to_device(item.tensor)
@@ -1106,38 +1233,41 @@ class PersistentStateStore:
         }
 
         registered_refs = []
-        try:
-            if self._session_manager is not None:
-                for entry in staged:
-                    if not self._session_manager.register_ref(
-                        bundle.session_id, entry.state_id, size_bytes=entry.nbytes
-                    ):
-                        raise RuntimeError(
-                            f"session {bundle.session_id} lease expired during import"
-                        )
-                    registered_refs.append(entry.state_id)
-            # One lock acquisition is the publication point: inventory/read
-            # observers see either the old store or every imported state.
-            with self._lock:
+        guard = (self._session_manager.publication_guard(
+                    bundle.session_id, bundle.epoch, expected_lease=lease)
+                 if self._session_manager is not None else nullcontext())
+        # Admission, publication and rollback all remain under the incarnation
+        # guard. A concurrent retry cannot erase already-committed references.
+        with guard, self._lock:
+            reserved = False
+            receipt_key = ("import", bundle.session_id, bundle.digest)
+            try:
+                self._ensure_not_exporting(bundle.session_id)
                 replay = self._import_receipts.get(bundle.digest)
                 if replay is not None:
-                    for state_id in registered_refs:
-                        self._session_manager.release_ref(bundle.session_id, state_id)
                     return dict(replay, replayed=True)
-                conflicts = [
-                    entry.state_id for entry in staged if entry.state_id in self._entries
-                ]
-                if conflicts:
-                    raise StateOwnershipViolation(
-                        "target already contains state IDs: " + ", ".join(conflicts)
-                    )
+                if any(entry.state_id in self._entries for entry in staged):
+                    raise StateOwnershipViolation("target contains imported state IDs")
+                reserved = self._reserve_receipt_locked(receipt_key, receipt)
+                if self._session_manager is not None:
+                    for entry in staged:
+                        if not self._session_manager.register_ref(
+                            bundle.session_id, entry.state_id, size_bytes=entry.nbytes
+                        ):
+                            raise RuntimeError(f"session {bundle.session_id} expired during import")
+                        registered_refs.append(entry.state_id)
                 self._entries.update({entry.state_id: entry for entry in staged})
                 self._import_receipts[bundle.digest] = receipt
-        except BaseException:
-            if self._session_manager is not None:
+            except BaseException:
+                # No state may remain if even dictionary publication fails.
+                for entry in staged:
+                    if self._entries.get(entry.state_id) is entry:
+                        del self._entries[entry.state_id]
                 for state_id in registered_refs:
                     self._session_manager.release_ref(bundle.session_id, state_id)
-            raise
+                if reserved:
+                    self._receipt_bytes -= self._receipt_sizes.pop(receipt_key, 0)
+                raise
 
         self._record("import_commit", bundle.session_id)
         return dict(receipt)
@@ -1152,6 +1282,50 @@ class PersistentStateStore:
         self._record("lease_expired", session_id)
         self._session_manager.kill_session(session_id, only_if_expired=True)
         return False
+
+    def _reserve_receipt_locked(self, key, metadata) -> bool:
+        """Bound retained retry evidence; never evict a committed receipt.
+
+        Tensor backing is charged by full unique storage size. Python metadata
+        is conservatively charged with a fixed allowance for generated fields.
+        This is admission accounting, not an allocator/RSS measurement.
+        """
+        if key in self._receipt_sizes:
+            return False
+        seen, storages = set(), set()
+        def size(value):
+            if id(value) in seen:
+                return 0
+            seen.add(id(value))
+            amount = sys.getsizeof(value)
+            if torch.is_tensor(value):
+                storage = value.untyped_storage()
+                token = (str(value.device), int(storage._cdata))
+                if token not in storages:
+                    storages.add(token)
+                    amount += int(storage.nbytes())
+            elif isinstance(value, dict):
+                amount += sum(size(k) + size(v) for k, v in value.items())
+            elif isinstance(value, (list, tuple)):
+                amount += sum(size(item) for item in value)
+            elif value is not None and not isinstance(value, (str, bytes, int, float, bool)):
+                raise TypeError("receipt metadata must contain plain values or tensors")
+            return amount
+        charge = 4096 + size((key, metadata))
+        if (len(self._receipt_sizes) >= self.max_receipt_entries or
+                self._receipt_bytes + charge > self.max_receipt_bytes):
+            raise MemoryError("state replay receipt quota exceeded before publication")
+        self._receipt_sizes[key] = charge
+        self._receipt_bytes += charge
+        return True
+
+    def _drop_export_locked(self, key) -> None:
+        self._export_bundles.pop(key, None)
+        self._export_reserved_bytes -= self._export_reservations.pop(key, 0)
+
+    def _unfreeze_export_locked(self, session_id, epoch) -> None:
+        if self._prepared_export_sessions.get(session_id) == epoch:
+            self._prepared_export_sessions.pop(session_id, None)
 
     def _ensure_not_exporting(self, session_id: str) -> None:
         with self._lock:
@@ -1181,6 +1355,15 @@ class PersistentStateStore:
             # after the old incarnation and all of its state are fully cleaned.
             self._session_manager.kill_session(session_id, only_if_expired=True)
             self._session_manager.create_session(session_id=session_id)
+
+    def _capture_session_incarnation(self, session_id):
+        if self._session_manager is None:
+            return None, None
+        with self._session_manager.lock:
+            lease = self._session_manager.sessions.get(session_id)
+            if lease is None or not lease.is_alive:
+                raise StateNotFound(f"session {session_id} is not active")
+            return lease, lease.epoch
 
     def _require_live_session(self, session_id: str) -> None:
         if not self.renew_session_lease(session_id):

@@ -1386,6 +1386,7 @@ class WeightRingBuffer:
     def clear(self) -> None:
         """Clear all registrations and reset buffer."""
         with self.lock:
+            self._assert_relocation_unbound()
             self.registrations.clear()
             self.active_model_id = None
             self._global_allocation_offset = 0
@@ -1467,6 +1468,8 @@ class WeightRingBuffer:
                     f"Cannot evict: model {model_id} not resident (state={reg.state})"
                 )
                 return 0
+
+            self._assert_relocation_unbound(model_id)
             
             # Mark as swapped
             reg.state = ModelState.SWAPPED
@@ -1480,6 +1483,23 @@ class WeightRingBuffer:
             )
             
             return bytes_freed
+
+    def _assert_relocation_unbound(self, model_id=None) -> None:
+        """Refuse legacy relocation beneath live module/view binding owners.
+
+        Caller holds the ring lock. The guarded retirement protocol detaches
+        owners before reclaiming; metadata-only legacy eviction cannot do that.
+        Raw views obtained by standalone users still require caller exclusion.
+        """
+        ids = (model_id,) if model_id is not None else tuple(self.registrations)
+        for key in ids:
+            managers = getattr(self, '_bound_hook_managers', {}).get(key, ())
+            models = getattr(self, '_bound_ring_models', {}).get(key, ())
+            if any(True for _ in managers) or any(True for _ in models):
+                raise RuntimeError(
+                    'RING_RELOCATION_LIVE_BINDINGS: legacy relocation requires '
+                    f'detached model owners ({key!r}); use guarded retirement'
+                )
 
     def _forget_retired_registration(self, model_id, *, registration, manager):
         """Reclaim a detached registration; never equivalent to evict_model.
@@ -1557,6 +1577,8 @@ class WeightRingBuffer:
             if reg.state == ModelState.RESIDENT:
                 logger.debug(f"Model {model_id} already resident")
                 return 0
+
+            self._assert_relocation_unbound(model_id)
             
             # Save original state for recovery
             original_state = reg.state
@@ -1720,6 +1742,7 @@ class WeightRingBuffer:
         
         MUST be called with lock held.
         """
+        self._assert_relocation_unbound()
         if any(reg.streaming_layout.get("resident_aliases") == "exact"
                for reg in self.registrations.values()):
             raise RuntimeError("exact resident aliases do not support whole-model defragmentation")

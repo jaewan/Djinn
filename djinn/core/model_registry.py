@@ -5,8 +5,8 @@ Maps PyTorch model parameters to stable identifiers using parameter names.
 This enables server-side caching to work correctly across requests.
 
 Key Design Decisions:
-1. Use parameter names as identifiers (stable across requests)
-2. No content hashing needed (parameter names are sufficient)
+1. Use an explicit registration generation plus parameter name
+2. Require the actual weak referent and unchanged storage/version metadata
 3. Input tensors use UUID (never cached, always unique)
 4. Thread-safe singleton for process-wide tracking
 
@@ -16,6 +16,7 @@ This is Phase 1, Component 1 of the enhancement plan.
 import logging
 import threading
 import uuid
+import weakref
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -84,13 +85,14 @@ class ModelRegistry:
     def _init_registry(self):
         """Initialize registry state."""
         # Map Python id() → TensorIdentity (for fast lookup)
-        self._id_cache: Dict[int, TensorIdentity] = {}
+        self._id_cache = {}
+        self._model_generations = weakref.WeakKeyDictionary()
         
         # Map model_id → parameter names → TensorIdentity (for model tracking)
         self._model_params: Dict[str, Dict[str, TensorIdentity]] = {}
         
         # Thread safety
-        self._registry_lock = threading.Lock()
+        self._registry_lock = threading.RLock()
         
         # Stats
         self.stats = {
@@ -116,33 +118,36 @@ class ModelRegistry:
         
         with self._registry_lock:
             param_identities = {}
+            # Explicit registration begins a new immutable tensor generation.
+            generation = uuid.uuid4().hex
+            self._model_generations[model] = (model_id, generation)
             
             # Register parameters
             for name, param in model.named_parameters():
                 identity = TensorIdentity(
-                    identifier=f"{model_id}.{name}",
+                    identifier=f"{model_id}.{generation}.{name}",
                     shape=tuple(param.shape),
                     dtype=param.dtype,
                     is_parameter=True
                 )
                 
-                # Cache by both Parameter object id and data tensor id for fast lookup
-                # This handles both param and param.data lookups
-                self._id_cache[id(param)] = identity
-                self._id_cache[id(param.data)] = identity
+                # `.data` creates a temporary wrapper whose Python id is
+                # immediately reusable. Only the actual registered referent can
+                # authorize this identity; fresh aliases are ordinary inputs.
+                self._cache_identity(param, identity)
                 param_identities[name] = identity
                 self.stats['parameters_registered'] += 1
             
             # Register buffers (batch norm stats, etc.)
             for name, buffer in model.named_buffers():
                 identity = TensorIdentity(
-                    identifier=f"{model_id}.buffer.{name}",
+                    identifier=f"{model_id}.{generation}.buffer.{name}",
                     shape=tuple(buffer.shape),
                     dtype=buffer.dtype,
                     is_parameter=True
                 )
                 # Buffers are already tensors, so just cache by id
-                self._id_cache[id(buffer)] = identity
+                self._cache_identity(buffer, identity)
                 param_identities[f"buffer.{name}"] = identity
                 self.stats['parameters_registered'] += 1
             
@@ -166,16 +171,19 @@ class ModelRegistry:
             tensor: PyTorch tensor to identify
         
         Returns:
-            TensorIdentity that remains stable across program runs (for parameters)
-            or unique per tensor (for inputs)
+            Identity stable within an unchanged registration generation, or a
+            fresh ordinary-input identity when ownership/version cannot be proved
         """
         # Fast path: Check if already registered (model parameter)
         python_id = id(tensor)
         
         with self._registry_lock:
-            if python_id in self._id_cache:
+            cached = self._id_cache.get(python_id)
+            if (cached is not None and cached[0]() is tensor
+                    and cached[1] == self._tensor_signature(tensor)):
                 self.stats['cache_hits'] += 1
-                return self._id_cache[python_id]
+                return cached[2]
+            self._id_cache.pop(python_id, None)
             
             # Slow path: Input tensor (not a model parameter)
             # FIX: Use UUID to prevent collisions (inputs are never cached)
@@ -193,6 +201,28 @@ class ModelRegistry:
             # Don't cache input identities (they're unique anyway)
             # This prevents memory leaks from accumulating UUIDs
             return identity
+
+    @staticmethod
+    def _tensor_signature(tensor):
+        try:
+            version = tensor._version
+        except RuntimeError:
+            # Without a version counter this alias cannot prove an unchanged
+            # registered value. Force ordinary input transport on every lookup.
+            return object()
+        return (version, str(tensor.device), str(tensor.dtype), tuple(tensor.shape),
+                tuple(tensor.stride()), tensor.storage_offset(),
+                int(tensor.untyped_storage()._cdata))
+
+    def _cache_identity(self, tensor, identity):
+        key = id(tensor)
+        def forget(reference):
+            with self._registry_lock:
+                current = self._id_cache.get(key)
+                if current is not None and current[0] is reference:
+                    self._id_cache.pop(key, None)
+        reference = weakref.ref(tensor, forget)
+        self._id_cache[key] = (reference, self._tensor_signature(tensor), identity)
     
     def get_model_tensors(self, model_id: str) -> Dict[str, TensorIdentity]:
         """
@@ -217,6 +247,7 @@ class ModelRegistry:
         with self._registry_lock:
             self._id_cache.clear()
             self._model_params.clear()
+            self._model_generations.clear()
             self.stats = {
                 'parameters_registered': 0,
                 'inputs_registered': 0,
@@ -276,4 +307,3 @@ def parse_identifier(identifier: str) -> Tuple[str, str]:
             f"Identifier '{identifier}' doesn't have model_id prefix, using 'unknown' as model_id"
         )
         return "unknown", identifier
-

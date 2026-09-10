@@ -112,12 +112,20 @@ class KVSessionManager:
             # Create new session
             kv_gpu = None
             bytes_used = 0
+            cancellation = None
             if initial_kv is not None:
-                kv_gpu = await asyncio.to_thread(
-                    self._move_structure_to_device,
-                    initial_kv,
-                    torch.device(f"cuda:{gpu_id}")
-                )
+                from djinn.server.gpu_serialization import gpu_execution_guard
+                from djinn.server.owned_thread import run_owned_thread
+                def move_and_fence():
+                    try:
+                        return self._move_structure_to_device(
+                            initial_kv, torch.device(f"cuda:{gpu_id}"),
+                        )
+                    finally:
+                        if torch.cuda.is_available():
+                            torch.cuda.synchronize(gpu_id)
+                async with gpu_execution_guard(phase="kv_create"):
+                    kv_gpu, cancellation = await run_owned_thread(move_and_fence)
                 bytes_used = self._estimate_size_bytes(kv_gpu)
             
             sess = KVSession(
@@ -140,6 +148,8 @@ class KVSessionManager:
                 "KV session created: session_id=%s, gpu_id=%d, initial_kv_mb=%.1f",
                 session_id, gpu_id, bytes_used / (1024 * 1024)
             )
+            if cancellation is not None:
+                raise cancellation
             return sess
     
     async def update_kv(
@@ -159,35 +169,49 @@ class KVSessionManager:
         Returns:
             Updated KVSession
         """
+        from djinn.server.gpu_serialization import gpu_execution_guard
+        from djinn.server.owned_thread import run_owned_thread
+        from djinn.server.host_swap_pool_v2 import get_swap_pool
+
         async with self._lock:
             if session_id not in self._sessions:
                 raise ValueError(f"Session {session_id} not found")
             
             sess = self._sessions[session_id]
             
-            # Move new KV to session GPU (non-blocking)
-            kv_gpu = await asyncio.to_thread(
-                self._move_structure_to_device,
-                kv_cache,
-                torch.device(f"cuda:{sess.gpu_id}")
-            )
-            
-            # Update stats
-            new_bytes = self._estimate_size_bytes(kv_gpu)
-            old_bytes = sess.bytes_used
-            sess.kv_cache = kv_gpu
-            sess.had_authoritative_kv = bool(sess.had_authoritative_kv or kv_gpu is not None)
-            sess.bytes_used = new_bytes
-            sess.last_access = time.time()
-            sess.step_count += 1
-            
-            self.stats["kv_bytes_pinned"] += (new_bytes - old_bytes)
-            
-            logger.debug(
-                "KV cache updated: session_id=%s, step=%d, kv_mb=%.1f",
-                session_id, sess.step_count, new_bytes / (1024 * 1024)
-            )
-            return sess
+            def move_and_fence():
+                try:
+                    return self._move_structure_to_device(
+                        kv_cache, torch.device(f"cuda:{sess.gpu_id}"),
+                    )
+                finally:
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize(sess.gpu_id)
+
+            async with gpu_execution_guard(phase="kv_update"):
+                kv_gpu, cancellation = await run_owned_thread(move_and_fence)
+                new_bytes = self._estimate_size_bytes(kv_gpu)
+                was_swapped = sess.is_swapped
+                old_resident_bytes = 0 if was_swapped else sess.bytes_used
+                sess.kv_cache = kv_gpu
+                sess.had_authoritative_kv = bool(sess.had_authoritative_kv or kv_gpu is not None)
+                sess.is_swapped = False
+                sess.bytes_used = new_bytes
+                sess.last_access = time.time()
+                sess.step_count += 1
+                self.stats["kv_bytes_pinned"] += new_bytes - old_resident_bytes
+                # Eviction may have run after the forward guard was released
+                # and before this publication. Its host image belongs to the
+                # preceding cache version and must not overwrite the new step.
+                if was_swapped:
+                    get_swap_pool().release_session(session_id)
+                if cancellation is not None:
+                    raise cancellation
+                logger.debug(
+                    "KV cache updated: session_id=%s, step=%d, kv_mb=%.1f",
+                    session_id, sess.step_count, new_bytes / (1024 * 1024)
+                )
+                return sess
     
     async def close_session(self, session_id: str) -> int:
         """
@@ -473,7 +497,10 @@ class KVSessionManager:
                 return _legacy_to_dynamic_cache(moved_legacy)
         except Exception as e:
             logger.warning(f"Exception handling DynamicCache: {e}")
-            # Fall through to return data as-is
+            # A failed move/reconstruction cannot certify that the original
+            # cache is resident on the requested device. Preserve prior manager
+            # authority by refusing publication rather than returning it as-is.
+            raise
 
         return data
 
@@ -512,229 +539,99 @@ class KVSessionManager:
         return total_bytes
     
     async def evict_kv_to_host(self, session_id: str) -> int:
-        """
-        Evict KV cache for a session to host swap pool (Phase 3 - SIMPLIFIED).
-        
-        ✅ CRITICAL FIX: Convert DynamicCache to legacy tuple format BEFORE swapping.
-        This preserves the cache structure without needing to serialize metadata.
-        
-        Uses PyTorch's CachingHostAllocator (pin_memory=True) for allocation.
-        Djinn only manages the POLICY (when to swap), not the MECHANISM.
-        
-        Args:
-            session_id: Session to evict
-            
-        Returns:
-            Bytes evicted, or 0 if not found/already swapped
-            
-        Raises:
-            RuntimeError: If eviction fails
-        """
-        # Import here to avoid circular dependency
+        """Park KV; cancellation is deferred through copy, fence, and commit."""
         from djinn.server.host_swap_pool_v2 import get_swap_pool
-        
-        async with self._lock:
-            if session_id not in self._sessions:
-                logger.debug(f"Cannot evict: session {session_id} not found")
-                return 0
-            
-            sess = self._sessions[session_id]
-            
-            if sess.is_swapped:
-                logger.debug(f"Session {session_id} already swapped")
-                return 0
-            
-            if sess.kv_cache is None:
-                logger.debug(f"Session {session_id} has no KV cache to evict")
-                return 0
-            
-            try:
-                # The swap pool owns KV (de)serialization: it converts a
-                # HuggingFace DynamicCache to the legacy tuple form via
-                # host_swap_pool_v2._dynamic_cache_to_legacy (transformers-5.x
-                # aware) and rebuilds it on restore. We pass the cache straight
-                # through so there is a single source of truth for the format.
-                # (The old to_legacy_cache() path here was dead on transformers
-                # 5.x, where that method no longer exists.)
-                kv_to_swap = sess.kv_cache
+        from djinn.server.gpu_serialization import gpu_execution_guard
+        from djinn.server.owned_thread import run_owned_thread
 
-                # ✅ Delegate to PyTorch's allocator via pin_memory=True
-                # This method handles:
-                # 1. Allocating pinned CPU memory (PyTorch's CachingHostAllocator)
-                # 2. Copying KV from GPU to pinned CPU (with non_blocking=True)
-                # 3. Synchronizing the GPU stream (ensures data is complete)
-                # 4. Tracking the swap for lifecycle management
-                
-                swap_pool = get_swap_pool()
-                # Serialize the D2H evict copy against forwards and restores on the
-                # process-wide GPU-work lock: the evict frees this session's KV back
-                # to the VMU allocator, which another session's forward may be handed
-                # for activations while the copy is still in flight (VMU memory is not
-                # covered by torch's record_stream guards). See gpu_serialization.
-                from djinn.server.gpu_serialization import gpu_execution_guard
-                async with gpu_execution_guard():
-                    actual_bytes = await asyncio.to_thread(
-                        swap_pool.allocate_and_swap,
-                        session_id,
-                        kv_to_swap,
-                        sess.gpu_id
-                    )
-                    # Hold the lock until the D2H copy AND the source-KV free have
-                    # actually completed on the device. allocate_and_swap only
-                    # STREAM-orders the copy (non_blocking, event on swap_stream) and
-                    # returns while it is still in flight; without a real device
-                    # barrier the guard releases and a forward reuses the just-freed
-                    # KV memory mid-copy -> device-side assert. The barrier makes the
-                    # serialization cover GPU work, not just the coroutine.
+        async with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is None or sess.is_swapped or sess.kv_cache is None:
+                return 0
+            pool = get_swap_pool()
+            source = sess.kv_cache
+
+            def swap_and_fence():
+                try:
+                    return pool.allocate_and_swap(session_id, source, sess.gpu_id)
+                finally:
+                    # Even a failed enqueue can have issued earlier copies.
+                    # Do not release the GPU guard over unfinished VMU reads.
                     if torch.cuda.is_available():
-                        await asyncio.to_thread(torch.cuda.synchronize, sess.gpu_id)
-                
-                # Mark as swapped only if data was actually evicted
+                        torch.cuda.synchronize(sess.gpu_id)
+
+            async with gpu_execution_guard(phase="kv_evict"):
+                actual_bytes, cancellation = await run_owned_thread(swap_and_fence)
                 if actual_bytes > 0:
                     sess.is_swapped = True
                     self.stats["kv_bytes_pinned"] -= actual_bytes
-                    
-                    # ✅ CRITICAL FIX: Clear kv_cache to free GPU memory immediately!
                     sess.kv_cache = None
-                else:
-                    logger.warning(f"Eviction returned 0 bytes for {session_id[:12]} - leaving KV cache resident")
-                
+                if cancellation is not None:
+                    raise cancellation
                 return actual_bytes
-            
-            except Exception as e:
-                logger.error(f"[CRITICAL] Failed to evict session {session_id}: {e}", exc_info=True)
-                raise
-    
-    async def restore_kv_from_host(self, session_id: str) -> int:
-        """
-        Restore KV cache for a session from host swap pool to GPU (Phase 3 - SIMPLIFIED).
-        
-        ✅ CRITICAL FIX: Swap pool now preserves structure. If legacy tuple format,
-        convert back to DynamicCache for model.forward().
-        
-        Uses PyTorch's memory management for the actual copy operation.
-        
-        Args:
-            session_id: Session to restore
-            
-        Returns:
-            Bytes restored, or 0 if not found/not swapped
-            
-        Raises:
-            RuntimeError: If restore fails
-        """
-        # Import here to avoid circular dependency
-        from djinn.server.host_swap_pool_v2 import get_swap_pool
-        
-        async with self._lock:
-            if session_id not in self._sessions:
-                logger.debug(f"Cannot restore: session {session_id} not found")
-                return 0
-            
-            sess = self._sessions[session_id]
-            
-            if not sess.is_swapped:
-                logger.debug(f"Session {session_id} not swapped")
-                return 0
-            
-            try:
-                # ✅ restore_and_copy now preserves structure!
-                swap_pool = get_swap_pool()
-                # Serialize the H2D restore copy against forwards and evicts on the
-                # process-wide GPU-work lock, so the restored KV is fully resident
-                # before any forward stream reads it (VMU memory is not covered by
-                # torch's record_stream guards). See gpu_serialization.
-                from djinn.server.gpu_reservation import (
-                    GpuReservationRejected,
-                    get_gpu_reservation_controller,
-                )
-                from djinn.server.gpu_serialization import gpu_execution_guard
-                async with gpu_execution_guard():
-                    restore_bytes = swap_pool.get_swapped_size_bytes(session_id)
-                    if restore_bytes <= 0:
-                        raise RuntimeError(
-                            f"session {session_id} is marked swapped but has no host mapping"
-                        )
-                    controller = get_gpu_reservation_controller()
-                    try:
-                        with controller.reservation(
-                            phase="restore",
-                            required_bytes=restore_bytes,
-                            device=sess.gpu_id,
-                        ):
-                            restore_events: list = []
-                            restored_data = await asyncio.to_thread(
-                                swap_pool.restore_and_copy,
-                                session_id,
-                                sess.gpu_id,
-                                restore_events,
-                            )
-                            # Hold the reservation and GPU guard until H2D is
-                            # complete -- but wait on THIS restore's event, not
-                            # the whole device. torch.cuda.synchronize(device)
-                            # blocks until every stream on the card drains,
-                            # including a previous forward's trailing kernels and
-                            # any weight-streaming copies still in flight, none of
-                            # which this restore depends on. Since the wait happens
-                            # while the process-wide GPU guard is held, that extra
-                            # waiting stalls every other tenant too.
-                            if restore_events:
-                                await asyncio.to_thread(restore_events[0].synchronize)
-                            elif torch.cuda.is_available():
-                                # No event: CPU path, or a pool that produced none.
-                                # Fall back to the conservative barrier rather than
-                                # releasing the reservation over an unfinished copy.
-                                await asyncio.to_thread(torch.cuda.synchronize, sess.gpu_id)
-                    except GpuReservationRejected:
-                        raise
-                
-                if restored_data is None:
-                    raise RuntimeError(
-                        f"KV restore failed for swapped session {session_id}: "
-                        "host mapping was retained but no GPU cache was produced"
-                    )
-                
-                # The swap pool rebuilds a DynamicCache when it stamped
-                # "dynamic_cache" on evict, so restored_data is already the right
-                # Cache type. If a plain legacy tuple comes back (older evict path
-                # or a tuple-native model), convert it here via the transformers-5.x
-                # aware helper (DynamicCache.from_legacy_cache was removed in 5.x).
-                restored_kv = restored_data
-                try:
-                    if isinstance(restored_data, (tuple, list)):
-                        from djinn.server.host_swap_pool_v2 import _legacy_to_dynamic_cache
-                        logger.debug(f"Restoring legacy tuple format for {session_id[:12]}, length={len(restored_data)}")
-                        restored_kv = _legacy_to_dynamic_cache(restored_data)
 
-                        # Validate DynamicCache roundtrip - THIS IS CRITICAL!
-                        if hasattr(restored_kv, 'get_seq_length'):
-                            seq_len = restored_kv.get_seq_length()
-                            logger.debug(f"✅ Validated restored DynamicCache: seq_len={seq_len}, type={type(restored_kv).__name__}")
-                        else:
-                            logger.error(f"[CRITICAL] Restored KV lacks get_seq_length()! type={type(restored_kv).__name__}, expected DynamicCache")
-                            raise RuntimeError(f"KV reconstruction failed to return a DynamicCache, got {type(restored_kv)}")
-                except RuntimeError:
-                    raise  # Re-raise RuntimeErrors
-                except Exception as e:
-                    logger.error(f"[CRITICAL] Failed to reconstruct DynamicCache for {session_id[:12]}: {e}", exc_info=True)
-                    raise  # Don't silently fall back
-                
-                # ✅ Store the restored cache (now properly structured)!
-                size_bytes = self._estimate_size_bytes(restored_kv)
-                sess.kv_cache = restored_kv
-                sess.had_authoritative_kv = bool(sess.had_authoritative_kv or restored_kv is not None)
-                sess.is_swapped = False
-                self.stats["kv_bytes_pinned"] += size_bytes
-                
-                logger.info(f"✅ Restored KV for {session_id[:12]}: size={size_bytes/(1024**2):.1f}MB, "
-                           f"type={type(restored_kv).__name__}")
-                
-                return size_bytes
-            
-            except Exception as e:
-                logger.error(f"[CRITICAL] Failed to restore session {session_id}: {e}", exc_info=True)
-                raise
-    
+    async def restore_kv_from_host(self, session_id: str) -> int:
+        """Restore KV with one authoritative image throughout cancellation.
+
+        The pool keeps its host mapping until the copy's completion fence and
+        manager publication succeed. A cancelled caller joins that work, commits
+        the valid restored cache, then receives cancellation. Closing the session
+        waits on the same manager lock and can destroy either completed tier.
+        """
+        from djinn.server.host_swap_pool_v2 import get_swap_pool, _legacy_to_dynamic_cache
+        from djinn.server.gpu_reservation import get_gpu_reservation_controller
+        from djinn.server.gpu_serialization import gpu_execution_guard
+        from djinn.server.owned_thread import run_owned_thread
+
+        async with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is None or not sess.is_swapped:
+                return 0
+            pool = get_swap_pool()
+            async with gpu_execution_guard(phase="kv_restore"):
+                restore_bytes = pool.get_swapped_size_bytes(session_id)
+                if restore_bytes <= 0:
+                    raise RuntimeError(
+                        f"session {session_id} is marked swapped but has no host mapping"
+                    )
+                controller = get_gpu_reservation_controller()
+                with controller.reservation(
+                    phase="restore", required_bytes=restore_bytes, device=sess.gpu_id,
+                ):
+                    def restore_and_fence():
+                        events = []
+                        try:
+                            return pool.restore_and_copy(
+                                session_id, sess.gpu_id, events, retain_mapping=True,
+                            )
+                        finally:
+                            if events:
+                                for event in events:
+                                    event.synchronize()
+                            elif torch.cuda.is_available():
+                                torch.cuda.synchronize(sess.gpu_id)
+
+                    restored, cancellation = await run_owned_thread(restore_and_fence)
+                    if restored is None:
+                        raise RuntimeError(
+                            f"KV restore failed for swapped session {session_id}: "
+                            "host mapping was retained but no GPU cache was produced"
+                        )
+                    if isinstance(restored, (tuple, list)):
+                        restored = _legacy_to_dynamic_cache(restored)
+                        if not hasattr(restored, "get_seq_length"):
+                            raise RuntimeError("KV reconstruction did not return a DynamicCache")
+                    # No await between ownership publication and host retirement.
+                    size_bytes = self._estimate_size_bytes(restored)
+                    sess.kv_cache = restored
+                    sess.had_authoritative_kv = True
+                    sess.is_swapped = False
+                    self.stats["kv_bytes_pinned"] += size_bytes
+                    pool.release_session(session_id)
+                    if cancellation is not None:
+                        raise cancellation
+                    return size_bytes
+
     def _copy_to_host(self, kv_gpu: Any, host_view: torch.Tensor, size_bytes: int) -> int:
         """
         Copy KV cache from GPU to host pinned memory (ZERO-COPY via tensor bytes).

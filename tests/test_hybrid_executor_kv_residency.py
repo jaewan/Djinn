@@ -13,7 +13,10 @@ def test_materialization_preserves_worker_owned_kv_container(monkeypatch):
     converted = HybridExecutor._materialize_to_cpu(None, output)
 
     assert converted["past_key_values"] is kv
-    assert converted["logits"] is logits
+    assert converted["logits"] is not logits
+    assert torch.equal(converted["logits"], logits)
+    logits.fill_(99)
+    assert converted["logits"].item() == 3
 
 
 def test_decode_preparation_preserves_multitoken_suffix_and_attention_mask():

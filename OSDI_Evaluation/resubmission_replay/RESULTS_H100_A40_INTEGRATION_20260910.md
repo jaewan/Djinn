@@ -1,6 +1,9 @@
 # H100/A40 integration review — 2026-09-10
 
-**MERGED: no. QUALIFIED: no combined source. PUSHED: no integration publication.**
+**Current: owner-authorized local consolidation; GPU qualification and push pending.**
+See the appended consolidation record. The initial review below is historical.
+
+**Initial review: MERGED: no. QUALIFIED: no combined source. PUSHED: no integration publication.**
 Stopped at the handoff's unavailable-evidence boundary after bounded review of both
 source lines. This report records preparation, not merge approval or a release.
 
@@ -134,3 +137,34 @@ publication repetitions and paper reconciliation remain outstanding.
 Fresh `git ls-remote` verified H100 at 497fc582 and submission at 655ecab8; no
 remote integration ref exists. No push was attempted. The report commit is local
 only; no fresh-clone release check is claimed because no release is proposed.
+
+## Owner-authorized consolidation after the initial review
+
+The owner subsequently selected one consolidated branch despite the outstanding
+evidence boundary. Merge parents are local review
+`4280c6d45997e00e73b05783017f204abee23cfa` (retaining A40 49b11723) and H100
+`497fc582ff482728979e8ad0619db4b514e59890`. Branch:
+`work/h100-integration-20260910`; worktree:
+`/home/anna_yoon/Djinn_h100_integration_20260910`.
+
+Git applied the full H100 line without conflicts. Both shared source files were
+inspected after automatic merging: H100 lock-protected ring owner publication
+and content validation coexist with A40 default-inactive retained-image provider,
+auxiliary copies, detach/fence and poisoning paths. No whole-file side selection,
+cherry-pick duplication, runtime policy change or historical evidence edit occurred.
+The 118-file H100 change inventory remains in the initial external packet.
+The merge also updates these two status documents. The active dirty checkout and
+paper repository remain untouched.
+
+This consolidation deliberately leaves the legacy recorder migration as a known
+experiment blocker. Separate source availability and CPU passes do not make the
+old original-wire recorder compatible with OwnedModelResponse. It must receive an
+explicit versioned capture/reader replacement before combined retirement evidence
+or timing is acquired. No missing-event gate was relaxed, decoded tensor was
+relabelled as original wire, or old qualification receipt reused.
+
+Combined tests and checkout verification are recorded in the completion addendum.
+`git diff --cached --check` reports existing whitespace in the imported historical
+response_optimization.svg; preserve that artifact unchanged. No new whitespace
+fix or source optimization is bundled into consolidation. No GPU job, full-size
+component benchmark or comparison ran. No push is selected by this local merge.

@@ -85,6 +85,39 @@ def tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     return t.numpy().tobytes()
 
 
+def tensor_byte_view(tensor: torch.Tensor) -> tuple[torch.Tensor, memoryview]:
+    """Return a retained contiguous CPU owner and a read-only raw byte view.
+
+    The caller must own the completed value and prevent mutation through send
+    completion. This helper performs no implicit asynchronous device transfer.
+    Noncontiguous CPU values require one layout materialization; the common
+    contiguous result path neither copies nor constructs payload bytes.
+    """
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != 'cpu':
+        raise ValueError('completed CPU tensor required for segmented delivery')
+    if tensor.dtype not in TORCH_TO_NUMPY_DTYPE and tensor.dtype not in BIT_PRESERVE_DTYPES:
+        raise UnsupportedDtypeError(f'Cannot serialize tensor dtype: {tensor.dtype}')
+    owner = tensor.detach().resolve_neg().contiguous()
+    if owner.numel() == 0:
+        return owner, memoryview(b'')
+    raw = owner.reshape(-1).view(torch.uint8).numpy()
+    return owner, memoryview(raw).cast('B').toreadonly()
+
+
+def allocate_tensor_buffer(shape, dtype) -> tuple[torch.Tensor, memoryview]:
+    """Allocate final independent CPU tensor storage for a validated geometry.
+
+    Only the receiving operation may see the writable view. It publishes the
+    tensor after every byte is received. No bytearray or second owning decode is
+    needed, and an earlier response is never reused as scratch storage.
+    """
+    torch_dtype = resolve_torch_dtype(dtype)
+    if torch_dtype is None:
+        raise UnsupportedDtypeError(f'Unsupported tensor dtype: {dtype!r}')
+    tensor = torch.empty(tuple(shape), dtype=torch_dtype, device='cpu')
+    return tensor, memoryview(tensor.reshape(-1).view(torch.uint8).numpy()).cast('B')
+
+
 def tensor_from_bytes(data: bytes, shape, dtype) -> torch.Tensor:
     """Reconstruct a tensor from raw bytes + shape + dtype (str or torch.dtype).
 

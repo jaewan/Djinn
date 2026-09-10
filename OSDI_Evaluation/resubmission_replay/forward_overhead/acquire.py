@@ -137,7 +137,8 @@ def prepare(out):
     try:
         frozen = protocol()
         write_json(out / 'protocol.json', frozen)
-        cache = Path(os.environ.get('HF_HUB_CACHE', '/home/anna_yoon/.cache/huggingface/hub'))
+        from huggingface_hub.constants import HF_HUB_CACHE
+        cache = Path(os.environ.get('HF_HUB_CACHE', HF_HUB_CACHE)).expanduser().resolve()
         revision = cache / 'models--gpt2' / 'snapshots' / frozen['revision']
         files = []
         for name in ('config.json', 'model.safetensors'):

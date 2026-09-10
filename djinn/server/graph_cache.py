@@ -1,20 +1,9 @@
-"""
-Production-grade graph caching with LRU eviction and thread safety.
+"""Maintenance interfaces for the disabled legacy captured-model cache.
 
-IMPROVEMENTS (Based on Peer Review):
-====================================
-1. Adaptive cache sizing based on available memory
-2. Cost-aware eviction (prioritize keeping expensive-to-capture graphs)
-3. Enhanced cache key handling for dynamic batch sizes
-4. Detailed profiling metrics for cache effectiveness
-5. Memory-aware eviction decisions
-
-Design decisions:
-- Cache key: hash(model_class + parameter_shapes)
-- Thread-safe: RWLock for concurrent access
-- LRU eviction: Remove oldest entries when at capacity
-- Cost-aware eviction: Prioritize expensive-to-capture graphs
-- Statistics tracking: Monitor cache performance and memory usage
+Captured graphs contain invocation-bound model/input objects and cannot be reused
+with fresh inputs. get_or_capture refuses until immutable plans and explicit
+rebinding exist. Clear, invalidation and statistics remain available and share a
+single lock. Historical cache estimates do not establish an execution speedup.
 """
 
 import threading
@@ -52,82 +41,31 @@ class CachedGraph:
 class RWLock:
     """Read-write lock for cache access.
     
-    Allows multiple concurrent readers but exclusive writer access.
-    Used for thread-safe cache operations without global lock contention.
+    Compatibility names for a single exclusive reentrant cache lock.
+    Reads also update metadata, so they require the same exclusion as writes.
     """
     
     def __init__(self):
-        self._readers = 0
-        self._writers = 0
-        self._read_ready = threading.Condition(threading.Lock())
-        self._write_ready = threading.Condition(threading.Lock())
-    
+        # Both roles share one lock: no cross-Condition missed notification or
+        # unsynchronized counter transition. Cache lookups mutate LRU/statistics
+        # too, so exclusive access is the honest contract for both roles.
+        self._lock = threading.RLock()
+
     def acquire_read(self):
-        """Acquire read lock (multiple readers allowed)."""
-        self._read_ready.acquire()
-        try:
-            while self._writers > 0:
-                self._read_ready.wait()
-            self._readers += 1
-        finally:
-            self._read_ready.release()
-    
+        self._lock.acquire()
+
     def release_read(self):
-        """Release read lock."""
-        self._read_ready.acquire()
-        try:
-            self._readers -= 1
-            if self._readers == 0:
-                self._read_ready.notify_all()
-        finally:
-            self._read_ready.release()
-    
+        self._lock.release()
+
     def acquire_write(self):
-        """Acquire write lock (exclusive)."""
-        self._write_ready.acquire()
-        try:
-            while self._writers > 0 or self._readers > 0:
-                self._write_ready.wait()
-            self._writers += 1
-        finally:
-            self._write_ready.release()
-    
+        self._lock.acquire()
+
     def release_write(self):
-        """Release write lock."""
-        self._write_ready.acquire()
-        try:
-            self._writers -= 1
-            self._write_ready.notify_all()
-            self._read_ready.acquire()
-            self._read_ready.notify_all()
-            self._read_ready.release()
-        finally:
-            self._write_ready.release()
+        self._lock.release()
 
 
 class GraphCache:
-    """
-    Thread-safe LRU cache for computation graphs with cost-aware eviction.
-    
-    IMPROVEMENTS:
-    - Adaptive cache sizing based on available memory
-    - Cost-aware eviction (prioritize expensive-to-capture graphs)
-    - Enhanced cache key for dynamic batch sizes
-    - Detailed profiling metrics
-    
-    Purpose:
-    - Cache graph structures to avoid repeated capture overhead (450ms)
-    - Enable warm execution path (just 278ms for execution, no capture)
-    
-    Performance Impact:
-    - Cache hit (warm execution): 0ms capture overhead
-    - Cache miss (cold execution): 450ms (same as before)
-    - Expected improvement: 14.6x faster on subsequent executions
-    
-    Usage:
-        cache = GraphCache(max_entries=100)
-        graph = cache.get_or_capture(model, sample_input)
-    """
+    """Compatibility container; capture/reuse are explicitly unsupported."""
     
     def __init__(self, max_entries: int = 100, max_memory_mb: int = 2048):
         self.cache: Dict[str, CachedGraph] = {}
@@ -158,104 +96,13 @@ class GraphCache:
     
     def get_or_capture(self, model, sample_input, 
                       force_recapture: bool = False) -> Any:
-        """
-        Get cached graph or capture new one.
-        
-        Args:
-            model: PyTorch model
-            sample_input: Sample input for tracing
-            force_recapture: Force re-capture even if cached
-            
-        Returns:
-            ComputationGraph
-        """
-        # Compute cache key (improved: handles dynamic batch sizes better)
-        cache_key = self._compute_cache_key(model, sample_input)
-        
-        # Try cache first (with read lock)
-        if not force_recapture:
-            self.lock.acquire_read()
-            try:
-                if cache_key in self.cache:
-                    # Cache hit
-                    cached = self.cache[cache_key]
-                    cached.last_access_time = time.time()
-                    cached.access_count += 1
-                    
-                    self.stats['hits'] += 1
-                    self.stats['total_capture_time_saved_ms'] += cached.capture_time_ms
-                    
-                    logger.debug(
-                        f"Graph cache HIT: {cache_key[:16]}... "
-                        f"({cached.operation_count} ops, "
-                        f"cost={cached.capture_cost:.1f}ms, "
-                        f"access_count={cached.access_count})"
-                    )
-                    
-                    return cached.graph
-            finally:
-                self.lock.release_read()
-        
-        # Cache miss - need to capture
-        self.stats['misses'] += 1
-        logger.info(f"Graph cache MISS: {cache_key[:16]}... (capturing...)")
-        
-        start = time.perf_counter()
-        
-        # Capture graph using existing mechanism
-        from ..frontend.core.capture import capture, get_graph
-        with capture():
-            # Handle both single tensor and list of tensors
-            if isinstance(sample_input, (list, tuple)):
-                _ = model(*sample_input)
-            else:
-                _ = model(sample_input)
-        
-        graph = get_graph()
-        capture_time_ms = (time.perf_counter() - start) * 1000
-        
-        op_count = len(graph.nodes) if hasattr(graph, 'nodes') else 0
-        logger.info(
-            f"Graph captured: {op_count} ops in {capture_time_ms:.1f}ms"
+        """Refuse reuse/capture until a correct plan-binding API exists."""
+        raise NotImplementedError(
+            "Reusable captured model graphs are not supported: the legacy cache "
+            "stores bound input/model objects. Use djinn.execute_model with "
+            "use_cache=False and use_blocks=False for direct model invocation."
         )
-        
-        # Store in cache (with write lock)
-        cached_graph = CachedGraph(
-            graph=graph,
-            model_hash=self._compute_model_hash(model),
-            input_shape=self._extract_input_shape(sample_input),
-            operation_count=op_count,
-            creation_time=time.time(),
-            last_access_time=time.time(),
-            access_count=1,
-            size_bytes=self._estimate_graph_size(graph),
-            capture_time_ms=capture_time_ms
-        )
-        
-        self.stats['total_capture_time_ms'] += capture_time_ms
-        
-        self.lock.acquire_write()
-        try:
-            # Evict LRU/memory-constrained entry if needed
-            current_memory = self._estimate_cache_memory()
-            if (len(self.cache) >= self.max_entries or 
-                current_memory + cached_graph.size_bytes > self.max_memory_mb * 1024 * 1024):
-                self._evict_entry()
-            
-            self.cache[cache_key] = cached_graph
-            self.access_order[cache_key] = True
-            
-            # Update peak memory usage
-            current_memory = self._estimate_cache_memory()
-            self.stats['peak_memory_mb'] = max(
-                self.stats['peak_memory_mb'],
-                current_memory / (1024 * 1024)
-            )
-        finally:
-            self.lock.release_write()
-        
-        return graph
-    
+
     def _compute_cache_key(self, model, sample_input) -> str:
         """
         Compute stable cache key for model.
@@ -478,26 +325,31 @@ class GraphCache:
     
     def get_stats(self) -> Dict:
         """Get cache statistics."""
-        total_requests = self.stats['hits'] + self.stats['misses']
-        hit_rate = self.stats['hits'] / total_requests if total_requests > 0 else 0
-        
-        return {
-            'entries': len(self.cache),
-            'max_entries': self.max_entries,
-            'hits': self.stats['hits'],
-            'misses': self.stats['misses'],
-            'hit_rate': hit_rate,
-            'evictions': self.stats['evictions'],
-            'evictions_by_lru': self.stats['evictions_by_lru'],
-            'evictions_by_memory': self.stats['evictions_by_memory'],
-            'evictions_by_cost': self.stats['evictions_by_cost'],
-            'invalidations': self.stats['invalidations'],
-            'total_time_saved_ms': self.stats['total_capture_time_saved_ms'],
-            'total_capture_time_ms': self.stats['total_capture_time_ms'],
-            'peak_memory_mb': self.stats['peak_memory_mb'],
-            'current_memory_mb': self._estimate_cache_memory() / (1024 * 1024),
-        }
-    
+        self.lock.acquire_read()
+        try:
+            total_requests = self.stats['hits'] + self.stats['misses']
+            hit_rate = self.stats['hits'] / total_requests if total_requests > 0 else 0
+
+            return {
+                'entries': len(self.cache),
+                'max_entries': self.max_entries,
+                'hits': self.stats['hits'],
+                'misses': self.stats['misses'],
+                'hit_rate': hit_rate,
+                'evictions': self.stats['evictions'],
+                'evictions_by_lru': self.stats['evictions_by_lru'],
+                'evictions_by_memory': self.stats['evictions_by_memory'],
+                'evictions_by_cost': self.stats['evictions_by_cost'],
+                'invalidations': self.stats['invalidations'],
+                'total_time_saved_ms': self.stats['total_capture_time_saved_ms'],
+                'total_capture_time_ms': self.stats['total_capture_time_ms'],
+                'peak_memory_mb': self.stats['peak_memory_mb'],
+                'current_memory_mb': self._estimate_cache_memory() / (1024 * 1024),
+            }
+
+        finally:
+            self.lock.release_read()
+
     def print_stats(self):
         """Print human-readable statistics."""
         stats = self.get_stats()

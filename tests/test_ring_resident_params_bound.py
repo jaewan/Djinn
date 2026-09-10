@@ -18,6 +18,7 @@ was bound twice. What must hold is that the parameter reads through ring storage
 and still carries the right values.
 """
 import pytest
+import threading
 import torch
 import torch.nn as nn
 
@@ -31,6 +32,7 @@ class _FakeRing:
     def __init__(self, nbytes):
         self.buffer = torch.zeros(nbytes, dtype=torch.uint8)
         self.registrations = {}
+        self.lock = threading.RLock()
 
     def set_tied_weights(self, model_id, tied_weights):
         self.registrations[model_id].tied_weights = tied_weights

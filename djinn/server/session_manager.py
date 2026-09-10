@@ -64,6 +64,7 @@ def _peek_vmu(device_id: int = 0) -> Optional[UnifiedVMU]:
 
 class SessionState(Enum):
     """Session lifecycle states."""
+    INITIALIZING = "initializing"
     ACTIVE = "active"
     IDLE = "idle"
     DEAD = "dead"
@@ -85,6 +86,7 @@ class SessionLease:
     # Highest accepted incarnation epoch for this logical session. None keeps
     # legacy callers fully compatible until a fence-aware caller opts in.
     epoch: Optional[int] = None
+    initialization_error: Optional[str] = None
     
     @property
     def is_alive(self) -> bool:
@@ -152,7 +154,9 @@ class SessionManager:
             self._default_session_bytes = getattr(self.vmu, "default_session_arena_bytes", 0)
         self.heartbeat_timeout_secs = heartbeat_timeout_secs
         self.sessions: Dict[str, SessionLease] = {}
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._admission_condition = threading.Condition(self.lock)
+        self._closing = False
         self.cleanup_callbacks: List[Callable[[str], None]] = []
         self.monitor_interval_secs = monitor_interval_secs
         self._stop_monitor = threading.Event()
@@ -240,9 +244,18 @@ class SessionManager:
             session_id = f"session_{uuid.uuid4().hex[:12]}"
         
         with self.lock:
+            if self._closing:
+                raise RuntimeError("session manager is closing")
             previous_epoch: Optional[int] = None
             if session_id in self.sessions:
                 lease = self.sessions[session_id]
+                if lease.state == SessionState.INITIALIZING:
+                    self._admission_condition.wait_for(
+                        lambda: lease.state != SessionState.INITIALIZING)
+                    if lease.initialization_error is not None:
+                        raise RuntimeError(lease.initialization_error)
+                    if self.sessions.get(session_id) is not lease:
+                        raise RuntimeError("session incarnation changed during admission")
                 if lease.state == SessionState.ACTIVE:
                     if lease.is_expired:
                         raise RuntimeError(
@@ -265,14 +278,16 @@ class SessionManager:
                 previous_epoch = lease.epoch
             
             now = time.time()
-            self.sessions[session_id] = SessionLease(
+            lease = SessionLease(
                 session_id=session_id,
                 created_at=now,
                 last_heartbeat=now,
                 last_heartbeat_monotonic=time.monotonic(),
                 timeout_secs=self.heartbeat_timeout_secs,
                 epoch=previous_epoch,
+                state=SessionState.INITIALIZING,
             )
+            self.sessions[session_id] = lease
             self.stats['sessions_created'] += 1
 
         try:
@@ -282,12 +297,41 @@ class SessionManager:
                 model_kv_bytes=model_kv_bytes,
                 expected_tokens=expected_tokens,
             )
-        except Exception as exc:
+        except BaseException as exc:
             logger.error("Failed to reserve session arena for %s: %s", session_id, exc)
+            cleanup_failed = False
+            if self.vmu:
+                try:
+                    self.vmu.free_session_data(session_id)
+                except Exception:
+                    cleanup_failed = True
+                    logger.exception("Failed to roll back session arena for %s", session_id)
             with self.lock:
-                self.sessions.pop(session_id, None)
+                lease.initialization_error = f"session arena admission failed: {exc}"
+                lease.state = SessionState.DEAD if cleanup_failed else SessionState.CLEANED
                 self.stats['sessions_created'] -= 1
+                self._admission_condition.notify_all()
             raise
+
+        with self.lock:
+            if self._closing:
+                cleanup_failed = False
+                try:
+                    if self.vmu:
+                        self.vmu.free_session_data(session_id)
+                except Exception:
+                    cleanup_failed = True
+                    logger.exception("Failed to release arena during manager close")
+                finally:
+                    lease.initialization_error = "session manager closed during admission"
+                    lease.state = SessionState.DEAD if cleanup_failed else SessionState.CLEANED
+                    self.stats['sessions_created'] -= 1
+                    self._admission_condition.notify_all()
+                raise RuntimeError(lease.initialization_error)
+            lease.state = SessionState.ACTIVE
+            lease.last_heartbeat = time.time()
+            lease.last_heartbeat_monotonic = time.monotonic()
+            self._admission_condition.notify_all()
 
         self._record_session_created()
         logger.debug(f"Created session: {session_id}")
@@ -322,13 +366,23 @@ class SessionManager:
             return lease.epoch
 
     @contextmanager
-    def publication_guard(self, session_id: str, epoch: int):
-        """Hold the epoch fence stable across one state publication point."""
-        epoch = self._validate_epoch(epoch)
+    def publication_guard(
+        self, session_id: str, epoch: Optional[int], *,
+        expected_lease: Optional[SessionLease] = None,
+    ):
+        """Hold live incarnation and epoch stable across state publication.
+
+        Unfenced legacy operations may supply ``None``; they still bind to the
+        captured lease object so staging cannot cross identifier reuse.
+        """
+        if epoch is not None:
+            epoch = self._validate_epoch(epoch)
         with self.lock:
             lease = self.sessions.get(session_id)
-            if lease is None or lease.state != SessionState.ACTIVE:
+            if lease is None or not lease.is_alive:
                 raise RuntimeError(f"session {session_id} is not active")
+            if expected_lease is not None and lease is not expected_lease:
+                raise RuntimeError(f"session {session_id} incarnation changed")
             if lease.epoch != epoch:
                 self._record("fence_reject", session_id, epoch=epoch,
                              current=lease.epoch)
@@ -465,6 +519,11 @@ class SessionManager:
                          only_if_expired=bool(only_if_expired))
 
             lease = self.sessions[session_id]
+            if lease.state == SessionState.INITIALIZING:
+                self._admission_condition.wait_for(
+                    lambda: lease.state != SessionState.INITIALIZING)
+                if self.sessions.get(session_id) is not lease:
+                    return 0
             if expected_epoch is not None:
                 expected_epoch = self._validate_epoch(expected_epoch)
                 if lease.epoch != expected_epoch:
@@ -621,6 +680,14 @@ class SessionManager:
         OSDI_Evaluation/KNOWN_ISSUE_TEST_ISOLATION_20260905.md.
         """
         self._stop_monitor.set()
+        deadline = time.monotonic() + timeout
+        with self.lock:
+            self._closing = True
+            if not self._admission_condition.wait_for(
+                lambda: all(lease.state != SessionState.INITIALIZING for lease in self.sessions.values()),
+                timeout=max(0., deadline - time.monotonic()),
+            ):
+                return False
         if self.vmu:
             with self.lock:
                 owned = list(self.sessions)
@@ -634,7 +701,7 @@ class SessionManager:
                     )
         if threading.current_thread() is self.monitor_thread:
             return False
-        self.monitor_thread.join(timeout=timeout)
+        self.monitor_thread.join(timeout=max(0., deadline - time.monotonic()))
         return not self.monitor_thread.is_alive()
     
     def cleanup_all(self) -> int:

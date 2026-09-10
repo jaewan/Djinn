@@ -29,6 +29,12 @@ from .optimizations.optimization_executor import OptimizationExecutor
 from .capability_provider import CapabilityProvider
 from ..core.metadata_types import ResultMetadata, ErrorMetadata, create_result_metadata, create_error_metadata
 from djinn.core.model_execution_serializer import ModelExecutionSerializer
+from djinn.wire.response_framing import (
+    RESPONSE_CHUNK_BYTES,
+    RESPONSE_CLOSE_TIMEOUT_SECONDS,
+    abort_response,
+    write_bounded_response,
+)
 from ..backend.runtime.unified_vmu import get_vmu
 from .qos import BasicQosScheduler, QoSClass
 from .session_manager import get_session_manager
@@ -378,6 +384,7 @@ class DjinnServer:
         
         # Create registration queue and workers
         self._registration_queue = asyncio.Queue(maxsize=100)  # Limit queue size
+        self._registration_stopping = False
         
         # Thread pool for CPU-bound work (HuggingFace loading, deserialization)
         self._registration_executor = concurrent.futures.ThreadPoolExecutor(
@@ -417,9 +424,17 @@ class DjinnServer:
                     result = await self._handle_register_model_binary(request)
                     
                     # Send result back via future
-                    if not response_future.cancelled():
+                    if not response_future.done():
                         response_future.set_result(result)
-                    
+                except asyncio.CancelledError:
+                    # The registration body joins its blocking worker before
+                    # propagating cancellation. Wake its charged connection now.
+                    if not response_future.done():
+                        response_future.set_result({
+                            'status': 'error', 'code': 'REGISTRATION_CANCELLED',
+                            'message': 'Registration worker stopped before publication',
+                        })
+                    raise
                 except Exception as e:
                     logger.error(
                         f"Registration worker {worker_name} failed for {client_addr}: {e}",
@@ -429,12 +444,16 @@ class DjinnServer:
                         'status': 'error',
                         'message': f'Registration failed: {str(e)}'
                     }
-                    if not response_future.cancelled():
+                    if not response_future.done():
                         response_future.set_result(error_result)
                 
                 finally:
                     # Mark task as done
                     self._registration_queue.task_done()
+                    # An idle coroutine otherwise keeps the last request (and
+                    # possibly its large binary body) in frame locals after the
+                    # connection has released its ingress reservation.
+                    request_data = request = response_future = result = error_result = None
                     
             except asyncio.CancelledError:
                 logger.info(f"Registration worker {worker_name} cancelled")
@@ -442,6 +461,46 @@ class DjinnServer:
             except Exception as e:
                 logger.error(f"Registration worker {worker_name} error: {e}", exc_info=True)
                 # Continue processing other requests
+
+    async def _stop_registration_backend(self):
+        """Resolve every queued owner and join active registration before close."""
+        self._registration_stopping = True
+        cancellation = None
+        workers = list(self._registration_workers)
+        for worker in workers:
+            worker.cancel()
+        joined = asyncio.gather(*workers, return_exceptions=True)
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        joined.result()
+        self._registration_workers.clear()
+        queue = self._registration_queue
+        if queue is not None:
+            while True:
+                try:
+                    item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                try:
+                    future = item['future']
+                    if not future.done():
+                        future.set_result({
+                            'status': 'error', 'code': 'REGISTRATION_STOPPED',
+                            'message': 'Server stopped before queued registration began',
+                        })
+                finally:
+                    queue.task_done()
+                    item = future = None
+        if self._registration_executor is not None:
+            self._registration_executor.shutdown(wait=True, cancel_futures=True)
+            self._registration_executor = None
+        self._registration_queue = None
+        self._registration_locks.clear()
+        if cancellation is not None:
+            raise cancellation
     
     def _estimate_vram_usage(self, fingerprint: str, inputs: Dict) -> float:
         """
@@ -933,21 +992,7 @@ class DjinnServer:
             await asyncio.gather(self._lease_cleanup_task, return_exceptions=True)
             self._lease_cleanup_task = None
 
-        # PHASE 2: Cleanup registration backend
-        if self._registration_workers:
-            logger.info("Stopping registration workers...")
-            for worker in self._registration_workers:
-                worker.cancel()
-            await asyncio.gather(*self._registration_workers, return_exceptions=True)
-            self._registration_workers.clear()
-        
-        if self._registration_executor:
-            logger.info("Shutting down registration thread pool...")
-            self._registration_executor.shutdown(wait=True, cancel_futures=True)
-            self._registration_executor = None
-        
-        self._registration_queue = None
-        self._registration_locks.clear()
+        await self._stop_registration_backend()
 
         # Server doesn't use control plane for basic operation
         # if self.control_plane:
@@ -977,6 +1022,21 @@ class DjinnServer:
         await self._stop_diagnostics_server()
 
         logger.info("✓ Server stopped")
+
+    async def _write_ingress_response(self, writer, message_type, body):
+        """Keep small-frame behavior while bounding every response drain."""
+        if not isinstance(body, bytes) or len(body) > RESPONSE_CHUNK_BYTES:
+            return await write_bounded_response(writer, message_type, body)
+        from djinn.wire.response_framing import RESPONSE_WRITE_TIMEOUT_SECONDS
+        try:
+            async with asyncio.timeout(RESPONSE_WRITE_TIMEOUT_SECONDS):
+                writer.write(bytes([message_type]))
+                writer.write(len(body).to_bytes(8, 'big'))
+                writer.write(body)
+                await writer.drain()
+        except BaseException:
+            abort_response(writer)
+            raise
 
     async def _handle_connection(self, reader, writer):
         """Handle incoming TCP connections for operation requests."""
@@ -1037,10 +1097,7 @@ class DjinnServer:
                 if getattr(e, 'code', None):
                     error_response['code'] = e.code
                 error_bytes = SecureSerializer.serialize_response(error_response)
-                writer.write(bytes([MessageType.ERROR]))  # ERROR message type
-                writer.write(len(error_bytes).to_bytes(8, 'big'))
-                writer.write(error_bytes)
-                await writer.drain()
+                await self._write_ingress_response(writer, MessageType.ERROR, error_bytes)
                 logger.info("✅ Error response sent to client")
             except Exception as send_error:
                 logger.debug(f"Could not send error response: {send_error}")
@@ -1051,12 +1108,19 @@ class DjinnServer:
                 # length-prefixed response, so an immediate close after drain is safe.
                 # (Previously slept a fixed 0.1s here, needlessly throttling per-request
                 # turnover under concurrency.)
-                if not writer.is_closing():
-                    await writer.drain()
-                    writer.close()
+                async with asyncio.timeout(RESPONSE_CLOSE_TIMEOUT_SECONDS):
+                    if not writer.is_closing():
+                        await writer.drain()
+                        writer.close()
+                    # Keep every await in the timeout body. Awaiting close in
+                    # a finally after drain was cancelled can outlive the one
+                    # timeout cancellation when close also stalls.
                     await writer.wait_closed()
+            except asyncio.CancelledError:
+                abort_response(writer)
+                raise
             except Exception:
-                pass  # Ignore errors during cleanup
+                abort_response(writer)
     
     async def _handle_message_type_protocol(self, reader, writer, msg_type, addr):
         """Handle new message type protocol (REGISTER_MODEL, EXECUTE_MODEL).
@@ -1064,6 +1128,12 @@ class DjinnServer:
         Uses secure JSON + binary serialization (no pickle for security).
         """
         from djinn.core.secure_serializer import SecureSerializer
+        from .transport.protocol import MessageType
+        response_started = False
+        request_charge = 0
+        from .request_admission import RequestBudget
+        if not hasattr(self, "_request_budget"):
+            self._request_budget = RequestBudget()
         
         try:
             logger.info(f"📥 Handling message type 0x{msg_type:02x} from {addr}")
@@ -1082,31 +1152,11 @@ class DjinnServer:
                 # ✅ BUG FIX: Log the raw bytes for debugging protocol mismatches
                 logger.debug(f"Length header bytes: {length_bytes.hex()} = {length} bytes ({length / (1024*1024):.2f} MB)")
                 
-                # ✅ RELAXED: Removed early SUSPICIOUS_SIZES check
-                # Large models can naturally have sizes that appear "round" in binary
-                # The max size check below is sufficient for safety
-                # Detailed logging will help diagnose actual protocol issues
-                
-                # ✅ BUG FIX: Validate message length to catch protocol mismatches
-                MAX_REASONABLE_MESSAGE_SIZE = 100 * 1024 * 1024 * 1024  # 100GB (supports large models like Llama-13B ~26GB)
-                if length > MAX_REASONABLE_MESSAGE_SIZE:
-                    raise ValueError(
-                        f"⚠️  Suspicious message length: {length} bytes ({length / (1024*1024):.1f} MB). "
-                        f"This is likely a protocol mismatch or leftover data from previous message. "
-                        f"Expected reasonable size (< 100GB)."
-                    )
-                if length == 0:
-                    raise ValueError("Invalid message length: 0 bytes (possible protocol mismatch)")
-                
-                # Import protocol constants for validation
+                # Reserve before any body read or binary deserialization. Hold the
+                # charge through dispatch and response publication, including errors.
+                request_charge = self._request_budget.reserve(length)
                 from .transport.protocol import MessageType
-                
-                # ✅ RELAXED: Removed strict SUSPICIOUS_SIZES check
-                # Round numbers like 64MB, 128MB, 256MB can be legitimate for large model weights
-                # Large models (e.g., Llama-13B ~26GB) naturally align to round boundaries
-                # The max size check above is sufficient to catch real protocol errors
-                # Detailed logging will help diagnose any actual issues if they occur
-                
+
                 # ✅ INFO: For registration messages, log large payloads for debugging
                 # Models like Llama-13B can be 26GB or larger, which is expected
                 if msg_type == MessageType.REGISTER_MODEL and length > 1 * 1024 * 1024:  # > 1MB
@@ -1120,61 +1170,13 @@ class DjinnServer:
                     f"msg_type=0x{msg_type:02x}) from {addr}"
                 )
                 
-                # For very large payloads, use chunked reading with timeout
-                MAX_SINGLE_READ = 100 * 1024 * 1024  # 100MB
-                if length > MAX_SINGLE_READ:
-                    # Large payload - read in chunks with timeout
-                    logger.info(
-                        f"📦 Large payload detected ({length / (1024*1024):.1f} MB, msg_type=0x{msg_type:02x}), "
-                        f"reading in chunks from {addr}..."
-                    )
-                    request_bytes = bytearray()
-                    remaining = length
-                    # Use larger chunks for faster reading (50MB instead of 10MB)
-                    # This reduces the number of read operations for large payloads
-                    chunk_size = 50 * 1024 * 1024  # 50MB chunks (increased from 10MB)
-                    
-                    chunk_num = 0
-                    while remaining > 0:
-                        read_size = min(chunk_size, remaining)
-                        chunk_num += 1
-                        logger.info(
-                            f"📖 Reading chunk {chunk_num}: {read_size / (1024*1024):.1f} MB, "
-                            f"{remaining / (1024*1024):.1f} MB remaining..."
-                        )
-                        try:
-                            # Increase timeout for larger chunks (2s per MB, min 30s)
-                            chunk_timeout = max(30.0, (read_size / (1024 * 1024)) * 2)
-                            chunk = await asyncio.wait_for(
-                                reader.readexactly(read_size),
-                                timeout=chunk_timeout
-                            )
-                            request_bytes.extend(chunk)
-                            remaining -= len(chunk)
-                            logger.info(
-                                f"✅ Read chunk {chunk_num}: {len(chunk) / (1024*1024):.1f} MB, "
-                                f"{remaining / (1024*1024):.1f} MB remaining"
-                            )
-                        except asyncio.TimeoutError:
-                            logger.error(
-                                f"⏱️  Timeout reading chunk {chunk_num}: {read_size / (1024*1024):.1f} MB "
-                                f"after 60s from {addr}"
-                            )
-                            raise
-                    
-                    request_bytes = bytes(request_bytes)
-                    logger.info(f"✅ Finished reading large payload: {len(request_bytes)} bytes")
-                else:
-                    # Small payload - read all at once with timeout
-                    logger.info(f"Reading {length} bytes (small payload)...")
-                    timeout = max(30.0, length / (1024 * 1024) * 2)  # 2s per MB, min 30s
-                    logger.debug(f"Using timeout: {timeout:.1f}s")
-                    request_bytes = await asyncio.wait_for(
-                        reader.readexactly(length),
-                        timeout=timeout
-                    )
-                    logger.info(f"✅ Finished reading payload: {len(request_bytes)} bytes")
-                
+                # The aggregate reservation covers StreamReader assembly and
+                # decoding. Use one deadline for the complete request, not a fresh
+                # timeout for every fragment a slow sender chooses to provide.
+                request_bytes = await asyncio.wait_for(
+                    reader.readexactly(length), timeout=300.0
+                )
+
                 logger.info(f"Deserializing request (msg_type=0x{msg_type:02x})...")
                 try:
                     from djinn.core.model_execution_serializer import ModelExecutionSerializer
@@ -1191,7 +1193,6 @@ class DjinnServer:
                             '_binary_protocol': True,
                         }
                         self._ensure_request_id(request)
-                        self._last_request = request
                     elif len(request_bytes) >= 1 and request_bytes[0] == 0x02:  # Protocol version
                         logger.info("🔍 Detected binary protocol message (v2.3)")
                         try:
@@ -1239,7 +1240,6 @@ class DjinnServer:
                                 logger.info("✅ Binary protocol request deserialized successfully")
                             
                             # Store request for keep-alive decision
-                            self._last_request = request
                         except Exception as binary_error:
                             logger.error(f"Binary protocol deserialization failed: {binary_error}", exc_info=True)
                             raise binary_error
@@ -1252,7 +1252,6 @@ class DjinnServer:
                         self._ensure_request_id(request)
                         logger.info(f"✅ Request deserialized: type={request.get('type')}, has_weights_binary={'weights_binary' in request}, model_id={request.get('model_id', 'N/A')[:30]}, keys={list(request.keys())[:10]}")
                         # Store request for keep-alive decision
-                        self._last_request = request
                 except Exception as deserialize_error:
                     logger.error(f"Failed to deserialize request: {deserialize_error}")
                     # ✅ REMOVED: Pickle fallback code (dead code + security risk)
@@ -1359,11 +1358,31 @@ class DjinnServer:
                     ),
                 }
                 response_bytes = SecureSerializer.serialize_response(response)
-                writer.write(bytes([MessageType.ERROR]))
-                writer.write(len(response_bytes).to_bytes(8, 'big'))
-                writer.write(response_bytes)
-                await writer.drain()
+                response_started = True
+                await self._write_ingress_response(writer, MessageType.ERROR, response_bytes)
                 return
+
+            # These optional routes retain request bodies beyond dispatch or
+            # accumulate chunks without transferred admission. Refuse before
+            # scheduling effects until that backing ownership is supported.
+            ingress_refusal = None
+            if msg_type == MessageType.EXECUTE_MODEL and request.get('_async_mode', False):
+                ingress_refusal = {
+                    'status': 'error', 'code': 'UNSUPPORTED_ASYNC_INGRESS',
+                    'message': 'Framed async execution requires retained-input admission; use synchronous execution',
+                }
+            elif msg_type in (MessageType.REGISTER_MODEL_CHUNKED, MessageType.REGISTER_MODEL_CHUNK,
+                              MessageType.REGISTER_MODEL_FINALIZE):
+                ingress_refusal = {
+                    'status': 'error', 'code': 'UNSUPPORTED_CHUNKED_REGISTRATION',
+                    'message': 'Chunked registration requires retained-body admission; use bounded complete registration',
+                }
+            elif (msg_type == MessageType.REGISTER_MODEL
+                  and getattr(self, '_registration_stopping', False)):
+                ingress_refusal = {
+                    'status': 'error', 'code': 'REGISTRATION_STOPPED',
+                    'message': 'Server registration backend is stopping',
+                }
             
             # ✅ FIX: Initialize flow control variables
             # Check flow control AFTER deserialization so we can detect binary protocol
@@ -1410,15 +1429,15 @@ class DjinnServer:
                         }
                         response_bytes = SecureSerializer.serialize_response(error_response)
                         response_len = len(response_bytes)
-                        writer.write(bytes([MessageType.ERROR]))
-                        writer.write(response_len.to_bytes(8, 'big'))
-                        writer.write(response_bytes)
-                        await writer.drain()
+                        response_started = True
+                        await self._write_ingress_response(writer, MessageType.ERROR, response_bytes)
                         return
                 except Exception as flow_error:
                     logger.error(f"Flow control error: {flow_error}")
-                    # Continue without flow control (graceful degradation)
-                    credits_acquired = False
+                    if response_started:
+                        raise
+                    # An admission failure must not become permission to execute.
+                    raise
             else:
                 # Chunk transfers and binary-protocol requests bypass flow control.
                 #
@@ -1438,7 +1457,9 @@ class DjinnServer:
             # Handle based on message type
             logger.info(f"Processing message type 0x{msg_type:02x}...")
             try:
-                if msg_type == MessageType.REGISTER_MODEL:
+                if ingress_refusal is not None:
+                    response = ingress_refusal
+                elif msg_type == MessageType.REGISTER_MODEL:
                     # ✅ OPTIMIZATION: Check if this is direct binary protocol
                     has_weights_binary = 'weights_binary' in request
                     request_keys_sample = [k for k in list(request.keys())[:15] if k not in ['weights_binary', 'architecture_data']]  # Sample keys excluding large binary fields
@@ -1463,7 +1484,15 @@ class DjinnServer:
                                 })
                                 logger.debug(f"Registration queued for background processing (fingerprint={request.get('fingerprint', 'unknown')[:8]})")
                                 # Wait for background worker to complete
-                                response = await response_future
+                                cancellation = None
+                                while not response_future.done():
+                                    try:
+                                        await asyncio.shield(response_future)
+                                    except asyncio.CancelledError as exc:
+                                        cancellation = exc
+                                response = response_future.result()
+                                if cancellation is not None:
+                                    raise cancellation
                             except asyncio.QueueFull:
                                 logger.warning("Registration queue full, falling back to synchronous processing")
                                 response = await self._handle_register_model_binary(request)
@@ -1553,7 +1582,7 @@ class DjinnServer:
                         logger.error(f"Error releasing flow control credits: {release_error}")
             
             # ✅ OPTIMIZATION: Skip response for fire-and-forget requests
-            if request.get('_fire_and_forget', False):
+            if request.get('_fire_and_forget', False) and ingress_refusal is None:
                 logger.debug(f"Skipping response for fire-and-forget request (chunk_id={request.get('chunk_id', 'unknown')})")
                 return  # Client closed connection, no response needed
             
@@ -1577,7 +1606,7 @@ class DjinnServer:
                     if response.get('epoch') is not None:
                         metrics['epoch'] = response['epoch']
                     status = response.get('status', 'success')
-                    response_bytes = ModelExecutionSerializer.serialize_execute_response(
+                    response_bytes = ModelExecutionSerializer.serialize_execute_response_segments(
                         result=result,
                         metrics=metrics,
                         status=status,
@@ -1627,7 +1656,9 @@ class DjinnServer:
                         logical_tensor_payload_bytes=tensor_payload_bytes(response),
                         request_id=str(request.get('_request_id', 'unknown')),
                         status=str(response.get('status', 'unknown')),
-                        frame_sha256=frame_payload_sha256(response_bytes),
+                        frame_sha256=(response_bytes.frame_sha256()
+                                      if hasattr(response_bytes, 'frame_sha256')
+                                      else frame_payload_sha256(response_bytes)),
                     )
                 
                 logger.debug(f"📤 Writing response: type=0x{msg_type:02x}, length={response_len} bytes ({response_len / (1024*1024):.2f} MB)")
@@ -1639,22 +1670,11 @@ class DjinnServer:
                         result_size = len(result.get('data', b''))
                         logger.info(f"🔍 [DIAGNOSTIC] Result tensor size: {result_size} bytes ({result_size / (1024*1024):.2f} MB)")
                 
-                # ✅ PHASE 3: Optimize write calls - combine writes for large responses
-                # For large responses (> 1MB), use single write() to reduce syscalls
-                if response_len > 1024 * 1024:  # > 1MB: combine writes
-                    logger.debug(f"Writing large response ({response_len / (1024*1024):.1f} MB) - combining writes...")
-                    combined = bytearray()
-                    combined.extend(bytes([msg_type]))
-                    combined.extend(response_len.to_bytes(8, 'big'))
-                    combined.extend(response_bytes)
-                    writer.write(bytes(combined))
-                else:
-                    # Small response: separate writes are fine
-                    writer.write(bytes([msg_type]))  # Echo message type
-                    writer.write(response_len.to_bytes(8, 'big'))
-                    writer.write(response_bytes)
+                # Keep the immutable serialized body and bound transport writes;
+                # do not reconstruct it in another full-size outer-frame buffer.
+                response_started = True
+                await self._write_ingress_response(writer, msg_type, response_bytes)
                 logger.debug("Flushing response...")
-                await writer.drain()
                 logger.info(f"✅ Response flushed successfully ({response_len} bytes)")
                 
                 # For finalize, give extra time for client to read
@@ -1677,15 +1697,26 @@ class DjinnServer:
                 # ✅ Handle connection loss gracefully (expected for fire-and-forget)
                 # Only log as debug, not error, since this is expected behavior
                 logger.debug(f"Connection closed by client (expected for fire-and-forget): {conn_error}")
+                if response_started:
+                    abort_response(writer)
             except Exception as send_error:
                 logger.error(f"Failed to send response: {send_error}")
                 # Don't re-raise - connection might be closed, but we tried
                 raise
             
+        except asyncio.CancelledError:
+            if response_started:
+                abort_response(writer)
+            raise
         except Exception as e:
             logger.error(f"Error handling message type {msg_type:02x} from {addr}: {e}")
             import traceback
             logger.error(f"Traceback:\n{traceback.format_exc()}")
+            if response_started:
+                # Once any response bytes may have escaped, a second ERROR
+                # frame would be interpreted as part of the incomplete body.
+                abort_response(writer)
+                return False
             # Send error response
             try:
                 error_response = {
@@ -1704,10 +1735,7 @@ class DjinnServer:
                     }
                     error_bytes = SecureSerializer.serialize_response(minimal_error)
                 error_len = len(error_bytes)
-                writer.write(bytes([MessageType.ERROR]))  # ERROR message type
-                writer.write(error_len.to_bytes(8, 'big'))
-                writer.write(error_bytes)
-                await writer.drain()
+                await self._write_ingress_response(writer, MessageType.ERROR, error_bytes)
                 logger.info("✅ Error response sent")
             except (ConnectionResetError, BrokenPipeError, OSError) as conn_error:
                 # ✅ Handle connection loss gracefully (expected for fire-and-forget)
@@ -1715,10 +1743,88 @@ class DjinnServer:
             except Exception as send_error:
                 logger.error(f"Failed to send error response: {send_error}")
                 # Connection might be closed, but we tried
+        finally:
+            self._request_budget.release(request_charge)
+
     
     async def _handle_register_model_binary(self, request: Dict) -> Dict:
         from .model_turnover import run_registration
         return await run_registration(self, request, self._handle_register_model_binary_body)
+
+    async def _run_registration_cpu(self, function, *args, **kwargs):
+        """Join configured registration workers before releasing request ownership."""
+        import contextvars
+        from functools import partial
+
+        future = asyncio.get_running_loop().run_in_executor(
+            self._registration_executor, contextvars.copy_context().run,
+            partial(function, *args, **kwargs),
+        )
+        cancellation = None
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+            except BaseException:
+                break
+        try:
+            result = future.result()
+        except BaseException as exc:
+            if cancellation is not None:
+                raise cancellation from exc
+            raise
+        if cancellation is not None:
+            # Load/deserialization has no published effect. The returned CPU
+            # object is discarded while the caller still owns its scope.
+            raise cancellation
+        return result
+
+    def _registration_identity(self, request, *, kind, model_id=None):
+        """Metadata binding in addition to full concrete bytes/pinned source."""
+        import hashlib
+
+        fingerprint = request.get('fingerprint')
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError('registration requires a nonempty fingerprint')
+        descriptor = request.get('descriptor', {})
+        if not isinstance(descriptor, dict):
+            raise ValueError('registration descriptor must be a dictionary')
+        model_class = request.get('model_class', descriptor.get('model_class'))
+        if not isinstance(model_class, str) or not model_class:
+            raise ValueError('registration requires a model class')
+        if descriptor.get('model_class', model_class) != model_class:
+            raise ValueError('top-level and descriptor model classes disagree')
+        config = request.get('config', descriptor.get('config'))
+        if 'config' in descriptor and descriptor['config'] != config:
+            raise ValueError('top-level and descriptor configurations disagree')
+        identity = {
+            'schema': 'djinn.registration/v1', 'kind': kind,
+            'model_id': model_id if model_id is not None else request.get('model_id'),
+            'model_class': model_class, 'config': config, 'descriptor': descriptor,
+        }
+        if kind == 'concrete':
+            architecture = request.get('architecture_data')
+            if architecture is not None and not isinstance(architecture, (bytes, bytearray)):
+                raise ValueError('binary architecture must be JSON bytes')
+            identity['architecture_sha256'] = (
+                hashlib.sha256(architecture).hexdigest() if architecture is not None else None)
+        else:
+            identity['revision'] = request.get('revision')
+            policy = getattr(self, 'config', None)
+            identity['load_dtype'] = getattr(policy, 'registration_dtype', None)
+            identity['attention_implementation'] = getattr(
+                policy, 'registration_attention_implementation', None)
+        # Copy only protocol metadata, never tokens, request IDs or caller-owned
+        # mutable dictionaries. Non-JSON metadata fails before publication.
+        return json.loads(json.dumps(identity, sort_keys=True, allow_nan=False))
+
+    @staticmethod
+    def _registration_conflict(fingerprint):
+        return {
+            'status': 'error', 'code': 'MODEL_IDENTITY_CONFLICT',
+            'message': f'Model {fingerprint[:8]} conflicts with its registered identity',
+        }
 
     async def _handle_register_model_binary_body(self, request: Dict) -> Dict:
         """
@@ -1737,24 +1843,8 @@ class DjinnServer:
                 self._registration_locks[fingerprint] = asyncio.Lock()
             
             async with self._registration_locks[fingerprint]:
-                # PHASE 1 FIX: Check if model already registered (early return)
-                # Check again inside lock (another request may have registered it)
-                from .model_cache_v23 import get_model_cache_v23
-                model_cache = get_model_cache_v23()
-                if model_cache.get_model(fingerprint) is not None:
-                    registration_time = (time.time() - registration_start) * 1000.0
-                    logger.info(
-                        f"✅ Model {fingerprint[:8]} already registered, skipping "
-                        f"(check took {registration_time:.1f}ms)"
-                    )
-                    return {
-                        'status': 'success',
-                        'fingerprint': fingerprint,
-                        'message': 'already_registered',
-                        'registration_time_ms': registration_time
-                    }
-                
-                # Continue with registration...
+                # Offered binary state must be decoded and checked even when
+                # this lookup fingerprint is already present.
                 return await self._register_model_binary_impl(request, registration_start)
         except Exception as e:
             logger.error(f"Registration failed: {e}", exc_info=True)
@@ -1776,140 +1866,102 @@ class DjinnServer:
         weight_ids = request['weight_ids']
         weights_binary = request['weights_binary']
         architecture_data = request.get('architecture_data')
+        identity = self._registration_identity(request, kind='concrete')
         
         logger.info(f"✅ PHASE 2: Received direct binary protocol registration ({len(weights_binary) / (1024*1024):.1f} MB)")
         
         # PHASE 2: Run CPU-bound deserialization in thread pool
         from djinn.core.weight_deserializer import deserialize_weights_binary
         
-        if self._registration_executor:
-            # Run deserialization in thread pool (CPU-bound)
-            loop = asyncio.get_event_loop()
-            deserialize_start = time.time()
-            uncached_weights = await loop.run_in_executor(
-                self._registration_executor,
-                deserialize_weights_binary,
-                weights_binary
-            )
-            deserialize_time = (time.time() - deserialize_start) * 1000
-        else:
-            # Fallback: synchronous deserialization
-            deserialize_start = time.time()
-            uncached_weights = deserialize_weights_binary(weights_binary)
-            deserialize_time = (time.time() - deserialize_start) * 1000
+        deserialize_start = time.time()
+        uncached_weights = await self._run_registration_cpu(
+            deserialize_weights_binary, weights_binary)
+        deserialize_time = (time.time() - deserialize_start) * 1000
         
         logger.info(f"✅ PHASE 2: Binary deserialization complete: {deserialize_time:.1f}ms for {len(uncached_weights)} weights")
         
-        # If model_id is provided and this is a HuggingFace model, load from HuggingFace instead
+        # A registration sends the entire concrete state. Partial cache hints
+        # cannot prove identity and are not accepted on this protocol.
+        names = list(weight_ids) if isinstance(weight_ids, (list, dict)) else None
+        if names is None or len(set(names)) != len(names) or set(names) != set(uncached_weights):
+            raise ValueError('binary registration requires complete unique state names')
+        from .model_cache_v23 import get_model_cache_v23, digest_state_dict
+        cache_v23 = get_model_cache_v23()
+        content_match = await self._run_registration_cpu(
+            cache_v23.validate_cached_registration, fingerprint, state_dict=uncached_weights)
+        if content_match is not None:
+            descriptor_match = cache_v23.validate_cached_registration(
+                fingerprint, registration_identity=identity)
+            if not content_match or descriptor_match is not True:
+                return self._registration_conflict(fingerprint)
+            return {
+                'status': 'success', 'fingerprint': fingerprint,
+                'message': 'already_registered',
+                'registration_time_ms': (time.time() - registration_start) * 1000.,
+            }
+
         model_id = request.get('model_id')
         model_class = request.get('model_class', '')
+        if ('transformers' in model_class or descriptor.get('framework') == 'transformers'):
+            return {
+                'status': 'error', 'code': 'UNSUPPORTED_CONCRETE_HF_REGISTRATION',
+                'message': ('Concrete Transformers reconstruction is not qualified; '
+                            'use an immutable pinned ghost checkpoint. Offered binary '
+                            'weights will not be replaced by pretrained hub values.'),
+            }
         
-        logger.info(f"   Binary registration check: model_id={model_id}, model_class={model_class}")
-        
-        if model_id and 'transformers' in model_class:
-            # PHASE 2: Run HuggingFace loading in thread pool (CPU-bound, I/O-bound)
-            logger.info(f"   Binary registration: Loading {model_id} from HuggingFace")
-            try:
-                if self._registration_executor:
-                    # Run HuggingFace loading in thread pool
-                    loop = asyncio.get_event_loop()
-                    model = await loop.run_in_executor(
-                        self._registration_executor,
-                        self._load_huggingface_model_sync,
-                        model_id
-                    )
-                else:
-                    # Fallback: synchronous loading
-                    model = self._load_huggingface_model_sync(model_id)
-                
-                if model is not None:
-                    model.eval()
-                    # Register directly with ModelCacheV23 (skip ResilientModelHandler)
-                    from .model_cache_v23 import get_model_cache_v23
-                    cache_v23 = get_model_cache_v23()
-                    if not cache_v23.register_model(fingerprint, model, model_id):
-                        # Reporting success here made a failed registration surface
-                        # later as "not found in cache" at execution time.
-                        raise RuntimeError(
-                            f"ModelCacheV23 refused registration of {fingerprint[:8]}; "
-                            "see worker log for the specific mismatch"
-                        )
-                    registration_time = (time.time() - registration_start) * 1000.0
-                    logger.info(
-                        f"✅ Model {fingerprint[:8]} registered via HuggingFace (binary protocol) "
-                        f"in {registration_time:.1f}ms"
-                    )
-                    return {
-                        'status': 'success',
-                        'fingerprint': fingerprint,
-                        'registration_time_ms': registration_time
-                    }
-            except Exception as hf_error:
-                logger.warning(f"   HuggingFace loading failed ({hf_error}), falling back to architecture reconstruction")
-        
-        # Fallback to architecture reconstruction
-        # Initialize model handler if needed
-        from .resilient_model_handler import ResilientModelHandler
-        if self._model_handler is None:
-            self._model_handler = ResilientModelHandler(gpu_id=0)
-            if hasattr(self.executor, 'model_cache') and self.executor.model_cache:
-                self._model_handler.model_cache = self.executor.model_cache
-        
-        registration_request = {
-            'fingerprint': fingerprint,
-            'descriptor': descriptor,
-            'weight_ids': weight_ids,
-            'uncached_weights': uncached_weights,
-            'architecture_data': architecture_data
+        model = await self._run_registration_cpu(
+            self._reconstruct_registration_model_sync, fingerprint, descriptor,
+            architecture_data, uncached_weights)
+        if not self._publish_verified_registration(cache_v23, fingerprint, model, model_id, identity):
+            return self._registration_conflict(fingerprint)
+        return {
+            'status': 'success', 'fingerprint': fingerprint,
+            'registration_time_ms': (time.time() - registration_start) * 1000.,
         }
-        
-        registration_response = await self._model_handler._register_with_recovery(registration_request)
-        
-        if registration_response.get('status') == 'success':
-            registration_time = (time.time() - registration_start) * 1000.0
-            logger.info(
-                f"✅ Model {fingerprint} registered successfully (binary protocol) "
-                f"in {registration_time:.1f}ms"
-            )
-            registration_response['registration_time_ms'] = registration_time
-            try:
-                # Ensure the model is actually present in ModelCacheV23 before returning success.
-                # We attempt to mirror from the handler cache; if still missing, fail the registration.
-                model_ref = self._model_handler.model_cache.get_model_reference(fingerprint)
-                if model_ref is None:
-                    # Fallback: try to get the concrete model from handler cache
-                    concrete_model = self._model_handler.model_cache.get_model(fingerprint)
-                    if concrete_model is not None:
-                        model_ref = concrete_model
-                        logger.info("ℹ️  Using concrete model from handler cache for ModelCacheV23 mirroring")
 
-                if model_ref is not None:
-                    from .model_cache_v23 import get_model_cache_v23
-                    cache_v23 = get_model_cache_v23()
-                    if not cache_v23.register_model(
-                        fingerprint, model_ref, request.get('model_id')
-                    ):
-                        raise RuntimeError(
-                            f"ModelCacheV23 refused registration of {fingerprint[:8]}; "
-                            "see worker log for the specific mismatch"
-                        )
-                    logger.info("✅ Model mirrored into ModelCacheV23")
-                    # Verify insertion
-                    if cache_v23.get_model(fingerprint) is None:
-                        raise RuntimeError("ModelCacheV23 registration verification failed")
-                else:
-                    raise RuntimeError("Model reference missing after registration; ModelCacheV23 not updated")
-            except Exception as mirror_error:
-                logger.error(f"❌ Failed to mirror model into ModelCacheV23: {mirror_error}")
-                return {
-                    'status': 'error',
-                    'message': f'Model not cached after registration: {mirror_error}'
-                }
-            return registration_response
-        else:
-            error_msg = registration_response.get('message', 'Unknown error')
-            logger.error(f"❌ Model registration failed: {error_msg}")
-            return registration_response
+    def _reconstruct_registration_model_sync(self, fingerprint, descriptor, architecture_data, state):
+        """Prepare a private CPU model; never publish into a provisional cache."""
+        from .model_security import ModelSecurityValidator
+        from .model_cache_v23 import digest_state_dict
+
+        ModelSecurityValidator().validate_model_registration(
+            fingerprint=fingerprint, architecture_data=architecture_data, state_dict=state)
+        # assign=True preserves offered dtypes/storage. Capture identity before
+        # load hooks can mutate those shared input buffers.
+        offered_digest = digest_state_dict(state, 'full')
+        registry = get_architecture_registry()
+        # Do not let an old architecture cached under a reused fingerprint
+        # replace the architecture offered by this transaction.
+        staging_key = 'registration:' + uuid.uuid4().hex
+        try:
+            with torch.device('cpu'):
+                model = registry.load_architecture(staging_key, architecture_data, descriptor)
+                model.load_state_dict(state, strict=True, assign=True)
+                model.eval()
+            if offered_digest != digest_state_dict(model.state_dict(), 'full'):
+                raise ValueError('reconstructed state differs from offered binary weights')
+            return model
+        finally:
+            registry.architecture_cache.pop(staging_key, None)
+            registry.config_cache.pop(staging_key, None)
+
+    @staticmethod
+    def _publish_verified_registration(cache, fingerprint, model, model_id, identity):
+        """Publish only verified state; remove our new entry if binding fails."""
+        prior = cache.get_model(fingerprint)
+        if (prior is not None and cache.validate_cached_registration(
+                fingerprint, registration_identity=identity) is not True):
+            return False
+        if not cache.register_model(fingerprint, model, model_id):
+            return False
+        try:
+            cache.bind_registration_identity(fingerprint, identity)
+        except BaseException:
+            if prior is None and cache.get_model(fingerprint) is model:
+                cache.unregister_model(fingerprint)
+            raise
+        return True
     
     def _load_huggingface_model_sync(self, model_id: str):
         """PHASE 2: Synchronous HuggingFace model loading (runs in thread pool)."""
@@ -2032,82 +2084,72 @@ class DjinnServer:
         return await run_registration(self, request, self._handle_register_model_body)
 
     async def _handle_register_model_body(self, request: Dict) -> Dict:
-        """Handle model registration request - v2.3 with ModelCacheV23.
+        """Register a verified pinned ghost, or fully revalidate a local fixture.
 
-        Registration is idempotent and content-addressed: a model's weights are a
-        server-global resource loaded ONCE per fingerprint and shared across every
-        client and session. This method makes the non-binary (ghost) path behave
-        that way, matching the binary path:
-
-        1. Fast path -- if the fingerprint is already resident, return immediately
-           (O(1) for every client after the first).
-        2. Coalesce -- concurrent registrations of the SAME fingerprint serialize on
-           a per-fingerprint lock and double-check the cache, so only ONE load runs;
-           the rest return the shared model.
-        3. Off-loop load -- the multi-GB checkpoint read runs in the registration
-           thread pool, so the event loop (monitor, heartbeats, other tenants'
-           decodes) stays responsive during it.
-
-        Before this, the non-binary path had none of the three: N ghost clients each
-        ran a full from_pretrained of the same model concurrently and synchronously
-        on the event loop -- N concurrent multi-GB filer reads that saturated I/O and
-        blocked the whole server, so a fleet larger than one client never made
-        progress.
+        A fingerprint lookup alone is never evidence of checkpoint identity.
+        Pinned hub descriptors permit bounded metadata-only retries after their
+        first verified load. A mutable local directory requires a full reload
+        and content check on every registration, preserving fixture support.
         """
         try:
+            import re
+            from pathlib import Path
+
             fingerprint = request.get('fingerprint', '')
             model_id = request.get('model_id', '')
             model_class = request.get('model_class', '')
             revision = request.get('revision')
             hf_access_token = request.get('hf_access_token')
 
+            if any(key in request for key in ('weights_binary', 'uncached_weights', 'state_dict')):
+                raise ValueError('offered concrete state requires binary registration')
+            if not (isinstance(model_id, str) and model_id
+                    and isinstance(model_class, str) and model_class.startswith('transformers.')):
+                raise ValueError('ghost registration requires a HuggingFace model ID and class')
+            local = Path(model_id).is_dir()
+            if not local and (not isinstance(revision, str)
+                              or re.fullmatch(r'[0-9a-f]{40}', revision) is None):
+                return {
+                    'status': 'error', 'code': 'UNPINNED_MODEL_REVISION',
+                    'message': 'Ghost hub registration requires a full immutable 40-hex checkpoint revision',
+                }
+            if local and revision is not None:
+                raise ValueError('local checkpoints cannot claim a hub revision')
+            identity = self._registration_identity(
+                request, kind='local_checkpoint' if local else 'pinned_checkpoint',
+                model_id=str(Path(model_id).resolve()) if local else model_id)
+
             from .model_cache_v23 import get_model_cache_v23
             model_cache = get_model_cache_v23()
-
-            # (1) Fast path: already resident.
-            if model_cache.get_model(fingerprint) is not None:
-                logger.info(f"✅ Model {fingerprint[:8]} already registered (non-binary fast path)")
-                return {'status': 'success', 'fingerprint': fingerprint, 'message': 'already_registered'}
-
-            if not (model_id and 'transformers' in (model_class or '')):
-                return {
-                    'status': 'error',
-                    'message': f'Unsupported model class: {model_class}. Only HuggingFace models supported currently.'
-                }
 
             # (2) Coalesce concurrent registrations of the same fingerprint. The
             # check-and-create is safe on the single-threaded loop (no await between).
             if fingerprint not in self._registration_locks:
                 self._registration_locks[fingerprint] = asyncio.Lock()
             async with self._registration_locks[fingerprint]:
-                # Re-check under the lock: a coalesced request may have loaded it.
-                if model_cache.get_model(fingerprint) is not None:
-                    logger.info(f"✅ Model {fingerprint[:8]} registered by a coalesced request while waiting")
+                # Unknown/unbound descriptors fail closed even if the lookup
+                # fingerprint already exists through a different entry point.
+                identity_match = model_cache.validate_cached_registration(
+                    fingerprint, registration_identity=identity)
+                if identity_match is False:
+                    return self._registration_conflict(fingerprint)
+                if identity_match is True and not local:
                     return {'status': 'success', 'fingerprint': fingerprint, 'message': 'already_registered'}
 
                 logger.info(f"📝 Registering model {fingerprint[:8]} (v2.3, non-binary); loading {model_id} off the event loop")
-                # (3) Load off the event loop so the server stays responsive.
-                if self._registration_executor is not None:
-                    loop = asyncio.get_event_loop()
-                    model = await loop.run_in_executor(
-                        self._registration_executor,
-                        self._load_registration_model_sync,
-                        model_id, revision, hf_access_token,
-                    )
-                else:
-                    model = self._load_registration_model_sync(model_id, revision, hf_access_token)
+                model = await self._run_registration_cpu(
+                    self._load_registration_model_sync, model_id, revision, hf_access_token)
+                if not local:
+                    observed_revision = getattr(getattr(model, 'config', None), '_commit_hash', None)
+                    if observed_revision != revision:
+                        raise ValueError('loaded checkpoint did not attest the requested immutable revision')
 
-                if not model_cache.register_model(fingerprint, model, model_id):
+                if not self._publish_verified_registration(
+                        model_cache, fingerprint, model, model_id, identity):
                     # A refused registration must be an error response. Returning
                     # success left the client believing the model was ready and turned
                     # the real failure into "not found in cache" one request later.
-                    return {
-                        'status': 'error',
-                        'message': (
-                            f'Model {fingerprint[:8]} could not be cached; see worker '
-                            'log for the specific mismatch'
-                        )
-                    }
+                    return self._registration_conflict(fingerprint)
 
                 logger.info(f"✅ Model {fingerprint[:8]} registered in v2.3 cache")
                 return {'status': 'success', 'fingerprint': fingerprint}
@@ -2788,7 +2830,8 @@ class DjinnServer:
             # that blocking work off the asyncio request loop; the store still
             # owns validation, deterministic locking, the epoch guard, and the
             # single publication point inside this worker thread.
-            return await asyncio.to_thread(
+            from .owned_thread import run_owned_thread
+            result, cancellation = await run_owned_thread(
                 store.compare_and_swap_many,
                 session_id=session_id,
                 updates=updates,
@@ -2798,6 +2841,9 @@ class DjinnServer:
                     session_id, request["epoch"]
                 ),
             )
+            if cancellation is not None:
+                raise cancellation
+            return result
         except StateVersionConflict as exc:
             return {
                 "status": "error",

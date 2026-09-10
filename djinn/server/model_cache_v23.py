@@ -33,6 +33,7 @@ the rebinding contract.
 """
 
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -46,55 +47,10 @@ import torch.nn as nn
 
 logger = logging.getLogger(__name__)
 
-# How thoroughly to digest weights when deriving the content-addressed key.
-#
-#   "full"   (default) hash every byte. The key then identifies content exactly,
-#            so two different checkpoints cannot share storage. One CPU pass over
-#            weights already in host memory, paid once per distinct checkpoint at
-#            registration. Measured on this host: 482 MB (distilgpt2 fp32, 77
-#            tensors) in 0.89 s, against 1.84 s for the from_pretrained that
-#            produced those weights -- about 48% on top of loading. blake2b is used
-#            because it is ~1.5x faster here than sha256 (0.54 vs 0.36 GB/s) at the
-#            same cryptographic strength; this host has no SHA hardware
-#            acceleration, so sha256 took 1.29 s for the same weights.
-#   "sample" hash name, shape, dtype, byte count, and a bounded number of
-#            contiguous chunks at process-private offsets in each tensor. Genuinely
-#            O(chunks) memory traffic rather than a strided read of everything, so
-#            the cost is independent of model size: 6 ms for the same distilgpt2
-#            weights, 0.3% of loading. It detects any difference touching a
-#            sampled chunk --
-#            a rescaled, retrained, or substituted tensor differs almost
-#            everywhere -- but cannot guarantee that two checkpoints differing in
-#            a handful of elements get distinct keys.
-#
-#            Because of that, a sampled digest is NOT allowed to decide sharing: its
-#            entries are keyed uniquely and never deduplicate. Keying on it would
-#            mean two checkpoints differing only outside the sampled windows -- a
-#            merged adapter touching part of a large embedding is the realistic case,
-#            and 64 KiB of a 77 MB tensor is 0.08% coverage -- silently share one
-#            copy, so one tenant would compute on another's weights while
-#            registration reported success. That is the same wrong-output class this
-#            module was rewritten to eliminate, so the mode trades away dedup instead
-#            of correctness. Chosen explicitly and logged at WARNING.
-#
-#            Keeping both cheapness and dedup is possible and is not implemented:
-#            use the sample only to find a candidate entry, then compare the full
-#            bytes against the stored region on the device -- a device-side compare
-#            of already-resident bytes, not another host-side hash -- before sharing.
-#
-#            Sampling is salted per process, so which bytes are read and the digest
-#            they produce cannot be predicted from outside the worker. Unsalted,
-#            sampling is not merely weaker detection but a forgeable cross-tenant
-#            substitution vector: the offsets would be fixed and public, and a
-#            caller able to supply weight bytes -- the non-ghost registration path
-#            accepts weights_binary -- could craft a checkpoint agreeing with a
-#            victim's sampled chunks and be handed the victim's shared copy. The
-#            salt costs nothing, because the Text Segment lives and dies with the
-#            process and nothing needs digests stable across restarts.
-#
-# A GPU-side checksum would be far faster still, since the weights land on the
-# device anyway, but torch offers no cryptographic hash and hand-rolling one to
-# key a multi-tenant weight cache is not a good trade.
+# Registration always verifies full state_dict bytes before placement or reuse.
+# The legacy "sample" setting still requests unshared Text entries; it no longer
+# bypasses exact verification. digest_state_dict(..., "sample") remains a
+# diagnostic helper only and cannot authorize a cache identity.
 DIGEST_MODE_ENV = "DJINN_TEXT_SEGMENT_DIGEST"
 DIGEST_MODE_FULL = "full"
 DIGEST_MODE_SAMPLE = "sample"
@@ -269,6 +225,7 @@ class ModelCacheV23:
         # tell an idempotent re-registration from a second registration of the same
         # fingerprint carrying DIFFERENT weights, which must be refused.
         self._digests: Dict[str, str] = {}
+        self._registration_identities: Dict[str, str] = {}
         # Text Segment key -> diagnostic label of the first registrant.
         self._text_labels: Dict[str, str] = {}
         # Bounded R9-6 opt-in turnover retains the immutable host image here.
@@ -281,10 +238,21 @@ class ModelCacheV23:
         # None preserves ordinary allocation/copy retirement exactly.
         self._ring_retirement_source_provider = None
         self.lock = threading.Lock()
+        self._registration_locks: Dict[str, threading.Lock] = {}
 
         logger.info("✅ ModelCacheV23 initialized")
 
     def register_model(
+        self, fingerprint: str, model: nn.Module, model_id: Optional[str] = None,
+    ) -> bool:
+        # Ring attach mutates storage/view ownership before final publication.
+        # Serialize that entire attempt per identity, including direct callers.
+        with self.lock:
+            registration_lock = self._registration_locks.setdefault(fingerprint, threading.Lock())
+        with registration_lock:
+            return self._register_model(fingerprint, model, model_id)
+
+    def _register_model(
         self,
         fingerprint: str,
         model: nn.Module,
@@ -327,6 +295,20 @@ class ModelCacheV23:
             )
             return False
 
+        # Placement is not identity: every offered concrete state is validated
+        # before either resident or ring cache-hit shortcuts. Sampled hashes are
+        # insufficient to authorize reuse of a fingerprint.
+        try:
+            digest = digest_state_dict(state_dict, DIGEST_MODE_FULL)
+        except Exception:
+            logger.exception("Cannot verify exact registration state for %s", label)
+            return False
+        with self.lock:
+            if fingerprint in self.models:
+                if self._digests.get(fingerprint) == digest:
+                    return True
+                return self._refuse_content_conflict(fingerprint, label, digest)
+
         total_weight_bytes = sum(
             w.numel() * w.element_size()
             for w in state_dict.values()
@@ -368,8 +350,8 @@ class ModelCacheV23:
             # sharing and no aliasing exposure.
             with self.lock:
                 if fingerprint in self.models:
-                    logger.debug(f"Model {fingerprint[:8]} already in cache")
-                    return True
+                    return (self._digests.get(fingerprint) == digest or
+                            self._refuse_content_conflict(fingerprint, label, digest))
 
             from .ring_buffer_model_cache import attach_ring_streaming
             from .resilient_model_handler import (
@@ -437,7 +419,13 @@ class ModelCacheV23:
                 return False
 
             with self.lock:
+                if fingerprint in self.models:
+                    # The service serializes registration, but direct callers
+                    # must also refuse a conflicting publication race.
+                    return (self._digests.get(fingerprint) == digest or
+                            self._refuse_content_conflict(fingerprint, label, digest))
                 self.models[fingerprint] = model
+                self._digests[fingerprint] = digest
             if streaming:
                 logger.info(f"✅ Model {fingerprint[:8]} registered WITH ring buffer streaming")
             else:
@@ -451,28 +439,13 @@ class ModelCacheV23:
         mode = _digest_mode()
         if mode != DIGEST_MODE_FULL:
             logger.warning(
-                "%s=%s: Text Segment keys are derived from a bounded sample of "
-                "each tensor, so two checkpoints differing in very few elements "
-                "may share one copy. Use %s=%s for exact content addressing.",
+                "%s=%s: exact full-byte registration verification remains required; "
+                "sample mode disables sharing. Use %s=%s for content sharing.",
                 DIGEST_MODE_ENV,
                 mode,
                 DIGEST_MODE_ENV,
                 DIGEST_MODE_FULL,
             )
-        try:
-            # Computed WITHOUT self.lock. This is the expensive step -- 0.89 s for
-            # distilgpt2, proportional to model size -- and it only reads the
-            # caller's own model object, so holding the lock across it would stall
-            # every concurrent get_model() at execution time for the duration.
-            digest = digest_state_dict(state_dict, mode)
-        except Exception:
-            logger.exception(
-                "Cannot register %s (%s): failed to digest weights",
-                fingerprint[:8],
-                label,
-            )
-            return False
-
         # Content-addressed: the key is the content and nothing else, so
         # identical weights share one copy no matter which fingerprint, tenant
         # or public name registered them, and different weights cannot collide.
@@ -493,13 +466,8 @@ class ModelCacheV23:
         # computes on another's weights with registration reporting success. Salting
         # the offsets closed forgery, not collision.
         #
-        # So in sample mode the entry is keyed uniquely and never shared. The mode
-        # keeps its purpose -- avoiding a size-proportional hash at registration,
-        # which matters at 13B scale -- and gives up cross-registration dedup to do
-        # it. That trade is stated in the mode's documentation above. A design that
-        # keeps both would use the sample only to find a candidate and then compare
-        # the full bytes against the stored region on the device before sharing;
-        # that is the right fix and is not implemented here.
+        # Preserve the explicit no-sharing preference of legacy sample mode;
+        # its offered bytes have still received full verification above.
         if mode == DIGEST_MODE_FULL:
             text_key = f"content-{digest}"
         else:
@@ -746,6 +714,46 @@ class ModelCacheV23:
         with self.lock:
             return self.models.get(fingerprint)
 
+    def validate_cached_registration(self, fingerprint: str, *, state_dict=None,
+                                     registration_identity=None) -> Optional[bool]:
+        """Validate one registration retry, never a per-forward operation.
+
+        None means not cached. True means the offered full state or a previously
+        bound immutable checkpoint descriptor agrees. Unknown descriptors fail
+        closed; the service may load/verify before binding them.
+        """
+        with self.lock:
+            if fingerprint not in self.models:
+                return None
+        if (state_dict is None) == (registration_identity is None):
+            raise ValueError("exactly one registration identity source is required")
+        digest = (digest_state_dict(state_dict, DIGEST_MODE_FULL) if state_dict is not None
+                  else self._registration_identity_digest(registration_identity))
+        with self.lock:
+            if fingerprint not in self.models:
+                return None
+            expected = (self._digests.get(fingerprint) if state_dict is not None
+                        else self._registration_identities.get(fingerprint))
+            return expected is not None and expected == digest
+
+    @staticmethod
+    def _registration_identity_digest(identity) -> str:
+        if not isinstance(identity, dict) or not identity:
+            raise ValueError("registration identity must be a nonempty descriptor")
+        return hashlib.sha256(json.dumps(identity, sort_keys=True,
+            separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+    def bind_registration_identity(self, fingerprint: str, identity) -> None:
+        """Bind a service-verified immutable checkpoint descriptor after load."""
+        digest = self._registration_identity_digest(identity)
+        with self.lock:
+            if fingerprint not in self.models:
+                raise KeyError("cannot bind identity to an absent model")
+            prior = self._registration_identities.get(fingerprint)
+            if prior is not None and prior != digest:
+                raise ValueError("fingerprint already bound to another registration identity")
+            self._registration_identities[fingerprint] = digest
+
     @contextmanager
     def ring_turnover_scope(self, fingerprint, *, assert_quiescent):
         """Trusted service-only capability for known immutable model turnover.
@@ -913,6 +921,7 @@ class ModelCacheV23:
             self._check_retirement_supported(self.models[fingerprint])
             self.models.pop(fingerprint, None)
             self._digests.pop(fingerprint, None)
+            self._registration_identities.pop(fingerprint, None)
             text_key = self._text_keys.pop(fingerprint, None)
             if text_key is not None:
                 self._release_text_locked(text_key)
@@ -927,6 +936,7 @@ class ModelCacheV23:
             self.models.clear()
             self._text_keys.clear()
             self._digests.clear()
+            self._registration_identities.clear()
             for text_key in text_keys:
                 self._release_text_locked(text_key)
             logger.info("Model cache cleared")

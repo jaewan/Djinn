@@ -152,144 +152,107 @@ class TextSegment(MemorySegment):
         self.model_weights: Dict[str, Dict[str, any]] = {}  # model_id -> weight metadata
         self.loaded_models: Dict[str, torch.nn.Module] = {}  # model_id -> loaded model
         self.usage_count: Dict[str, int] = {}  # model_id -> reference count
+        self._registration_fence_error = None
 
     def load_model_weights(self, model_id: str, state_dict: Dict[str, torch.Tensor]) -> bool:
-        """
-        Load model weights into the Text Segment.
+        """Publish a fully copied, aligned Text image as one transaction.
 
-        Args:
-            model_id: Unique model identifier
-            state_dict: Model state dictionary
-
-        Returns:
-            True if loaded successfully, False if already loaded
+        Layout and capacity are validated before any copy. The bump pointer and
+        public model maps change only on success. A failed CUDA copy is drained
+        before releasing the allocator lock so its unpublished bytes cannot race
+        the next allocation. Published regions remain bump-only on unload.
         """
+        def align(value, boundary):
+            return ((value + boundary - 1) // boundary) * boundary
+
+        layout, canonical, offsets = {}, {}, {}
+        cursor, max_alignment = 0, 1
+        for name, tensor in state_dict.items():
+            if not isinstance(name, str) or not isinstance(tensor, torch.Tensor):
+                raise TypeError("Text weights require string names and tensors")
+            if (tensor.layout != torch.strided or tensor.is_quantized
+                    or tensor.device.type not in {"cpu", "cuda"}):
+                raise ValueError(f"unsupported Text tensor layout/device for {name!r}")
+            size = tensor.numel() * tensor.element_size()
+            boundary = tensor.element_size()
+            max_alignment = max(max_alignment, boundary)
+            key = (str(tensor.device), tensor.untyped_storage().data_ptr(),
+                   tensor.storage_offset(), tuple(tensor.shape),
+                   tuple(tensor.stride()), tensor.dtype)
+            if key in offsets:
+                offset = offsets[key]
+            else:
+                offset = align(cursor, boundary)
+                offsets[key], canonical[key] = offset, name
+                cursor = offset + size
+            layout[name] = (tensor, key, offset, size)
+
         with self.lock:
+            if self._registration_fence_error is not None:
+                raise RuntimeError("Text segment refused after an uncompleted registration fence") from self._registration_fence_error
             if model_id in self.loaded_models:
                 self.usage_count[model_id] += 1
-                logger.debug(f"Model {model_id} already loaded, refcount: {self.usage_count[model_id]}")
                 return False
+            base_offset = align(self.current_offset, max_alignment)
+            end_offset = base_offset + cursor
+            if end_offset > self.usable_capacity:
+                raise RuntimeError(
+                    f"Text Segment out of memory: {end_offset} > {self.usable_capacity} "
+                    "including dtype alignment padding"
+                )
+            weight_buffer = self.slab[base_offset:end_offset]
+            param_views, param_metadata = {}, {}
+            # Construct every typed view before copying even the first tensor.
+            for name, (tensor, key, offset, size) in layout.items():
+                param_views[name] = weight_buffer[offset:offset + size].view(tensor.dtype).view(tensor.shape)
+                metadata = dict(offset=offset, bytes=size, shape=list(tensor.shape), dtype=str(tensor.dtype))
+                if canonical[key] != name:
+                    metadata['tied_to'] = canonical[key]
+                param_metadata[name] = metadata
 
-            # Tied-weight dedup: a tied parameter (e.g. distilgpt2 wte == lm_head)
-            # is one Parameter object appearing under multiple state_dict keys, so
-            # sizing per-key stores its bytes twice (~31% of the Text footprint for
-            # distilgpt2). Key each tensor by its underlying storage identity and
-            # count each distinct storage once. Sharing happens ONLY when the bytes
-            # are provably identical, so correctness is preserved by construction.
-            # (Mirrors how WeightNameRegistry._detect_tied_weights collapses
-            # aliases.) stride() is part of the key: the alias is bound as a
-            # contiguous view (weight_buffer[...].view(shape) below), so two
-            # entries sharing storage/offset/shape/dtype but differing in stride
-            # (e.g. a tensor and a transposed view) must NOT collapse to one
-            # contiguous copy -- that would reorder the aliased tensor's elements.
-            def _storage_key(t):
-                st = t.untyped_storage()
-                return (st.data_ptr(), t.storage_offset(), tuple(t.shape),
-                        tuple(t.stride()), t.dtype)
-
-            canonical_for_storage = {}
-            for _name, _t in state_dict.items():
-                canonical_for_storage.setdefault(_storage_key(_t), _name)
-            unique_names = set(canonical_for_storage.values())
-            total_bytes = sum(
-                state_dict[n].numel() * state_dict[n].element_size()
-                for n in unique_names
-            )
-
-            if total_bytes > self.capacity:
-                raise RuntimeError(f"Model {model_id} requires {total_bytes} bytes, exceeds Text Segment capacity")
-
-            logger.info(f"Allocating {total_bytes / 1024**2:.1f}MB in Text Segment for model {model_id}")
-
-            base_offset = self.allocate(total_bytes, torch.uint8, f"{model_id}_weights")
-
-        # Create weight buffer view (outside lock to avoid deadlock)
-        if base_offset + total_bytes > self.buffer.shape[0]:
-            raise RuntimeError(f"Allocation exceeds buffer size: {base_offset + total_bytes} > {self.buffer.shape[0]}")
-        weight_buffer = self.slab[base_offset:base_offset + total_bytes]
-
-        current_offset = 0
-        param_views = {}
-        param_metadata = {}
-        # Maps a storage identity to the slab offset its (canonical) copy occupies,
-        # so tied aliases bind a view over the same region instead of a 2nd copy.
-        offset_for_storage = {}
-
-        # Guard on THIS segment's own device, not global CUDA availability: a
-        # CPU-device segment (e.g. every CPU-only unit test, or a real
-        # CPU-fallback deployment) has no CUDA stream to create even on a
-        # machine where torch.cuda.is_available() is True for OTHER devices.
-        copy_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
-
-        for param_name, tensor in state_dict.items():
-            param_bytes = tensor.numel() * tensor.element_size()
-
-            # Tied alias: reuse the canonical copy's region; do not allocate or
-            # advance current_offset. Both names end up as views over one copy.
-            key = _storage_key(tensor)
-            prior_offset = offset_for_storage.get(key)
-            if prior_offset is not None:
-                shared_view = weight_buffer[prior_offset:prior_offset + param_bytes]
-                param_views[param_name] = shared_view.view(tensor.dtype).view(tensor.shape)
-                param_metadata[param_name] = {
-                    'offset': prior_offset,
-                    'bytes': param_bytes,
-                    'shape': list(tensor.shape),
-                    'dtype': str(tensor.dtype),
-                    'tied_to': canonical_for_storage[key],
-                }
-                continue
-
-            param_view = weight_buffer[current_offset:current_offset + param_bytes]
-            param_views[param_name] = param_view.view(tensor.dtype).view(tensor.shape)
-
-            # Copy weights into VMU using pinned memory + async stream when available
-            tensor_cpu = tensor.detach().contiguous()
-            if tensor_cpu.device.type != 'cpu':
-                tensor_cpu = tensor_cpu.to('cpu')
-            if hasattr(tensor_cpu, 'pin_memory') and not getattr(tensor_cpu, 'is_pinned', lambda: False)():
-                try:
-                    tensor_cpu = tensor_cpu.pin_memory()
-                except RuntimeError:
-                    pass
-
-            target = param_views[param_name]
+            copy_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
             if copy_stream is not None:
-                with torch.cuda.stream(copy_stream):
-                    target.copy_(tensor_cpu, non_blocking=True)
-            else:
-                target.copy_(tensor_cpu.to(self.device))
+                copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+            try:
+                with torch.no_grad():
+                    for name, (tensor, key, _offset, _size) in layout.items():
+                        if canonical[key] != name:
+                            continue
+                        source = tensor.detach().contiguous()
+                        if copy_stream is not None:
+                            if source.device.type != 'cpu':
+                                source = source.to('cpu')
+                            if not source.is_pinned():
+                                source = source.pin_memory()
+                            with torch.cuda.stream(copy_stream):
+                                param_views[name].copy_(source, non_blocking=True)
+                        else:
+                            param_views[name].copy_(source.to(self.device))
+            finally:
+                # Publication can be consumed on another host thread/stream.
+                # Cold registration pays one completion fence, never a per-weight
+                # fence, and failures cannot release a still-writing region.
+                if copy_stream is not None:
+                    try:
+                        copy_stream.synchronize()
+                    except BaseException as error:
+                        # Completion is unknown. Never reuse this slab region.
+                        self._registration_fence_error = error
+                        raise
 
-            param_metadata[param_name] = {
-                'offset': current_offset,
-                'bytes': param_bytes,
-                'shape': list(tensor.shape),
-                'dtype': str(tensor.dtype)
-            }
-
-            # Record this canonical copy's region so tied aliases can reuse it.
-            offset_for_storage[key] = current_offset
-            current_offset += param_bytes
-
-        if copy_stream is not None:
-            torch.cuda.current_stream(self.device).wait_stream(copy_stream)
-
-        with self.lock:
+            consumed_bytes = end_offset - self.current_offset
+            self.current_offset = end_offset
+            self.allocated_size = max(self.allocated_size, end_offset)
             self.loaded_models[model_id] = {
-                'weight_buffer': weight_buffer,
-                'param_views': param_views,
-                'param_metadata': param_metadata,
-                'base_offset': base_offset,
-                'total_bytes': total_bytes
+                'weight_buffer': weight_buffer, 'param_views': param_views,
+                'param_metadata': param_metadata, 'base_offset': base_offset,
+                'total_bytes': cursor, 'allocated_bytes': consumed_bytes,
             }
             self.usage_count[model_id] = 1
             self.model_weights[model_id] = {
-                'state_dict_keys': list(state_dict.keys()),
-                'total_bytes': total_bytes,
-                'tensor_count': len(state_dict)
+                'state_dict_keys': list(state_dict), 'total_bytes': cursor,
+                'allocated_bytes': consumed_bytes, 'tensor_count': len(state_dict),
             }
-
-            logger.info(f"✅ Model {model_id} loaded into Text Segment: {total_bytes / 1024**2:.1f}MB")
             return True
 
     def get_model(self, model_id: str) -> Optional[torch.nn.Module]:
@@ -1420,4 +1383,3 @@ def reset_vmu(device_id: int = 0) -> None:
     """Reset VMU Stack Slab for specified device."""
     if device_id in _global_vmus:
         _global_vmus[device_id].reset_stack()
-

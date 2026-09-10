@@ -97,13 +97,23 @@ def test_actual_restore_sets_history_after_completion_and_reconstruction(monkeyp
                 assert sid == state.session_id
                 return size
 
-            def restore_and_copy(self, sid, gpu_id, events):
+            def restore_and_copy(self, sid, gpu_id, events, *, retain_mapping=False):
                 assert (sid, gpu_id) == (state.session_id, 0)
+                assert retain_mapping
                 assert lock.locked()
                 assert state.had_authoritative_kv is False
                 calls.append('copy')
                 events.append(Event())
                 return cache
+
+            def release_session(self, sid):
+                assert sid == state.session_id
+                assert lock.locked()
+                assert state.had_authoritative_kv and not state.is_swapped
+                assert state.kv_cache is not None
+                assert calls == ['copy', 'copy_complete']
+                calls.append('host_retired')
+                return size
 
         monkeypatch.setattr(host_swap_pool_v2, 'get_swap_pool', lambda: Pool())
         monkeypatch.setattr(gpu_serialization, '_lock', lock)
@@ -112,7 +122,7 @@ def test_actual_restore_sets_history_after_completion_and_reconstruction(monkeyp
         monkeypatch.setattr(gpu_reservation, 'get_gpu_reservation_controller', lambda: controller)
 
         assert await manager.restore_kv_from_host(state.session_id) == size
-        assert calls == ['copy', 'copy_complete']
+        assert calls == ['copy', 'copy_complete', 'host_retired']
         assert not lock.locked()
         assert state.had_authoritative_kv is True
         assert state.is_swapped is False
@@ -139,7 +149,7 @@ def test_actual_failed_restore_does_not_invent_or_erase_history(monkeypatch, had
         state = KVSession('failed-restore', 0, is_swapped=True, had_authoritative_kv=had_kv)
         manager._sessions[state.session_id] = state
         pool = SimpleNamespace(get_swapped_size_bytes=lambda sid: 384,
-                               restore_and_copy=lambda sid, gpu_id, events: None)
+                               restore_and_copy=lambda sid, gpu_id, events, **kwargs: None)
         monkeypatch.setattr(host_swap_pool_v2, 'get_swap_pool', lambda: pool)
         lock = asyncio.Lock()
         monkeypatch.setattr(gpu_serialization, '_lock', lock)
