@@ -1,5 +1,17 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Integration review, 2026-09-10 (isolated branch): H100 source fetched at
+497fc582; A40 parent 49b11723. Not merged, not combined-source qualified, not
+pushed.** H100 raw evidence paths are unavailable here, the handoff's stopping
+boundary. Bounded separate-tip tests pass (227 H100, 167 A40); R9-AK custody
+reverified 3,821 files. Review found the A40 original-wire recorder incompatible
+with H100 owning-response returns. Full review and an explicit versioned evidence
+adapter remain prerequisites. See
+[the integration review](OSDI_Evaluation/resubmission_replay/RESULTS_H100_A40_INTEGRATION_20260910.md).
+The active checkout's uncommitted capacity-A40 owner update remains preserved
+there and is not incorporated into this isolated review branch. Historical
+acceptance below does not qualify a future combined source.
+
 Updated: 2026-09-10 UTC. Revision: **R9-AK retirement contrast closed 103/103; qualified bounded reuse reduces response sums 14.9–15.8%; H100 integration remains deferred**.
 **Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; completed pilots: §14.57; active local work and remote collision boundary: §14.58.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.

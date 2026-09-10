@@ -1,0 +1,136 @@
+# H100/A40 integration review — 2026-09-10
+
+**MERGED: no. QUALIFIED: no combined source. PUSHED: no integration publication.**
+Stopped at the handoff's unavailable-evidence boundary after bounded review of both
+source lines. This report records preparation, not merge approval or a release.
+
+## Source and local custody
+
+Fetched verified origin https://github.com/jaewan/Djinn before inspection.
+
+| Ref | Exact commit |
+|---|---|
+| A40 runtime parent | `49b11723b0bc818be4961478d814f46ef87b9cd7` |
+| H100 delivered parent, origin/h100-delivery-followup | `497fc582ff482728979e8ad0619db4b514e59890` |
+| Merge base; freshly verified origin/asplos-resubmission | `655ecab8fe017347d7990b74edc53826d0bff534` |
+| Local asplos-resubmission | `0502763d7c93aa04887094ed26e98a0af539924f` |
+
+The isolated branch `work/h100-integration-20260910` starts from the A40 parent
+and retains 0502763, 744fcf1 and 49b1172. Its only new commit records this review
+and current plan status; runtime remains exactly the A40 parent. No merge commit,
+conflict resolution or combined runtime freeze exists. A detached H100 review
+worktree preserves the fetched tip. Read-only three-way preview reports two
+shared changed files and no conflict markers; that does not establish semantic
+compatibility. Full per-line file inventories are in the external review packet.
+
+The active checkout remains untouched: modified master plan (new capacity-A40
+owner update), modified REPRODUCING, untracked capacity_a40 and integration handoff
+were preserved. This isolated branch does not incorporate that unfinished capacity
+work and is not a replacement submission branch. The nested paper repository and
+excluded research checkout were not used or modified. Only the existing Python
+environment beside that research checkout supplied dependencies.
+
+## Delivered scope and bounded findings
+
+- Disabled-accounting digest guards: implemented and focused tests pass. Enabled
+  segmented hashing prefixes the total body length once, preserving the logical
+  frame identity; it does not hash each segment as a separate frame.
+- Bounded outer framing: implemented. StreamWriter owns partial-send cursors;
+  every bounded part drains under a total deadline. Partial failures abort.
+  Views/backing remain owned; drain is not a client-receipt/reuse fence.
+- Intermediate decoder-view proposal: superseded on the selected model RPC by
+  direct reception into fresh final Torch-owned output storage.
+- Owned segmented delivery/direct receipt: implemented; one raw socket owner,
+  geometry/dtype/body bounds, complete publication and no execution replay.
+  Legacy raw tensor-transfer send/send_multi_tensor now refuse before I/O;
+  the unsafe old scatter/gather path is not adopted by the model RPC.
+- Retained and recompute baseline output materialization: both use fresh pinned
+  FP32 CPU storage and producer-stream event completion, then direct final
+  client receipt. Historical pageable baselines cannot qualify this comparator.
+- Runtime ownership/identity repairs: delivered across registration, ring binding,
+  state publication, cancellation, frontend and GPU-memory transitions. Focused
+  review covered transport, registration, ring overlap and baseline boundaries;
+  full independent review of all 118 H100 changed files remains incomplete.
+- Later queue/watermark/page-touch variants: experiment-only, advance gate failed.
+  Git confirms djinn/ is unchanged between c217de3 and the supplied H100 tip.
+  No production queue-policy adoption follows. Further allocator/transport
+  redesign remains proposed and untested.
+
+**Concrete semantic blocker:** A40 retirement/service.py `raw_responses` wraps
+`coordinator._send_tcp_request` and requires its EXECUTE_MODEL payload to be
+`bytes` before saving the original wire body. The H100 coordinator now returns
+`OwnedModelResponse` for that message. The A40 recorder will reject it with
+“original wire body/type differs from the decoded response.” Separate branch
+unit tests cannot detect this cross-line incompatibility. Preserve the old
+capture/reader and implement an explicit versioned owning-response evidence
+contract before combined acceptance; do not serialize decoded tensors and call
+those reconstructed bytes original wire evidence, or make missing evidence optional.
+Other actual-roster/forward adapters using byte decoders also need tracing.
+
+The two textual overlaps are weight_hooks.py and model_cache_v23.py. H100 moves
+ring ownership publication/binding under the ring lock and validates registration
+content before placement. A40 retains authoritative images via a default-inactive
+provider, copies auxiliary state, fences and detaches before reclamation, and
+poisons partial retained writes/guard installation/reactivation. A future merge
+must retain both mechanisms and exercise tied bindings, generation changes,
+lock ordering, failed detach and quiescent reactivation together. No default
+retirement mode or allocation policy has been changed here.
+
+## Executed CPU checks and evidence availability
+
+External packet: `/home/anna_yoon/djinn_integration_review_20260910/`.
+`commands.json`, complete `h100.log`/`a40.log`, JUnit XML, changed-file inventories,
+read-only merge preview, custody verification and SHA256 `MANIFEST.json` are saved.
+
+- H100 tip: 227 tests pass in 7.61 s across owning response/adversarial framing,
+  receipt guards, baseline outputs, RPC admission, registration identity and GPU
+  ownership fakes (`-m 'not gpu'`).
+- A40 tip: 167 retirement image/protocol/service/reader tests pass in 84.18 s.
+- Both commands exit zero, with one pynvml deprecation warning each. Python
+  3.11.0, torch 2.8.0+cu128, Transformers 4.44.2; CUDA hidden and math threads one.
+- Existing negative controls include malformed/truncated data, short-write and
+  cancellation failure, independent outputs, registration conflicts, retained
+  image corruption and partial-guard poisoning. No new mutation experiment ran.
+- These are separate-source tests, not a combined-tree gate, full suite,
+  fresh-clone import acceptance, 250-MiB component measurement or GPU qualification.
+
+R9-AK custody manifest is locally available at the unchanged receipt's destination.
+All 3,821 files (513,890,282 bytes) matched sizes and SHA256, zero missing/mismatches.
+Manifest SHA256: `1dd66f6591d1b1472014ca330f9c3cb01b1dddc8a9e20c9baee95454a095b3b7`.
+This rechecks storage custody, not numerical reduction or independent-disk backup.
+
+**Unavailable H100 evidence:** `/mnt/djinn-replay` and
+`/home/jaewan/djinn-delivery-evidence` do not exist locally. The delivered report
+names `runs/h100_integrated_repair_v1`, its closure/CPU/audit siblings, and
+`h100_delivery_followup_cpu_v1`. No reachable evidence mapping was supplied.
+Source availability on origin is verified; raw-output hashes, failed captures,
+work-order commands, independent references and final closure cannot be verified
+from source documents. Historical reported five-cut acceptance used c217de3,
+not any combined source. The report pins Llama-2-13B revision
+5c31dfb671ce7cfe2d7bb7c04375e44c55e815b1 and input SHA256
+5eac3dc92a466fda2db16b59fe6c568ca7eaef6f9125b2b5b55c7ffac5282f56;
+these are reported identities, not newly verified payloads here.
+
+## Resume conditions and status
+
+First provide a reachable copy/mount or access mapping for the H100 closure,
+full captures, command receipts, references and failed audits; verify the supplied
+manifests without changing historical paths/receipts. Then complete source review,
+repair the versioned observer contract, merge in isolation, run combined CPU and
+large-body gates, and freeze runtime/harness/reader/configuration identities.
+Inspect users, processes, ports, locks, GPU/host headroom and ownership before
+any GPU use. Run a fresh smallest real-path control followed by full five-cut
+actual13B acceptance with fresh same-hardware references, and explicitly selected
+retirement-mode/allocation switching qualification. No hardware reservation or
+GPU launch occurred in this review.
+
+No comparative measurement was selected or run. After qualification, the next
+measurement must prospectively fix a bounded counterbalanced comparison, warmup,
+repetitions, complete client/executor/setup/teardown endpoints, equal competent
+baseline materialization and resource/abort rules. Existing A40 and H100 percentages
+must not be combined. Original cloud/model cells, actual70B comparative acceptance,
+publication repetitions and paper reconciliation remain outstanding.
+
+Fresh `git ls-remote` verified H100 at 497fc582 and submission at 655ecab8; no
+remote integration ref exists. No push was attempted. The report commit is local
+only; no fresh-clone release check is claimed because no release is proposed.
