@@ -27,7 +27,10 @@ from urllib.request import urlopen
 
 from fleet_common import G, MODEL_PATH, REPO, REVISION, capture, digest, identity, seal, write_json
 
-PYTHON = REPO.parent / '.venv-r7-incumbent-complete-py311/bin/python'
+# Keep the venv launcher path: resolving its symlink would bypass the venv.
+PYTHON = Path(os.path.abspath(os.path.expanduser(os.environ.get(
+    'DJINN_FLEET_INCUMBENT_PYTHON',
+    str(REPO.parent / '.venv-r7-incumbent-complete-py311/bin/python')))))
 AUTH = b'r9s-incumbent-loopback-not-a-security-boundary'
 ADDRESS = ('127.0.0.1', 15998)
 MAX_MODEL_LEN = 8448

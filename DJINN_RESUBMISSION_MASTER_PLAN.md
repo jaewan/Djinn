@@ -1,5 +1,13 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Fleet continuation, 2026-09-10:** fresh merged fleet qualification is selected
+in `OSDI_Evaluation/resubmission_fleet/merged_replay/WORK_ORDER.md`. The old
+decoder observer misses owning model responses; its replacement observes actual
+receive buffers and complete decoded values. CPU controls pass; the new
+one-session acquisition and independent reader precede any 80-session comparison.
+No updated fleet performance result is available yet. Historical gates remain
+unchanged; the capable LMCache policy retains batching and its 2-GiB KV setting.
+
 **Local continuation, 2026-09-10:** capacity source/custody is committed at
 `bf835cf`. The opt-in owning-response capture/independent reader passes 240
 focused CPU cases (25 new, including250MiB receipt); the legacy recorder remains

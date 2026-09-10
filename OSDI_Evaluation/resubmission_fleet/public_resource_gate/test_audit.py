@@ -499,6 +499,17 @@ def production_refusal(monkeypatch, offered, required, free):
     class Writer:
         def __init__(self):
             self.parts, self.drains = [], 0
+            self.transport = self
+            self.limits = (16384, 65536)
+
+        def get_write_buffer_limits(self):
+            return self.limits
+
+        def set_write_buffer_limits(self, *, high, low):
+            self.limits = (low, high)
+
+        def get_write_buffer_size(self):
+            return 0
 
         def write(self, value):
             self.parts.append(value)
@@ -516,7 +527,11 @@ def production_refusal(monkeypatch, offered, required, free):
 
     assert asyncio.run(exchange()) is False
     framed = b''.join(writer.parts)
-    assert framed[0] == MessageType.EXECUTE_MODEL and writer.drains == 1
+    assert framed[0] == MessageType.EXECUTE_MODEL
+    # Segmented framing drains before writing, after each part, and after
+    # restoring watermarks. Verify the complete wire, not the old write count.
+    assert writer.drains == len(writer.parts) + 2
+    assert writer.limits == (16384, 65536)
     assert int.from_bytes(framed[1:9], 'big') == len(framed) - 9
     decoded = ModelExecutionSerializer.deserialize_execute_response(framed[9:])
     assert launches == [] and len(reclaims) == 1 and not torch.cuda.is_initialized()
