@@ -7838,3 +7838,16 @@ are maintained in `OSDI_Evaluation/resubmission_replay/RESULTS_R9AJ_20260910.md`
 The H100-owned13B workstream and old archive remain untouched. Local commits
 still require GitHub authentication before they become available to a cloud
 clone; source acceptance is not a successful push.
+
+**R9-AJ progress2026-09-10:** the new switching control is accepted42/42 from
+three fresh guarded captures under producer`877a889`; an independent raw-body
+audit also passes34/34. The exact full200 scope was frozen before outcomes and
+is now entering acquisition. The control exhibits an unexplained time-varying
+worker-generation slowdown, including resident hits; retirement is not its
+dominant excess. Preserve that timing and its UNKNOWN cause. Do not infer a
+stable regression, a DMA-caused gap, or an optimization mandate from it.
+Both parallel lanes are frozen with79switching and66forward focused CPU tests,
+plus74common/unchanged guard tests. All three forward control scopes have
+verified local checkpoints; their new retained/lean GPU qualification remains
+pending. Exact captures, timing boundaries and subsequent acceptance live in
+the R9-AJ result record above. Original cloud and publication gates remain open.
