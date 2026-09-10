@@ -1,5 +1,22 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Current execution frontier, 2026-09-10 — merged white-box pilot completed.**
+The fresh actual13B three-arm qualification and timing block now pass: 74/74
+checks per arm per mode, with accepted source-bound cross-arm comparison.
+At cuts1/10/20/30/39, Djinn episode ratios versus capable pinned-output retained
+are1.0903/1.0382/1.0466/1.0578/1.0712; versus recompute
+1.0898/0.9257/0.7956/0.6661/0.5430. One ordered A40 block is not publication
+statistics, equivalence, an H100 result or a new application-value claim.
+At cut39 the individual identity response is224.27ms versus148.98ms retained;
+the smaller episode ratio must not hide that request-level cost. See
+`OSDI_Evaluation/resubmission_replay/RESULTS_MERGED_A40_TIMING_20260910.md`.
+No runtime changes were needed. Older entries calling this comparison pending
+are execution history, superseded by this result. Next local priority is the
+merged switching owning-capture scope/launch qualification for the selected
+immutable-image policy; then its bounded comparison. White-box publication
+repetitions/target hardware and actual70B qualification remain open. Idle-signal
+pressure work is supplemental, not a new prerequisite for original replay.
+
 **Deferred evidence diagnostic completed, 2026-09-10:** source `7fdfe7b` moves
 bounded copy-marker persistence outside phase service intervals without changing
 production placement or fences. One fresh A40 capture passes the corrected
