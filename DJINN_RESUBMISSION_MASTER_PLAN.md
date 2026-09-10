@@ -1,7 +1,7 @@
 # Djinn resubmission: research charter and gated execution specification
 
-Updated: 2026-09-10 UTC. Revision: **R9-AI actual assets and P128 qualified at the original monitor source; full G50 acquisition requires prospective monitor repair/requalification**.
-**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; active local work: §14.56.** The owner confirms that OSDI'26 was accepted,
+Updated: 2026-09-10 UTC. Revision: **R9-AI actual Llama-2-7B/Mistral-7B/Phi-2 G50 and P128 qualification closed on A40; next: retained original-evaluation pilots**.
+**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; next work: §14.57.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.
 Reuse of the original contribution, accurate prose and benchmark families is
 selected; finding an additional contribution is not a prerequisite. This does
@@ -91,9 +91,11 @@ single-Tensor serializer optimization. Both actual13B captures pass 29/29
 independent checks; one instrumented pair observed 14.190s → 12.902s per episode,
 not a statistically established speedup. Parallel tiny Llama/Mistral/Phi G50
 switching qualifies 34/34 on na1 using the captured pre-optimization runtime.
-Actual original-roster checkpoints and public GPU P128 remain unqualified.
-**Next (§14.53):** materialize actual assets/inputs, qualify short original-model
-histories, then complete the retained evaluations. No new C2/C3 advantage follows.
+**Historical R9-AH boundary:** actual original-roster checkpoints and public GPU
+P128 were then unqualified. R9-AI has now closed those selected A40 functional
+cells (§14.56): G50 36/36 and P128 13/13 independent checks pass.
+**Next (§14.57):** bounded actual-roster switching and P128 overhead pilots,
+then complete the retained evaluations. No new C2/C3 advantage follows.
 R9-Z remains a baseline-only observation, not a new paired ratio. Source/backup
 custody is recorded separately from scientific acceptance.
 **R9-Y completed:**746 CPU tests/34 subtests; all320 numerical positions per
@@ -7555,6 +7557,13 @@ manifest is authoritative, and same-disk custody is not independent storage.
 
 ### 14.53 Next — actual original-model qualification, then the retained campaign
 
+**Status update after R9-AI:** steps1–2 below are completed for the selected
+actual Llama/Mistral/Phi G50/P128 A40 contract (§14.56). Their original
+preparation instructions preserve the earlier starting state, not a current
+claim that these assets or qualification are missing. Steps3–4 remain; §14.57
+selects their next bounded preparation/pilots. H100, actual70B/L4 and the
+publication repetition campaign are not qualified by the local result.
+
 Keep the original-evaluation replay selected by the owner as the primary paper
 path. Do not reopen closed C2/C3 application hunts, general transparency, or an
 unbounded response-optimization campaign. The packet above closes its bounded
@@ -7735,8 +7744,7 @@ request G50 trace in competent-LRU/public arms; independent and public P128
 full-output qualification. One process group owns the local GPU at a time.
 The new reader checks complete model-specific output tensors, actual KV and
 placement/lifecycle records, not tiny results or producer success flags. Missing
-gates stay missing. At this entry, assets/scopes and focused CPU controls exist;
-the original `/1` P128 acquisition/reduction passes13/13 independent checks for
+gates stay missing. The original `/1` P128 acquisition/reduction passes13/13 independent checks for
 allthree actual models, and98 focused CPU tests plus102 subtests pass. Full G50
 native and capable-baseline roles complete correctly; two full public bodies
 also match, but both acquisitions fail the inherited3-second GPU-summary query
@@ -7756,3 +7764,65 @@ The separate next work order is
 actual200 switching and bounded-memory repeated P128 preparation, not yet a
 qualified timing campaign. All publication repetitions and H100/L4 gates remain
 open; no speedup or replacement historical headline is inferred from this packet.
+
+**Completed `/2` outcome, committed source stage.** Preparation/monitor source is
+committed as `f369f188cfd6914aed84bc64c320dd9aef719168`, after141 focused CPU tests
+plus175 subtests. No production runtime file changed. All five fresh roles use
+that source and scope canonical SHA256
+`1f183d099bb68acf17560ea7f35ba326b0d287fa5da18d12f928ba7e94ad2fba`.
+The independent complete G50 reduction passes36/36, and P128 passes13/13, with
+zero failures/unevaluated checks. Every selected actual model is covered; no
+old-scope output supplies either new paired gate. All roles end with owned
+processes/compute contexts absent. Exact source, native outputs, placement,
+copy events and cache/lifecycle observations are preserved and verified.
+
+No successful `/2` query exceeded3seconds; the maximum was2.896s, and the maximum
+completed-sample interval was3.960s. Thus success is not causal evidence that
+the30-second limit was necessary in these runs. The original two failures remain
+invalid and the underlying driver cause remains unknown. The revised policy
+and actual observation windows are explicit; no continuous1Hz claim is made.
+
+Both G50 arms have6hits/6misses/4evictions and67,039,326,208B request-only weight
+H2D. Public retirement additionally copies46,996,494,336B of weights D2H while
+the capable baseline retains its immutable host image. These are independently
+summed Python copy-API bytes, not hardware counters or a measured latency gap.
+They identify a concrete cost to examine in the retained pilot, not permission
+to weaken the baseline or optimize from a predicted speedup.
+
+R9-AI closes the actual-model functional-readiness packet, not the original
+performance table or new comparative C2/C3 value. Copy-only custody is indexed
+by `OSDI_Evaluation/resubmission_replay/R9AI_CUSTODY_20260910.json`; the linked
+manifest, including both failed captures and all successful captures, is
+authoritative. Same-disk protection is not independent storage. Results-only
+closure is committed after acquisition, distinct from execution commit `f369f18`.
+
+### 14.57 R9-AJ — next retained-evaluation pilots, two parallel preparation lanes
+
+Use `OSDI_Evaluation/resubmission_replay/campaign_readiness/WORK_ORDER_R9AJ_20260910.md`.
+Its drafting-time qualification condition is now met for the R9-AI models;
+its new drivers, GPT2 cell and timing modes remain to be prepared and qualified.
+Do not reclassify preparation as an executed performance campaign.
+
+1. **Actual200 switching:** a new exact named-model Zipf trace, same25GiB
+   controlled budget, capable pinned-host LRU, complete outputs and independent
+   movement/lifecycle reduction. Qualify a short driver control, then one
+   predeclared instrumented pilot. Measure the retirement cost and actual
+   execution intervals before proposing a runtime change. No favorable seed,
+   mandatory baseline reload or native-versus-wire endpoint relabeling.
+2. **P128 overhead/cache lane in parallel:** retain a model across a small
+   warmup/measurement block, consume/save/release each complete response, and
+   qualify a lean timing mode separately from synchronizing diagnostic hooks.
+   Retain original GPT2/Phi2/Llama7B cells; actual Mistral coverage is additional.
+   Prepare non-vacuous plan-cache counters and successful estimator-invocation
+   controls; do not assume that a configured cache actually helps. Initial
+   pilot is two warmups/five measured calls, not100/1000 publication repetitions.
+3. **Main integrates and accepts:** disjoint CPU work may overlap; local GPU
+   roles remain serial, prospectively scoped and guarded. Keep the separate
+   H100 actual13B lane undisturbed. H100 roster profiles and adequately
+   provisioned actual70B/L4 qualification remain explicit later hardware gates.
+
+The next gain is executable, trustworthy original-evaluation comparisons—not
+another mechanism checklist or a promised speedup. A qualified unfavorable
+result still completes its experiment. Publication repetitions and manuscript
+claim reconciliation follow the accepted pilots and cloud qualification; an
+additional contribution beyond the original paper is not imposed.
