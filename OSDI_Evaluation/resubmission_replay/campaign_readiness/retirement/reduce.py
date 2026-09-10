@@ -466,7 +466,7 @@ def image_inventory(spec, obs, *, expected_keys, fingerprints, instances):
         "image_view_count": image_views, "identities": identities}
 
 
-def guard_check(path, capture, spec, role):
+def guard_check(path, capture, spec, role, *, lane="retirement"):
     """Exact retirement module/scope binding; independent sampled-cap checks."""
     path, capture = Path(path), Path(capture).resolve()
     status = read(path)
@@ -475,7 +475,7 @@ def guard_check(path, capture, spec, role):
             and status["performance_comparison"] is False and status["scope_and_checkpoints_unchanged"] is True
             and status["monitor_failures"] == [], "guard incomplete/unqualified")
     binding = status["scope_binding"]
-    require(binding["lane"] == "retirement" and binding["guard_adapter"] == GUARD
+    require(binding["lane"] == lane and binding["guard_adapter"] == GUARD
             and binding["role"] == role and binding["out"] == str(capture)
             and binding["profile"] == spec["profile"] and binding["scope_sha256"] == p.fingerprint(spec),
             "guard lane/scope/role/path differs")
@@ -873,7 +873,7 @@ def evaluate(experiment, *, through=ORDER[-1]):
     return outcome(checks, through=through, summaries=summaries, paired=pairs)
 
 
-def main(argv=None):
+def main(argv=None, *, extra_sources=()):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--experiment", type=Path, required=True)
     parser.add_argument("--through", choices=ORDER, default=ORDER[-1])
@@ -887,6 +887,7 @@ def main(argv=None):
         Path(p.switching.actual.__file__), Path(p.switching.actual.original.__file__),
         Path(p.switching.recipe.__file__), Path(p.switching.recipe.contract.__file__),
         Path(sys.modules[actual.memory.__module__].__file__), Path(sys.modules[verify.__module__].__file__)}
+    sources.update(Path(path) for path in extra_sources)
     source_rows, input_hashes, roots = [], {}, []
     for index, original in enumerate(sorted(sources)):
         target = args.out / "executed_source" / f"{index:02d}_{original.name}"

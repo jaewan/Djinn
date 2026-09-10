@@ -22,6 +22,7 @@ LANES = {
     "switching": (BASE + ".switching", frozenset({"reference", "baseline", "public"})),
     "forward": (BASE + ".forward", frozenset({"reference", "native", "public"})),
     "retirement": (BASE + ".retirement", frozenset({"reference", "baseline", "public"})),
+    "retirement_owned": (BASE + ".retirement_owned", frozenset({"reference", "baseline", "public"})),
 }
 SCHEMA = inherited.SCHEMA
 
