@@ -46,7 +46,8 @@ def main():
     def write(path, value):
         if Path(path).name == 'scope.json':
             value = dict(value, attribution='warmed-phase-inclusive-cpu/1',
-                warmup_cycles=1, measured_cycles=2, performance_comparison=False)
+                warmup_cycles=1, measured_cycles=2, performance_comparison=False,
+                instrumentation='existing-fence-and-guard-spans/2')
         return original_write(path, value)
     with patch.object(entry, '__file__', str(Path(__file__).resolve())), \
          patch.object(entry, 'acquire_episode', episode), patch.object(entry, 'write_json', write):

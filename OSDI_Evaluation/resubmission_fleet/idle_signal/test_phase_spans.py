@@ -32,3 +32,25 @@ def test_capacity_refuses_before_original():
     with pytest.raises(RuntimeError, match='bounded'):
         spans.wrap(lambda self: calls.append(True), 'test')(None)
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_context_propagates_to_owned_thread_and_no_argument_function():
+    import asyncio
+    spans = Spans()
+    fence = spans.wrap(lambda: None, 'fence', method=False)
+    async def owner(self, sid):
+        await asyncio.to_thread(fence)
+    await spans.wrap(owner, 'owner')(None, 'session')
+    assert [r['session_id'] for r in spans.rows] == ['session', 'session']
+    assert spans.session.get() is None
+
+
+def test_real_install_restores_cuda_methods_without_initializing_cuda():
+    import torch
+    before = torch.cuda.is_initialized()
+    original = torch.cuda.Event.synchronize
+    with Spans().install():
+        assert torch.cuda.Event.synchronize is not original
+    assert torch.cuda.Event.synchronize is original
+    assert torch.cuda.is_initialized() == before

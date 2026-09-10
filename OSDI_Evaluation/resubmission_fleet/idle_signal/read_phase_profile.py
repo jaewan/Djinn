@@ -10,7 +10,7 @@ from OSDI_Evaluation.resubmission_fleet.idle_signal.read_episode import evaluate
 from OSDI_Evaluation.resubmission_fleet.idle_signal.public_episode import write_json, seal, digest
 
 
-def attribute(client, spans):
+def attribute(client, spans, *, fences=False):
     expected = [(c, a, p) for c in range(3) for a in ('s000', 's001') for p in ('IO_WAIT', 'COMPUTE')]
     if [(r['cycle'], r['agent'], r['phase']) for r in client] != expected:
         raise ValueError('missing, duplicate or reordered profile observations')
@@ -41,6 +41,17 @@ def attribute(client, spans):
             client_ack_ms=total, server_ms=ms(server), kv_manager_ms=ms(manager), pool_ms=ms(pool),
             outside_server_ms=total-ms(server), manager_outside_pool_ms=ms(manager)-ms(pool),
             observation_ms=(r['observation_end_ns']-r['ack_ns'])/1e6))
+        if fences:
+            owned = one('owned_thread.join')
+            fence = one('cuda.device_fence' if is_park else 'cuda.event_fence')
+            if not manager['start_ns'] <= owned['start_ns'] <= fence['start_ns'] <= fence['end_ns'] <= owned['end_ns'] <= manager['end_ns']:
+                raise ValueError('completion fence outside owned join')
+            guards = [s for s in enclosed if s['name'] == 'gpu.guard_acquire']
+            if not guards or not all(s['success'] for s in guards):
+                raise ValueError('missing guard acquisition')
+            rows[-1].update(fence_ms=ms(fence), owned_join_ms=ms(owned),
+                after_fence_to_join_ms=(owned['end_ns']-fence['end_ns'])/1e6,
+                guard_acquire_sum_ms=sum(ms(s) for s in guards))
     return rows
 
 
@@ -56,7 +67,8 @@ def main():
         client = read(root / 'acquisition/profile_client.json')
         if client != read(root / 'acquisition/client_report.json')['profile']:
             raise ValueError('profile report disagrees')
-        result['attribution'] = attribute(client, read(root / 'acquisition/phase_spans.json')['spans'])
+        expanded = read(root / 'scope.json').get('instrumentation') == 'existing-fence-and-guard-spans/2'
+        result['attribution'] = attribute(client, read(root / 'acquisition/phase_spans.json')['spans'], fences=expanded)
         result['attribution_valid'] = result['diagnostic_valid']
     except Exception as exc:
         result = dict(diagnostic_valid=False, attribution_valid=False, error=repr(exc))

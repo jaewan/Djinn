@@ -35,3 +35,24 @@ def test_attribution_controls(fault):
         rows = attribute(client, spans)
         assert len(rows) == 12 and sum(not r['warmup'] for r in rows) == 8
         assert rows[0]['server_ms'] < rows[0]['client_ack_ms']
+
+
+@pytest.mark.parametrize('fault', [None, 'missing_fence', 'wrong_session', 'escaped_join'])
+def test_fence_attribution(fault):
+    client, spans = fixture()
+    for i, r in enumerate(client):
+        t = i * 1000
+        for name, begin, end in [('owned_thread.join', 21, 79),
+            ('cuda.device_fence' if r['phase'] == 'IO_WAIT' else 'cuda.event_fence', 71, 75),
+            ('gpu.guard_acquire', 11, 12)]:
+            spans.append(dict(name=name, session_id=r['session_id'], start_ns=t+begin,
+                end_ns=t+end, success=True))
+    target = next(s for s in spans if s['name'] == 'cuda.device_fence')
+    if fault == 'missing_fence': spans.remove(target)
+    elif fault == 'wrong_session': target['session_id'] = 'unrelated'
+    elif fault == 'escaped_join': target['end_ns'] = 85
+    if fault:
+        with pytest.raises(ValueError): attribute(client, spans, fences=True)
+    else:
+        rows = attribute(client, spans, fences=True)
+        assert rows[0]['after_fence_to_join_ms'] == 4/1e6
