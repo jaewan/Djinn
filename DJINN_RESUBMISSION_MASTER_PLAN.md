@@ -1,5 +1,14 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Local continuation, 2026-09-10:** capacity source/custody is committed at
+`bf835cf`. The opt-in owning-response capture/independent reader passes 240
+focused CPU cases (25 new, including250MiB receipt); the legacy recorder remains
+unchanged. Retirement still needs a versioned scope/launch binding before GPU
+use. Fresh merged-source actual13B cut10 qualification is selected next, followed
+by five cuts only on acceptance. Historical H100 raw evidence is needed to verify
+historical results, not to block fresh A40 acquisition. See retirement's
+`OWNED_CAPTURE_WORK_ORDER.md`. No new comparative performance claim is made.
+
 **Integration update, 2026-09-10: owner-authorized source consolidation on
 `work/h100-integration-20260910`.** The branch combines A40 49b11723 (through
 review commit 4280c6d) and H100 497fc582 with no textual conflicts (merge `b1f6226`). Combined CPU checks pass 468 cases;
