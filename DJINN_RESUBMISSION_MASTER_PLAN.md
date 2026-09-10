@@ -1,7 +1,7 @@
 # Djinn resubmission: research charter and gated execution specification
 
-Updated: 2026-09-10 UTC. Revision: **R9-AI actual Llama-2-7B/Mistral-7B/Phi-2 G50 and P128 qualification closed on A40; next: retained original-evaluation pilots**.
-**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; next work: §14.57.** The owner confirms that OSDI'26 was accepted,
+Updated: 2026-09-10 UTC. Revision: **R9-AI actual-model qualification closed; R9-AJ switching and overhead pilots in parallel preparation**.
+**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; active work: §14.57.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.
 Reuse of the original contribution, accurate prose and benchmark families is
 selected; finding an additional contribution is not a prerequisite. This does
@@ -7796,7 +7796,7 @@ manifest, including both failed captures and all successful captures, is
 authoritative. Same-disk protection is not independent storage. Results-only
 closure is committed after acquisition, distinct from execution commit `f369f18`.
 
-### 14.57 R9-AJ — next retained-evaluation pilots, two parallel preparation lanes
+### 14.57 R9-AJ — retained-evaluation pilots, two parallel preparation lanes
 
 Use `OSDI_Evaluation/resubmission_replay/campaign_readiness/WORK_ORDER_R9AJ_20260910.md`.
 Its drafting-time qualification condition is now met for the R9-AI models;
@@ -7826,3 +7826,15 @@ another mechanism checklist or a promised speedup. A qualified unfavorable
 result still completes its experiment. Publication repetitions and manuscript
 claim reconciliation follow the accepted pilots and cloud qualification; an
 additional contribution beyond the original paper is not imposed.
+
+**Execution opened2026-09-10:** owner authorizes proceeding with parallel agents.
+Clean local source starts at `6f8b232` on
+`work/replay-pilots-a40-20260910`. Switching and repeated-forward agents own
+disjoint new packages; a third performs independent read-only review. Main owns
+shared guard/integration and serial local GPU acquisition. The original-roster
+G50/P128 qualification is accepted; no R9-AJ GPU result yet follows from CPU
+preparation. The prospective order, endpoint boundaries and completed evidence
+are maintained in `OSDI_Evaluation/resubmission_replay/RESULTS_R9AJ_20260910.md`.
+The H100-owned13B workstream and old archive remain untouched. Local commits
+still require GitHub authentication before they become available to a cloud
+clone; source acceptance is not a successful push.
