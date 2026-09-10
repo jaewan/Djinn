@@ -1,6 +1,6 @@
 # Djinn resubmission: research charter and gated execution specification
 
-Updated: 2026-09-10 UTC. Revision: **R9-AJ closed; R9-AK equal-allocation retirement contrast selected locally, disjoint from H100 response-delivery work**.
+Updated: 2026-09-10 UTC. Revision: **R9-AK retirement contrast closed 103/103; qualified bounded reuse reduces response sums 14.9–15.8%; H100 integration remains deferred**.
 **Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; completed pilots: §14.57; active local work and remote collision boundary: §14.58.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.
 Reuse of the original contribution, accurate prose and benchmark families is
@@ -94,9 +94,11 @@ switching qualifies 34/34 on na1 using the captured pre-optimization runtime.
 **Historical R9-AH boundary:** actual original-roster checkpoints and public GPU
 P128 were then unqualified. R9-AI has now closed those selected A40 functional
 cells (§14.56): G50 36/36 and P128 13/13 independent checks pass.
-**Those pilots have closed (§14.57). Next (§14.58):** a bounded equal-allocation
-retirement contrast locally, while the remote H100 owner repairs output delivery;
-then complete the retained evaluations. No new C2/C3 advantage follows.
+**Those pilots and the bounded retirement contrast have closed (§§14.57–14.58).**
+The local reuse candidate is qualified on its selected original-roster trace.
+Keep the unfinished H100 response-delivery work separate, then integrate completed
+source deliberately and finish the retained evaluations. No new C2/C3 advantage
+follows, and no publication-level speedup is inferred from this small diagnostic.
 R9-Z remains a baseline-only observation, not a new paired ratio. Source/backup
 custody is recorded separately from scientific acceptance.
 **R9-Y completed:**746 CPU tests/34 subtests; all320 numerical positions per
@@ -7967,3 +7969,45 @@ in `OSDI_Evaluation/resubmission_replay/RESULTS_R9AK_20260910.md`. At opening,
 focused CPU work is underway and no R9-AK GPU evidence exists. The remaining
 paper-level gates are still qualified cloud/original cells, prospective
 publication repetitions and final claim/prose reconciliation—not a new thesis.
+
+**R9-AK closed 2026-09-10:** all six fresh guarded A40 acquisitions execute
+`744fcf1aa7f902f84b02458d43832486b1acd2e6`; the final independent reduction passes
+103/103 with no failures/unevaluated checks. All 48 public responses and 12 native
+responses match fresh repeated full native outputs. Both public modes retain
+the same 33,519,663,104 B parameter-image payload and identical complete image
+digests. Reuse removes 46,996,494,336 B trace and 20,042,831,872 B terminal weight
+D2H, while setup copies, weight H2D, auxiliary preservation, ownership/fences,
+physical detachment and complete cleanup remain observed. Total copy events are
+6,854/control versus 4,784/reuse; zero is established by full per-tensor coverage.
+391 distinct focused CPU tests passed, including a mutation-discriminating fix
+for partially installed guards before the old retired marker. No full suite or
+H100-owned edit was performed.
+
+The predeclared A-B / B-A pairs have response sums 23.6950→20.1539 s and
+23.8737→20.1062 s: 14.9445% / 15.7810% lower with reuse. Victim retirement falls
+3.66037→0.13960 s and 3.70920→0.14252 s (about 96.2%). Generation and activation
+also vary slightly, so this is an equal-allocation copy-decision contrast,
+including its software observer effects—not a pure-DMA decomposition or a
+stable publication ratio. Including setup and terminal image integrity/release,
+the paired reduction is only 5.13–5.33%; all endpoints remain explicit. Reuse
+still exceeds the capable native baseline's 18.3074 s response sum; that baseline
+has a distinct native CPU endpoint and only one episode. No baseline victory
+or general memory savings follows.
+
+Public sampled peaks are 26.4473 GiB GPU and 40.8349–40.9012 GiB owned RSS; the
+known CPU storage union is identical across modes. Active host images consume
+memory even when their model is GPU-resident, so equal retained allocation does
+not measure host cost versus the old default. All 1,047 guard samples satisfy the
+selected limits; maximum sample gap 4.4737 s is disclosed. All owned processes and
+GPU contexts are absent after cleanup. Exact values, sources, both chronological
+pairs, per-request endpoints and custody are in the R9-AK results record and
+`R9AK_CUSTODY_20260910.json`.
+
+Retain reuse as the bounded immutable-model switching candidate, without a
+production-default change or another diagnostic sweep. Further larger/original
+switching measurements need a prospective selected-mode scope; old default
+timings cannot serve as a matched allocation-policy arm. Wait for the remote
+owner's completed response-delivery source/handoff before integration, then
+qualify combined sources rather than borrowing either branch's old acceptance.
+Original cloud/campaign and publication-repetition gates remain; additional
+novelty or a new application search is not substituted for completing them.
