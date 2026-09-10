@@ -4,7 +4,14 @@
 framework's advance knowledge of tool/idle phases, with hard-coded PoC signals
 allowed. Before another full ready-round comparison, bind and qualify the small
 staggered schedule in `OSDI_Evaluation/resubmission_fleet/idle_signal/WORK_ORDER.md`.
-Its 13 CPU tests pass; no new GPU or performance result. The existing two-round
+The real two-agent signal and request-boundary diagnostics now pass 25 checks
+each at `f00965d`; 28 CPU tests pass, including saved-evidence mutations. See
+`OSDI_Evaluation/resubmission_fleet/idle_signal/RESULTS_20260910.md`. Both policies
+made the same decisions, and both synthetic 250-ms tools expired before parking
+plus observation returned. No pressure or performance benefit is established.
+Next isolate warmed phase/control/observation costs before pressure comparison;
+do not reinterpret ACK latency as pure DMA or lengthen tools to manufacture a win.
+The existing two-round
 fleet remains a throughput/retention test. Pure tool transitions cannot distinguish
 framework signals from parking at request completion. Signals-off resident mode
 is not a competent demand-eviction baseline: current admission only releases
