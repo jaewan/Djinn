@@ -2,7 +2,8 @@
 
 **Integration update, 2026-09-10: owner-authorized source consolidation on
 `work/h100-integration-20260910`.** The branch combines A40 49b11723 (through
-review commit 4280c6d) and H100 497fc582 with no textual conflicts. This is a
+review commit 4280c6d) and H100 497fc582 with no textual conflicts (merge `b1f6226`). Combined CPU checks pass 468 cases;
+a fresh clone verifies 169 imports without CUDA and repeats 166 passing tests. This is a
 local development merge, not combined-source GPU qualification or publication.
 The original-wire retirement recorder still requires a versioned owning-response
 adapter; H100 raw evidence remains unavailable locally. Historical acceptance

@@ -1,6 +1,6 @@
 # H100/A40 integration review — 2026-09-10
 
-**Current: owner-authorized local consolidation; GPU qualification and push pending.**
+**Current: MERGED locally at b1f6226; CPU checks pass; GPU QUALIFIED: no; PUSHED: no.**
 See the appended consolidation record. The initial review below is historical.
 
 **Initial review: MERGED: no. QUALIFIED: no combined source. PUSHED: no integration publication.**
@@ -168,3 +168,28 @@ Combined tests and checkout verification are recorded in the completion addendum
 response_optimization.svg; preserve that artifact unchanged. No new whitespace
 fix or source optimization is bundled into consolidation. No GPU job, full-size
 component benchmark or comparison ran. No push is selected by this local merge.
+
+### Consolidation completion
+
+Merge commit: `b1f62265d3c968aff37899a7ef108228f60f86f7`. Both 49b11723 and
+497fc582 are verified ancestors. Combined-source CPU selection: **394 passed**
+(92.64 s); additional ring/turnover selection: **74 passed** (2.00 s).
+These disjoint files total 468 passing cases, not GPU qualification.
+No test failed or was retried to obtain a pass.
+
+A fresh `git clone --no-local --single-branch` of the merged branch at b1f6226
+passed `scripts/replay_source_packet.py smoke-checkout`: 15 entrypoints,
+169 imports verified within the clone, CUDA uninitialized, 1,809 tracked files,
+clean checkout. A focused clone test selection passed **166 tests** (2.60 s),
+repeating owning-response and ring/turnover checks; do not add these repeated
+cases to 468. Existing dependencies were reused, not installed afresh.
+
+Complete logs, XML, commands and SHA256 manifest are in
+`/home/anna_yoon/djinn_integration_review_20260910/combined/`.
+The completion-record commit changes documentation only; tested runtime is the
+merge commit above. Both workstreams are consolidated, but legacy retirement
+capture migration, missing H100 raw evidence, fresh combined-source GPU gates
+and comparative qualification remain pending. No push was attempted; a fresh
+remote query still shows submission at 655ecab8, H100 at 497fc582, and no remote
+`work/h100-integration-20260910` ref. The active checkout's prior dirty status
+was verified unchanged.
