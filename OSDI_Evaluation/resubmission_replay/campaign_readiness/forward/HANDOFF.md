@@ -158,6 +158,24 @@ prefix/count/total/direction/operation interval, and the declared setup →
 first auxiliary placement → no repeated model movement → final retirement
 sequence in instrumented mode. Lean movement remains UNEVALUATED.
 
+GPT2 has one exact tied pair, `transformer.wte.weight` / `lm_head.weight`.
+The unchanged full-resident registrar allocates and copies all 149 parameter
+names (326,074,368 bytes); binding the last name makes the pair share the final
+77,194,752-byte span. The first allocated embedding span is then unbound, not
+free or omitted from the registration. There are 148 nonoverlapping unique
+live weight spans (248,879,616 bytes). Retirement deduplicates the same tensor
+object, so weight D2H is the unique byte count while reclaimed ring capacity
+remains the named allocation count. The reader checks this exact pair, the
+sole unused first allocation, the final tied span, named/unique byte totals,
+and the unique-object retirement receipt; it does not permit arbitrary aliasing.
+
+The first actual GPT2 control exposed two reader-only mistakes in these
+distinctions: final D2H was incorrectly expected to equal named ring bytes,
+and live intervals were incorrectly required to equal all named allocations.
+Both are corrected without producer, scope, runtime or capture changes. The
+original failed reduction is retained; a fresh reduction must re-audit the
+complete captures before any qualification or lean timing claim.
+
 The unchanged A40 resource envelope is 25-GiB weight/ring, 26-GiB Text, 36-GiB
 sampled aggregate GPU allocation with 4-GiB device headroom, 96-GiB sampled
 owned-process RSS with 16-GiB host headroom, and a separate 4-GiB client cap.
@@ -212,12 +230,24 @@ construction/invocation control, not actual-model ablation performance.
 
 ## Focused validation and remaining gates
 
-The three focused files pass 66 tests in 7.07 seconds, with CUDA hidden,
-Python -B, importlib loading and pytest cache disabled. The final invocation
+At initial producer freeze, the three focused files passed 66 tests in 7.07
+seconds, with CUDA hidden, Python -B, importlib loading and pytest cache disabled. That invocation
 started at 2026-09-10 01:42:01 UTC and completed at approximately 01:42:09 UTC.
 An earlier 66-test attempt passed 65 and failed one test injection because a
 validated ledger prefix is immutable. Copying that prefix before corrupting it
 fixed the test; no producer, reader criterion or recorded GPU data changed.
+
+After the GPT2 tied-weight reader correction, the same focused files pass
+83 tests in 8.47 seconds (2026-09-10 02:30:10 to approximately 02:30:19 UTC).
+The immediately preceding attempt at 02:29:35 to approximately 02:29:44 UTC
+passed 69 and failed 14 new fixture constructions because the buffer metadata
+already supplied a `name` field; the correction was test-only. These checks
+overlapped main's qualification-only native controls, not lean timing roles.
+The added tests distinguish named setup bytes from unique retirement bytes,
+exercise complete GPT2 control evidence, and reject untied/foreign/partial
+aliases, missing/duplicate/gapped allocations, the wrong tied span, incorrect
+unique byte totals, shared retired host storage and a false turnover receipt.
+Producer protocol/service hashes stayed unchanged throughout this correction.
 
 ~~~text
 CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 \
@@ -238,9 +268,21 @@ and close, unknown memory, copied-prefix counts/directions/timestamps,
 wire payload bytes/EOF, finite timing and plan-consumer/invocation evidence.
 Temporary adapters restore even when the inherited worker startup raises.
 
-Remaining gates are main's guarded current GPT2 control, actual retained/lean
+Remaining gates are main's independent acceptance of the current GPT2 control, actual retained/lean
 qualification for each selected model, independent reduction of every capture,
 and the optional actual capacity0 counterpart. R9-AI closed actual Llama/Phi
 functional qualification, not these new retained timing modes. H100/L4 and the
 publication 100/1000 campaign remain separate work. An unfavorable qualified
 pilot remains a valid completed experiment.
+
+## Main-owned execution closure
+
+Main subsequently accepted all three actual instrumented controls (8/8 each),
+all three lean default pilots (20/20 each), and all three additional actual
+cache0 comparisons (20/20 checks on each disabled public pairing). The corrected
+reader above was independently reviewed; GPU producer/source remained unchanged.
+See `../../RESULTS_R9AJ_20260910.md` and `../../R9AJ_CUSTODY_20260910.json` for
+the complete evidence, timing limits and preservation index. Avoided estimator
+invocations are established; latency/allocation benefit is not. The original
+failed GPT2 reduction is preserved. These local A40 pilots do not close H100/L4
+qualification or publication repetitions.

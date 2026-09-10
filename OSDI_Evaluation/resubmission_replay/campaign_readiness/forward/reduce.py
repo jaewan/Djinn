@@ -192,7 +192,7 @@ def gpt2_inventory(obs, spec, fingerprint, instance, *, resident, cold=False):
                             "attn.c_proj": [768, 768], "mlp.c_fc": [768, 3072], "mlp.c_proj": [3072, 768]}.items():
             shapes[f"transformer.h.{index}.{name}.weight"] = shape
             shapes[f"transformer.h.{index}.{name}.bias"] = [shape[-1]]
-    intervals = []
+    intervals, bindings = [], {}
     if resident:
         require(set(obs["registrations"]) == {fingerprint}, "resident registration missing/extra")
         reg = obs["registrations"][fingerprint]
@@ -205,16 +205,42 @@ def gpt2_inventory(obs, spec, fingerprint, instance, *, resident, cold=False):
     for name, item in params.items():
         require(item["shape"] == shapes[name] and item["bytes"] == 2 * math.prod(shapes[name])
                 and item["dtype"] == "torch.float16" and item["ring_bound"] is resident, "GPT2 parameter geometry/binding differs")
+        bindings.setdefault((item["storage"], item["pointer"], item["bytes"]), []).append(name)
         if resident:
             offset = item["pointer"] - obs["ring_base_pointer"]
             require(item["device"] == "cuda:0" and item["storage"] == obs["ring_storage"] and offset % 16 == 0
                     and left <= offset < offset+item["bytes"] <= right, "GPT2 parameter escapes own ring interval")
             intervals.append([offset, offset + item["bytes"]])
         else:
-            require(item["device"] == "cpu" and item["pinned"] is True, "retired GPT2 host authority differs")
+            require(item["device"] == "cpu" and item["pinned"] is True
+                    and item["storage"] != obs["ring_storage"] and item["storage_bytes"] == item["bytes"],
+                    "retired GPT2 host authority differs")
+    tied = {"transformer.wte.weight", "lm_head.weight"}
+    require([set(names) for names in bindings.values() if len(names) > 1] == [tied]
+            and sum(item["bytes"] for item in params.values()) == identity["expected_ring_bytes"]
+            and sum(key[2] for key in bindings) == identity["expected_weight_bytes"],
+            "GPT2 exact tied-pair/named/unique weight geometry differs")
     if resident:
-        require(sorted(intervals) == sorted(reg["allocation_intervals"])
-                and all(a[1] <= b[0] for a, b in zip(sorted(intervals), sorted(intervals)[1:])), "GPT2 physical placement intervals differ")
+        # The unchanged full-resident registrar allocates/copies every state-dict
+        # name. Its binder then visits both names of the SAME Parameter; the last
+        # lm_head assignment binds both names to the final span. Retirement, in
+        # contrast, deduplicates id(tensor). Do not confuse allocated named bytes
+        # with the smaller live unique weight footprint, or allow arbitrary aliases.
+        allocated = sorted(tuple(span) for span in reg["allocation_intervals"])
+        live = sorted(set(map(tuple, intervals)))
+        tied_bytes = params["lm_head.weight"]["bytes"]
+        tied_offset = params["lm_head.weight"]["pointer"] - obs["ring_base_pointer"]
+        require(len(allocated) == len(params) and len(live) == len(params)-1
+                and all(left <= a < b <= right and a % 16 == 0 for a, b in allocated)
+                and all(a[1] == b[0] for a, b in zip(allocated, allocated[1:]))
+                and allocated[0][0] == left and allocated[-1][1] == right
+                and set(live) <= set(allocated)
+                and set(allocated)-set(live) == {(left, left+tied_bytes)}
+                and (tied_offset, tied_offset+tied_bytes) == (right-tied_bytes, right)
+                and all(a[1] <= b[0] for a, b in zip(live, live[1:])),
+                "GPT2 allocated named/live tied placement intervals differ")
+    else:
+        require(len({key[0] for key in bindings}) == len(bindings), "retired GPT2 unique host weights share storage")
     expected = p.old_switch.expected_buffer_inventory("A")
     require(set(buffers) == set(expected) and len(buffers) == len(row["buffers"]), "GPT2 buffers missing/extra")
     for name, value in expected.items():
@@ -385,6 +411,15 @@ def audit(spec, reference, native, public, worker, observed, load):
         require(retired["action"] == "retire" and retired["fingerprint"] == fp and retired["success"] is True
                 and public["block_end_ns"] <= public["retirement_start_ns"] <= retired["start_ns"] < retired["end_ns"] <= public["retirement"]["end_ns"]
                 and public["retirement"]["message_type"] == 5 and public["retirement"]["response"]["status"] == "success", "retirement before block end/failed")
+        if spec["model"] == "gpt2":
+            turnover = public["retirement"]["response"]["turnover"]
+            require(turnover["tensor_names"] == 149+24 and turnover["unique_tensor_objects"] == 148+24
+                    and turnover["resident_d2h_bytes"] == identity["expected_weight_bytes"]
+                    and turnover["auxiliary_d2h_bytes"] == identity["expected_aux_bytes"]
+                    and turnover["reusable_ring_bytes"] == identity["expected_ring_bytes"]
+                    and turnover["host_retained_unique_storage_bytes"] == identity["expected_weight_bytes"]+identity["expected_aux_bytes"]
+                    and turnover["host_detached"] is turnover["retired"] is turnover["device_synchronized"] is True,
+                    "GPT2 retirement named/unique transfer receipt differs")
         return dict(one_retained_model=True, final_sessions_cleaned=count)
     checks("public.retained_placement_and_lifecycle", retained)
     cache = checks("actual_plan_cache_counters_and_invocations", lambda: audit_cache(observed["cache"],
@@ -513,7 +548,7 @@ def copy_history(report, spec):
         elif index == 2:
             expected["buffer_h2d_bytes"] = identity["expected_aux_bytes"]
         elif index == len(observations)-1:
-            expected["weight_d2h_bytes"] = identity["expected_ring_bytes"]
+            expected["weight_d2h_bytes"] = identity["expected_weight_bytes"]
             expected["buffer_d2h_bytes"] = identity["expected_aux_bytes"]
         require(delta == expected, "setup/first auxiliary/request/final movement differs")
         if index:

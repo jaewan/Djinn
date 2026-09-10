@@ -1,6 +1,6 @@
 # Djinn resubmission: research charter and gated execution specification
 
-Updated: 2026-09-10 UTC. Revision: **R9-AI actual-model qualification closed; R9-AJ switching and overhead pilots in parallel preparation**.
+Updated: 2026-09-10 UTC. Revision: **R9-AJ actual200 switching and original-model P128/cache pilots closed; bounded retirement contrast prepared next**.
 **Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; active work: §14.57.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.
 Reuse of the original contribution, accurate prose and benchmark families is
@@ -7851,3 +7851,73 @@ plus74common/unchanged guard tests. All three forward control scopes have
 verified local checkpoints; their new retained/lean GPU qualification remains
 pending. Exact captures, timing boundaries and subsequent acceptance live in
 the R9-AJ result record above. Original cloud and publication gates remain open.
+
+**R9-AJ actual200 accepted2026-09-10:** the independently sealed reduction now
+passes418/418 checks for both complete200-request arms. All six switching GPU
+roles captured the unchanged producer at`877a889`; the integrated reader and
+forward preparation are committed separately at`ef5e83a`. Independent read-only
+audit passes410/410 checks and rejects four specified artifact mutations. Both
+arms observe116hits/84misses/83evictions. Actual trace weight H2D is
+1,005,916,807,168B in each arm; Djinn additionally issues991,433,342,976B trace
+weight D2H during retirement. These are copy-API observations, not hardware
+counters. This is a controlled25GiB weight budget: the selected model roster
+fits the A40's physical HBM in aggregate, so this cell is not an oversized-model
+capacity demonstration.
+
+Summed response time is321.103s native versus411.941s public; summed generation
+operation time276.742s versus288.282s, and victim-retirement operation time0.190s
+versus77.308s. The endpoints remain complete CPU output versus complete public
+wire output. Full trace episodes are330.627s versus450.956s; setup-through-final
+observation is440.306s versus485.414s. Preserve all endpoints, including capture
+and integrity work outside response timers; do not select a favorable endpoint
+or call nested operation intervals an additive causal decomposition. The native
+post-trace tail includes host-image integrity checking, not just ordinary close.
+This single instrumented fixed-trace pilot establishes neither a publication
+ratio nor a stable regression. The short control's unexplained slowdown remains
+preserved; it does not recur as a broad sustained pattern in this full trace.
+
+The largest observed interval difference now identifies a **bounded next causal
+question**, not a selected production optimization: with identical authoritative
+host-image allocation in both modes, does reusing the immutable image instead
+of reconstructing resident weights D2H reduce retirement cost without changing
+outputs, ownership/fences, host/device budgets or auxiliary-buffer preservation?
+Any such change needs a separate scope and requalification. First finish the
+already selected original GPT2/Phi2/Llama7B retained P128 controls and short lean
+pilots; do not displace them with an open-ended optimization effort. The GPT2
+acquisition completed, but its first reduction rejected movement accounting;
+that capture is preserved and under review, not accepted. Phi2's independent
+untimed reference may proceed while this reader/observation issue is resolved.
+Original cloud qualification and publication repetition remain later gates.
+
+**R9-AJ closed2026-09-10:** actual200 remains418/418. Original GPT2/Phi2/Llama7B
+instrumented controls now qualify8/8 each, lean two-warmup/five-measured pilots
+20/20 each, and all three actual cache-zero comparisons qualify. The GPT2
+reader's named-allocation versus tied-unique-binding error was corrected with
+83 focused forward tests and independent review; its failed reduction is
+preserved. Runtime/acquisition source did not change. Across24 serial guarded
+GPU roles, ownership/resource/source gates and final cleanup pass; the card is
+left without compute contexts. Total focused preparation/correction coverage is
+236 passing cases across separate commands, not a full repository suite.
+
+Five-measured-call native/public response medians are13.543/80.297ms (GPT2),
+28.517/174.981ms (Phi2), and38.884/119.883ms (Llama7B), for their full P128 CPU
+logit outputs and complete public wire endpoint. Keep close/capture/setup and
+whole-episode accounting separate. No publication ratio, small fixed tax or
+causal RPC attribution follows. All three cache controls avoid six successful
+estimates over seven calls (one warmup hit plus five measured hits), preserving
+all outputs and consumed plans. This establishes actual cache work avoidance,
+not an end-to-end speedup or plan-driven allocation/no-OOM guarantee. All ranges,
+cache0 timing, artifacts and source identities are in the R9-AJ results record.
+Copy-only custody is indexed by `OSDI_Evaluation/resubmission_replay/R9AJ_CUSTODY_20260910.json`;
+its linked manifest remains authoritative and same-disk only.
+
+The next bounded engineering/scientific question is the measured retirement
+cost, using `campaign_readiness/RETIREMENT_WORK_ORDER_R9AK_20260910.md` under the
+replay directory. Main has read/reviewed that parallel preparation. It preserves
+equal authoritative-image allocation, source layouts, ownership/fences,
+auxiliary updates, fail-closed handling and a strong unchanged comparator; it
+does not infer saved time from bytes or change a production default. R9-AK is
+prepared, not executed. Remaining paper-level work is qualified cloud/original
+cells and prospective publication repetitions followed by claim/prose
+reconciliation. The owner-selected original contribution remains the basis;
+additional novelty/application hunting is not substituted for those steps.
