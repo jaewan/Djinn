@@ -1,5 +1,18 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Deferred evidence diagnostic completed, 2026-09-10:** source `7fdfe7b` moves
+bounded copy-marker persistence outside phase service intervals without changing
+production placement or fences. One fresh A40 capture passes the corrected
+reader: 23 base checks, all 32 deferred markers, physical placement and cleanup;
+40 focused CPU tests pass. Warmed server park is 38–40 ms and restore 25–28 ms.
+These are diagnostic observations, not a paired runtime speedup. The original
+reader's return/session-schema error and failed audit are preserved. See
+`OSDI_Evaluation/resubmission_fleet/idle_signal/DEFERRED_PROFILE_20260910.md`.
+Next: qualify a mixed immediate/tool schedule and a capable demand-eviction or
+recompute policy before pressure comparison. Separate physical qualification
+from client journaling/sampling in service timing. Pure-tool policy equivalence
+and the absence of comparative C2/C3 evidence remain unchanged.
+
 **Phase attribution correction, 2026-09-10:** two real warmed profiles and a CPU
 probe locate substantial critical-path cost in the evaluation shutdown observer:
 four real fsync calls around each placement copy. The actual marker takes about
