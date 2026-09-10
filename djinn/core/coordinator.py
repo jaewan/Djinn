@@ -1496,10 +1496,24 @@ class DjinnCoordinator:
         guess it from tensor shape (WS-0d). Returns 'unknown' absent a signal."""
         return "unknown"
     
-    async def _send_tcp_request(self, server_address: str, msg_type: int, data: bytes):
+    async def _send_tcp_request(self, server_address: str, msg_type: int, data: bytes,
+                                *, registration_timeout: Optional[float] = None):
         """Bound connection, channel admission, request, response and cleanup."""
         from djinn.wire.owned_response import MODEL_RPC_TIMEOUT_SECONDS
-        async with asyncio.timeout(MODEL_RPC_TIMEOUT_SECONDS):
+        timeout = MODEL_RPC_TIMEOUT_SECONDS
+        if registration_timeout is not None:
+            import math
+            from djinn.wire.transport.protocol import MessageType
+            if (msg_type != MessageType.REGISTER_MODEL
+                    or isinstance(registration_timeout, bool)
+                    or not isinstance(registration_timeout, (float, int))
+                    or not math.isfinite(registration_timeout) or registration_timeout <= 0):
+                raise ValueError('registration timeout requires REGISTER_MODEL and a finite positive budget')
+            # Ghost loading already has a model-size-aware outer budget. Do not
+            # truncate it to the model-execution default inside this wrapper.
+            # Ordinary execution and other control operations retain their cap.
+            timeout = registration_timeout
+        async with asyncio.timeout(timeout):
             return await self._send_tcp_request_impl(server_address, msg_type, data)
 
     async def _send_tcp_request_impl(self, server_address: str, msg_type: int, data: bytes):
@@ -2693,18 +2707,23 @@ class DjinnCoordinator:
                     _reg_timeout = float(os.environ.get("DJINN_MODEL_REGISTRATION_TIMEOUT_S", "120"))
                 except (TypeError, ValueError):
                     _reg_timeout = 120.0
+                import math
+                if not math.isfinite(_reg_timeout) or _reg_timeout <= 0:
+                    raise ValueError('model registration timeout must be finite and positive')
                 try:
                     response_msg_type, response_data = await asyncio.wait_for(
                         self._send_tcp_request(
                             server_address,
                             MessageType.REGISTER_MODEL,
-                            serialized
+                            serialized,
+                            registration_timeout=_reg_timeout,
                         ),
                         timeout=_reg_timeout
                     )
                 except asyncio.TimeoutError:
                     raise RuntimeError(
-                        f"Model registration timed out after {_reg_timeout:.0f}s. "
+                        f"Model registration timed out after {time.perf_counter() - send_start:.1f}s "
+                        f"(configured budget {_reg_timeout:.0f}s). "
                         f"Server may be loading model {resolved_model_id} from HuggingFace. "
                         f"This is expected for large models on first registration."
                     )

@@ -34,3 +34,23 @@ On a completed short gate, acquire P48/G50 only with a separate work-order
 extension. On a resource abort, preserve artifacts and identify the phase and
 observed memory categories before selecting further work. Do not call that a
 model correctness failure, baseline victory, or general device-capacity limit.
+
+## Causal repair extension after the first G2 attempt
+
+The first actual70B attempt ended after 926.34 seconds overall. The configured
+2410-second registration wait was cut off by the owning-transport wrapper's
+300-second default. No resource guard fired; no generation occurred; cleanup
+completed. The client misleadingly reported the configured budget as elapsed
+time. The capture is preserved as `actual70b_g2_v1`, not a capacity failure.
+
+The repair propagates the explicit ghost-registration budget through that
+wrapper, only for REGISTER_MODEL. Other operations keep their default. CPU
+tests reproduce the lost-override failure and check default caps, cancellation,
+invalid budgets, and measured-versus-configured error reporting.
+
+Before a second actual70B attempt, run one fresh TinyLlama G4 public
+qualification with the repaired runtime. If that passes, a single fresh G2
+attempt is authorized by this work order with the same checkpoint, input,
+34 GiB ring, slots, exact oracle, 3600-second deadline and resource guards.
+This is a changed-source causal check, not another unchanged trial. No further
+attempt, resource widening, or G50 extension is included.
