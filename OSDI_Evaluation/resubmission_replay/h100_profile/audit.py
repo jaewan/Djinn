@@ -277,7 +277,7 @@ def worker_custody(root, report, worker_trace, receipt):
     if arm != "djinn":
         actor = ag.saved_worker_custody(root, report, None, receipt)
         saved = support.read_json(root / "worker_result.json")
-        mode_observation(saved["instrumentation"], worker_trace)
+        mode_observation(saved["actual"], worker_trace)
         for ep in saved["episodes"]:
             mode_observation(ep["begin_actual"], worker_trace)
             mode_observation(ep["end_actual"], worker_trace)

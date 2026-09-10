@@ -136,6 +136,33 @@ def test_actual_entrypoint_refuses_small_cpu_fixture():
         audit.specification(baseline_fixture()[0], actual=True)
 
 
+@pytest.mark.parametrize("arm", ["retained", "recompute"])
+@pytest.mark.parametrize("foreign_wrapper", [False, True])
+def test_baseline_saved_worker_uses_real_actual_key(tmp_path, monkeypatch, arm, foreign_wrapper):
+    """Baseline worker_result has actual; instrumentation belongs to Djinn."""
+    import json
+    report, _client, worker_trace, _references, _arrays = baseline_fixture(arm)
+    saved = {"actual": deepcopy(audit.ag.actual_mode(report["final"]["worker_resources"])),
+             "episodes": [{"begin_actual": deepcopy(audit.ag.actual_mode(ep["mode_before"])),
+                           "end_actual": deepcopy(audit.ag.actual_mode(ep["mode_after"]))}
+                          for ep in report["episodes"]]}
+    if foreign_wrapper:
+        saved["actual"]["actual_callable"]["source_file"] = "/fixture/foreign_wrapper.py"
+    (tmp_path / "worker_result.json").write_text(json.dumps(saved))
+    prior_calls = []
+    def prior_gate(root, selected_report, source, receipt):
+        prior_calls.append((root, selected_report, source, receipt))
+        return 123
+    monkeypatch.setattr(audit.ag, "saved_worker_custody", prior_gate)
+    if foreign_wrapper:
+        with pytest.raises(ValueError):
+            audit.worker_custody(tmp_path, report, worker_trace, {"fixture_receipt": True})
+    else:
+        assert audit.worker_custody(tmp_path, report, worker_trace, {"fixture_receipt": True}) == 123
+    assert len(prior_calls) == 1
+    assert prior_calls[0] == (tmp_path, report, None, {"fixture_receipt": True})
+
+
 def test_djinn_complete_diagnostic_uses_real_service_alignment_helpers():
     from OSDI_Evaluation.resubmission_replay.response_attribution.test_service_reduce import fixture
     from OSDI_Evaluation.resubmission_replay.whitebox_13b_timing.test_reduce import rewrite
