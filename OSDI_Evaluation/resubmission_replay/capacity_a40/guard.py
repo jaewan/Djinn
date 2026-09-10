@@ -32,6 +32,7 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--log-dir',required=True)
     p.add_argument('--timeout-s',type=int,default=3600)
+    p.add_argument('--runner',choices=['native','public'],default='native')
     p.add_argument('args',nargs=argparse.REMAINDER)
     a=p.parse_args()
     args=a.args[1:] if a.args[:1]==['--'] else a.args
@@ -52,7 +53,8 @@ def main():
         if psutil.virtual_memory().available<14*2**30:
             raise RuntimeError('insufficient initial host headroom')
         base_swap=psutil.swap_memory().used
-        cmd=[sys.executable,str(Path(__file__).with_name('run.py')),*args]
+        runner = 'run.py' if a.runner == 'native' else 'public_qualification.py'
+        cmd=[sys.executable,str(Path(__file__).with_name(runner)),*args]
         (log/'command.json').write_text(json.dumps(cmd))
         output=stack.enter_context((log/'process.log').open('w'))
         samples=stack.enter_context((log/'samples.jsonl').open('w'))
