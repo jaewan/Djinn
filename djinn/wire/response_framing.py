@@ -32,27 +32,33 @@ def abort_response(writer) -> None:
     except Exception:
         pass
     try:
-        writer.close()
+        if not writer.is_closing():
+            writer.close()
     except Exception:
         pass
 
 
-async def write_bounded_response(writer, message_type: int, body: bytes) -> None:
-    """Send immutable serialized bytes under one total 60-second deadline.
+async def write_bounded_response(writer, message_type: int, body) -> None:
+    """Send retained wire bytes/views under one total 60-second deadline.
 
     The body remains owned throughout this coroutine. Every transmitted view
-    retains that same immutable bytes owner if a transport queues the view;
-    transports that copy a view own their copy instead. No borrowed tensor or
-    reusable scratch buffer is exposed, and drain() is not treated as a storage
-    release or client-receipt fence.
+    retains its backing owner if a transport queues the view; transports that
+    copy a view own their copy instead. Segmented producers must own completed
+    CPU results and prohibit mutation through transmission. No reusable scratch
+    buffer is exposed. drain() is not a client-receipt or storage-release fence.
 
     After an initial drain, write the header and then each bounded body view,
     draining after every write. Restore the original watermarks and drain once
     more before returning. A single writer must serialize this connection's
     responses, as required by the existing MessageType protocol.
     """
-    if not isinstance(body, bytes):
-        raise TypeError("response body must be immutable serialized bytes")
+    from .result_segments import ResultSegments
+    if isinstance(body, ResultSegments):
+        parts = body.parts
+    elif isinstance(body, bytes):
+        parts = (body,)
+    else:
+        raise TypeError("response body must be immutable bytes or owned result segments")
     header = bytes([message_type]) + len(body).to_bytes(8, "big")
     transport = writer.transport
     original_low, original_high = transport.get_write_buffer_limits()
@@ -75,10 +81,11 @@ async def write_bounded_response(writer, message_type: int, body: bytes) -> None
 
             write(header)
             await writer.drain()
-            view = memoryview(body)
-            for offset in range(0, len(body), RESPONSE_CHUNK_BYTES):
-                write(view[offset:offset + RESPONSE_CHUNK_BYTES])
-                await writer.drain()
+            for part in parts:
+                view = memoryview(part)
+                for offset in range(0, len(view), RESPONSE_CHUNK_BYTES):
+                    write(view[offset:offset + RESPONSE_CHUNK_BYTES])
+                    await writer.drain()
 
             transport.set_write_buffer_limits(high=original_high, low=original_low)
             restored = True
@@ -96,3 +103,21 @@ async def write_bounded_response(writer, message_type: int, body: bytes) -> None
                 transport.set_write_buffer_limits(high=original_high, low=original_low)
             except Exception:
                 pass
+
+
+async def close_bounded_writer(writer, *, abort=False):
+    """Bound one connection cleanup, including a cancelled partial request.
+
+    On error the partial frame is abandoned immediately. A subsequent task
+    cancellation also aborts synchronously; no detached close task is created.
+    """
+    try:
+        if abort:
+            abort_response(writer)
+        else:
+            writer.close()
+        async with asyncio.timeout(RESPONSE_CLOSE_TIMEOUT_SECONDS):
+            await writer.wait_closed()
+    except BaseException:
+        abort_response(writer)
+        raise

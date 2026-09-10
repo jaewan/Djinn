@@ -440,93 +440,38 @@ def schedule(graph=None, profile=None):
 # PHASE 1: GRAPH CACHING API
 # ============================================================================
 
-def execute_model(model, inputs, use_cache=True, use_blocks=True, **kwargs):
+def execute_model(model, inputs, use_cache=False, use_blocks=False, **kwargs):
+    """Invoke a model once, preserving its own local or remote forward route.
+
+    This convenience API performs no graph capture, compilation, device moves,
+    or execution fallback. Reusable legacy graphs and block compilation are
+    explicitly unsupported; their previous defaults claimed mechanisms that
+    were not implemented. Ordinary models run locally. A configured remote
+    runtime requires a DjinnModelWrapper so it cannot silently execute locally.
     """
-    Execute model with graph caching and block compilation.
+    if use_cache or use_blocks:
+        raise NotImplementedError(
+            "execute_model does not support cached graphs or block compilation; "
+            "pass use_cache=False and use_blocks=False for direct invocation."
+        )
+    from .backend.runtime.initialization import _runtime_state
+    from .frontend.core.model_loader_interceptor import DjinnModelWrapper
+    from .config import get_config
 
-    Phase 1 (Graph Caching): Eliminate repeated graph capture (450ms)
-    Phase 2 (Block Compilation): Reduce RPC calls from 1500 to 15 (285ms)
-
-    Args:
-        model: PyTorch model
-        inputs: Input tensor(s)
-        use_cache: Whether to use graph cache (default: True)
-        use_blocks: Whether to compile to blocks (default: True)
-        **kwargs: Additional execution options
-
-    Returns:
-        Model output (same as direct model call)
-
-    Performance:
-        Cold start (first run):    ~550ms (capture + compile + execute)
-        Warm with cache+blocks:    ~40ms (14x faster!)
-
-    Example:
-        >>> model = GPT2LMHeadModel.from_pretrained('gpt2')
-        >>> inputs = torch.randint(0, 50257, (8, 128))
-        >>>
-        >>> # First execution (cold)
-        >>> output = djinn.execute_model(model, inputs)  # 550ms
-        >>>
-        >>> # Subsequent executions (warm with caching + blocks)
-        >>> output = djinn.execute_model(model, inputs)  # 40ms
-
-    Notes:
-        - Requires input shape to be constant for cache hits
-        - After fine-tuning, call invalidate_model_cache(model)
-        - Cache automatically evicts LRU entries when full (default 100 models)
-    """
-    from .server.graph_cache import get_graph_cache
-    from .server.block_compiler import get_block_compiler
-
-    cache = get_graph_cache()
-    
-    # Phase 1: Get or capture graph (handles caching internally)
-    graph = cache.get_or_capture(
-        model, 
-        inputs, 
-        force_recapture=not use_cache
+    remote_configured = bool(
+        _runtime_state.coordinator or _runtime_state.server_address
+        or get_config().network.remote_server_address
     )
-    
-    # Phase 2: Compile to blocks (100x RPC reduction)
-    if use_blocks:
-        try:
-            compiler = get_block_compiler()
-            blocks = compiler.compile_model(model, inputs)
-            
-            if blocks:
-                # Execute blocks instead of full graph
-                from .server.block_compiler import BlockExecutor
-                executor = BlockExecutor()
-                
-                # Prepare input dict
-                if isinstance(inputs, torch.Tensor):
-                    input_dict = {blocks[0].input_names[0]: inputs}
-                else:
-                    input_dict = {blocks[0].input_names[0]: inputs}
-                
-                # Execute blocks and return final output
-                outputs = executor.execute_blocks(blocks, input_dict)
-                
-                # Return final output tensor
-                return list(outputs.values())[-1]
-        
-        except Exception as e:
-            logger.debug(f"Block compilation failed: {e}, falling back to graph execution")
-            # Fall through to standard execution
-
-    # Fallback: Execute full graph or direct model call
-    try:
-        # Try to use graph executor if available
-        from .server.executor import SimpleExecutor
-        executor = SimpleExecutor()
-        return executor.execute_graph(graph, inputs)
-    except Exception:
-        # Fallback: Direct model call (works without full Djinn setup)
-        if isinstance(inputs, (list, tuple)):
-            return model(*inputs)
-        else:
-            return model(inputs)
+    if remote_configured and not isinstance(model, DjinnModelWrapper):
+        raise RemoteExecutionError(
+            "execute_model received an ordinary model with a configured remote "
+            "runtime. Use the registered-model API or a DjinnModelWrapper; "
+            "local execution is not an implicit fallback."
+        )
+    # Calling the module (rather than its saved original forward) preserves the
+    # existing ghost-model remote interceptor, forward hooks, and native errors.
+    args = tuple(inputs) if isinstance(inputs, (list, tuple)) else (inputs,)
+    return model(*args, **kwargs)
 
 
 def invalidate_model_cache(model):

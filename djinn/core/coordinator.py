@@ -542,6 +542,11 @@ class DjinnCoordinator:
         transport = transport_selector.select_transport(tensor, metadata)
         print(f"  Transport: {transport.name}")
         
+        if not getattr(transport, "supports_tensor_transfer", True):
+            raise NotImplementedError(
+                "legacy TCP tensor-transfer protocol is unsupported; use model, subgraph or state RPCs"
+            )
+
         # Register GPU memory (if needed)
         if tensor.is_cuda and hasattr(self.memory_manager, 'register'):
             self.memory_manager.register(tensor, transfer_id)
@@ -563,8 +568,8 @@ class DjinnCoordinator:
         if success:
             print(f"✓ Transfer {transfer_id} complete")
         else:
-            print(f"✗ Transfer {transfer_id} failed")
-            
+            raise RuntimeError(f"Transfer {transfer_id} failed")
+
         return transfer_id
 
     async def receive_tensor(
@@ -1491,7 +1496,13 @@ class DjinnCoordinator:
         guess it from tensor shape (WS-0d). Returns 'unknown' absent a signal."""
         return "unknown"
     
-    async def _send_tcp_request(self, server_address: str, msg_type: int, data: bytes) -> tuple[int, bytes]:
+    async def _send_tcp_request(self, server_address: str, msg_type: int, data: bytes):
+        """Bound connection, channel admission, request, response and cleanup."""
+        from djinn.wire.owned_response import MODEL_RPC_TIMEOUT_SECONDS
+        async with asyncio.timeout(MODEL_RPC_TIMEOUT_SECONDS):
+            return await self._send_tcp_request_impl(server_address, msg_type, data)
+
+    async def _send_tcp_request_impl(self, server_address: str, msg_type: int, data: bytes):
         """
         Send TCP request to server using message-type protocol.
 
@@ -1517,6 +1528,41 @@ class DjinnCoordinator:
             return await self._send_tensor_process_request(
                 server_address, int(msg_type), data
             )
+        if int(msg_type) == 0x06:
+            # Same wire-v2 response, with final client tensor storage filled
+            # directly. Control/test adapters may still return legacy bytes;
+            # execute_remote_model accepts either representation explicitly.
+            from djinn.wire.owned_response import request_owned_model, OwnedModelResponse
+            enabled = bool(os.environ.get('DJINN_TRAFFIC_RECEIPTS_PATH'))
+            on_sent = None
+            if enabled:
+                from djinn.wire.traffic_accounting import frame_payload_sha256, record_application_frame
+                request_id = 'transport:6'
+                try:
+                    from .secure_serializer import SecureSerializer
+                    fields = SecureSerializer.deserialize_request(data)
+                    request_id = str(fields.get('_request_id') or request_id)
+                except Exception:
+                    # Existing binary requests have no generic control ID.
+                    pass
+                def on_sent():
+                    record_application_frame(
+                        endpoint='client', direction='client_to_server', message_type=6,
+                        serialized_frame_bytes=9 + len(data), logical_tensor_payload_bytes=0,
+                        request_id=request_id, category='control', frame_sha256=frame_payload_sha256(data),
+                    )
+            response_type, response = await request_owned_model(
+                server_address, data, hash_frame=enabled, on_request_sent=on_sent,
+            )
+            if enabled:
+                owned = isinstance(response, OwnedModelResponse)
+                record_application_frame(
+                    endpoint='client', direction='server_to_client', message_type=6,
+                    serialized_frame_bytes=9 + (response.wire_body_bytes if owned else len(response)),
+                    logical_tensor_payload_bytes=0, request_id=request_id, category='control',
+                    frame_sha256=response.frame_sha256 if owned else frame_payload_sha256(response),
+                )
+            return response_type, response
         # State, phase, and raw-subgraph paths attach richer receipts at their
         # own boundary.  All remaining framed RPCs are control traffic and must
         # still be visible to the experiment (notably capability negotiation).
@@ -1622,8 +1668,11 @@ class DjinnCoordinator:
             # ✅ ALWAYS close connection (server closes its end too)
             try:
                 if 'writer' in locals() and writer is not None and not writer.is_closing():
-                    writer.close()
-                    await writer.wait_closed()
+                    # Failed or cancelled sends may have an unflushable queue.
+                    # Abort it before awaiting bounded close; never let cleanup
+                    # defeat an enclosing RPC timeout.
+                    from djinn.wire.response_framing import close_bounded_writer
+                    await close_bounded_writer(writer, abort=True)
             except Exception as e:
                 logger.debug(f"Error closing connection: {e}")
 
@@ -1668,12 +1717,8 @@ class DjinnCoordinator:
                 return response_msg_type, response_data
             except BaseException:
                 self._state_program_connections.pop(server_address, None)
-                if not writer.is_closing():
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
+                from djinn.wire.response_framing import abort_response
+                abort_response(writer)
                 raise
 
     async def _send_tensor_process_request(
@@ -1715,12 +1760,8 @@ class DjinnCoordinator:
                 return response_msg_type, response_data
             except BaseException:
                 self._tensor_process_connections.pop(server_address, None)
-                if not writer.is_closing():
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
+                from djinn.wire.response_framing import abort_response
+                abort_response(writer)
                 raise
 
     async def _state_request(
@@ -2972,7 +3013,17 @@ class DjinnCoordinator:
             
             # Deserialize response using binary protocol
             try:
-                if profiler and profiler.enabled:
+                from djinn.wire.owned_response import OwnedModelResponse
+                if isinstance(response_data, OwnedModelResponse):
+                    result, metrics, status, error_message = (
+                        response_data.result, response_data.metrics,
+                        response_data.status, response_data.message,
+                    )
+                    if profiler and profiler.enabled:
+                        profiler.record_phase('client_owned_receive',
+                            response_data.timings_ms['body_receive_and_parse_ms'],
+                            metadata=dict(response_data.timings_ms, response_bytes=response_data.wire_body_bytes))
+                elif profiler and profiler.enabled:
                     deserialize_start = time.perf_counter()
                     result, metrics, status, error_message = ModelExecutionSerializer.deserialize_execute_response(response_data)
                     profiler.record_phase(
@@ -2983,8 +3034,7 @@ class DjinnCoordinator:
                 else:
                     result, metrics, status, error_message = ModelExecutionSerializer.deserialize_execute_response(response_data)
             except Exception:
-                logger.error(f"⚠️  Failed to parse EXECUTE_MODEL response ({len(response_data)} bytes)")
-                logger.error(f"Response head: {response_data[:32].hex()}")
+                logger.error('Failed to parse EXECUTE_MODEL response')
                 raise
 
             if status == 'success':

@@ -251,12 +251,15 @@ def test_plants_1_8_10_15_17_18_two_sessions_share_physical_text(tp_worker):
             output_mode="audit",
         )
         torch.testing.assert_close(second["loss"], second_native, rtol=1e-7, atol=1e-8)
+        assert second["R_guard_snapshot_bytes"] == ctx.runtime.physical_inventory()["R_bytes"]
+        assert second["R_guard_snapshot_bytes"] > 0
 
         replay = await _execute(
             client_a, ctx, adopted_a, "session-a", 1, "step-2",
             output_mode="audit",
         )
         assert replay["replayed"] is True
+        assert replay["R_guard_snapshot_bytes"] == second["R_guard_snapshot_bytes"]
         torch.testing.assert_close(replay["loss"], second["loss"], rtol=0, atol=0)
 
         with pytest.raises(StateTransitionCollisionError):

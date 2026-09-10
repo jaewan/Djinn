@@ -1,10 +1,9 @@
 """
 TCP transport for Djinn.
 
-Provides reliable fallback when DPDK is not available.
-Uses length-prefixed framing for tensor transfers.
-
-Performance: ~10 Gbps (limited by TCP, not hardware)
+Registered model/subgraph/state RPCs use their versioned coordinator protocols.
+The historical raw tensor-transfer sender has no compatible server and refuses
+before effects; this module does not claim a measured transport throughput.
 """
 
 import asyncio
@@ -24,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 class TCPTransport(Transport):
     """TCP transport implementation with length-prefixed framing."""
+
+    supports_tensor_transfer = False
 
     @property
     def name(self) -> str:
@@ -106,110 +107,17 @@ class TCPTransport(Transport):
         transfer_id: str,
         metadata: Dict
     ) -> bool:
+        """Refuse the retired transfer-ID protocol before any I/O or allocation.
+
+        The active worker accepts MessageType framing. This legacy transport's
+        transfer-ID-first format has no matching listener; a local write must
+        never masquerade as successful server acceptance. Registered model,
+        subgraph and versioned-state RPCs use the supported coordinator paths.
         """
-        Send tensor to target via TCP.
-
-        Protocol:
-            [4 bytes: transfer_id length]
-            [N bytes: transfer_id (UTF-8)]
-            [4 bytes: metadata length]
-            [N bytes: metadata (JSON)]
-            [8 bytes: tensor size in bytes]
-            [N bytes: tensor data]
-        """
-        conn = None
-        success = False
-
-        try:
-            # Parse target (host:port)
-            if ':' in target:
-                host, port_str = target.rsplit(':', 1)
-                port = int(port_str)
-            else:
-                host = target
-                port = self.data_port
-
-            logger.info(f"TCP send: {tensor.shape} to {host}:{port}")
-
-            # Use connection pool
-            conn = await self._connection_pool.acquire(target)
-
-            # ✅ OPTIMIZATION: Zero-copy serialization using memoryview
-            # Move tensor to CPU if needed (with optimization)
-            if tensor.is_cuda:
-                # Use non-blocking transfer if possible
-                cpu_tensor = tensor.cpu(non_blocking=True).contiguous()
-            else:
-                # Tensor is already on CPU
-                cpu_tensor = tensor.contiguous()
-
-            # ✅ OPTIMIZATION: Use storage buffer for zero-copy serialization
-            # This eliminates the numpy copy by directly accessing tensor storage
-            try:
-                # Calculate expected size first
-                expected_size = cpu_tensor.numel() * cpu_tensor.element_size()
-
-                # Ensure tensor is contiguous (should already be from earlier)
-                if not cpu_tensor.is_contiguous():
-                    cpu_tensor = cpu_tensor.contiguous()
-
-                # Get tensor storage and create memoryview directly from it
-                storage = cpu_tensor.storage()
-                tensor_bytes = memoryview(storage).cast('B')  # Cast to bytes
-
-                # Verify the memoryview size matches expected
-                if len(tensor_bytes) < expected_size:
-                    logger.warning(f"Storage size too small: expected {expected_size}, got {len(tensor_bytes)}")
-                    raise ValueError("Size mismatch")
-
-                # Create a view of just the data we need
-                tensor_bytes = tensor_bytes[:expected_size]
-
-            except Exception as e:
-                # Fallback to standard method if storage access fails
-                logger.debug(f"Storage access failed ({e}), using fallback")
-                tensor_bytes = cpu_tensor.numpy().tobytes()
-                expected_size = len(tensor_bytes)
-
-            # Serialize metadata
-            metadata_json = json.dumps(metadata).encode('utf-8')
-
-            # Send transfer_id
-            transfer_id_bytes = transfer_id.encode('utf-8')
-            conn.writer.write(struct.pack('>I', len(transfer_id_bytes)))
-            conn.writer.write(transfer_id_bytes)
-
-            # Send metadata
-            conn.writer.write(struct.pack('>I', len(metadata_json)))
-            conn.writer.write(metadata_json)
-
-            # Send message type so server can parse payload framing correctly
-            conn.writer.write(struct.pack('B', MessageType.SINGLE_TENSOR))
-
-            # Send tensor size
-            conn.writer.write(struct.pack('>Q', expected_size))
-
-            # Send tensor data (in chunks to avoid memory pressure)
-            chunk_size = self._central_config.network.chunk_size
-            offset = 0
-            while offset < len(tensor_bytes):
-                chunk = tensor_bytes[offset:offset + chunk_size]
-                conn.writer.write(chunk)
-                await conn.writer.drain()
-                offset += len(chunk)
-
-            success = True
-            logger.info(f"TCP send complete: {expected_size} bytes")
-            return True
-
-        except Exception as e:
-            logger.error(f"TCP send failed: {e}")
-            return False
-
-        finally:
-            # Always release connection to pool
-            if conn:
-                await self._connection_pool.release(conn, success=success)
+        raise NotImplementedError(
+            'legacy TCP tensor-transfer protocol is unsupported; use registered '
+            'model, subgraph or versioned-state RPCs'
+        )
 
     async def send_multi_tensor(
         self,
@@ -219,130 +127,17 @@ class TCPTransport(Transport):
         metadata: Dict,
         max_retries: Optional[int] = None  # ✅ NEW: Retry on transient failures
     ) -> bool:
+        """Refuse the retired transfer-ID protocol before any I/O or allocation.
+
+        The active worker accepts MessageType framing. This legacy transport's
+        transfer-ID-first format has no matching listener; a local write must
+        never masquerade as successful server acceptance. Registered model,
+        subgraph and versioned-state RPCs use the supported coordinator paths.
         """
-        Send multiple tensors using pooled connection with retry logic.
-
-        CHANGE: Use connection pool + retry logic for robust error handling.
-        This provides ~5ms improvement per operation + reliability.
-        """
-        if max_retries is None:
-            max_retries = self._central_config.network.max_retry_attempts
-
-        last_error = None
-
-        for attempt in range(max_retries):
-            conn = None
-            success = False
-
-            try:
-                # Parse target (host:port)
-                if ':' in target:
-                    host, port_str = target.rsplit(':', 1)
-                    port = int(port_str)
-                else:
-                    host = target
-                    port = self.data_port
-
-                logger.info(f"TCP multi-tensor send: {len(tensors)} tensors to {host}:{port}")
-
-                # ✅ ACQUIRE FROM POOL (replaces open_connection)
-                conn = await self._connection_pool.acquire(target)
-
-                # Move all tensors to CPU and make contiguous (with optimization)
-                cpu_tensors = [
-                    (t.cpu(non_blocking=True) if t.is_cuda else t).contiguous()
-                    for t in tensors
-                ]
-
-                # Send transfer_id
-                transfer_id_bytes = transfer_id.encode('utf-8')
-                conn.writer.write(struct.pack('>I', len(transfer_id_bytes)))
-                conn.writer.write(transfer_id_bytes)
-
-                # Send metadata (without tensor data)
-                metadata_json = json.dumps(metadata).encode('utf-8')
-                conn.writer.write(struct.pack('>I', len(metadata_json)))
-                conn.writer.write(metadata_json)
-
-                # Send message type followed by number of tensors
-                conn.writer.write(struct.pack('B', MessageType.MULTI_TENSOR))
-                conn.writer.write(struct.pack('B', len(tensors)))
-
-                # Send each tensor
-                for i, tensor in enumerate(cpu_tensors):
-                    # ✅ OPTIMIZATION: Zero-copy serialization for multi-tensor
-                    try:
-                        # Calculate size first to ensure correctness
-                        expected_size = tensor.numel() * tensor.element_size()
-
-                        # Ensure tensor is contiguous
-                        contiguous_tensor = tensor.contiguous()
-
-                        # Get tensor storage and create memoryview directly from it
-                        storage = contiguous_tensor.storage()
-                        tensor_bytes = memoryview(storage).cast('B')  # Cast to bytes
-
-                        # Verify the memoryview size matches expected
-                        if len(tensor_bytes) < expected_size:
-                            logger.warning(f"Storage size too small for tensor {i}: expected {expected_size}, got {len(tensor_bytes)}")
-                            raise ValueError("Size mismatch")
-
-                        # Create a view of just the data we need
-                        tensor_bytes = tensor_bytes[:expected_size]
-
-                    except Exception as e:
-                        logger.debug(f"Storage access failed for tensor {i} ({e}), using fallback")
-                        tensor_bytes = tensor.numpy().tobytes()
-                        expected_size = len(tensor_bytes)
-
-                    # Send tensor size
-                    conn.writer.write(struct.pack('>Q', expected_size))
-
-                    # Send tensor data (in chunks)
-                    chunk_size = self._central_config.network.chunk_size
-                    offset = 0
-                    while offset < len(tensor_bytes):
-                        chunk = tensor_bytes[offset:offset + chunk_size]
-                        conn.writer.write(chunk)
-                        await conn.writer.drain()
-                        offset += len(chunk)
-
-                    logger.debug(f"  Sent tensor {i}: {tensor.shape} ({expected_size} bytes)")
-
-                # ✅ Don't close connection - return to pool
-                success = True
-                total_bytes = sum(t.numel() * t.element_size() for t in cpu_tensors)
-                logger.info(f"✓ Multi-tensor send complete: {len(tensors)} tensors, {total_bytes} bytes")
-                return True
-
-            except (ConnectionResetError, BrokenPipeError) as e:
-                # Transient network error - retry
-                last_error = e
-                logger.warning(f"Send attempt {attempt+1}/{max_retries} failed: {e}")
-
-                if conn:
-                    # Mark connection as failed (will be closed by pool)
-                    await self._connection_pool.release(conn, success=False)
-                    conn = None
-
-                # Exponential backoff
-                await asyncio.sleep(self._central_config.network.retry_backoff * (2 ** attempt))
-                continue
-
-            except Exception as e:
-                # Non-retryable error
-                logger.error(f"Send failed with non-retryable error: {e}")
-                if conn:
-                    await self._connection_pool.release(conn, success=False)
-                return False
-
-            finally:
-                if conn and success:
-                    await self._connection_pool.release(conn, success=True)
-
-        # All retries exhausted
-        logger.error(f"Send failed after {max_retries} attempts: {last_error}")
-        return False
+        raise NotImplementedError(
+            'legacy TCP tensor-transfer protocol is unsupported; use registered '
+            'model, subgraph or versioned-state RPCs'
+        )
 
     async def receive(
         self,

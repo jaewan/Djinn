@@ -1,18 +1,8 @@
-"""
-Week 3: Materialization Optimization
+"""Compatibility interfaces for the unsupported legacy stream materializer.
 
-Problem: Materialization takes 75ms (71% of overhead)
-Root causes:
-  - Multiple GPU sync points in recursive execution
-  - No batching of operations
-  - Individual operation overhead in Python layer
-  - Inefficient CPU↔GPU transfers
-
-Solution: Optimized materialization pipeline with:
-  1. Topological sort for batch execution
-  2. CUDA streams for pipelining
-  3. Pinned memory for transfers
-  4. Reduced Python overhead
+Execution and installation refuse explicitly; ordinary local materialization
+uses GraphBuilder/SimpleExecutor directly. This module claims no stream overlap
+or fused execution. Its schedule records remain available for inspection.
 """
 
 import torch
@@ -40,28 +30,18 @@ class OperationSchedule:
 
 
 class MaterializationOptimizer:
-    """Optimizes LazyTensor materialization"""
+    """Inspect legacy schedules; optimized execution is unsupported."""
     
     def __init__(self, enable_pinned_memory=True, enable_streams=True):
         self.enable_pinned_memory = enable_pinned_memory
         self.enable_streams = enable_streams
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         
-        # CUDA streams for pipelining
-        if enable_streams and self.device.type == 'cuda':
-            self.compute_stream = torch.cuda.Stream()
-            self.transfer_stream = torch.cuda.Stream()
-        else:
-            self.compute_stream = None
-            self.transfer_stream = None
-    
+        self.compute_stream = None
+        self.transfer_stream = None
+
     def build_schedule(self, root_lazy_tensor) -> List[OperationSchedule]:
-        """
-        Build optimal execution schedule using topological sort.
-        
-        This converts recursive graph traversal into linear schedule
-        that can be executed more efficiently.
-        """
+        """Build a dependency-ordered schedule for inspection only."""
         schedule = []
         visited = set()
         op_counter = [0]  # Counter for operation IDs
@@ -122,223 +102,17 @@ class MaterializationOptimizer:
         return lt.operation in fusible_ops
     
     def execute_optimized(self, root_lazy_tensor, executor) -> torch.Tensor:
-        """
-        Execute using optimized schedule.
-        
-        Key optimizations:
-        1. Build topological schedule (avoid repeated traversal)
-        2. Use CUDA streams (overlap compute and transfer)
-        3. Pinned memory for transfers (faster CPU↔GPU)
-        4. Batch operations (reduce sync overhead)
-        """
-        # Build schedule
-        schedule = self.build_schedule(root_lazy_tensor)
-        logger.info(f"Optimized schedule: {len(schedule)} operations")
-        
-        # Prepare execution environment
-        result_cache: Dict[int, torch.Tensor] = {}
-        concrete_inputs: Dict[int, torch.Tensor] = {}
-        
-        # Map concrete inputs to IDs - include all non-LazyTensor inputs from the entire graph
-        def collect_concrete_inputs(lt, visited):
-            from ..frontend.core.lazy_tensor import LazyTensor
-            if id(lt) in visited:
-                return
-            visited.add(id(lt))
+        """Refuse the incomplete execution mechanism before doing any work."""
+        raise NotImplementedError(
+            "The legacy stream materializer is not qualified; use the ordinary "
+            "LazyTensor/SimpleExecutor path. No optimized schedule was executed."
+        )
 
-            for inp in lt.inputs:
-                if isinstance(inp, LazyTensor):
-                    collect_concrete_inputs(inp, visited)
-                else:
-                    concrete_inputs[id(inp)] = inp
+    def _execute_sequential(self, *args, **kwargs):
+        raise NotImplementedError("Legacy optimized scheduling is not supported")
 
-        visited = set()
-        collect_concrete_inputs(root_lazy_tensor, visited)
-        
-        # Execute schedule in order
-        if self.enable_streams and self.device.type == 'cuda':
-            return self._execute_with_streams(schedule, executor, result_cache, concrete_inputs)
-        else:
-            return self._execute_sequential(schedule, executor, result_cache, concrete_inputs)
-    
-    def _execute_sequential(self, schedule: List[OperationSchedule],
-                           executor, result_cache: Dict[int, torch.Tensor],
-                           concrete_inputs: Dict[int, torch.Tensor]) -> torch.Tensor:
-        """Execute schedule sequentially without batch executor (avoids recursion)."""
-        from ..frontend.core.interception_control import disable_interception, InterceptionContext
-        from ..frontend.core.lazy_tensor import LazyTensor
-        
-        # ✅ FIX: Disable interception for entire execution
-        with disable_interception(InterceptionContext.MATERIALIZATION):
-            for entry in schedule:
-                # Resolve inputs from cache or concrete inputs
-                resolved_inputs = []
-                for inp_id in entry.input_ids:
-                    if inp_id in result_cache:
-                        resolved_inputs.append(result_cache[inp_id])
-                    elif inp_id in concrete_inputs:
-                        resolved_inputs.append(concrete_inputs[inp_id])
-                    else:
-                        # This input must be from a previous operation
-                        logger.warning(f"Missing input {inp_id} for {entry.operation_name}")
-                        continue
-
-            # ✅ FIX: Should never have LazyTensors here with interception disabled
-            materialized_inputs = []
-            for inp in resolved_inputs:
-                if isinstance(inp, LazyTensor):
-                    raise AssertionError(
-                        f"BUG: LazyTensor in resolved_inputs during materialization\n"
-                        f"  Operation: {entry.operation_name}\n"
-                        f"  Input: {inp.operation if hasattr(inp, 'operation') else 'unknown'}\n"
-                        f"  This should not happen with interception disabled.\n"
-                    )
-                materialized_inputs.append(inp)
-            
-            # Execute operation directly using executor's handlers or universal dispatcher
-            op_handler = executor.operation_handlers.get(entry.operation_name)
-            if op_handler:
-                # Create minimal context for handler
-                class MinimalLT:
-                    def __init__(self, operation, kwargs):
-                        self.operation = operation
-                        self.kwargs = kwargs
-
-                fake_lt = MinimalLT(entry.operation_name, entry.kwargs)
-                result = op_handler(fake_lt, materialized_inputs, entry.kwargs)
-            else:
-                # Use universal dispatcher directly
-                from ..frontend.core.universal_dispatcher import get_universal_dispatcher
-                dispatcher = get_universal_dispatcher()
-                result = dispatcher.dispatch(entry.operation_name, materialized_inputs, entry.kwargs)
-
-            # ✅ FIX: Verify result is concrete
-            if isinstance(result, LazyTensor):
-                raise AssertionError(
-                    f"BUG: Operation returned LazyTensor during materialization\n"
-                    f"  Operation: {entry.operation_name}\n"
-                    f"  Handler: {op_handler.__name__ if op_handler else 'fallback'}\n"
-                    f"  This indicates interception is not properly disabled.\n"
-                )
-            
-            # Cache the result
-            result_cache[entry.output_id] = result
-
-        # Return the final result (last operation's output)
-        if schedule:
-            final_output_id = schedule[-1].output_id
-            final_result = result_cache.get(final_output_id, torch.tensor(0.0))
-            
-            # ✅ FIX: Final sanity check
-            if isinstance(final_result, LazyTensor):
-                raise AssertionError(
-                    f"BUG: Final result is LazyTensor\n"
-                    f"  This should be impossible.\n"
-                )
-            
-            return final_result
-        else:
-            return torch.tensor(0.0)
-    
-    def _execute_with_streams(self, schedule: List[OperationSchedule],
-                              executor, result_cache: Dict[int, torch.Tensor],
-                              concrete_inputs: Dict[int, torch.Tensor]) -> torch.Tensor:
-        """Execute schedule using CUDA streams for pipelining"""
-        from ..frontend.core.lazy_tensor import LazyTensor
-        from ..frontend.core.interception_control import disable_interception, InterceptionContext
-        
-        # ✅ FIX: Disable interception for entire materialization
-        with disable_interception(InterceptionContext.MATERIALIZATION):
-            # Use streams to overlap computation and transfer
-            with torch.cuda.stream(self.compute_stream):
-                for entry in schedule:
-                    # Resolve inputs
-                    resolved_inputs = []
-                    logger.debug(f"Executing {entry.operation_name}: looking for {len(entry.input_ids)} inputs")
-                    for inp_id in entry.input_ids:
-                        if inp_id in result_cache:
-                            tensor = result_cache[inp_id]
-                            logger.debug(f"  Found input {inp_id} in result_cache: shape={tensor.shape if hasattr(tensor, 'shape') else 'N/A'}")
-                            
-                            # ✅ FIX: Should NEVER be LazyTensor with interception disabled
-                            if isinstance(tensor, LazyTensor):
-                                raise AssertionError(
-                                    f"BUG: LazyTensor in result_cache during materialization\n"
-                                    f"  Operation: {entry.operation_name}\n"
-                                    f"  Input ID: {inp_id}\n"
-                                    f"  Tensor operation: {tensor.operation}\n"
-                                    f"  This should be impossible with interception disabled.\n"
-                                )
-                            
-                            resolved_inputs.append(tensor)
-                        elif inp_id in concrete_inputs:
-                            tensor = concrete_inputs[inp_id]
-                            logger.debug(f"  Found input {inp_id} in concrete_inputs: shape={tensor.shape if hasattr(tensor, 'shape') else 'N/A'}")
-                            
-                            # ✅ FIX: Same check for concrete inputs
-                            if isinstance(tensor, LazyTensor):
-                                raise AssertionError(
-                                    f"BUG: LazyTensor in concrete_inputs\n"
-                                    f"  This indicates factory operations are still intercepted.\n"
-                                )
-                            
-                            resolved_inputs.append(tensor)
-                        else:
-                            logger.warning(f"  Input {inp_id} not found in result_cache or concrete_inputs for {entry.operation_name}")
-                            logger.debug(f"  result_cache keys: {list(result_cache.keys())}")
-                            logger.debug(f"  concrete_inputs keys: {list(concrete_inputs.keys())}")
-                    
-                    # Execute operation - use UniversalDispatcher for 99% of ops
-                    # Check both base_name and full operation_name for handler lookup
-                    base_name = entry.operation_name.replace("aten::", "")
-                    op_handler = executor.operation_handlers.get(base_name) or executor.operation_handlers.get(entry.operation_name)
-                    
-                    if op_handler:
-                        # Special case handlers (layer_norm, reshape, embedding, dropout, split, etc.)
-                        logger.debug(f"Using handler {op_handler.__name__} for {entry.operation_name}")
-                        dummy_lt = type('obj', (object,), {
-                            'operation': entry.operation_name,
-                            'kwargs': entry.kwargs  # Preserve original kwargs
-                        })()
-                        result = op_handler(dummy_lt, resolved_inputs, entry.kwargs)
-                        logger.debug(f"Handler returned: type={type(result).__name__}, shape={result.shape if hasattr(result, 'shape') else 'N/A'}")
-                    else:
-                        # Default: use UniversalDispatcher (handles 99% automatically)
-                        logger.debug(f"No handler found for {entry.operation_name}, using UniversalDispatcher")
-                        result = executor._execute_fallback_eager(entry.operation_name, resolved_inputs, entry.kwargs)
-                    
-                    # ✅ FIX: Verify result is concrete
-                    if isinstance(result, LazyTensor):
-                        raise AssertionError(
-                            f"BUG: Operation returned LazyTensor during materialization\n"
-                            f"  Operation: {entry.operation_name}\n"
-                            f"  Handler: {op_handler.__name__ if op_handler else 'fallback'}\n"
-                            f"  This indicates interception is not properly disabled.\n"
-                        )
-                    
-                    logger.debug(f"Storing result for {entry.operation_name}: output_id={entry.output_id}, shape={result.shape if hasattr(result, 'shape') else 'N/A'}")
-                    result_cache[entry.output_id] = result
-            
-            # Synchronize streams - transfer_stream waits for compute_stream
-            if self.transfer_stream is not None and self.compute_stream is not None:
-                self.transfer_stream.wait_stream(self.compute_stream)
-            torch.cuda.synchronize()
-
-            # Return final result
-            if schedule:
-                final_output_id = schedule[-1].output_id
-                final_result = result_cache.get(final_output_id, torch.tensor(0.0))
-                
-                # ✅ FIX: Final sanity check
-                if isinstance(final_result, LazyTensor):
-                    raise AssertionError(
-                        f"BUG: Final result is LazyTensor\n"
-                        f"  This should be impossible.\n"
-                    )
-                
-                return final_result
-            else:
-                return torch.tensor(0.0)
+    def _execute_with_streams(self, *args, **kwargs):
+        raise NotImplementedError("Legacy optimized scheduling is not supported")
 
 
 class PinnedMemoryPool:
@@ -401,21 +175,5 @@ class BatchMaterializer:
 
 
 def optimize_materialization_for_executor(executor):
-    """Wrap executor with optimized materialization"""
-    original_execute = executor._execute_recursive
-    optimizer = MaterializationOptimizer(enable_streams=True, enable_pinned_memory=True)
-    
-    def optimized_execute(target_lazy_tensor):
-        """Use optimized materialization"""
-        try:
-            # Try optimized path first
-            return optimizer.execute_optimized(target_lazy_tensor, executor)
-        except Exception as e:
-            logger.warning(f"Optimized materialization failed: {e}, falling back to original")
-            # Fallback to original implementation
-            return original_execute(target_lazy_tensor)
-    
-    executor._execute_recursive = optimized_execute
-    executor.materialization_optimizer = optimizer
-    
-    return executor
+    """Refuse the incomplete optimizer without mutating the working executor."""
+    raise NotImplementedError("Legacy optimized materialization is not supported")

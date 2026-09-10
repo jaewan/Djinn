@@ -330,7 +330,7 @@ def server_fixture(monkeypatch, body, *, keep_alive=False):
 
     server.flow_controller = SimpleNamespace(acquire=acquire, release=release)
     server._handle_execute_model = execute
-    monkeypatch.setattr(ModelExecutionSerializer, "serialize_execute_response", lambda **kwargs: body)
+    monkeypatch.setattr(ModelExecutionSerializer, "serialize_execute_response_segments", lambda **kwargs: body)
     payload = SecureSerializer.serialize_request({
         "_request_id": "framing-test", "_keep_alive": keep_alive,
     })
@@ -388,7 +388,7 @@ async def test_server_preserves_error_reply_before_response_started(monkeypatch)
     def cannot_serialize(**kwargs):
         raise ValueError("cannot serialize output")
 
-    monkeypatch.setattr(ModelExecutionSerializer, "serialize_execute_response", cannot_serialize)
+    monkeypatch.setattr(ModelExecutionSerializer, "serialize_execute_response_segments", cannot_serialize)
     writer = Writer()
     await server._handle_connection(Reader(request), writer)
     assert lifecycle == ["acquire", "execute", "release"]

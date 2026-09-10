@@ -28,6 +28,7 @@ import torch
 import time
 from typing import Dict, Optional, Any
 from dataclasses import dataclass
+from contextlib import contextmanager
 from ..server.memory_metrics import get_metrics
 
 logger = logging.getLogger(__name__)
@@ -91,6 +92,7 @@ class ModelWeightSwapPool:
         # Pre-allocated pinned buffers for zero-copy streaming
         # model_id -> pinned CPU buffer (entire model as contiguous bytes)
         self._model_pinned_buffers: Dict[str, torch.Tensor] = {}
+        self._pending_backing_bytes = 0
         
         # Statistics
         self.stats = {
@@ -110,6 +112,63 @@ class ModelWeightSwapPool:
             f"✅ ModelWeightSwapPool initialized: "
             f"limit={pool_size_gb:.1f}GB, max_models={MAX_SWAPPED_MODELS}"
         )
+
+    def _owned_backing_bytes_locked(self) -> int:
+        """Count backing once even if several metadata entries reference it."""
+        tensors = list(self._model_pinned_buffers.values())
+        for mapping in self.swapped_models.values():
+            tensors.extend(mapping.cpu_weights.values())
+        storages = {}
+        for tensor in tensors:
+            storage = tensor.untyped_storage()
+            storages[(str(tensor.device), storage._cdata)] = storage.nbytes()
+        return sum(storages.values())
+
+    @contextmanager
+    def _reserve_backing_locked(self, nbytes: int):
+        """Charge pending allocations; evict only completed unused cache backing."""
+        if nbytes < 0:
+            raise ValueError("backing size must be non-negative")
+        for model_id in tuple(self._model_pinned_buffers):
+            if self._owned_backing_bytes_locked() + self._pending_backing_bytes + nbytes <= self.pool_size_bytes:
+                break
+            if model_id not in self.swapped_models:
+                # Direct restore joined its event before removing the mapping.
+                del self._model_pinned_buffers[model_id]
+        if self._owned_backing_bytes_locked() + self._pending_backing_bytes + nbytes > self.pool_size_bytes:
+            self.stats["swap_rejections_memory"] += 1
+            raise MemoryError("model swap pool owned/pending backing limit exceeded")
+        self._pending_backing_bytes += nbytes
+        try:
+            yield
+        except BaseException:
+            # The caller may already have queued partial D2H copies. Keep the
+            # pending charge and its local destinations alive through completion.
+            if self.swap_stream is not None:
+                self.swap_stream.synchronize()
+            raise
+        finally:
+            self._pending_backing_bytes -= nbytes
+
+    def _direct_buffer_locked(self, model_id: str, size_bytes: int):
+        existing = self._model_pinned_buffers.get(model_id)
+        if existing is not None:
+            if existing.numel() != size_bytes:
+                raise ValueError("model's retained buffer size changed")
+            return existing
+        with self._reserve_backing_locked(size_bytes):
+            result = torch.empty(size_bytes, dtype=torch.uint8, device='cpu', pin_memory=True)
+            self._model_pinned_buffers[model_id] = result
+        return result
+
+    def _drop_backing_locked(self, model_id: str) -> bool:
+        mapping = self.swapped_models.get(model_id)
+        if mapping is not None and mapping.completion_event is not None:
+            mapping.completion_event.synchronize()
+        existed = mapping is not None or model_id in self._model_pinned_buffers
+        self.swapped_models.pop(model_id, None)
+        self._model_pinned_buffers.pop(model_id, None)
+        return existed
     
     def _cleanup_stale_swaps(self) -> int:
         """
@@ -127,7 +186,7 @@ class ModelWeightSwapPool:
         
         for model_id in stale_models:
             mapping = self.swapped_models[model_id]
-            del self.swapped_models[model_id]
+            self._drop_backing_locked(model_id)
             self.stats["stale_cleanups"] += 1
             logger.warning(
                 f"Cleaned up stale swap: {model_id[:16]}... "
@@ -187,79 +246,78 @@ class ModelWeightSwapPool:
                 )
                 size_mb = size_bytes / (1024**2)
                 
-                # Check 3: Memory limit
-                new_total_mb = self.stats["current_swapped_mb"] + size_mb
-                if new_total_mb > self.pool_size_gb * 1024:
-                    self.stats["swap_rejections_memory"] += 1
-                    logger.warning(
-                        f"Swap rejected for {model_id[:16]}...: "
-                        f"would exceed limit ({new_total_mb:.1f}MB > {self.pool_size_gb*1024:.0f}MB)"
-                    )
-                    return 0  # Graceful degradation
-                
                 logger.info(
                     f"Swapping model {model_id[:16]}... to host: "
                     f"size={size_mb:.1f}MB, params={len(weights)}"
                 )
                 
-                # Move weights to pinned CPU memory
-                cpu_weights = {}
-                swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
+                with self._reserve_backing_locked(size_bytes):
+                    # Move weights to pinned CPU memory
+                    cpu_weights = {}
+                    swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
 
-                if self.swap_stream:
-                    with torch.cuda.stream(self.swap_stream):
+                    if self.swap_stream:
+                        self.swap_stream.wait_stream(torch.cuda.current_stream(gpu_device))
+                        with torch.cuda.stream(self.swap_stream):
+                            for param_name, gpu_tensor in weights.items():
+                                if not isinstance(gpu_tensor, torch.Tensor):
+                                    continue
+
+                                # Ensure contiguous
+                                gpu_tensor_contiguous = gpu_tensor.contiguous()
+
+                                # Create pinned buffer and copy
+                                cpu_buf = torch.empty(
+                                    gpu_tensor_contiguous.shape,
+                                    dtype=gpu_tensor_contiguous.dtype,
+                                    device='cpu',
+                                    pin_memory=True
+                                )
+                                cpu_buf.copy_(gpu_tensor_contiguous, non_blocking=True)
+                                cpu_weights[param_name] = cpu_buf
+
+                                # Class-B safety: mark the source GPU tensors as in-use on
+                                # swap_stream so the caching allocator cannot reuse their
+                                # memory until the async D2H copy actually completes.
+                                if gpu_tensor_contiguous.is_cuda:
+                                    gpu_tensor_contiguous.record_stream(self.swap_stream)
+                                if gpu_tensor.is_cuda and gpu_tensor is not gpu_tensor_contiguous:
+                                    gpu_tensor.record_stream(self.swap_stream)
+
+                            # Record completion ON the swap stream, after the copies are
+                            # enqueued on it. Recording on the default stream (the previous
+                            # behavior) would signal completion before the swap_stream copies
+                            # finish, so a waiter could free/overwrite the source weights
+                            # mid-copy -- a cross-stream read-after-write race.
+                            if swap_event:
+                                swap_event.record(self.swap_stream)
+                    else:
+                        # CPU fallback owns one compact destination even when
+                        # the source is a small/strided view of a large storage.
+                        # Copy directly: contiguous().to(copy=True) would create
+                        # a disposable additional host image for strided inputs.
                         for param_name, gpu_tensor in weights.items():
                             if not isinstance(gpu_tensor, torch.Tensor):
                                 continue
-
-                            # Ensure contiguous
-                            gpu_tensor_contiguous = gpu_tensor.contiguous()
-
-                            # Create pinned buffer and copy
                             cpu_buf = torch.empty(
-                                gpu_tensor_contiguous.shape,
-                                dtype=gpu_tensor_contiguous.dtype,
-                                device='cpu',
-                                pin_memory=True
+                                gpu_tensor.shape, dtype=gpu_tensor.dtype, device='cpu',
+                                pin_memory=torch.cuda.is_available(),
                             )
-                            cpu_buf.copy_(gpu_tensor_contiguous, non_blocking=True)
+                            cpu_buf.copy_(gpu_tensor.detach())
                             cpu_weights[param_name] = cpu_buf
-
-                            # Class-B safety: mark the source GPU tensors as in-use on
-                            # swap_stream so the caching allocator cannot reuse their
-                            # memory until the async D2H copy actually completes.
-                            if gpu_tensor_contiguous.is_cuda:
-                                gpu_tensor_contiguous.record_stream(self.swap_stream)
-                            if gpu_tensor.is_cuda and gpu_tensor is not gpu_tensor_contiguous:
-                                gpu_tensor.record_stream(self.swap_stream)
-
-                        # Record completion ON the swap stream, after the copies are
-                        # enqueued on it. Recording on the default stream (the previous
-                        # behavior) would signal completion before the swap_stream copies
-                        # finish, so a waiter could free/overwrite the source weights
-                        # mid-copy -- a cross-stream read-after-write race.
                         if swap_event:
-                            swap_event.record(self.swap_stream)
-                else:
-                    # CPU fallback (no async): .cpu() is synchronous, so completion is
-                    # immediate; record on the current stream for a valid event handle.
-                    for param_name, gpu_tensor in weights.items():
-                        if not isinstance(gpu_tensor, torch.Tensor):
-                            continue
-                        cpu_weights[param_name] = gpu_tensor.cpu().pin_memory()
-                    if swap_event:
-                        swap_event.record()
-                
-                # Track the swap
-                mapping = ModelSwapMapping(
-                    model_id=model_id,
-                    cpu_weights=cpu_weights,
-                    size_bytes=size_bytes,
-                    timestamp=time.time(),
-                    gpu_device=gpu_device,
-                    completion_event=swap_event,
-                )
-                self.swapped_models[model_id] = mapping
+                            swap_event.record()
+
+                    # Track the swap
+                    mapping = ModelSwapMapping(
+                        model_id=model_id,
+                        cpu_weights=cpu_weights,
+                        size_bytes=size_bytes,
+                        timestamp=time.time(),
+                        gpu_device=gpu_device,
+                        completion_event=swap_event,
+                    )
+                    self.swapped_models[model_id] = mapping
                 
                 # Update stats
                 self.stats["swaps_performed"] += 1
@@ -322,20 +380,14 @@ class ModelWeightSwapPool:
         with self._lock:
             # Check if already allocated
             if model_id in self._model_pinned_buffers:
-                logger.debug(f"Pinned buffer already exists for {model_id[:16]}...")
-                return True
+                return self._model_pinned_buffers[model_id].numel() == size_bytes
             
             try:
                 size_mb = size_bytes / (1024**2)
                 logger.info(f"Pre-allocating {size_mb:.1f}MB pinned buffer for {model_id[:16]}...")
                 
-                self._model_pinned_buffers[model_id] = torch.empty(
-                    size_bytes,
-                    dtype=torch.uint8,
-                    device='cpu',
-                    pin_memory=True
-                )
-                
+                self._direct_buffer_locked(model_id, size_bytes)
+
                 logger.info(f"✅ Pre-allocated pinned buffer for {model_id[:16]}...")
                 return True
                 
@@ -367,7 +419,7 @@ class ModelWeightSwapPool:
         Returns:
             Bytes swapped, or 0 if rejected/failed
         """
-        with self._lock:
+        with self._lock, ring_buffer.lock:
             # Cleanup stale swaps first
             self._cleanup_stale_swaps()
             
@@ -404,36 +456,16 @@ class ModelWeightSwapPool:
                 size_bytes = reg.total_bytes
                 size_mb = size_bytes / (1024**2)
                 
-                # Check 3: Memory limit
-                new_total_mb = self.stats["current_swapped_mb"] + size_mb
-                if new_total_mb > self.pool_size_gb * 1024:
-                    self.stats["swap_rejections_memory"] += 1
-                    logger.warning(
-                        f"Swap rejected for {model_id[:16]}...: "
-                        f"would exceed limit ({new_total_mb:.1f}MB > {self.pool_size_gb*1024:.0f}MB)"
-                    )
-                    return 0
-                
                 logger.info(
                     f"Swapping model {model_id[:16]}... to host (DIRECT): "
                     f"size={size_mb:.1f}MB, offset={reg.buffer_start_offset / 1024**2:.1f}MB"
                 )
                 
-                # Get pre-allocated pinned buffer (should exist from registration)
-                if model_id not in self._model_pinned_buffers:
-                    logger.warning(
-                        f"Pinned buffer not pre-allocated for {model_id[:16]}..., "
-                        f"allocating now (this adds overhead)"
-                    )
-                    self._model_pinned_buffers[model_id] = torch.empty(
-                        size_bytes,
-                        dtype=torch.uint8,
-                        device='cpu',
-                        pin_memory=True
-                    )
-                
-                pinned_buf = self._model_pinned_buffers[model_id]
-                
+                ring_buffer._assert_relocation_unbound(model_id)
+                pinned_buf = self._direct_buffer_locked(model_id, size_bytes)
+                if self.swap_stream is not None:
+                    self.swap_stream.wait_stream(torch.cuda.current_stream(gpu_device))
+
                 # Handle wrapped models (when buffer wraps around due to skip-end)
                 is_wrapped = reg.buffer_end_offset < reg.buffer_start_offset
                 
@@ -550,6 +582,8 @@ class ModelWeightSwapPool:
                 return size_bytes
                 
             except Exception as e:
+                if self.swap_stream is not None:
+                    self.swap_stream.synchronize()
                 self.stats["swap_errors"] += 1
                 logger.error(
                     f"[CRITICAL] Direct swap failed for {model_id[:16]}...: {e}",
@@ -680,7 +714,7 @@ class ModelWeightSwapPool:
                 # Use event for completion tracking
                 restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
                 if restore_event:
-                    restore_event.record()
+                    restore_event.record(self.restore_stream or torch.cuda.current_stream())
                     restore_event.synchronize()  # Ensure restore completes
                 
                 # Remove from swap pool
@@ -701,6 +735,8 @@ class ModelWeightSwapPool:
                 return gpu_weights
                 
             except Exception as e:
+                if self.restore_stream is not None:
+                    self.restore_stream.synchronize()
                 self.stats["restore_errors"] += 1
                 logger.error(
                     f"[CRITICAL] Restore failed for {model_id[:16]}...: {e}",
@@ -738,7 +774,7 @@ class ModelWeightSwapPool:
         if target_device is None:
             target_device = torch.device('cuda:0')
         
-        with self._lock:
+        with self._lock, ring_buffer.lock:
             if model_id not in self.swapped_models:
                 logger.debug(f"Cannot restore: model {model_id[:16]}... not swapped")
                 return 0
@@ -777,6 +813,8 @@ class ModelWeightSwapPool:
                     raise RuntimeError(f"Model {model_id[:16]}... not registered in ring buffer")
                 
                 reg = ring_buffer.registrations[model_id]
+                ring_buffer._assert_relocation_unbound(model_id)
+
                 
                 # PROFILING: Track timing breakdown
                 import time as time_module
@@ -859,6 +897,8 @@ class ModelWeightSwapPool:
                 return mapping.size_bytes
                 
             except Exception as e:
+                if self.restore_stream is not None:
+                    self.restore_stream.synchronize()
                 self.stats["restore_errors"] += 1
                 logger.error(
                     f"[CRITICAL] Direct restore failed for {model_id[:16]}...: {e}",
@@ -879,29 +919,14 @@ class ModelWeightSwapPool:
             return 0
     
     def remove_model(self, model_id: str) -> bool:
-        """
-        Remove model from swap pool without restoring.
-        Used when model is no longer needed.
-        
-        Returns:
-            True if removed, False if not found
-        """
+        """Join a pending eviction and release all backing owned for the model."""
         with self._lock:
-            if model_id in self.swapped_models:
-                mapping = self.swapped_models[model_id]
-                del self.swapped_models[model_id]
-                
-                self.stats["current_swapped_mb"] = sum(
-                    m.size_bytes for m in self.swapped_models.values()
-                ) / (1024**2)
-                
-                logger.info(
-                    f"Removed model {model_id[:16]}... from swap pool "
-                    f"(freed {mapping.size_bytes/1024**2:.1f}MB)"
-                )
-                return True
-            return False
-    
+            removed = self._drop_backing_locked(model_id)
+            self.stats["current_swapped_mb"] = sum(
+                item.size_bytes for item in self.swapped_models.values()
+            ) / (1024**2)
+            return removed
+
     def get_stats(self) -> Dict:
         """Get swap pool statistics."""
         with self._lock:
@@ -910,12 +935,16 @@ class ModelWeightSwapPool:
                 'pool_size_gb': self.pool_size_gb,
                 'swapped_models': len(self.swapped_models),
                 'model_ids': list(self.swapped_models.keys()),
+                'owned_backing_bytes': self._owned_backing_bytes_locked(),
+                'pending_backing_bytes': self._pending_backing_bytes,
+                'backing_limit_bytes': self.pool_size_bytes,
             }
     
     def clear(self) -> None:
         """Clear all swapped models."""
         with self._lock:
-            self.swapped_models.clear()
+            for model_id in tuple(set(self.swapped_models) | set(self._model_pinned_buffers)):
+                self._drop_backing_locked(model_id)
             self.stats["current_swapped_mb"] = 0.0
             logger.info("✅ Model weight swap pool cleared")
 
@@ -930,4 +959,3 @@ def get_model_swap_pool(pool_size_gb: float = 64.0) -> ModelWeightSwapPool:
     if _global_model_swap_pool is None:
         _global_model_swap_pool = ModelWeightSwapPool(pool_size_gb=pool_size_gb)
     return _global_model_swap_pool
-

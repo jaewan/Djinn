@@ -256,8 +256,11 @@ class PerformanceMonitor:
         baseline_latency = self._calculate_percentiles(self._latency_samples_baseline)
         optimized_latency = self._calculate_percentiles(self._latency_samples_optimized)
         
-        speedup_p50 = 1.0
-        if baseline_latency.p50_ms > 0:
+        # Missing populations and a zero optimized denominator do not establish
+        # a speedup. Keep this explicitly unavailable rather than inventing 1x
+        # or dividing by zero for the normal baseline-only execution path.
+        speedup_p50 = None
+        if baseline_latency.count and optimized_latency.count and optimized_latency.p50_ms > 0:
             speedup_p50 = baseline_latency.p50_ms / optimized_latency.p50_ms
         
         return {
@@ -283,7 +286,7 @@ class PerformanceMonitor:
                 'max_ms': round(optimized_latency.max_ms, 2),
                 'samples': optimized_latency.count,
             },
-            'speedup_p50': round(speedup_p50, 2),
+            'speedup_p50': round(speedup_p50, 2) if speedup_p50 is not None else None,
         }
 
     def get_summary(self) -> Dict:

@@ -639,10 +639,11 @@ class WeightStreamer:
             should_chunk = total_bytes > self.chunk_size_bytes and self.chunk_size_bytes > 0
             
             if should_chunk:
-                # Transfer in chunks for better pipelining
+                # The legacy ring API accepts a complete layer. The threshold
+                # does not turn that API into a partial-copy implementation.
                 logger.debug(
-                    f"Chunking {job.layer_name}: {total_bytes / 1024**2:.1f}MB "
-                    f"into {self.chunk_size_bytes / 1024**2:.1f}MB chunks"
+                    f"Prefetching {job.layer_name} as a complete layer: "
+                    f"{total_bytes / 1024**2:.1f}MB exceeds configured chunk threshold"
                 )
                 self._execute_prefetch_chunked(job)
             else:
@@ -705,45 +706,13 @@ class WeightStreamer:
             )
     
     def _execute_prefetch_chunked(self, job: PrefetchJob) -> None:
-        """Transfer weights in chunks for better latency hiding."""
-        # Reshape weight tensor to 1D for easier chunking
-        flat_weights = job.weights.flatten()
-        total_elements = flat_weights.numel()
-        chunk_elements = self.chunk_size_bytes // flat_weights.element_size()
-        
-        # Transfer each chunk
-        for start_idx in range(0, total_elements, chunk_elements):
-            end_idx = min(start_idx + chunk_elements, total_elements)
-            chunk = flat_weights[start_idx:end_idx]
-            
-            # For chunked transfer, we send chunks but ring buffer still expects full layer
-            # This is a simplified implementation - full chunking would require ring buffer changes
-            if start_idx == 0:
-                # First chunk: send as usual, which will trigger allocation
-                if self.prefetch_stream is not None:
-                    with torch.cuda.stream(self.prefetch_stream):
-                        self.ring_buffer.load_layer_weights(
-                            job.model_id,
-                            job.layer_name,
-                            job.weights,  # Still send full weights
-                            stream=self.prefetch_stream
-                        )
-                        self.ring_buffer.record_ready(
-                            job.model_id,
-                            job.layer_idx,
-                            self.prefetch_stream
-                        )
-                else:
-                    self.ring_buffer.load_layer_weights(
-                        job.model_id,
-                        job.layer_name,
-                        job.weights,
-                        stream=None
-                    )
-                break  # For now, simplification: send full weights anyway
-            
-            # TODO: Implement true chunked copy that doesn't require full layer at once
-            logger.debug(f"  Chunk {start_idx//chunk_elements + 1}: {chunk.numel() * chunk.element_size() / 1024**2:.1f}MB")
+        """Compatibility route for a threshold exceeded by a complete layer.
+
+        There is no partial-layer ring API. Reuse the complete transfer without
+        flattening/copying the source first or dividing by a sub-element chunk
+        size. This makes no chunk-pipelining performance claim.
+        """
+        self._execute_prefetch_monolithic(job)
     
     def get_stats(self) -> Dict:
         """Get streamer statistics."""

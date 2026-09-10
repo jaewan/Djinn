@@ -8,6 +8,7 @@ Djinn's semantic cache pipeline.
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 import socket
 import threading
@@ -89,6 +90,7 @@ class EnhancedModelManager:
             self.coordinator = coordinator
 
         self.registered_models: Dict[str, Dict[str, Any]] = {}
+        self._registration_locks: Dict[str, asyncio.Lock] = {}
         self._connection_pool: Dict[str, List[tuple]] = {}
         self._connection_lock = asyncio.Lock()
         self._connection_timeout = 60.0
@@ -141,33 +143,24 @@ class EnhancedModelManager:
     async def register_model(self, model: nn.Module, model_id: Optional[str] = None) -> str:
         fingerprint, metadata = self._compute_fingerprint(model, model_id=model_id)
 
-        if fingerprint in self.registered_models:
-            logger.debug("Model %s already registered locally", fingerprint[:8])
-            return fingerprint
-
-        ghost_metadata = getattr(model, "_djinn_ghost_metadata", None)
-        self.registered_models[fingerprint] = {
-            "model_id": model_id,
-            "model": model,
-            "registered_at": 0,
-            "fingerprint_meta": metadata,
-            "ghost_metadata": ghost_metadata,
-        }
-
-        if self.coordinator:
-            try:
+        lock = self._registration_locks.setdefault(fingerprint, asyncio.Lock())
+        async with lock:
+            if fingerprint in self.registered_models:
+                return fingerprint
+            ghost_metadata = getattr(model, "_djinn_ghost_metadata", None)
+            if self.coordinator:
+                # Publish local success only after remote acknowledgement. A
+                # failed/cancelled attempt must be retryable on the next call.
                 await self.coordinator.register_remote_model(
                     fingerprint=fingerprint,
                     model=model,
                     model_id=model_id,
                     ghost_metadata=ghost_metadata,
                 )
-                logger.info("✅ Model registered on server: %s", fingerprint[:8])
-            except Exception as exc:
-                logger.error("Server registration failed: %s", exc)
-                raise  # Re-raise so caller knows registration failed
-        else:
-            logger.info("✅ Model registered locally: %s", fingerprint[:8])
+            self.registered_models[fingerprint] = {
+                "model_id": model_id, "model": model, "registered_at": time.time(),
+                "fingerprint_meta": metadata, "ghost_metadata": ghost_metadata,
+            }
 
         return fingerprint
 

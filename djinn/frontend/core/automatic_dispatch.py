@@ -29,6 +29,7 @@ See also: universal_dispatcher.py (execution phase)
 
 import torch
 import logging
+from .legacy_contract import exact_meta
 from typing import Any, Dict, List, Optional, Tuple, Callable
 
 logger = logging.getLogger(__name__)
@@ -143,14 +144,13 @@ class AutomaticDispatch:
             LazyTensor or tuple of LazyTensors with inferred metadata
         """
         try:
-            # Step 1: Convert all LazyTensors to meta tensors
-            meta_args, arg_mapping = cls._to_meta_tensors(args)
-            meta_kwargs, kwarg_mapping = cls._to_meta_tensors(kwargs)
-            
-            # Step 2: Call function with meta tensors (automatic shape inference!)
-            with torch.device('meta'):
-                meta_result = func(*meta_args, **meta_kwargs)
-            
+            from .interception_control import disable_interception, InterceptionContext
+            with disable_interception(InterceptionContext.CONSTRUCTION):
+                meta_args, arg_mapping = cls._to_meta_tensors(args)
+                meta_kwargs, kwarg_mapping = cls._to_meta_tensors(kwargs)
+                with torch.device('meta'):
+                    meta_result = func(*meta_args, **meta_kwargs)
+
             # Step 3: Convert meta result back to LazyTensor(s)
             result = cls._from_meta_result(
                 meta_result,
@@ -188,34 +188,11 @@ class AutomaticDispatch:
                 obj_id = id(x)
                 mapping[obj_id] = x
                 
-                # Get shape, dtype, device from LazyTensor
-                shape = x.shape if hasattr(x, 'shape') else torch.Size([])
-                dtype = x.dtype if hasattr(x, 'dtype') else torch.float32
-                
-                # ✅ FIX: If shape is empty, this LazyTensor hasn't been inferred yet
-                # We can't create a valid meta tensor, so return None to signal failure
-                if not shape or len(shape) == 0:
-                    # Check if this is a scalar operation (which legitimately has empty shape)
-                    operation = object.__getattribute__(x, '_operation') if hasattr(x, '_operation') else ''
-                    if operation not in ('aten::tensor', 'aten::scalar'):
-                        logger.debug(f"Cannot convert LazyTensor to meta: empty shape for {operation}")
-                        raise ValueError(f"LazyTensor has uninitialized shape for operation {operation}")
-                
-                # Create meta tensor with same metadata
-                # Disable interception to avoid detach() issues
-                from .interception_control import disable_interception, InterceptionContext
-                with disable_interception(InterceptionContext.CONSTRUCTION):
-                    # Handle scalar tensors (shape = ())
-                    if len(shape) == 0:
-                        meta_tensor = torch.empty((), dtype=dtype, device='meta')
-                    else:
-                        meta_tensor = torch.empty(shape, dtype=dtype, device='meta')
-                return meta_tensor
-                
+                return exact_meta(x)
+
             elif isinstance(x, torch.Tensor):
-                # Regular tensor - convert to meta
-                return torch.empty(x.shape, dtype=x.dtype, device='meta')
-                
+                return exact_meta(x)
+
             elif isinstance(x, (list, tuple)):
                 converted = [convert(item, path + (i,)) for i, item in enumerate(x)]
                 return type(x)(converted)
@@ -298,7 +275,8 @@ class AutomaticDispatch:
                     shape=shape,
                     dtype=dtype,
                     device=inferred_device,
-                    metadata=metadata
+                    metadata=metadata,
+                    layout_meta=meta_obj,
                 )
                 
             elif isinstance(meta_obj, (list, tuple)):
@@ -445,4 +423,3 @@ def get_automatic_dispatcher() -> AutomaticDispatch:
     if _global_dispatcher is None:
         _global_dispatcher = create_automatic_dispatcher()
     return _global_dispatcher
-

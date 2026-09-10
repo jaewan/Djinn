@@ -1,4 +1,4 @@
-"""Exercise optional receipts at the real coordinator TCP request boundary."""
+"""Control-channel receipt regressions; model sockets are tested in test_owned_response_adversarial."""
 
 import asyncio
 import hashlib
@@ -106,7 +106,7 @@ async def test_disabled_receipts_skip_construction_without_changing_wire(
     assert not traffic_accounting.traffic_receipts_enabled()
     request = b"\x02binary-model-request"
     response = bytes(range(256)) * 8
-    message_type = MessageType.EXECUTE_MODEL
+    message_type = MessageType.GET_CAPABILITIES
     reader, writer, connect = _connect(monkeypatch, _frame(message_type, response))
     accounting = _forbid_accounting(monkeypatch)
 
@@ -124,12 +124,12 @@ async def test_disabled_receipts_skip_construction_without_changing_wire(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("request_kind", ["identified", "unidentified", "binary"])
-@pytest.mark.parametrize("response_type", [MessageType.EXECUTE_MODEL, MessageType.ERROR])
+@pytest.mark.parametrize("response_type", [MessageType.GET_CAPABILITIES, MessageType.ERROR])
 async def test_enabled_receipts_preserve_canonical_fields_and_single_chunk_digests(
     monkeypatch, tmp_path, request_kind, response_type
 ):
     if request_kind == "binary":
-        message_type = MessageType.EXECUTE_MODEL
+        message_type = MessageType.GET_CAPABILITIES
         request = b"\x02binary-model-request"
         request_id = f"transport:{int(message_type)}"
     else:
@@ -213,7 +213,7 @@ async def test_transport_failures_preserve_error_and_cleanup_and_receipt_boundar
         monkeypatch.setenv(_RECEIPT_ENV, str(receipt_path))
     else:
         monkeypatch.delenv(_RECEIPT_ENV, raising=False)
-    message_type = MessageType.EXECUTE_MODEL
+    message_type = MessageType.GET_CAPABILITIES
     request, response = b"\x02request", b"short"
     drain_error = None
     if failure == "drain":
@@ -258,7 +258,7 @@ async def test_enabled_receipt_failures_still_propagate_and_close_stream(
     monkeypatch, tmp_path, failure_at
 ):
     monkeypatch.setenv(_RECEIPT_ENV, str(tmp_path / "unused.jsonl"))
-    message_type = MessageType.EXECUTE_MODEL
+    message_type = MessageType.GET_CAPABILITIES
     response = b"complete response"
     _, writer, _ = _connect(monkeypatch, _frame(message_type, response))
     failure = OSError("receipt destination is unavailable")
@@ -276,7 +276,7 @@ async def test_enabled_receipt_failures_still_propagate_and_close_stream(
 @pytest.mark.asyncio
 async def test_close_failure_does_not_replace_successful_response(monkeypatch):
     monkeypatch.delenv(_RECEIPT_ENV, raising=False)
-    message_type = MessageType.EXECUTE_MODEL
+    message_type = MessageType.GET_CAPABILITIES
     _, writer, _ = _connect(
         monkeypatch, _frame(message_type, b"response"),
         close_error=ConnectionResetError("peer closed"),
@@ -299,7 +299,7 @@ async def test_connection_failure_is_not_retried_or_replaced(monkeypatch):
     accounting = _forbid_accounting(monkeypatch)
 
     with pytest.raises(ConnectionRefusedError, match="worker unavailable") as caught:
-        await _send(MessageType.EXECUTE_MODEL, b"request")
+        await _send(MessageType.GET_CAPABILITIES, b"request")
 
     assert caught.value is failure
     connect.assert_awaited_once_with("worker", 5556)

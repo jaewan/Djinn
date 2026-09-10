@@ -1,16 +1,10 @@
 """
-OptimizationExecutor: Wraps SubgraphExecutor with Tensor Registry and Fusion Compiler.
+Subgraph execution with optional grouping diagnostics and TensorRT execution.
 
-Integrates:
-- SmartTensorRegistry for weight/KV cache caching
-- SRGFusionCompiler for pattern-based operation grouping
-- PerformanceMonitor for tracking optimization overhead
-
-This executor is a drop-in replacement for SubgraphExecutor that adds:
-1. Check registry for cached model weights
-2. Apply fusion compiler for operation grouping
-3. Execute optimized subgraph
-4. Track metrics for monitoring
+The grouping compiler currently produces metadata only: its blocks are not an
+executable replacement for the original request. The legacy registry integration
+does not install or consume remote handles and therefore cannot avoid transfers.
+Neither mechanism is reported as an executed optimization.
 """
 
 import logging
@@ -35,6 +29,7 @@ class OptimizationStats:
     """Statistics for optimization execution."""
     registry_hit: bool = False
     registry_lookup_ms: float = 0.0
+    grouping_performed: bool = False
     fusion_applied: bool = False
     fusion_grouping_ms: float = 0.0
     tensorrt_compiled: bool = False
@@ -46,13 +41,10 @@ class OptimizationStats:
 
 class OptimizationExecutor:
     """
-    Wraps SubgraphExecutor with optimization components.
-    
-    Flow:
-    1. Check if model weights are in tensor registry (cache hit = skip transfer)
-    2. Apply fusion compiler to group operations by pattern
-    3. Execute optimized subgraph
-    4. Track metrics for monitoring
+    Wrap SubgraphExecutor without changing operation order for grouping metadata.
+
+    Registry reuse and executable fusion are not implemented in this wrapper.
+    The optional TensorRT path has its own execution and reporting flags.
     """
 
     def __init__(self, gpu_id: int = 0):
@@ -167,26 +159,11 @@ class OptimizationExecutor:
         logger.info(f"🎯 OptimizationExecutor.execute: {len(subgraph_request.get('operations', []))} operations, {len(input_data)} inputs, timeout={timeout}s")
         
         try:
-            # Step 1: Check tensor registry for cached model weights
-            if self.registry and model_id:
-                stats.registry_hit, input_data = await self._check_registry(
-                    model_id=model_id,
-                    input_data=input_data,
-                    model_version=model_version
-                )
-                stats.registry_lookup_ms = (time.time() - total_start) * 1000
-                
-                if stats.registry_hit:
-                    logger.debug(f"✓ Registry cache hit for {model_id}")
-                    self.monitor.record_registry_hit(
-                        bytes_saved=sum(t.numel() * t.element_size() for t in input_data.values()),
-                        lookup_ms=stats.registry_lookup_ms
-                    )
-                else:
-                    logger.debug(f"✗ Registry cache miss for {model_id}")
-                    self.monitor.record_registry_miss(stats.registry_lookup_ms)
-            
-            # Step 2: Apply fusion compiler for operation grouping
+            # Registry reuse is disabled until the executor consumes validated
+            # handles. Inputs have already arrived, and a lookup alone saves no
+            # bytes or device transfer. Preserve all invocation-specific inputs.
+
+            # Grouping is diagnostic only. Execute the original dependency order.
             fusion_start = time.time()
             optimized_request = subgraph_request
             
@@ -197,24 +174,18 @@ class OptimizationExecutor:
                         operations=subgraph_request.get('operations', []),
                         semantic_metadata=semantic_metadata
                     )
-                    stats.fusion_applied = len(blocks) > 0
+                    stats.grouping_performed = True
                     stats.fusion_grouping_ms = (time.time() - fusion_start) * 1000
                     
-                    if stats.fusion_applied:
+                    if blocks:
                         compiler_stats = self.compiler.get_stats()
                         logger.debug(
                             f"Fusion grouping: {compiler_stats['attention_blocks_identified']} attention, "
                             f"{compiler_stats['conv_blocks_identified']} conv blocks"
                         )
-                        self.monitor.record_fusion_grouping(
-                            attention_blocks=compiler_stats.get('attention_blocks_identified', 0),
-                            conv_blocks=compiler_stats.get('conv_blocks_identified', 0),
-                            no_fusion_blocks=compiler_stats.get('no_fusion_blocks', 0),
-                            total_ops=len(subgraph_request.get('operations', [])),
-                            grouping_ms=stats.fusion_grouping_ms
-                        )
-                        # Note: Could store blocks in optimized_request for later use
-                        # when actual kernel fusion (Tier 2/3) is implemented
+                        # The legacy monitor counts record_fusion_grouping as an
+                        # executed fused request. Keep diagnostics in these stats
+                        # until a separate grouping-only monitor API exists.
             
             # Step 3: Apply TensorRT compilation for repeated executions
             tensorrt_start = time.time()
@@ -309,7 +280,7 @@ class OptimizationExecutor:
             stats.total_ms = (time.time() - total_start) * 1000
             self.monitor.record_end_to_end_request(
                 latency_ms=stats.total_ms,
-                optimizations_enabled=(stats.registry_hit or stats.fusion_applied)
+                optimizations_enabled=(stats.registry_hit or stats.fusion_applied or stats.tensorrt_used)
             )
             
             logger.debug(
@@ -338,42 +309,13 @@ class OptimizationExecutor:
         model_version: int
     ) -> Tuple[bool, Dict[str, torch.Tensor]]:
         """
-        Check tensor registry for cached model weights.
-        
-        Returns:
-            (hit, updated_input_data)
-            - hit: True if found in cache
-            - updated_input_data: With cached tensors substituted if hit
+        Compatibility hook; reuse is unavailable without handle consumption.
+
+        Do not query/register bound tensors or claim a hit while returning the
+        same payload. A future implementation must install an owned handle and
+        prove that its use actually eliminates the counted transfer.
         """
-        if not self.registry:
-            return False, input_data
-        
-        registry_start = time.time()
-        hit = False
-        updated_data = dict(input_data)
-        
-        # Check each input tensor against registry
-        for tensor_name, tensor in input_data.items():
-            # Skip if already cached or not a weight-like tensor
-            if not self._is_cacheable_tensor(tensor_name):
-                continue
-            
-            check_start = time.time()
-            needs_transfer, handle = await self.registry.check_and_register(
-                model_id=model_id,
-                tensor_name=tensor_name,
-                tensor=tensor,
-                model_version=model_version
-            )
-            
-            if not needs_transfer and handle:
-                # Cache hit - could use remote handle here
-                # For now, tensor already available locally
-                hit = True
-                logger.debug(f"✓ Cache hit: {model_id}/{tensor_name}")
-        
-        lookup_ms = (time.time() - registry_start) * 1000
-        return hit, updated_data
+        return False, input_data
 
     @staticmethod
     def _is_cacheable_tensor(tensor_name: str) -> bool:

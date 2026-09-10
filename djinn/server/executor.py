@@ -183,26 +183,14 @@ class SimpleExecutor:
 		Recursively materializes LazyTensor -> concrete Tensor.
 		Non-tensor values pass through unchanged.
 		
-		✅ ELEGANT FIX: Preserves dtype through materialization boundary.
-		This ensures all operations receive tensors with consistent dtypes,
-		fixing dtype mismatch errors without patching individual operations.
+		Preserves native operands and results; frontend dtype predictions must not
+		coerce values or turn a native dtype error into a successful operation.
 		"""
 		from ..frontend.core.lazy_tensor import LazyTensor
 
 		if isinstance(value, LazyTensor):
 			# Recursively materialize all LazyTensor arguments
 			materialized = self.execute_subgraph(value)
-			
-			# ✅ ELEGANT FIX: Ensure dtype matches LazyTensor's dtype
-			# This preserves dtype through the materialization boundary.
-			# LazyTensor's dtype is the "source of truth" set during creation.
-			if isinstance(materialized, torch.Tensor) and materialized.dtype != value.dtype:
-				logger.debug(
-					f"Dtype mismatch after materialization: "
-					f"LazyTensor={value.dtype}, materialized={materialized.dtype}. "
-					f"Coercing to {value.dtype}"
-				)
-				materialized = materialized.to(dtype=value.dtype)
 			
 			return materialized
 		elif isinstance(value, (list, tuple)):
@@ -718,29 +706,9 @@ class SimpleExecutor:
 					for arg in lt.inputs:
 						if isinstance(arg, _LT):
 							materialized = _compute_lazy(arg, depth + 1, visiting)  # ← Pass visiting set
-							# ✅ ELEGANT FIX: Preserve dtype through materialization
-							# Ensure materialized tensor matches LazyTensor's dtype
-							if isinstance(materialized, torch.Tensor) and materialized.dtype != arg.dtype:
-								logger.debug(
-									f"Dtype mismatch in _compute_lazy: "
-									f"LazyTensor={arg.dtype}, materialized={materialized.dtype}. "
-									f"Coercing to {arg.dtype}"
-								)
-								materialized = materialized.to(dtype=arg.dtype)
 							resolved_inputs.append(materialized)
 						else:
 							resolved_inputs.append(arg)
-
-					# Dtype alignment: only coerce floating-point tensors;
-					# never touch integer or bool inputs (indices, masks).
-					_FLOAT_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}
-					tensor_inputs = [inp for inp in resolved_inputs if isinstance(inp, torch.Tensor)]
-					float_tensors = [t for t in tensor_inputs if t.dtype in _FLOAT_DTYPES]
-					if len(float_tensors) > 1:
-						target_dtype = float_tensors[0].dtype
-						for i, inp in enumerate(resolved_inputs):
-							if isinstance(inp, torch.Tensor) and inp.dtype in _FLOAT_DTYPES and inp.dtype != target_dtype:
-								resolved_inputs[i] = inp.to(dtype=target_dtype)
 
 					# Execute the operation using the resolved inputs
 					try:
@@ -749,38 +717,19 @@ class SimpleExecutor:
 						if op_func:
 							result = op_func(lt, resolved_inputs, lt.kwargs)
 							logger.debug(f"[Depth {depth}] {lt.operation} result shape: {result.shape if hasattr(result, 'shape') else 'N/A'}")
-							# ✅ ELEGANT FIX: Ensure result dtype matches LazyTensor's expected dtype
-							if isinstance(result, torch.Tensor) and lt.dtype is not None and result.dtype != lt.dtype:
-								logger.debug(
-									f"Result dtype mismatch: operation={lt.operation}, "
-									f"expected={lt.dtype}, got={result.dtype}. Coercing to {lt.dtype}"
-								)
-								result = result.to(dtype=lt.dtype)
 							# Cache the result
 							_compute_cache[lt_id] = result
 							return result
 						else:
 							# Fallback for unhandled operations using executor's fallback mechanism
 							result = self._execute_fallback_eager(lt.operation, resolved_inputs, lt.kwargs)
-							# ✅ ELEGANT FIX: Ensure result dtype matches LazyTensor's expected dtype
-							# Optimization: Use fast type check
-							if (is_tensor_fast(result) or isinstance(result, torch.Tensor)) and lt.dtype is not None and result.dtype != lt.dtype:
-								logger.debug(
-									f"Fallback result dtype mismatch: operation={lt.operation}, "
-									f"expected={lt.dtype}, got={result.dtype}. Coercing to {lt.dtype}"
-								)
-								result = result.to(dtype=lt.dtype)
 							# Cache the result
 							_compute_cache[lt_id] = result
 							return result
 					except Exception as e:
 						logger.error(f"Failed to execute operation {lt.operation}: {e}", exc_info=True)
-						# Let NotApplicableError propagate (it's actionable)
-						if isinstance(e, NotApplicableError):
-							raise
-						# Wrap other errors as MaterializationError with full context
-						error_msg = f"Execution failed for {lt.operation}: {type(e).__name__}: {str(e)}"
-						raise MaterializationError(error_msg) from e
+						raise  # Native invocation errors retain their exact type and diagnostic.
+
 				finally:
 					visiting.discard(lt_id)  # Always clean up visiting set
 

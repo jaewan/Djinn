@@ -200,15 +200,6 @@ class RingBufferHookManager:
                 f"cannot install ring hooks for {self.model_id!r}: it is not "
                 f"registered with this ring buffer"
             )
-        if registration.blocks:
-            if self.streamer is None:
-                raise RingPrefetchError("streamed registration requires a streamer")
-            _prefetch_lookahead(len(registration.streaming_slots))
-            for module in self.model.modules():
-                if not getattr(module, '_djinn_ring_export_guard', False):
-                    handle = module.register_state_dict_pre_hook(_refuse_streamed_state_dict)
-                    self._export_guard_handles.append((module, handle))
-                    module._djinn_ring_export_guard = True
         # Bind BEFORE the fits-resident early return. `_register_fully_resident`
         # copies every tensor into the ring and, exactly like the fractional
         # path, never repoints the model's parameters -- so an all-resident
@@ -218,18 +209,35 @@ class RingBufferHookManager:
         # since attach_ring_streaming marks the model either way, the executor
         # then skipped placement too. That combination fails in the forward with
         # the same device mismatch that streamed models hit.
-        bound = self._bind_resident_params()
-        # Keep binding ownership even after remove_hooks(): removing callbacks
-        # does not detach the module's parameter views. Retirement must refuse a
-        # second manager for the same registration, not reclaim beneath it.
-        owners = getattr(self.ring_buffer, '_bound_hook_managers', None)
-        if owners is None:
-            owners = self.ring_buffer._bound_hook_managers = {}
-        owners.setdefault(self.model_id, weakref.WeakSet()).add(self)
-        models = getattr(self.ring_buffer, '_bound_ring_models', None)
-        if models is None:
-            models = self.ring_buffer._bound_ring_models = {}
-        models.setdefault(self.model_id, weakref.WeakSet()).add(self.model)
+        with self.ring_buffer.lock:
+            from djinn.backend.runtime.ring_buffer import ModelState
+            if self.ring_buffer.registrations.get(self.model_id) is not registration:
+                raise RuntimeError("RING_BINDING_STALE: registration changed before binding")
+            if registration.state != ModelState.RESIDENT:
+                raise RuntimeError(
+                    "RING_BINDING_NOT_RESIDENT: restore the registration before binding"
+                )
+            if registration.blocks:
+                if self.streamer is None:
+                    raise RingPrefetchError("streamed registration requires a streamer")
+                _prefetch_lookahead(len(registration.streaming_slots))
+                for module in self.model.modules():
+                    if not getattr(module, '_djinn_ring_export_guard', False):
+                        handle = module.register_state_dict_pre_hook(_refuse_streamed_state_dict)
+                        self._export_guard_handles.append((module, handle))
+                        module._djinn_ring_export_guard = True
+            # Publish ownership before binding, under the same lock used by
+            # relocation. Even a partially failed binding can leave live views.
+            # Removing hooks does not detach those views or relinquish ownership.
+            owners = getattr(self.ring_buffer, '_bound_hook_managers', None)
+            if owners is None:
+                owners = self.ring_buffer._bound_hook_managers = {}
+            owners.setdefault(self.model_id, weakref.WeakSet()).add(self)
+            models = getattr(self.ring_buffer, '_bound_ring_models', None)
+            if models is None:
+                models = self.ring_buffer._bound_ring_models = {}
+            models.setdefault(self.model_id, weakref.WeakSet()).add(self.model)
+            bound = self._bind_resident_params()
 
         if not registration.blocks:
             logger.info(

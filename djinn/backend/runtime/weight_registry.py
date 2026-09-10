@@ -43,7 +43,7 @@ class WeightNameRegistry:
         self.module_to_params: Dict[str, List[str]] = {}
         
         # Parameter name -> list of module names (list because of tied weights)
-        self.param_to_modules: Dict[str, List[str]] = {}
+        self._param_to_modules: Dict[str, List[str]] = {}
         
         # Tied weights mapping: alias -> canonical name
         self.tied_weights: Dict[str, str] = {}
@@ -64,15 +64,14 @@ class WeightNameRegistry:
                 self.module_to_params[module_name] = [param_name]
                 
                 # Track parameter -> module mapping
-                if param_name not in self.param_to_modules:
-                    self.param_to_modules[param_name] = []
-                self.param_to_modules[param_name].append(module_name)
+                self._param_to_modules.setdefault(param_name, []).append(module_name)
                 
                 # Also handle bias if present
                 if hasattr(module, 'bias') and module.bias is not None:
                     bias_name = f"{module_name}.bias" if module_name else "bias"
-                    if param_name not in self.module_to_params[module_name]:
+                    if bias_name not in self.module_to_params[module_name]:
                         self.module_to_params[module_name].append(bias_name)
+                    self._param_to_modules.setdefault(bias_name, []).append(module_name)
         
         # Second pass: detect tied weights
         self._detect_tied_weights()
@@ -84,7 +83,7 @@ class WeightNameRegistry:
         When two parameters share the same underlying data (e.g., lm_head.weight
         and transformer.wte.weight in GPT-2), identify which is canonical.
         """
-        param_ptr_to_name: Dict[int, str] = {}
+        param_ptr_to_name: Dict[tuple, str] = {}
         
         # The usual tied-weight case is the SAME Parameter under two names.
         # Default traversal deduplicates it and hides the alias entirely.
@@ -97,7 +96,12 @@ class WeightNameRegistry:
                 self.canonical_params.add(name)
                 continue
             
-            ptr = param.data_ptr()
+            # Equal start pointers alone do not imply identical logical weights
+            # (e.g. a transposed Parameter shares its first byte). Empty storages
+            # also all report data_ptr()==0 despite being unrelated allocations.
+            ptr = (str(param.device), param.untyped_storage()._cdata,
+                   param.storage_offset(), tuple(param.shape),
+                   tuple(param.stride()), param.dtype)
             
             if ptr in param_ptr_to_name:
                 # This parameter shares data with another
@@ -174,7 +178,12 @@ class WeightNameRegistry:
             List of module names
         """
         canonical = self.get_canonical_param(param_name)
-        return self.param_to_modules.get(canonical, [])
+        modules = []
+        for name in (canonical, *self.get_aliases(canonical)):
+            for module in self._param_to_modules.get(name, ()):
+                if module not in modules:
+                    modules.append(module)
+        return modules
     
     def log_summary(self):
         """Log summary of registry findings."""

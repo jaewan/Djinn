@@ -462,6 +462,8 @@ class HostSwapPool:
         session_id: str,
         gpu_device: int = 0,
         event_out: Optional[list] = None,
+        *,
+        retain_mapping: bool = False,
     ) -> Optional[Any]:
         """
         Restore KV cache from pinned host memory back to GPU.
@@ -480,7 +482,11 @@ class HostSwapPool:
                 calling ``torch.cuda.synchronize(device)``, which waits for every
                 stream on the card including unrelated in-flight work. A
                 caller-owned list keeps this safe under concurrent restores; no
-                event is appended on the CPU path or on failure.
+                event is appended on the CPU path. An early failure may also
+                leave no event, so transition callers need a fallback fence.
+            retain_mapping: Keep the host ownership entry after reconstruction.
+                A transition manager retires it only after joining completion and
+                publishing its authoritative restored cache.
             
         Returns:
             Restored GPU data (tensor, tuple, list, or structure), or None if not swapped/failed
@@ -534,10 +540,8 @@ class HostSwapPool:
                 if event_out is not None and restore_event is not None:
                     event_out.append(restore_event)
 
-                # Free the pinned memory by deleting the mapping
                 size_bytes = mapping.size_bytes
                 data_type = mapping.data_type
-                del self.swapped_sessions[session_id]
 
                 # Rebuild a HuggingFace DynamicCache from the restored legacy
                 # tuple so model.forward() receives the same Cache type it
@@ -546,6 +550,13 @@ class HostSwapPool:
                 # is safe; reconstruction copies no data.
                 if data_type == "dynamic_cache":
                     gpu_data = _legacy_to_dynamic_cache(gpu_data)
+
+                # Manager transitions keep the authoritative host image until
+                # their completion fence and state publication both succeed.
+                # Standalone callers retain the historical consume-on-success
+                # behavior, but reconstruction failure must never consume it.
+                if not retain_mapping:
+                    del self.swapped_sessions[session_id]
                 
                 # Update stats
                 self.stats["restores_performed"] += 1
