@@ -29,6 +29,12 @@ from .optimizations.optimization_executor import OptimizationExecutor
 from .capability_provider import CapabilityProvider
 from ..core.metadata_types import ResultMetadata, ErrorMetadata, create_result_metadata, create_error_metadata
 from djinn.core.model_execution_serializer import ModelExecutionSerializer
+from djinn.wire.response_framing import (
+    RESPONSE_CHUNK_BYTES,
+    RESPONSE_CLOSE_TIMEOUT_SECONDS,
+    abort_response,
+    write_bounded_response,
+)
 from ..backend.runtime.unified_vmu import get_vmu
 from .qos import BasicQosScheduler, QoSClass
 from .session_manager import get_session_manager
@@ -1051,12 +1057,19 @@ class DjinnServer:
                 # length-prefixed response, so an immediate close after drain is safe.
                 # (Previously slept a fixed 0.1s here, needlessly throttling per-request
                 # turnover under concurrency.)
-                if not writer.is_closing():
-                    await writer.drain()
-                    writer.close()
+                async with asyncio.timeout(RESPONSE_CLOSE_TIMEOUT_SECONDS):
+                    if not writer.is_closing():
+                        await writer.drain()
+                        writer.close()
+                    # Keep every await in the timeout body. Awaiting close in
+                    # a finally after drain was cancelled can outlive the one
+                    # timeout cancellation when close also stalls.
                     await writer.wait_closed()
+            except asyncio.CancelledError:
+                abort_response(writer)
+                raise
             except Exception:
-                pass  # Ignore errors during cleanup
+                abort_response(writer)
     
     async def _handle_message_type_protocol(self, reader, writer, msg_type, addr):
         """Handle new message type protocol (REGISTER_MODEL, EXECUTE_MODEL).
@@ -1064,6 +1077,7 @@ class DjinnServer:
         Uses secure JSON + binary serialization (no pickle for security).
         """
         from djinn.core.secure_serializer import SecureSerializer
+        response_started = False
         
         try:
             logger.info(f"📥 Handling message type 0x{msg_type:02x} from {addr}")
@@ -1359,6 +1373,7 @@ class DjinnServer:
                     ),
                 }
                 response_bytes = SecureSerializer.serialize_response(response)
+                response_started = True
                 writer.write(bytes([MessageType.ERROR]))
                 writer.write(len(response_bytes).to_bytes(8, 'big'))
                 writer.write(response_bytes)
@@ -1410,6 +1425,7 @@ class DjinnServer:
                         }
                         response_bytes = SecureSerializer.serialize_response(error_response)
                         response_len = len(response_bytes)
+                        response_started = True
                         writer.write(bytes([MessageType.ERROR]))
                         writer.write(response_len.to_bytes(8, 'big'))
                         writer.write(response_bytes)
@@ -1417,6 +1433,8 @@ class DjinnServer:
                         return
                 except Exception as flow_error:
                     logger.error(f"Flow control error: {flow_error}")
+                    if response_started:
+                        raise
                     # Continue without flow control (graceful degradation)
                     credits_acquired = False
             else:
@@ -1639,22 +1657,19 @@ class DjinnServer:
                         result_size = len(result.get('data', b''))
                         logger.info(f"🔍 [DIAGNOSTIC] Result tensor size: {result_size} bytes ({result_size / (1024*1024):.2f} MB)")
                 
-                # ✅ PHASE 3: Optimize write calls - combine writes for large responses
-                # For large responses (> 1MB), use single write() to reduce syscalls
-                if response_len > 1024 * 1024:  # > 1MB: combine writes
-                    logger.debug(f"Writing large response ({response_len / (1024*1024):.1f} MB) - combining writes...")
-                    combined = bytearray()
-                    combined.extend(bytes([msg_type]))
-                    combined.extend(response_len.to_bytes(8, 'big'))
-                    combined.extend(response_bytes)
-                    writer.write(bytes(combined))
+                # Keep the immutable serialized body and bound transport writes;
+                # do not reconstruct it in another full-size outer-frame buffer.
+                response_started = True
+                if response_len > RESPONSE_CHUNK_BYTES:
+                    logger.debug(f"Writing large response ({response_len / (1024*1024):.1f} MB) in bounded views...")
+                    await write_bounded_response(writer, msg_type, response_bytes)
                 else:
                     # Small response: separate writes are fine
                     writer.write(bytes([msg_type]))  # Echo message type
                     writer.write(response_len.to_bytes(8, 'big'))
                     writer.write(response_bytes)
+                    await writer.drain()
                 logger.debug("Flushing response...")
-                await writer.drain()
                 logger.info(f"✅ Response flushed successfully ({response_len} bytes)")
                 
                 # For finalize, give extra time for client to read
@@ -1677,15 +1692,26 @@ class DjinnServer:
                 # ✅ Handle connection loss gracefully (expected for fire-and-forget)
                 # Only log as debug, not error, since this is expected behavior
                 logger.debug(f"Connection closed by client (expected for fire-and-forget): {conn_error}")
+                if response_started:
+                    abort_response(writer)
             except Exception as send_error:
                 logger.error(f"Failed to send response: {send_error}")
                 # Don't re-raise - connection might be closed, but we tried
                 raise
             
+        except asyncio.CancelledError:
+            if response_started:
+                abort_response(writer)
+            raise
         except Exception as e:
             logger.error(f"Error handling message type {msg_type:02x} from {addr}: {e}")
             import traceback
             logger.error(f"Traceback:\n{traceback.format_exc()}")
+            if response_started:
+                # Once any response bytes may have escaped, a second ERROR
+                # frame would be interpreted as part of the incomplete body.
+                abort_response(writer)
+                return False
             # Send error response
             try:
                 error_response = {
