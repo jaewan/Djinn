@@ -1,5 +1,15 @@
 # Actual70B Djinn readiness — 2026-09-10
 
+**Updated execution frontier:** the public adapter and TinyLlama route now
+qualify (28 checks). A real70B attempt exposed a nested 300-second registration
+cap, repaired in `a31a758` with 129 focused CPU tests. The next attempt reached
+the unchanged 112 GiB RSS guard while mapped checkpoint state was being read;
+worker anonymous memory stayed below 0.5 GB. Neither attempt generated output.
+See `RESULTS_DJINN_READINESS_20260910.md` for exact evidence and limits.
+The next step is a prospective host-budget/accounting decision and qualified
+teardown, followed by another explicitly scoped readiness attempt—not a speed
+comparison. The geometry screen below remains a necessary, insufficient check.
+
 This is a CPU geometry screen, not a GPU qualification or capacity result.
 The next replay priority remains actual70B correctness and resource readiness.
 The completed merged white-box and retirement diagnostics do not qualify this

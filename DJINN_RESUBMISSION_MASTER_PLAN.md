@@ -1,5 +1,24 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Actual70B public readiness, 2026-09-10 — two distinct blockers exposed.**
+The new public final-logit adapter and repaired TinyLlama G4 route pass28
+checks, including bit-exact native logits and observed fractional placement.
+The first70B attempt hit a300-second inner transport cap despite a2410-second
+registration budget. Commit `a31a758` repairs that propagation for registration
+only;129 focused CPU tests pass. The second attempt hit the unchanged112GiB
+RSS guard before generation: owned RSS120,426,921,984 bytes, available host
+RAM129,380,982,784 bytes; worker peak was overwhelmingly file-backed, with
+473,083,904 anonymous bytes. This is not evidence of physical host exhaustion
+or failed pinned allocation. Actual70B public correctness remains unqualified.
+Both captures are preserved. The second guard's immediate cleanup check failed;
+later process/GPU checks were empty, recorded separately without rewriting it.
+See `OSDI_Evaluation/resubmission_replay/capacity_a40/RESULTS_DJINN_READINESS_20260910.md`.
+Next: prospectively settle host-budget accounting for clean mapped checkpoint
+pages, qualify bounded teardown, then resume the short gate. Retain raw RSS and
+common safety limits; no retroactive PASS or automatic widening. G50 additionally
+requires an explicit end-to-end execution-budget qualification. No new latency,
+capacity advantage or C2/C3 claim; the original replay remains the priority.
+
 **Actual70B readiness screen, 2026-09-10 — not GPU-qualified.**
 Production meta block/selection logic gives 127,161,139,200 bytes of pinned
 streamed backing for a 15.5 GiB legacy-three-slot ring, exceeding the existing
