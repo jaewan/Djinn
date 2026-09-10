@@ -1,5 +1,16 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Actual70B readiness screen, 2026-09-10 — not GPU-qualified.**
+Production meta block/selection logic gives 127,161,139,200 bytes of pinned
+streamed backing for a 15.5 GiB legacy-three-slot ring, exceeding the existing
+112 GiB guard before other host allocations. Explicit 34/36 GiB exact-two-slot
+candidates reduce that payload to 104,914,124,800/103,202,816,000 bytes, but
+actual VMU reservation and loader/registration peaks remain unmeasured. Nine
+CPU tests pass; no GPU work or runtime change. The next gate is a source-bound
+public adapter retaining final generation logits, tiny-model route qualification,
+then one guarded actual70B loading/correctness attempt—not a performance sweep.
+See `OSDI_Evaluation/resubmission_replay/capacity_a40/DJINN_READINESS.md`.
+
 **Current execution frontier, 2026-09-10 — merged retirement diagnostic closed.**
 Source `d85990d` adds the explicit owning-response scope/guard/service/reader
 route without changing production Djinn. All six fresh A40 roles and the final
