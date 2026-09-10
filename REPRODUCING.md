@@ -1,5 +1,10 @@
 # Resubmission source and experiment entry point
 
+The [H100 integration handoff](docs/H100_INTEGRATION_HANDOFF_20260910.md)
+preserves the original integration instructions. For current completion and
+remaining gates, use the master-plan opening and the H100/A40 integration report;
+source consolidation does not qualify the merged runtime on GPU.
+
 Use the current decision at the top of `DJINN_RESUBMISSION_MASTER_PLAN.md`.
 The architecture explainer and December experiment scripts describe historical
 work; they do not certify the present source or restore old performance claims.

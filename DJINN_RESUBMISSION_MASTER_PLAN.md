@@ -9,8 +9,12 @@ The original-wire retirement recorder still requires a versioned owning-response
 adapter; H100 raw evidence remains unavailable locally. Historical acceptance
 below does not qualify the merged source. See
 [the integration report](OSDI_Evaluation/resubmission_replay/RESULTS_H100_A40_INTEGRATION_20260910.md).
-Uncommitted capacity-A40 work remains preserved in the active checkout and is
-not included in this consolidated committed-source branch.
+The capacity-A40 package is now copied into this branch; the original dirty
+checkout remains untouched. Actual70B Accelerate P48/G50 completed at GPU36GiB
+(758.223s including prefill); GPU32GiB was resource-aborted at the frozen
+256MiB global-swap-growth limit. Cross-placement consistency is unestablished.
+This is not an L4 result or completed comparative qualification. See
+`OSDI_Evaluation/resubmission_replay/capacity_a40/STATUS.md` and its custody record.
 
 Updated: 2026-09-10 UTC. Revision: **R9-AK retirement contrast closed 103/103; qualified bounded reuse reduces response sums 14.9–15.8%; H100 integration remains deferred**.
 **Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; completed pilots: §14.57; active local work and remote collision boundary: §14.58.** The owner confirms that OSDI'26 was accepted,
