@@ -1,5 +1,16 @@
 # Djinn resubmission: research charter and gated execution specification
 
+**Idle-signal benchmark correction, 2026-09-10:** the owner selects testing the
+framework's advance knowledge of tool/idle phases, with hard-coded PoC signals
+allowed. Before another full ready-round comparison, bind and qualify the small
+staggered schedule in `OSDI_Evaluation/resubmission_fleet/idle_signal/WORK_ORDER.md`.
+Its 13 CPU tests pass; no new GPU or performance result. The existing two-round
+fleet remains a throughput/retention test. Pure tool transitions cannot distinguish
+framework signals from parking at request completion. Signals-off resident mode
+is not a competent demand-eviction baseline: current admission only releases
+unused allocator cache, not live KV. Preserve capable baseline batching and
+measure actual useful work enabled under pressure before claiming signal value.
+
 **Fleet continuation, 2026-09-10:** fresh merged fleet qualification is selected
 in `OSDI_Evaluation/resubmission_fleet/merged_replay/WORK_ORDER.md`. The old
 decoder observer misses owning model responses; its replacement observes actual
