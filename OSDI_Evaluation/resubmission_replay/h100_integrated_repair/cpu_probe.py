@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import nullcontext
 import gc
 import hashlib
 import importlib.metadata
@@ -44,6 +45,11 @@ EPISODES = (
     {'name': 'observed_4_A', 'variant': 'A', 'warmup': False},
 )
 METRICS = {'duration_ms': 0.0}
+SCHEMA = 'h100-integrated-cpu-probe/1'
+VARIANT_DESCRIPTIONS = {
+    'A': 'legacy codec + bounded writer + StreamReader.readexactly + legacy owning decode',
+    'B': 'segmented codec + same bounded writer + request_owned_model final owning receive',
+}
 PROCESS_RSS_LIMIT = 4 * 1024**3
 NEW_ADDRESS_SPACE_LIMIT = 4 * 1024**3
 EPISODE_DEADLINE = 120.0
@@ -65,6 +71,13 @@ SOURCES = (
 
 def write_json(path, value):
     evidence.write_json(Path(path), value)
+
+
+def prepare_variant(variant, role):
+    """Experiment-local extension seam; original A/B behavior has no patches."""
+    if variant not in VARIANT_DESCRIPTIONS or role not in ('sender', 'client'):
+        raise ValueError('unknown component variant or role')
+    return nullcontext({'variant': variant, 'role': role, 'restored': True})
 
 
 def validate_geometry(shape, *, full_size):
@@ -244,7 +257,7 @@ async def sender_main(config, pipe, ready):
         except EOFError:
             commands.put_nowait({'op': 'stop'})
     loop.add_reader(pipe.fileno(), control_ready)
-    state = {'episode': None, 'rows': []}
+    state = {'episode': None, 'rows': [], 'variant_context': None, 'variant_policy': None}
     lock = asyncio.Lock()
     handlers = set()
 
@@ -293,8 +306,11 @@ async def sender_main(config, pipe, ready):
                 if row['transport']['bytes'] != len(body)+9:
                     raise ValueError('sender framing byte count differs')
                 if closing:
+                    state['variant_context'].__exit__(None, None, None)
+                    state['variant_context'] = None
                     pipe.send({'op':'episode_done', 'episode':episode['name'],
-                               'rows':state['rows'], 'close':row})
+                               'rows':state['rows'], 'close':row,
+                               'variant_policy':state['variant_policy']})
                     state['episode'], state['rows'] = None, []
                 else:
                     state['rows'].append(row)
@@ -320,6 +336,9 @@ async def sender_main(config, pipe, ready):
                 break
             if command['op'] != 'begin' or state['episode'] is not None:
                 raise ValueError('unexpected sender command')
+            context = prepare_variant(command['episode']['variant'], 'sender')
+            state['variant_policy'] = context.__enter__()
+            state['variant_context'] = context
             state['episode'], state['rows'] = command['episode'], []
             pipe.send({'op':'begun', 'episode':command['episode']['name']})
     finally:
@@ -330,6 +349,9 @@ async def sender_main(config, pipe, ready):
             task.cancel()
         if handlers:
             await asyncio.gather(*tuple(handlers), return_exceptions=True)
+        if state['variant_context'] is not None:
+            state['variant_context'].__exit__(None, None, None)
+            state['variant_context'] = None
     pipe.send({'op':'stopped', 'resources':check_worker_memory()})
 
 
@@ -343,6 +365,13 @@ def tensor_geometry(value, shape):
 
 
 async def client_episode(address, episode, shape):
+    with prepare_variant(episode['variant'], 'client') as policy:
+        outputs, timed = await _client_episode(address, episode, shape)
+    timed['variant_policy'] = policy
+    return outputs, timed
+
+
+async def _client_episode(address, episode, shape):
     outputs, rows = [], []
     request_fn = legacy_request if episode['variant'] == 'A' else owned_request
     before = usage()
@@ -365,13 +394,16 @@ async def client_episode(address, episode, shape):
     if result is not None or metrics != {'closed_episode':episode['name']} or status != 'success':
         raise ValueError('episode close acknowledgement differs')
     ended = time.perf_counter_ns()
-    if pointers != [value.untyped_storage().data_ptr() for value in outputs]:
+    pointers_after_close = [value.untyped_storage().data_ptr() for value in outputs]
+    if pointers != pointers_after_close:
         raise ValueError('retained storage changed through close')
     after = check_worker_memory()
     return outputs, {'op':'timed', 'episode':episode['name'], 'rows':rows, 'close':close_row,
                      'started_ns':started, 'ended_ns':ended,
                      'episode_client_ms':(ended-started)/1e6, 'resources_before':before,
                      'resources_after':after, 'resource_delta':usage_delta(before, after),
+                     'storage_pointers_before_close':pointers,
+                     'storage_pointers_after_close':pointers_after_close,
                      'five_outputs_live_after_close':True, 'timing_finished_before_persistence':True}
 
 
@@ -437,10 +469,12 @@ def worker(role, config_path, fd):
     pipe = Connection(fd)
     try:
         config = json.loads(Path(config_path).read_text())
+        if config['schema'] != SCHEMA or config.get('variant_descriptions') != VARIANT_DESCRIPTIONS:
+            raise RuntimeError('worker component protocol differs')
         validate_geometry(config['shape'], full_size=config['full_size'])
         if config['full_size']:
             current = source_identity(require_clean=True)
-            if current['head'] != config['source']['head'] or config['episodes'] != list(EPISODES):
+            if current != config['source'] or config['episodes'] != list(EPISODES):
                 raise RuntimeError('worker full-size source or prospective episode plan differs')
         ready = configure_worker()
         if role == 'sender':
@@ -569,7 +603,7 @@ def acquire(out, *, full_size=False, shape=None, tiny_episodes=None):
     if full_size and tiny_episodes is not None:
         raise ValueError('full-size episode order cannot be changed')
     if (not episodes or len(episodes) > len(EPISODES)
-            or any(row['variant'] not in ('A','B') for row in episodes)
+            or any(row['variant'] not in VARIANT_DESCRIPTIONS for row in episodes)
             or len({row['name'] for row in episodes}) != len(episodes)
             or any(not row['name'].replace('_','').isalnum() for row in episodes)):
         raise ValueError('invalid bounded episode plan')
@@ -582,7 +616,7 @@ def acquire(out, *, full_size=False, shape=None, tiny_episodes=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     initial_resources = resource_preflight(out.parent, tensor_bytes, len(episodes), full_size=full_size)
     out.mkdir()
-    config = {'schema':'h100-integrated-cpu-probe/1', 'out':str(out), 'shape':list(shape),
+    config = {'schema':SCHEMA, 'out':str(out), 'shape':list(shape),
               'dtype':'torch.float32', 'tensor_bytes':tensor_bytes, 'full_size':full_size,
               'episodes':episodes, 'responses_per_episode':RESPONSES,
               'planned_full_output_files':RESPONSES*len(episodes),
@@ -592,8 +626,8 @@ def acquire(out, *, full_size=False, shape=None, tiny_episodes=None):
               'real_model_execution':False, 'separate_sender_client_processes':True,
               'same_persistent_process_pair_across_warmups_and_measurements':True,
               'receipts_enabled':False, 'interpretation':'socket delivery, not pure bandwidth',
-              'variant_A':'legacy codec + bounded writer + StreamReader.readexactly + legacy owning decode',
-              'variant_B':'segmented codec + same bounded writer + request_owned_model final owning receive',
+              'variant_descriptions':dict(VARIANT_DESCRIPTIONS),
+              **{'variant_'+name:description for name,description in VARIANT_DESCRIPTIONS.items()},
               'source':identity, 'controller_command':sys.argv, 'initial_resources':initial_resources}
     write_json(out/'configuration.json', config)
     files = []
@@ -629,7 +663,7 @@ def acquire(out, *, full_size=False, shape=None, tiny_episodes=None):
         for index, episode in enumerate(episodes):
             episode_out = out/episode['name']; episode_out.mkdir()
             resources = resource_preflight(out,tensor_bytes,len(episodes)-index,full_size=full_size)
-            if full_size and source_identity(require_clean=True)['head'] != identity['head']:
+            if full_size and source_identity(require_clean=True) != identity:
                 raise RuntimeError('HEAD changed after prospective source capture')
             quiet_before = cpu_snapshot()
             if full_size:
@@ -676,7 +710,7 @@ def acquire(out, *, full_size=False, shape=None, tiny_episodes=None):
         unchanged = all(evidence.digest(Path(row['original'])) == row['sha256'] for row in files)
         final_source = source_identity(require_clean=full_size)
         report.update(source_unchanged=unchanged, final_source=final_source)
-        if full_size and (not unchanged or final_source['head'] != identity['head']):
+        if full_size and (not unchanged or final_source != identity):
             raise RuntimeError('source drift invalidates full-size acquisition')
         report['completed'] = True
     except BaseException as error:

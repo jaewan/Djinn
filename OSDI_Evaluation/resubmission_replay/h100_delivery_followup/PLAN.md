@@ -55,7 +55,8 @@ For each candidate, compare its first measured episode to the first B and its
 second to the final B. Advance only if both complete-episode improvements are
 at least 5%, numerical/ownership/resource/cleanup checks pass, and the mechanism
 has an implementable explanation. If more than one qualifies, select the lowest
-mean episode latency; exact ties favor the smaller implementation change. The
+mean episode latency; exact ties use M, S, P priority (queue changes before
+page-touch changes, and the less aggressive queue change first). The
 two observations establish screening repeatability only, not statistical proof.
 If none qualifies, stop and retain the qualified runtime. A useful diagnostic
 result does not require production code changes.
@@ -79,6 +80,15 @@ owned-child cleanup and complete-output sealing. Preparation/review stops
 before measurement. CPU fixture generation and hashing precede timing;
 full output persistence/verification follows timing, with no overlap between
 episodes. Independent reduction follows acquisition. Failed captures remain.
+
+Planned CPU capture:
+`/home/jaewan/djinn-delivery-evidence/h100_delivery_followup_cpu_v1`.
+The root filesystem initially has 32,700,936,192 free bytes, enough for these
+60 outputs plus the probe's reserve. Keeping this CPU evidence there preserves
+the separate `/mnt/djinn-replay` disk admission margin for conditional H100 work.
+The clean measurement worktree and small independent audit artifacts may use
+`/mnt/djinn-replay`; neither location changes the timed endpoint, since full
+output persistence occurs after both sender and client finish timing.
 
 Initial read-only preflight found no GPU compute process, H100 UUID
 `GPU-5bc75ea5-1684-b170-75cc-24e62f75f293`, approximately 225 GiB available RAM
