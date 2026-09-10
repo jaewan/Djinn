@@ -15,7 +15,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def evaluate(root):
+def evaluate(root, *, phase_profile=False):
     import torch
     from djinn.core.model_execution_serializer import ModelExecutionSerializer as Codec
     verify(root)
@@ -90,15 +90,20 @@ def evaluate(root):
             and restored['sessions'][sid]['kv_resident'] is True)
         checks[name + '.close'] = report['close'][sid]['status'] == 'success'
     checks['final_absence'] = observations['final']['sessions'] == {} and observations['final']['host_mappings'] == {}
-    schedule = read(acquisition / 'schedule.json')
-    events = schedule['events']
-    dispatches = [e for e in events if e['event'] == 'dispatch']
-    checks['schedule'] = (schedule == report['schedule'] and schedule['policy'] == scope['policy']
-        and len(dispatches) == 4 and all(e['at_s'] >= e['ready_s'] for e in dispatches))
-    for name in ('s000', 's001'):
-        end = next(e for e in events if e['event'] == 'execute_end' and e['agent'] == name and e['visit'] == 0)
-        resume = next(e for e in dispatches if e['agent'] == name and e['visit'] == 1)
-        checks[name + '.tool_clock'] = abs(resume['ready_s'] - end['at_s'] - .25) < .001
+    if phase_profile:
+        checks['profile_scope'] = (scope.get('attribution') == 'warmed-phase-inclusive-cpu/1'
+            and scope.get('warmup_cycles') == 1 and scope.get('measured_cycles') == 2
+            and report.get('schema') == 'idle-phase-profile/1')
+    else:
+        schedule = read(acquisition / 'schedule.json')
+        events = schedule['events']
+        dispatches = [e for e in events if e['event'] == 'dispatch']
+        checks['schedule'] = (schedule == report['schedule'] and schedule['policy'] == scope['policy']
+            and len(dispatches) == 4 and all(e['at_s'] >= e['ready_s'] for e in dispatches))
+        for name in ('s000', 's001'):
+            end = next(e for e in events if e['event'] == 'execute_end' and e['agent'] == name and e['visit'] == 0)
+            resume = next(e for e in dispatches if e['event'] == 'dispatch' and e['agent'] == name and e['visit'] == 1)
+            checks[name + '.tool_clock'] = abs(resume['ready_s'] - end['at_s'] - .25) < .001
     return dict(schema='idle-signal-diagnostic-audit/1', diagnostic_valid=all(checks.values()),
         checks=checks, comparative_qualified=False, pressure_qualified=False,
         scope='four full native-vector checks, observed placement and clean exit; no performance or full shutdown-ownership certification')
