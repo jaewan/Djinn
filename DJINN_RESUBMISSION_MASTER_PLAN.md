@@ -1,7 +1,7 @@
 # Djinn resubmission: research charter and gated execution specification
 
-Updated: 2026-09-09 UTC. Revision: **R9-AH delivery diagnosis/copy reduction and tiny original-family switching qualified; next: actual original-model scopes and qualification**.
-**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; next experiments: §14.53; source-publication prerequisite: §§14.54–14.55.** The owner confirms that OSDI'26 was accepted,
+Updated: 2026-09-10 UTC. Revision: **R9-AI actual assets and P128 qualified at the original monitor source; full G50 acquisition requires prospective monitor repair/requalification**.
+**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; active local work: §14.56.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.
 Reuse of the original contribution, accurate prose and benchmark families is
 selected; finding an additional contribution is not a prerequisite. This does
@@ -7695,3 +7695,64 @@ Choose H100-local asset/output/lock paths, adapt the selected exclusive guard,
 and regenerate resource scopes and qualification there. Do not bulk-rewrite
 sealed historical receipts, or substitute a small shared-functional guard for
 the actual-model timing contract. This path audit is documentation-only.
+
+### 14.56 R9-AI — actual original-roster qualification, local lane
+
+The owner authorizes parallel execution of §14.53's next work. Source starts at
+published integration commit `655ecab8fe017347d7990b74edc53826d0bff534`; local
+implementation uses short-lived `work/actual-roster-a40-20260909` in the clean
+submission checkout. The user-operated H100 session owns actual13B qualification.
+This lane does not alter its launchers, the manuscript, or the old evidence tree.
+Work order: `OSDI_Evaluation/resubmission_replay/actual_roster/WORK_ORDER.md`.
+
+Checkpoint preparation is complete, not GPU qualification: all29 selected
+files,33,527,893,321B, have full payload hashes and safetensors header/index
+checks. Actual revisions are Llama-2-7B
+`01c7f73d771dfac7d292323805ebc428287df4f9`, Mistral-7B-v0.1
+`27d67f1b5f57dc0953326b2601d68371d40ea8da`, and Phi-2
+`810d367871c1d460086d9f82db8696f2e0a0fcd0`. These are current upstream revisions,
+not recovered submitted-cloud identities. Actual tokenizer-derived P23/P128
+inputs were frozen before outputs. Mistral disk weights are BF16 but both arms
+explicitly request FP16; Phi tokenizer size is not its51200-logit vocabulary.
+Serialized Llama rotary extras are not additional unique parameter weights.
+The sealed asset receipt and exact distinctions are linked in
+`actual_roster/ASSET_HANDOFF.md` under the replay package.
+
+The new profile declares25GiB matched weight/ring budget,26GiB Text,36GiB
+sampled whole-GPU allocation cap with4GiB free headroom,96GiB aggregate owned
+RSS cap with16GiB host-available headroom. This is an A40 functional profile,
+not an unchanged25GB historical cloud budget or a hard reservation. Explicit
+ring configuration is honored within Text; each model fits individually,
+Llama+Mistral do not coexist within25GiB, and either can coexist with Phi.
+The capable pinned-host LRU remains the comparator; no per-request forced
+reload is introduced. Aligned ring footprints and unique baseline storage are
+accounted separately, although the selected actual parameter sizes are naturally
+16-byte aligned.
+
+Acquisition sequence: repeated independent G50 reference for all models;
+single-request public control after complete roster setup; the predeclared12-
+request G50 trace in competent-LRU/public arms; independent and public P128
+full-output qualification. One process group owns the local GPU at a time.
+The new reader checks complete model-specific output tensors, actual KV and
+placement/lifecycle records, not tiny results or producer success flags. Missing
+gates stay missing. At this entry, assets/scopes and focused CPU controls exist;
+the original `/1` P128 acquisition/reduction passes13/13 independent checks for
+allthree actual models, and98 focused CPU tests plus102 subtests pass. Full G50
+native and capable-baseline roles complete correctly; two full public bodies
+also match, but both acquisitions fail the inherited3-second GPU-summary query
+during shutdown/finalization and lack final service seals. Both stay invalid.
+No further unchanged retry is selected.
+
+The prospectively reviewed `/2` monitor records finite30-second per-query limits,
+individual query windows and actual sample gaps; its1800-second active role
+deadline also bounds query waits. Any timeout still invalidates acquisition.
+This changes observation policy, not execution, numerical criteria or resource
+budgets. No continuous1Hz or atomic-snapshot claim follows. One new-policy full
+public diagnostic precedes fresh native/baseline/P128 roles under identical
+source; no `/1`/`/2` cross-arm mixing or retrospective seal repair is allowed.
+Result/failure register: `OSDI_Evaluation/resubmission_replay/RESULTS_R9AI_20260909.md`.
+The separate next work order is
+`OSDI_Evaluation/resubmission_replay/campaign_readiness/WORK_ORDER_R9AJ_20260910.md`:
+actual200 switching and bounded-memory repeated P128 preparation, not yet a
+qualified timing campaign. All publication repetitions and H100/L4 gates remain
+open; no speedup or replacement historical headline is inferred from this packet.
