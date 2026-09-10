@@ -1,7 +1,7 @@
 # Djinn resubmission: research charter and gated execution specification
 
-Updated: 2026-09-10 UTC. Revision: **R9-AJ actual200 switching and original-model P128/cache pilots closed; bounded retirement contrast prepared next**.
-**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; active work: §14.57.** The owner confirms that OSDI'26 was accepted,
+Updated: 2026-09-10 UTC. Revision: **R9-AJ closed; R9-AK equal-allocation retirement contrast selected locally, disjoint from H100 response-delivery work**.
+**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; completed pilots: §14.57; active local work and remote collision boundary: §14.58.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.
 Reuse of the original contribution, accurate prose and benchmark families is
 selected; finding an additional contribution is not a prerequisite. This does
@@ -94,7 +94,8 @@ switching qualifies 34/34 on na1 using the captured pre-optimization runtime.
 **Historical R9-AH boundary:** actual original-roster checkpoints and public GPU
 P128 were then unqualified. R9-AI has now closed those selected A40 functional
 cells (§14.56): G50 36/36 and P128 13/13 independent checks pass.
-**Next (§14.57):** bounded actual-roster switching and P128 overhead pilots,
+**Those pilots have closed (§14.57). Next (§14.58):** a bounded equal-allocation
+retirement contrast locally, while the remote H100 owner repairs output delivery;
 then complete the retained evaluations. No new C2/C3 advantage follows.
 R9-Z remains a baseline-only observation, not a new paired ratio. Source/backup
 custody is recorded separately from scientific acceptance.
@@ -7921,3 +7922,48 @@ prepared, not executed. Remaining paper-level work is qualified cloud/original
 cells and prospective publication repetitions followed by claim/prose
 reconciliation. The owner-selected original contribution remains the basis;
 additional novelty/application hunting is not substituted for those steps.
+
+### 14.58 R9-AK — disjoint local retirement contrast while H100 delivery is repaired
+
+The owner explicitly says the H100 agent's implementation is local to that
+remote node and not yet committed/pushed. Treat the shared review as coordination,
+not an available patch or accepted new performance result. Do not duplicate its
+coordinator, transport/framing, serializer/decoder, output-materialization,
+baseline-materialization or H100 observer work. Integrate only after that owner
+hands off completed source, tests and qualification evidence; all combined
+execution claims will need combined-source acceptance.
+
+The completed A40 pilots establish substantial public-output overhead, but not
+the H100 profile's specific digest/copy costs. Conversely, the local actual200
+pilot identifies a separate retirement-interval gap. Main now selects the
+previously prepared `campaign_readiness/RETIREMENT_WORK_ORDER_R9AK_20260910.md`,
+on `work/retirement-a40-20260910` from `0502763`, with three disjoint agents for
+runtime/image ownership, acquisition, and independent reduction. Main owns
+scope/guard integration, source acceptance and serial local A40 acquisition.
+
+Both modes retain the same independent pinned host parameter images after the
+same normal setup. `copy_back` copies resident immutable parameters into those
+preexisting destinations; `reuse_image` omits only that copy. Keep auxiliary
+preservation, actual quiescence/fences, alias/layout checks, detachment and
+reclamation unchanged. No default path or wire-selectable policy changes.
+Failures after retained-authority writes start must poison authority and refuse
+further use while retaining backing until quiescent cleanup. Image-owner release
+is not physical host-memory reclamation: retired Parameters can still own that
+storage until worker cleanup.
+
+After focused CPU and independent reader acceptance, the fixed six-role order is
+fresh reference, unchanged capable native baseline, then public A-B-B-A over the
+same original-roster12-request G50 trace. Freeze exact inputs, source, modes,
+resource bounds, output endpoints and mode-aware copy inventory before launch.
+Require complete numerical, image integrity, storage-union, auxiliary-copy,
+source, resource and cleanup evidence. Stop on invalidity, not unfavorable valid
+timing. No full200 repetition or publication statistics is selected here.
+
+This contrast tests the copy decision under equal retained allocation, not the
+allocation benefit versus current production, pure DMA time, general mutable
+weight support or a new C2/C3 edge. The strong baseline remains unchanged.
+Current implementation/qualification status and eventual results are maintained
+in `OSDI_Evaluation/resubmission_replay/RESULTS_R9AK_20260910.md`. At opening,
+focused CPU work is underway and no R9-AK GPU evidence exists. The remaining
+paper-level gates are still qualified cloud/original cells, prospective
+publication repetitions and final claim/prose reconciliation—not a new thesis.

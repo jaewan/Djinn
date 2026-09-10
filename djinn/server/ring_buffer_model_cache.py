@@ -150,7 +150,7 @@ def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: in
     return hook_manager
 
 
-def retire_ring_streaming(*, model, fingerprint, permit):
+def retire_ring_streaming(*, model, fingerprint, permit, resident_sources=None):
     """Internal synchronous known-model turnover; a live cache permit is required.
 
     This is intentionally not called by ordinary cache eviction. The service
@@ -182,11 +182,25 @@ def retire_ring_streaming(*, model, fingerprint, permit):
         permit.validate(fingerprint, model)
         if streamer is not None:
             streamer.assert_retirement_idle(fingerprint)
-        receipt = manager._retire_quiescent_to_host()
-        if streamer is not None:
-            streamer.forget_retired_model(fingerprint)
-        reclaimed = ring._forget_retired_registration(
-            fingerprint, registration=registration, manager=manager)
+        try:
+            if resident_sources is None:
+                receipt = manager._retire_quiescent_to_host()
+            else:
+                receipt = manager._retire_quiescent_to_host(resident_sources=resident_sources)
+            if streamer is not None:
+                streamer.forget_retired_model(fingerprint)
+            reclaimed = ring._forget_retired_registration(
+                fingerprint, registration=registration, manager=manager)
+        except BaseException as exc:
+            if resident_sources is not None and (
+                    resident_sources.write_started or resident_sources.mutation_started
+                    or getattr(model, '_djinn_ring_retired', False)):
+                # A copy may have modified retained authority, or an incomplete
+                # guard installation changed execution, before the old retired
+                # marker exists. Keep storage/registration; do not retry.
+                resident_sources.poison(str(exc))
+                manager._poison_retained_retirement()
+            raise
         return dict(receipt, model_id=fingerprint, retired=True,
                     registrations_before=before, registrations_after=sorted(ring.registrations),
                     reusable_ring_bytes=reclaimed, device_synchronized=ring.device.type == 'cuda',

@@ -276,6 +276,10 @@ class ModelCacheV23:
         self._retired_ring_models: Dict[str, nn.Module] = {}
         self._retired_ring_metadata: Dict[str, Dict[str, Any]] = {}
         self._ring_turnover_active = None
+        # Trusted, scoped retirement experiments may retain immutable CPU
+        # destinations here. No environment/request path installs this provider.
+        # None preserves ordinary allocation/copy retirement exactly.
+        self._ring_retirement_source_provider = None
         self.lock = threading.Lock()
 
         logger.info("✅ ModelCacheV23 initialized")
@@ -787,8 +791,15 @@ class ModelCacheV23:
                 raise RuntimeError('RING_RETIREMENT_BINDINGS: active model is not ring-managed')
             ring = manager.ring_buffer
             from .ring_buffer_model_cache import retire_ring_streaming
+            provider = self._ring_retirement_source_provider
+            sources = None if provider is None else provider.prepare_retirement(
+                cache=self, fingerprint=fingerprint, model=model)
             try:
-                receipt = retire_ring_streaming(model=model, fingerprint=fingerprint, permit=permit)
+                if sources is None:
+                    receipt = retire_ring_streaming(model=model, fingerprint=fingerprint, permit=permit)
+                else:
+                    receipt = retire_ring_streaming(model=model, fingerprint=fingerprint,
+                                                    permit=permit, resident_sources=sources)
             except Exception:
                 if getattr(model, '_djinn_ring_retired', False):
                     # Guard installation begins the mutating phase. Preserve
@@ -822,6 +833,9 @@ class ModelCacheV23:
             if model is None or fingerprint in self.models:
                 raise RuntimeError('RING_REACTIVATION_STATE: model is not exclusively retired')
             metadata = self._retired_ring_metadata[fingerprint]
+            provider = self._ring_retirement_source_provider
+            if provider is not None:
+                provider.validate_reactivation(cache=self, fingerprint=fingerprint, model=model)
             from .ring_buffer_model_cache import attach_ring_streaming, preflight_ring_reactivation
             preflight_ring_reactivation(model=model, fingerprint=fingerprint,
                                         expected_ring=metadata['ring'])
@@ -848,10 +862,18 @@ class ModelCacheV23:
                 if manager.ring_buffer.device.type == 'cuda':
                     torch.cuda.synchronize(manager.ring_buffer.device)
                 permit.validate(fingerprint, model)
-            except Exception:
+                if provider is not None:
+                    provider.record_reactivation(cache=self, fingerprint=fingerprint, model=model)
+            except BaseException as exc:
+                if provider is None and not isinstance(exc, Exception):
+                    # Preserve the default path's exception semantics; the
+                    # retained-authority extension additionally poisons aborts.
+                    raise
                 # The old forward guards remain installed; do not publish a
                 # cache hit or retry from potentially rebound host parameters.
                 model._djinn_ring_turnover_failed = True
+                if provider is not None:
+                    provider.poison(fingerprint, 'reactivation placement failed')
                 raise
             for handle in model._djinn_ring_retired_guards:
                 handle.remove()

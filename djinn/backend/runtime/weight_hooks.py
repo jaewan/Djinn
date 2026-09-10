@@ -473,7 +473,7 @@ class RingBufferHookManager:
         self.hooks_installed = False
         logger.info("✅ Removed all hooks")
 
-    def _retire_quiescent_to_host(self):
+    def _retire_quiescent_to_host(self, *, resident_sources=None):
         """Detach this registration after the cache's live permit and CUDA fence.
 
         Internal bounded replay operation, not an independent quiescence proof.
@@ -496,6 +496,11 @@ class RingBufferHookManager:
         tensors.update(dict(self.model.named_buffers(remove_duplicate=False)))
         if set(registration.layer_allocations) - set(tensors):
             raise RuntimeError('RING_RETIREMENT_BINDINGS: registered tensor is missing')
+        if resident_sources is not None:
+            # Internal, default-inactive experiment seam. Preflight ALL retained
+            # destinations before the first write to authoritative host storage.
+            # The provider is held by the cache, not this replaceable manager.
+            resident_sources.preflight(self, tensors)
         blocks_by_name = {name: block for block in registration.blocks for name in block.param_names}
         prepared, object_views, alias_views = [], {}, {}
         resident_d2h_bytes = auxiliary_d2h_bytes = 0
@@ -527,10 +532,18 @@ class RingBufferHookManager:
                 # Preserve pinned host backing for a subsequent H2D reload.
                 # A distinct destination also matters on CPU: .cpu() would keep
                 # a ring alias alive and make A silently become B on reuse.
-                source = torch.empty(view.shape, dtype=view.dtype, device='cpu',
-                                     pin_memory=view.is_cuda)
-                source.copy_(view)
-                resident_d2h_bytes += allocation.size_bytes if view.is_cuda else 0
+                if resident_sources is None:
+                    source = torch.empty(view.shape, dtype=view.dtype, device='cpu',
+                                         pin_memory=view.is_cuda)
+                    source.copy_(view)
+                    resident_d2h_bytes += allocation.size_bytes if view.is_cuda else 0
+                else:
+                    source = resident_sources.sources[name]
+                    if resident_sources.copy_back:
+                        resident_sources.begin_write()
+                        source.copy_(view)
+                        resident_sources.copied(allocation.size_bytes)
+                        resident_d2h_bytes += allocation.size_bytes if view.is_cuda else 0
             else:
                 # Non-persistent buffers were never in the weight registration.
                 if tensor.device.type == 'meta':
@@ -545,6 +558,8 @@ class RingBufferHookManager:
 
         # A retained Python reference must not execute stale host/ring weights.
         # Guard submodules too, since suffix execution can bypass model.forward.
+        if resident_sources is not None:
+            resident_sources.begin_detach()
         guards = [module.register_forward_pre_hook(_refuse_retired_ring_forward, prepend=True)
                   for module in self.model.modules()]
         self.model._djinn_ring_retired_guards = guards
@@ -562,7 +577,7 @@ class RingBufferHookManager:
         self.streaming_active = False
         self._retired = True
         self.model._djinn_ring_streaming = None
-        return {
+        receipt = {
             'tensor_names': len(prepared),
             'unique_tensor_objects': len(object_views),
             'resident_d2h_bytes': resident_d2h_bytes,
@@ -570,6 +585,28 @@ class RingBufferHookManager:
             'host_detached': all(t.device.type == 'cpu' and t.untyped_storage()._cdata != ring_storage
                                  for t, _ in prepared),
         }
+        if resident_sources is not None:
+            receipt['retirement_image'] = resident_sources.receipt()
+        return receipt
+
+    def _poison_retained_retirement(self):
+        """Fail closed after partial retained writes or execution-guard mutation.
+
+        A disposable new host allocation could previously fail before detachment
+        without changing authority. An opt-in retained destination cannot, and
+        even reuse-only retirement can fail after its first guard install. Keep
+        ring registration/backing alive; no rollback, reuse, or release occurs.
+        Public execution checks the failure marker; root and submodule guards
+        also refuse direct execution when failure precedes ordinary detachment.
+        """
+        self.model._djinn_ring_turnover_failed = True
+        if not getattr(self.model, '_djinn_ring_retired', False):
+            guards = getattr(self.model, '_djinn_ring_failed_guards', None)
+            if guards is None:
+                guards = self.model._djinn_ring_failed_guards = []
+                for module in self.model.modules():
+                    guards.append(module.register_forward_pre_hook(
+                        _refuse_retired_ring_forward, prepend=True))
     
     def _create_block_pre_hook(self, block_idx: int) -> Callable:
         """
