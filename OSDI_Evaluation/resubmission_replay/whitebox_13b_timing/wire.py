@@ -58,8 +58,10 @@ def recv_packet(sock):
         or type(info["bytes"]) is not int or not 0 < info["bytes"] <= MAX_BODY
         or math.prod(info["shape"])*4 != info["bytes"]):
         raise ValueError("malformed bounded tensor geometry")
-    data = bytearray(info["bytes"])
-    _read_into(sock,data)
     import torch
-    tensor = torch.frombuffer(data,dtype=torch.float32).reshape(info["shape"])
+    # Allocate the final independent client storage once. recv_into fills it
+    # completely before publication; there is no zero-initialized body bytearray
+    # or frombuffer owner whose lifetime must be extended beyond this call.
+    tensor = torch.empty(tuple(info["shape"]), dtype=torch.float32, device="cpu")
+    _read_into(sock, memoryview(tensor.numpy()).cast("B"))
     return head,tensor
