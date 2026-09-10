@@ -1,7 +1,14 @@
 # H100/A40 integration review — 2026-09-10
 
-**Current: MERGED locally at b1f6226; CPU checks pass; GPU QUALIFIED: no; PUSHED: no.**
+**Current: MERGED locally at b1f6226; selected actual13B A40 five-cut GPU
+qualification subsequently passed136/136 at623df4c; retirement-mode GPU
+qualification remains pending; PUSHED: no.** See
+[fresh qualification](RESULTS_MERGED_A40_QUALIFICATION_20260910.md).
 See the appended consolidation record. The initial review below is historical.
+
+The historical request for H100 raw evidence is not a gate on fresh local
+acquisition. It remains necessary to independently verify the historical H100
+reported results. The fresh A40 qualification uses new local references.
 
 **Initial review: MERGED: no. QUALIFIED: no combined source. PUSHED: no integration publication.**
 Stopped at the handoff's unavailable-evidence boundary after bounded review of both

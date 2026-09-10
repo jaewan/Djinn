@@ -4,8 +4,8 @@
 `bf835cf`. The opt-in owning-response capture/independent reader passes 240
 focused CPU cases (25 new, including250MiB receipt); the legacy recorder remains
 unchanged. Retirement still needs a versioned scope/launch binding before GPU
-use. Fresh merged-source actual13B cut10 qualification is selected next, followed
-by five cuts only on acceptance. Historical H100 raw evidence is needed to verify
+use. Fresh merged-source actual13B qualification has now passed: cut10 32/32,
+then all five cuts136/136 with75 full outputs (§14.59). Historical H100 raw evidence is needed to verify
 historical results, not to block fresh A40 acquisition. See retirement's
 `OWNED_CAPTURE_WORK_ORDER.md`. No new comparative performance claim is made.
 
@@ -13,7 +13,8 @@ historical results, not to block fresh A40 acquisition. See retirement's
 `work/h100-integration-20260910`.** The branch combines A40 49b11723 (through
 review commit 4280c6d) and H100 497fc582 with no textual conflicts (merge `b1f6226`). Combined CPU checks pass 468 cases;
 a fresh clone verifies 169 imports without CUDA and repeats 166 passing tests. This is a
-local development merge, not combined-source GPU qualification or publication.
+local development merge; fresh selected actual13B GPU qualification subsequently
+passed as recorded in §14.59, not a publication performance campaign.
 The original-wire retirement recorder still requires a versioned owning-response
 adapter; H100 raw evidence remains unavailable locally. Historical acceptance
 below does not qualify the merged source. See
@@ -25,7 +26,7 @@ checkout remains untouched. Actual70B Accelerate P48/G50 completed at GPU36GiB
 This is not an L4 result or completed comparative qualification. See
 `OSDI_Evaluation/resubmission_replay/capacity_a40/STATUS.md` and its custody record.
 
-Updated: 2026-09-10 UTC. Revision: **R9-AK retirement contrast closed 103/103; qualified bounded reuse reduces response sums 14.9–15.8%; H100 integration remains deferred**.
+Updated: 2026-09-10 UTC. Revision: **H100/A40 source merged; fresh actual13B five-cut136/136; retirement versioned launch migration and comparative timing remain pending**.
 **Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; completed pilots: §14.57; active local work and remote collision boundary: §14.58.** The owner confirms that OSDI'26 was accepted,
 retracted for administrative reasons, and cleared for ASPLOS resubmission.
 Reuse of the original contribution, accurate prose and benchmark families is
@@ -8036,3 +8037,21 @@ owner's completed response-delivery source/handoff before integration, then
 qualify combined sources rather than borrowing either branch's old acceptance.
 Original cloud/campaign and publication-repetition gates remain; additional
 novelty or a new application search is not substituted for completing them.
+
+### 14.59 Merged-source actual13B qualification on A40 — 2026-09-10
+
+The source merge is no longer deferred. HEAD623df4c was frozen for fresh local
+native/public cut10 and five-cut acquisitions. Independent audits accept32/32
+and136/136 respectively, including75 full outputs and the selected physical
+lifecycle controls. All four guarded roles exited0 and released owned GPU
+contexts. See `OSDI_Evaluation/resubmission_replay/RESULTS_MERGED_A40_QUALIFICATION_20260910.md`.
+
+This qualifies the selected resident actual13B functional path, not all merged
+subsystems, retirement-image modes,70B capacity or comparative performance.
+The CPU-qualified owning retirement capture/reader is opt-in and still needs an
+explicit new scope/entrypoint/source binding; the legacy recorder is unchanged.
+The next measurement path is fresh competent three-arm timing qualification
+using these new references, followed only on acceptance by a bounded comparison.
+Historical H100 raw evidence is required to verify historical claims, not as a
+prerequisite for fresh local qualification. No default-policy switch, publication
+campaign, new application hunt or post-hoc performance threshold is selected.
