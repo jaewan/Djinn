@@ -14,10 +14,83 @@ import time
 import psutil
 
 
-def gpu_pids():
-    s=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid',
-                               '--format=csv,noheader,nounits'],text=True)
+GUARD_SCHEMA='a40-capacity-guard/2'
+NVIDIA_SMI_TIMEOUT_S=20
+CLEANUP_DEADLINE_S=120
+
+
+class MonitorUnavailable(RuntimeError):
+    """A resource probe did not answer. Unknown state is failure, never zero."""
+
+
+def gpu_pids(timeout=NVIDIA_SMI_TIMEOUT_S):
+    """Compute-app PIDs, or raise. A hung probe must not read as "no processes"."""
+    try:
+        s=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid',
+                                   '--format=csv,noheader,nounits'],text=True,timeout=timeout)
+    except (subprocess.SubprocessError,OSError) as exc:
+        raise MonitorUnavailable(f'nvidia-smi compute-apps probe failed: {exc!r}') from exc
     return {int(x.strip()) for x in s.splitlines() if x.strip().isdigit()}
+
+
+def process_identity(pid):
+    """(pid, create_time) for a live process, else None.
+
+    PIDs are reused. Recording the creation time is what lets a later
+    observation tell OUR process from an unrelated one that inherited its
+    number -- which otherwise both masks a foreign GPU process (it looks
+    owned) and invites signalling a stranger.
+    """
+    try:
+        return psutil.Process(pid).create_time()
+    except (psutil.Error,OSError):
+        return None
+
+
+def owned_alive(owned):
+    """Owned PIDs still running AS the process we recorded, not a reuse of it."""
+    return {pid for pid,created in owned.items() if process_identity(pid)==created}
+
+
+def bounded_teardown(*,owned,pgid,deadline_s=CLEANUP_DEADLINE_S,gpu_pids_fn=gpu_pids,
+                     alive_fn=owned_alive,monotonic=time.monotonic,sleep=time.sleep,
+                     escalate=None):
+    """Wait a finite time for the owned tree and its GPU contexts to disappear.
+
+    Runs on EVERY exit, including a leader that returned 0 while a child
+    survived. A momentary empty PID list is not a completion fence, so the
+    first observation is recorded separately from the eventual one: a capture
+    that started dirty stays visibly dirty even if it later cleared.
+
+    Escalation is only ever applied to the process group we created and to PIDs
+    whose recorded creation time still matches. Nothing else is signalled.
+    """
+    report=dict(deadline_s=deadline_s,escalated=False,monitor_error=None)
+    try:
+        first_processes=sorted(alive_fn(owned))
+        first_contexts=sorted(gpu_pids_fn()&set(owned))
+    except MonitorUnavailable as exc:
+        report.update(monitor_error=str(exc),cleared=False,
+                      initial_processes=None,initial_gpu_contexts=None,
+                      final_processes=None,final_gpu_contexts=None,waited_s=0.0)
+        return report
+    report.update(initial_processes=first_processes,initial_gpu_contexts=first_contexts)
+    start=monotonic();processes,contexts=first_processes,first_contexts
+    while (processes or contexts) and monotonic()-start<deadline_s:
+        if not report['escalated'] and monotonic()-start>=deadline_s/2 and escalate is not None:
+            # Only the group we created, plus identity-confirmed owned PIDs.
+            escalate(pgid,set(processes))
+            report['escalated']=True
+        sleep(0.5)
+        try:
+            processes=sorted(alive_fn(owned));contexts=sorted(gpu_pids_fn()&set(owned))
+        except MonitorUnavailable as exc:
+            report.update(monitor_error=str(exc),cleared=False,final_processes=None,
+                          final_gpu_contexts=None,waited_s=monotonic()-start)
+            return report
+    report.update(final_processes=processes,final_gpu_contexts=contexts,
+                  waited_s=monotonic()-start,cleared=not processes and not contexts)
+    return report
 
 
 def violation(available, rss, swap_growth, foreign):
@@ -25,6 +98,15 @@ def violation(available, rss, swap_growth, foreign):
     if available<10*2**30: return 'host available below 10 GiB'
     if rss>112*2**30: return 'owned RSS above 112 GiB'
     if swap_growth>256*2**20: return 'host swap growth above 256 MiB'
+    return None
+
+
+def _capture_out(args):
+    """The --out the runner was given, so a guard cannot be paired with a
+    capture it never launched."""
+    for i,x in enumerate(args):
+        if x=='--out' and i+1<len(args): return str(Path(args[i+1]).resolve())
+        if x.startswith('--out='): return str(Path(x.split('=',1)[1]).resolve())
     return None
 
 
@@ -54,7 +136,8 @@ def main():
             raise RuntimeError('insufficient initial host headroom')
         base_swap=psutil.swap_memory().used
         runner = 'run.py' if a.runner == 'native' else 'public_qualification.py'
-        cmd=[sys.executable,str(Path(__file__).with_name(runner)),*args]
+        runner_path=Path(__file__).with_name(runner)
+        cmd=[sys.executable,str(runner_path),*args]
         (log/'command.json').write_text(json.dumps(cmd))
         output=stack.enter_context((log/'process.log').open('w'))
         samples=stack.enter_context((log/'samples.jsonl').open('w'))
@@ -62,28 +145,44 @@ def main():
                  TOKENIZERS_PARALLELISM='false',OMP_NUM_THREADS='8',MKL_NUM_THREADS='8')
         start=time.monotonic(); failure=None
         proc=subprocess.Popen(cmd,stdout=output,stderr=subprocess.STDOUT,env=env,start_new_session=True)
-        owned={proc.pid}
+        # pid -> creation time. Identity, not just a number: see process_identity.
+        owned={proc.pid:process_identity(proc.pid)}
         try:
             while proc.poll() is None:
                 try:
-                    processes=[psutil.Process(proc.pid)]+psutil.Process(proc.pid).children(recursive=True)
-                except psutil.NoSuchProcess: processes=[]
-                owned.update(x.pid for x in processes)
-                rss=0
+                    leader=psutil.Process(proc.pid)
+                    processes=[leader]+leader.children(recursive=True)
+                except (psutil.Error,OSError) as exc:
+                    # The leader is supposedly running and we cannot see it.
+                    # Reporting 0 RSS here would turn a blind guard into a
+                    # passing one.
+                    failure=f'owned process tree unreadable: {exc!r}';break
+                for x in processes: owned.setdefault(x.pid,process_identity(x.pid))
+                rss=0;rss_unknown=0
                 for x in processes:
                     try:rss+=x.memory_info().rss
-                    except psutil.NoSuchProcess:pass
+                    except (psutil.Error,OSError):rss_unknown+=1
                 available=psutil.virtual_memory().available
                 swap=psutil.swap_memory().used-base_swap
-                foreign=gpu_pids()-owned
-                gpu_mem=subprocess.check_output(['nvidia-smi','--query-gpu=memory.used,memory.total',
-                                                '--format=csv,noheader,nounits'],text=True).strip()
+                try:
+                    # A PID we recorded that is now somebody else is NOT ours,
+                    # so it can no longer launder a foreign process into the
+                    # owned set.
+                    foreign=gpu_pids()-owned_alive(owned)
+                    gpu_mem=subprocess.check_output(
+                        ['nvidia-smi','--query-gpu=memory.used,memory.total',
+                         '--format=csv,noheader,nounits'],text=True,
+                        timeout=NVIDIA_SMI_TIMEOUT_S).strip()
+                except (MonitorUnavailable,subprocess.SubprocessError,OSError) as exc:
+                    failure=f'resource monitoring unavailable: {exc!r}';break
                 elapsed=time.monotonic()-start
                 samples.write(json.dumps(dict(elapsed_s=elapsed,owned_rss=rss,
+                    rss_unreadable_processes=rss_unknown,
                     available=available,swap_growth=swap,foreign_gpu_pids=sorted(foreign),
                     device_used_total_mib=gpu_mem))+'\n')
                 samples.flush()
                 failure=violation(available,rss,swap,foreign)
+                if rss_unknown: failure=failure or f'{rss_unknown} owned processes unreadable'
                 if elapsed>a.timeout_s:failure='deadline exceeded'
                 if failure:break
                 time.sleep(1)
@@ -93,9 +192,27 @@ def main():
                 try:proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     os.killpg(proc.pid,signal.SIGKILL);proc.wait(timeout=10)
-        remaining=gpu_pids()&owned
-        report=dict(returncode=proc.returncode,failure=failure,elapsed_s=time.monotonic()-start,
-                    owned_gpu_remaining=sorted(remaining),status='PASS' if not failure and proc.returncode==0 and not remaining else 'FAILED')
+
+        def escalate(pgid,_pids):
+            # The session we created, and nothing else. Never a bare PID: it
+            # may already have been reused by somebody else's process.
+            try: os.killpg(pgid,signal.SIGKILL)
+            except OSError: pass
+
+        # Runs even when the leader returned 0: a successful leader can leave a
+        # child holding a CUDA context.
+        teardown=bounded_teardown(owned=owned,pgid=proc.pid,escalate=escalate)
+        report=dict(schema=GUARD_SCHEMA,runner=a.runner,runner_path=str(runner_path),
+                    runner_sha256=hashlib.sha256(runner_path.read_bytes()).hexdigest(),
+                    command=cmd,args=args,log_dir=str(log.resolve()),
+                    capture_out=_capture_out(args),
+                    source_hashes=hashes,
+                    returncode=proc.returncode,failure=failure,
+                    elapsed_s=time.monotonic()-start,teardown=teardown,
+                    owned_gpu_remaining=teardown.get('final_gpu_contexts') or [],
+                    owned_gpu_remaining_initial=teardown.get('initial_gpu_contexts'),
+                    status='PASS' if (not failure and proc.returncode==0
+                                      and teardown.get('cleared') is True) else 'FAILED')
         (log/'guard.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
         return 0 if report['status']=='PASS' else 1
 

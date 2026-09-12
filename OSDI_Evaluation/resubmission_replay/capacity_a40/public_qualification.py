@@ -43,11 +43,27 @@ def adapted_sources(arm):
     server = replace_once(arm.SERVER_CODE, 'ServerConfig(node_id="capacity-public-arm",',
         'ServerConfig(node_id="capacity-public-arm", registration_dtype="float16", '
         'registration_attention_implementation="eager",')
-    server = replace_once(server, '                        allocs = reg.layer_allocations.values()',
-        '                        obs["physical_blocks"] = [dict(name=b.block_name, bytes=b.total_bytes, '
-        'resident=b.is_resident, pinned=bool(b.host_buffer is not None and b.host_buffer.is_pinned())) '
-        'for b in reg.blocks]\n                        obs["ring_capacity_bytes"] = mgr_.ring_buffer.buffer.numel()\n'
-        '                        allocs = reg.layer_allocations.values()')
+    # Observation /2 adds what the reader needs to bind this layout to the
+    # checkpoint's own geometry: which parameters each block claims, the ring's
+    # byte ledger, and actual slot spans. Without them a reader can only ask
+    # whether *some* block was resident, which an invented two-block inventory
+    # satisfies.
+    indent = ' ' * 24
+    observation = ''.join(indent + line + '\n' for line in [
+        'obs["observation_schema"] = "capacity-public-worker-observation/2"',
+        'obs["physical_blocks"] = [dict(name=b.block_name, bytes=b.total_bytes, '
+        'resident=b.is_resident, pinned=bool(b.host_buffer is not None and '
+        'b.host_buffer.is_pinned()), param_names=sorted(b.param_names)) for b in reg.blocks]',
+        'obs["ring_capacity_bytes"] = mgr_.ring_buffer.buffer.numel()',
+        'obs["streaming_layout"] = dict(reg.streaming_layout)',
+        'obs["ring_slots"] = [dict(slot_id=s.slot_id, offset=s.offset, '
+        'capacity_bytes=s.capacity_bytes) for s in reg.streaming_slots]',
+        'obs["buffer_start_offset"] = reg.buffer_start_offset',
+        'obs["buffer_end_offset"] = reg.buffer_end_offset',
+        'obs["registration_total_bytes"] = reg.total_bytes',
+    ])
+    server = replace_once(server, indent + 'allocs = reg.layer_allocations.values()',
+                          observation + indent + 'allocs = reg.layer_allocations.values()')
     compile(client, '<qualified-client>', 'exec')
     compile(server, '<qualified-server>', 'exec')
     return client, server
@@ -56,7 +72,7 @@ def adapted_sources(arm):
 def run(a):
     from OSDI_Evaluation.capacity_rebase import djinn_public_arm as arm
     from measurement_protocol import ExperimentConfig
-    from OSDI_Evaluation.resubmission_replay.capacity_a40.checkpoint import verify
+    from OSDI_Evaluation.resubmission_replay.capacity_a40.checkpoint import verify, inventory
     from transformers import AutoTokenizer
     from OSDI_Evaluation.resubmission_replay.capacity_a40.run import PROMPT
     out = Path(a.out); out.mkdir(parents=True, exist_ok=False)
@@ -64,6 +80,10 @@ def run(a):
         raise ValueError('only frozen tiny/actual70B readiness configurations supported')
     hashes = verify(a.snapshot, a.verified_checkpoint)
     (out/'checkpoint.json').write_text(json.dumps(hashes, indent=2))
+    # Per-tensor geometry read from the just-rehashed blobs, so the reader has
+    # an expectation that does not originate in the runtime it is checking.
+    (out/'checkpoint_inventory.json').write_text(
+        json.dumps(inventory(a.snapshot), indent=2, sort_keys=True))
     ids = AutoTokenizer.from_pretrained(a.snapshot, local_files_only=True)(PROMPT)['input_ids'][:48]
     if len(ids) != 48: raise ValueError('P48 required')
     (out/'inputs.json').write_text(json.dumps(dict(input_ids=ids, attention_mask=[1]*48)))
@@ -98,13 +118,21 @@ def run(a):
         result = worker._request(dict(input_ids=ids, max_new_tokens=a.tokens,
             stop_on_eos=False, session_id='qualification-' + str(time.time_ns())))
         (out/'result.json').write_text(json.dumps(result, indent=2, allow_nan=False))
+        # A second identical request in a fresh session. One correct token cycle
+        # does not show that the placement survives its own first pass: streamed
+        # slots are reused, and the model cache is asked for this fingerprint a
+        # second time. Still correctness only, never a latency sample.
+        repeat = worker._request(dict(input_ids=ids, max_new_tokens=a.tokens,
+            stop_on_eos=False, session_id='qualification-repeat-' + str(time.time_ns())))
+        (out/'result_repeat.json').write_text(json.dumps(repeat, indent=2, allow_nan=False))
         observations = worker.worker_observations()
         (out/'worker_observations.json').write_text(json.dumps([json.loads(x) for x in observations], indent=2))
         (out/'client_identity.json').write_text(json.dumps(worker.client_info, indent=2))
-        if 'error' in result or result.get('session_closed') is not True:
-            raise ValueError('public generation or close failed')
-        if result.get('generated_token_count') != a.tokens:
-            raise ValueError('actual generated count mismatch')
+        for label, r in [('first', result), ('repeat', repeat)]:
+            if 'error' in r or r.get('session_closed') is not True:
+                raise ValueError(f'{label} public generation or close failed')
+            if r.get('generated_token_count') != a.tokens:
+                raise ValueError(f'{label} actual generated count mismatch')
         print(json.dumps(dict(status='ACQUIRED_NOT_YET_QUALIFIED', tokens=a.tokens)), flush=True)
     finally:
         worker.close()

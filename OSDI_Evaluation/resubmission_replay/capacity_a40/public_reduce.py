@@ -71,3 +71,231 @@ if __name__ == '__main__':
     with a.out.open('x') as f: json.dump(result,f,indent=2)
     print(json.dumps(result,indent=2))
     raise SystemExit(0 if result['status'] == 'QUALIFIED' else 1)
+
+
+# ---------------------------------------------------------------------------
+# Version 3: source-, guard- and geometry-bound acceptance.
+#
+# Version 2 above is retained verbatim so its recorded verdicts stay
+# reproducible. It accepted a capture whose entire physical inventory had been
+# replaced, in memory, by two invented one-byte blocks: it asked whether SOME
+# block was resident and SOME streamed block was pinned, never how many blocks
+# there should be, how many bytes they should cover, or whether the manifest it
+# carried described the bytes it shipped. Numerical agreement is unaffected by
+# that substitution, which is exactly why placement needs its own evidence.
+#
+# UNKNOWN is not PASS. Obligations a capture cannot answer are listed in
+# `unknown` and prevent QUALIFIED, rather than being inferred from agreement
+# elsewhere. Older captures therefore do not retroactively qualify under /3.
+# ---------------------------------------------------------------------------
+
+ELEMENT_BYTES_FP16 = 2
+
+
+def _validate_manifest(capture):
+    """Do the shipped source bytes hash to what the manifest claims?
+
+    The manifest was written at acquisition and never checked afterwards, so it
+    documented the source rather than binding it. A hash is an integrity check
+    only when something actually recomputes it.
+    """
+    import hashlib
+    manifest_path, root = capture/'source_manifest.json', capture/'executed_source'
+    if not manifest_path.exists() or not root.is_dir():
+        return None, 'no source manifest or executed_source tree'
+    manifest = json.loads(manifest_path.read_text())
+    if not manifest:
+        return False, 'empty source manifest'
+    shipped = {str(p.relative_to(root)) for p in root.rglob('*.py')}
+    missing = sorted(set(manifest) - shipped)
+    extra = sorted(shipped - set(manifest))
+    if missing or extra:
+        return False, f'manifest/tree mismatch: {len(missing)} missing, {len(extra)} extra'
+    for rel, digest in manifest.items():
+        if hashlib.sha256((root/rel).read_bytes()).hexdigest() != digest:
+            return False, f'source byte mismatch for {rel}'
+    return True, f'{len(manifest)} source files rehashed'
+
+
+def _checkpoint_inventory(capture, snapshot):
+    """Independent per-tensor geometry, or None when it cannot be established."""
+    recorded = capture/'checkpoint_inventory.json'
+    if recorded.exists():
+        return json.loads(recorded.read_text())
+    if snapshot is None:
+        return None
+    from OSDI_Evaluation.resubmission_replay.capacity_a40.checkpoint import verify, inventory
+    # Rehash before trusting the blob this geometry is read out of.
+    verify(snapshot, capture/'checkpoint.json')
+    return inventory(snapshot)
+
+
+def physical_checks(observations, scope, server_source, inventory):
+    """Structural placement gates, separate from numerical agreement.
+
+    Returns (checks, unknown). Nothing here observes a copy actually happening;
+    an inventory is what the worker says it laid out, cross-checked against the
+    checkpoint's own geometry. Observed-copy evidence is a separate gate.
+    """
+    checks, unknown = {}, []
+    checks['one_model'] = len(observations) == 1
+    obs = observations[0] if len(observations) == 1 else {}
+    blocks = obs.get('physical_blocks') or []
+
+    checks['blocks_present'] = bool(blocks)
+    checks['blocks_well_formed'] = bool(blocks) and all(
+        isinstance(b.get('name'), str) and b['name']
+        and type(b.get('bytes')) is int and b['bytes'] >= 0
+        and type(b.get('resident')) is bool and type(b.get('pinned')) is bool
+        for b in blocks)
+    names = [b.get('name') for b in blocks]
+    checks['blocks_unique'] = len(names) == len(set(names))
+    checks['resident_and_streamed'] = bool(blocks) and any(
+        b['resident'] for b in blocks) and any(not b['resident'] for b in blocks)
+    checks['pinned_streamed'] = bool(blocks) and all(
+        b['pinned'] for b in blocks if not b['resident'])
+    checks['worker_fp16'] = obs.get('param_dtypes') == ['torch.float16']
+    checks['ring_allocs_fp16'] = obs.get('ring_alloc_dtypes') == ['torch.float16']
+    checks['actual_ring'] = obs.get('ring_capacity_bytes') == int(scope['ring_gib']*2**30)
+    # Binds the element width used below to the source that was executed.
+    checks['declared_fp16_registration'] = 'registration_dtype="float16"' in server_source
+
+    if inventory is None:
+        unknown += ['inventory_total_bytes', 'inventory_alloc_count', 'block_param_coverage']
+    else:
+        expected_numel = sum(v['numel'] for v in inventory.values())
+        expected_bytes = expected_numel * ELEMENT_BYTES_FP16
+        observed_bytes = sum(b['bytes'] for b in blocks if type(b.get('bytes')) is int)
+        # The check the invented two-block inventory cannot survive.
+        checks['inventory_total_bytes'] = checks['blocks_well_formed'] and observed_bytes == expected_bytes
+        allocs = (obs.get('ring_resident_allocs'), obs.get('ring_streamed_allocs'))
+        checks['inventory_alloc_count'] = (
+            all(type(x) is int and x >= 0 for x in allocs)
+            and sum(allocs) == len(inventory))
+        covered = [n for b in blocks for n in (b.get('param_names') or [])]
+        if not covered:
+            unknown.append('block_param_coverage')
+        else:
+            checks['block_param_coverage'] = (
+                len(covered) == len(set(covered)) and set(covered) == set(inventory))
+
+    layout = obs.get('streaming_layout')
+    if not isinstance(layout, dict):
+        unknown += ['layout_partition', 'slot_geometry']
+    else:
+        resident = sum(b['bytes'] for b in blocks if b.get('resident'))
+        streamed = sum(b['bytes'] for b in blocks if not b.get('resident'))
+        checks['layout_partition'] = (
+            layout.get('resident_weight_bytes') == resident
+            and layout.get('streamed_weight_bytes_per_pass') == streamed)
+        slots = obs.get('ring_slots')
+        capacity = obs.get('ring_capacity_bytes')
+        if not isinstance(slots, list) or not slots or type(capacity) is not int:
+            unknown.append('slot_geometry')
+        else:
+            spans = sorted((s.get('offset'), s.get('capacity_bytes')) for s in slots)
+            ok = all(type(o) is int and type(c) is int and o >= 0 and c > 0
+                     and o + c <= capacity for o, c in spans)
+            for (o1, c1), (o2, _) in zip(spans, spans[1:]):
+                ok = ok and o1 + c1 <= o2
+            checks['slot_geometry'] = bool(ok) and len(slots) == layout.get('allocated_slots')
+    return checks, unknown
+
+
+def guard_checks(capture, guard_root, role):
+    """Bind one guard report to the capture and role it actually launched."""
+    checks, unknown = {}, []
+    g = json.loads((guard_root/'guard.json').read_text())
+    checks[role+'_guard_pass'] = g.get('status') == 'PASS' and not g.get('owned_gpu_remaining')
+    if g.get('schema') != 'a40-capacity-guard/2':
+        # A v1 guard report carries no role, command or teardown observation,
+        # so a guard from another arm could be presented for this one.
+        unknown += [role+'_guard_role', role+'_guard_binds_capture', role+'_guard_teardown']
+        return checks, unknown, g
+    checks[role+'_guard_role'] = g.get('runner') == role
+    out = g.get('capture_out')
+    checks[role+'_guard_binds_capture'] = (
+        out is not None and Path(out).resolve() == capture.resolve())
+    teardown = g.get('teardown') or {}
+    checks[role+'_guard_teardown'] = (
+        teardown.get('cleared') is True and teardown.get('monitor_error') is None)
+    return checks, unknown, g
+
+
+def compare_v3(public, native, public_guard, native_guard, snapshot=None):
+    import torch
+    def read(p, n): return json.loads((p/n).read_text())
+    p, n = read(public,'result.json'), read(native,'result.json')
+    ps, ns = read(public,'scope.json'), read(native,'scope.json')
+    logits = torch.load(native/'raw_logits.pt', map_location='cpu', weights_only=True)
+    tokens = ps['tokens']
+    if type(tokens) is not int or not 1 <= tokens <= ns['tokens'] or logits.shape[0] != ns['tokens']:
+        raise ValueError('invalid public prefix or native history')
+
+    numerical = numerical_checks(p, n['generated_ids'][:tokens], logits[tokens-1], tokens)
+    numerical['native_finite'] = bool(torch.isfinite(logits).all())
+    numerical['native_greedy'] = logits.argmax(-1).tolist() == n['generated_ids']
+    # A second pass through the same placement, in a fresh session. One correct
+    # token cycle leaves slot reuse and repeated cache lookup unexercised.
+    repeat_path = public/'result_repeat.json'
+    if not repeat_path.exists():
+        unknown_repeat = True
+    else:
+        unknown_repeat = False
+        repeat = json.loads(repeat_path.read_text())
+        numerical['repeat_pass_agrees'] = (
+            repeat.get('generated_ids') == p.get('generated_ids')
+            and repeat.get('logits_last') == p.get('logits_last')
+            and repeat.get('session_closed') is True)
+
+    identity = read(public,'client_identity.json')
+    source = {
+        'same_identity': all(ps[k] == ns[k] for k in ['model','revision','torch','transformers']),
+        'native_eos_disabled': n.get('eos_disabled') is True,
+        'same_checkpoint': read(public,'checkpoint.json') == read(native,'checkpoint.json'),
+        'same_inputs': read(public,'inputs.json') == read(native,'inputs.json'),
+        'ghost_client': identity['ghost'] is True,
+        'revision_resolved': identity['resolved_revision'] == ps['revision'],
+    }
+    unknown = ['repeat_pass_agrees'] if unknown_repeat else []
+    validated, manifest_note = _validate_manifest(public)
+    if validated is None:
+        unknown.append('source_manifest_validated')
+    else:
+        source['source_manifest_validated'] = validated
+    manifest = {}
+    if (public/'source_manifest.json').exists():
+        manifest = json.loads((public/'source_manifest.json').read_text())
+    source['manifest_covers_runtime'] = any(
+        k.startswith('djinn/') for k in manifest) and any(
+        k.endswith('public_qualification.py') for k in manifest)
+
+    guards = {}
+    for role, root, capture in [('public', public_guard, public), ('native', native_guard, native)]:
+        gc, gu, report = guard_checks(capture, root, role)
+        guards.update(gc); unknown += gu
+        if role == 'public' and report.get('runner_sha256'):
+            entry = next((v for k, v in manifest.items()
+                          if k.endswith('public_qualification.py')), None)
+            if entry is None:
+                unknown.append('public_guard_runner_hash')
+            else:
+                guards['public_guard_runner_hash'] = entry == report['runner_sha256']
+
+    server_source = ''
+    if (public/'server_executed.py').exists():
+        server_source = (public/'server_executed.py').read_text()
+    inventory = _checkpoint_inventory(public, snapshot)
+    physical, punknown = physical_checks(
+        read(public,'worker_observations.json'), ps, server_source, inventory)
+    unknown += punknown
+
+    checks = {**numerical, **source, **guards, **physical}
+    return dict(schema='capacity-public-native-comparison/3', checks=checks,
+        unknown=sorted(set(unknown)),
+        checkpoint_geometry='recorded' if (public/'checkpoint_inventory.json').exists()
+            else ('recomputed' if inventory is not None else 'unavailable'),
+        source_manifest=manifest_note,
+        public_tokens=tokens, native_tokens=ns['tokens'], prefix_only=tokens < ns['tokens'],
+        status='QUALIFIED' if all(checks.values()) and not unknown else 'NOT_ESTABLISHED',
+        publication_performance=False, independent_decode_implementations=True)
