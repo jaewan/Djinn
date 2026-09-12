@@ -55,7 +55,8 @@ _SHARED_RING: Dict[int, Any] = {}
 _SHARED_RING_LOCK = threading.Lock()
 
 
-def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: int):
+def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: int,
+                          content_digest: str = None):
     """Register `model` for weight streaming and INSTALL its hooks.
 
     This exists because ModelCacheV23's ring branch used to store the model and
@@ -71,6 +72,17 @@ def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: in
     Conflicting registrations are refused before touching the existing weights.
     Returns the RingBufferHookManager, or raises -- callers must not report
     streaming they did not get.
+
+    `content_digest` is the registering authority's full-content identity for
+    this model. It is what makes a same-fingerprint ring registration reusable:
+    a fingerprint is a name, and reusing a registration by name alone bound a
+    retrying model to the previous one's resident weights.
+
+    On failure this leaves NO usable registration behind. Where nothing was
+    bound the ring registration is rolled back completely; where binding had
+    begun and detachment cannot be proved, the fingerprint is poisoned and its
+    backing stays owned, so the next attempt refuses instead of inheriting a
+    half-bound model.
     """
     from djinn.backend.runtime.ring_buffer import WeightRingBuffer
     from djinn.backend.runtime.weight_streamer import WeightStreamer
@@ -120,12 +132,44 @@ def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: in
         ring, streamer = entry
 
     state_dict = {k: v for k, v in model.state_dict().items()}
-    registration = ring.register_model(model_id=fingerprint, state_dict=state_dict)
-    hook_manager = RingBufferHookManager(
-        model=model, ring_buffer=ring, model_id=fingerprint,
-        streamer=streamer, layer_names=registration.layer_names,
+    registration = ring.register_model(
+        model_id=fingerprint, state_dict=state_dict, content_digest=content_digest,
     )
-    hook_manager.install_hooks()
+    hook_manager = None
+    try:
+        hook_manager = RingBufferHookManager(
+            model=model, ring_buffer=ring, model_id=fingerprint,
+            streamer=streamer, layer_names=registration.layer_names,
+        )
+        hook_manager.install_hooks()
+    except BaseException as exc:
+        # The ring registration is already published at this point. Leaving it
+        # there is what let a retry under the same fingerprint be served from
+        # the failed attempt's resident bytes: the cache had published nothing,
+        # so its own conflict check never ran, and the ring returned the orphan
+        # by id. Reconcile here, where both outcomes are known.
+        mutated = bool(getattr(hook_manager, "mutation_started", False))
+        rolled_back = False
+        if not mutated:
+            try:
+                rolled_back = ring.discard_failed_registration(fingerprint, model=model)
+            except Exception:
+                logger.exception(
+                    "Rollback of failed ring registration %s itself failed; "
+                    "poisoning instead.", fingerprint[:16],
+                )
+        if not rolled_back:
+            ring.poison_registration(
+                fingerprint,
+                f"attachment failed after binding began: "
+                f"{type(exc).__name__}: {exc}",
+            )
+        logger.error(
+            "Ring attachment failed for %s (%s: %s); registration %s.",
+            fingerprint[:16], type(exc).__name__, exc,
+            "rolled back" if rolled_back else "POISONED, backing retained",
+        )
+        raise
     streamed = sum(1 for b in registration.blocks if not b.is_resident)
     if streamed:
         logger.info(

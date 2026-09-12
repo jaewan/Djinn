@@ -57,6 +57,19 @@ class PrefetchLookaheadError(ValueError):
     """DJINN_PREFETCH_LOOKAHEAD asks for a depth the slot pool cannot serve."""
 
 
+class RingCoverageError(RuntimeError):
+    """The registration cannot be given complete, hook-bound weight coverage.
+
+    Raised BEFORE any model binding is mutated. Partial coverage used to be a
+    warning: unresolvable blocks were skipped, ``hooks_installed`` was set
+    anyway and the caller then advertised ``streaming_active``, so a model with
+    no block hooks at all reported streaming and silently executed on whatever
+    its parameters still pointed at. Supporting an arbitrary module topology is
+    not required here; refusing one that this mechanism cannot actually cover
+    is.
+    """
+
+
 def _prefetch_lookahead(num_slots: int) -> int:
     """Streamed blocks to queue ahead of the one currently binding.
 
@@ -141,6 +154,13 @@ class RingBufferHookManager:
         self._region = None
         self._export_guard_handles = []
         self._retired = False
+        # True once install_hooks has begun changing model/ring state (export
+        # guards, ownership publication, resident rebinding). Before that point
+        # a failed attachment is provably detached and can be rolled back; after
+        # it, the caller must poison rather than claim a clean ring.
+        self.mutation_started = False
+        # block_idx -> module name, resolved by the pre-mutation coverage check.
+        self._block_module_names: Dict[int, str] = {}
         
         # Create weight name registry for unified naming
         self.registry = WeightNameRegistry(model)
@@ -200,6 +220,17 @@ class RingBufferHookManager:
                 f"cannot install ring hooks for {self.model_id!r}: it is not "
                 f"registered with this ring buffer"
             )
+        poison = getattr(self.ring_buffer, '_poisoned_model_ids', {}).get(self.model_id)
+        if poison is not None:
+            raise RuntimeError(
+                f"RING_REGISTRATION_POISONED: refusing to bind {self.model_id!r} "
+                f"({poison})"
+            )
+        # Resolve EVERY binding this registration needs before touching one of
+        # them. An unsupported topology must be refused while the model is still
+        # exactly as the caller handed it over, so a refusal costs nothing and
+        # needs no rollback.
+        self._preflight_coverage(registration)
         # Bind BEFORE the fits-resident early return. `_register_fully_resident`
         # copies every tensor into the ring and, exactly like the fractional
         # path, never repoints the model's parameters -- so an all-resident
@@ -213,6 +244,10 @@ class RingBufferHookManager:
             from djinn.backend.runtime.ring_buffer import ModelState
             if self.ring_buffer.registrations.get(self.model_id) is not registration:
                 raise RuntimeError("RING_BINDING_STALE: registration changed before binding")
+            # Past this point export guards, ownership records and parameter
+            # rebinding change observable state; a failure is no longer provably
+            # detached.
+            self.mutation_started = True
             if registration.state != ModelState.RESIDENT:
                 raise RuntimeError(
                     "RING_BINDING_NOT_RESIDENT: restore the registration before binding"
@@ -254,6 +289,118 @@ class RingBufferHookManager:
         logger.info("Bound %d resident tensors to their ring views", bound)
         self._install_block_hooks()
         self.streaming_active = True
+
+    @staticmethod
+    def _block_module_name(block) -> Optional[str]:
+        """Name of the module whose forward must fire before this block reads.
+
+        Prefers the `.layers.N` parent so the pre-hook precedes every submodule
+        (pre-LN layouts run a LayerNorm before the first state_dict weight);
+        falls back to the owning module of the first parameter. Returns None
+        when the block's parameters have no owning module at all -- a
+        root-level parameter has nothing to hook.
+        """
+        for param_name in block.param_names:
+            if '.layers.' in param_name:
+                head, tail = param_name.split('.layers.', 1)
+                idx = tail.split('.', 1)[0]
+                if idx.isdigit():
+                    return f"{head}.layers.{idx}"
+        for param_name in block.param_names:
+            parts = param_name.split('.')
+            if len(parts) > 1:
+                return '.'.join(parts[:-1])
+        return None
+
+    def _preflight_coverage(self, registration) -> None:
+        """Prove complete coverage is achievable, before any binding changes.
+
+        Checks, for the whole registration and without mutating anything:
+
+        * every resident allocation has a matching parameter/buffer of the same
+          dtype, shape and byte length, so `_bind_resident_params` cannot fail
+          part-way through and leave a half-rebound model;
+        * every streamed block resolves to a real module that can carry its
+          pre/post hooks, and no two blocks claim the same module (one handle
+          per block is stored per block name, and a shared module would make
+          block order ambiguous).
+
+        Raises RingCoverageError listing every problem found. This establishes
+        that the named model/mode contract is coverable; it does not prove that
+        an arbitrary dynamic forward visits the blocks in registration order.
+        """
+        problems: List[str] = []
+
+        tensors = dict(self.model.named_parameters(remove_duplicate=False))
+        tensors.update(dict(self.model.named_buffers(remove_duplicate=False)))
+        for name, allocation in registration.layer_allocations.items():
+            if not getattr(allocation, "is_resident", False):
+                continue
+            tensor = tensors.get(name)
+            if tensor is None:
+                problems.append(
+                    f"resident allocation {name!r} has no matching parameter or buffer"
+                )
+                continue
+            if tensor.dtype != allocation.dtype:
+                problems.append(
+                    f"resident tensor {name!r} is {tensor.dtype} but its "
+                    f"allocation is {allocation.dtype}"
+                )
+            if tuple(tensor.shape) != tuple(allocation.shape):
+                problems.append(
+                    f"resident tensor {name!r} has shape {tuple(tensor.shape)} "
+                    f"but its allocation is {tuple(allocation.shape)}"
+                )
+
+        claimed: Dict[str, int] = {}
+        for block in registration.blocks:
+            module_name = self._block_module_name(block)
+            if module_name is None:
+                problems.append(
+                    f"block {block.block_name!r} has no module to hook: its "
+                    f"parameters {list(block.param_names)[:4]} are root-level, "
+                    f"which this streaming mechanism does not support"
+                )
+                continue
+            module = self._get_module_by_name(self.model, module_name)
+            if module is None:
+                problems.append(
+                    f"block {block.block_name!r} names module {module_name!r}, "
+                    f"which does not exist on this model"
+                )
+                continue
+            if not isinstance(module, nn.Module):
+                problems.append(
+                    f"block {block.block_name!r} resolves {module_name!r} to a "
+                    f"{type(module).__name__}, which cannot carry forward hooks"
+                )
+                continue
+            if module_name in claimed:
+                problems.append(
+                    f"blocks {claimed[module_name]} and {block.block_idx} both "
+                    f"resolve to module {module_name!r}; block order would be "
+                    f"ambiguous and one hook handle would be overwritten"
+                )
+                continue
+            claimed[module_name] = block.block_idx
+            missing = [n for n in block.param_names if n not in tensors]
+            if missing:
+                problems.append(
+                    f"block {block.block_name!r} names parameters absent from "
+                    f"the model: {missing[:4]}"
+                )
+            self._block_module_names[block.block_idx] = module_name
+
+        if problems:
+            self._block_module_names.clear()
+            raise RingCoverageError(
+                f"RING_COVERAGE_UNSUPPORTED: {self.model_id!r} cannot be given "
+                f"complete ring coverage ({len(registration.blocks)} blocks, "
+                f"{sum(1 for b in registration.blocks if not b.is_resident)} "
+                f"streamed); refusing before any binding is changed. "
+                + "; ".join(problems)
+            )
 
     def _bind_resident_params(self) -> int:
         """Point every resident tensor at its fixed ring view. One-time, O(1) each.
@@ -305,7 +452,7 @@ class RingBufferHookManager:
         blocks_hooked = 0
         
         for block in registration.blocks:
-            # Attach the pre-hook to the block's PARENT layer module (e.g.
+            # The hook goes on the block's PARENT layer module (e.g.
             # `model.decoder.layers.5` / `model.layers.5`) rather than the module
             # of the first parameter in state_dict order. The pre-hook must fire
             # before ANY sub-module of the block executes so it can rebind every
@@ -315,32 +462,22 @@ class RingBufferHookManager:
             # hooking the first-param module would let that LayerNorm read a
             # [1]-element placeholder and crash. The layer-parent hook fires
             # first for both pre-LN (OPT) and post-LN (Llama) layouts.
-            first_module_name = None
-            for param_name in block.param_names:
-                if '.layers.' in param_name:
-                    head, tail = param_name.split('.layers.', 1)
-                    idx = tail.split('.', 1)[0]
-                    if idx.isdigit():
-                        first_module_name = f"{head}.layers.{idx}"
-                        break
-            # Fallback: module of the first param (non-layer blocks, e.g. an
-            # embedding-only block that has no `.layers.N` parent).
-            if first_module_name is None:
-                for param_name in block.param_names:
-                    parts = param_name.split('.')
-                    if len(parts) > 1:
-                        first_module_name = '.'.join(parts[:-1])
-                        break
-
-            if first_module_name is None:
-                logger.warning(f"Could not find module for block {block.block_name}")
-                continue
-            
-            # Get the module
-            module = self._get_module_by_name(self.model, first_module_name)
+            #
+            # _preflight_coverage resolved and validated every one of these
+            # before the first binding changed. A miss here is a logic error,
+            # not a block to skip: skipping is what let a model report streaming
+            # with no block hooks installed.
+            first_module_name = self._block_module_names.get(block.block_idx)
+            module = (
+                None if first_module_name is None
+                else self._get_module_by_name(self.model, first_module_name)
+            )
             if module is None:
-                logger.warning(f"Could not find module: {first_module_name}")
-                continue
+                raise RingCoverageError(
+                    f"RING_COVERAGE_UNSUPPORTED: block {block.block_name!r} of "
+                    f"{self.model_id!r} has no resolved module at install time "
+                    f"(resolved name {first_module_name!r})"
+                )
             
             # Create block-level hook
             hook_fn = self._create_block_pre_hook(block.block_idx)
@@ -359,6 +496,11 @@ class RingBufferHookManager:
             
             blocks_hooked += 1
         
+        if blocks_hooked != len(registration.blocks):
+            raise RingCoverageError(
+                f"RING_COVERAGE_UNSUPPORTED: hooked {blocks_hooked} of "
+                f"{len(registration.blocks)} blocks for {self.model_id!r}"
+            )
         self.hooks_installed = True
         logger.info(f"✅ Installed block-level hooks on {blocks_hooked}/{len(registration.blocks)} blocks")
         

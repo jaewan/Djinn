@@ -205,6 +205,13 @@ class ModelRegistration:
     layer_done_events: Dict[int, torch.cuda.Event] = field(default_factory=dict)
     tied_weights: Dict[str, str] = field(default_factory=dict)  # alias -> canonical name
     streaming_layout: Dict[str, object] = field(default_factory=dict)
+    # Authoritative content identity this registration was admitted under, as
+    # computed by the registering authority (ModelCacheV23's full digest). A
+    # model_id is a NAME; it does not constrain the bytes a later caller offers
+    # under it. Same-id reuse compares this, never the id alone. None means no
+    # authority supplied one, which is a reason to refuse reuse, not to assume
+    # agreement -- see register_model.
+    content_digest: Optional[str] = None
     # Physical sharing is separate from registry name resolution. Only exact
     # input storage views selected as resident appear here (alias -> resident
     # canonical); streamed names retain independent host buffers/slot lifetimes.
@@ -351,6 +358,13 @@ class WeightRingBuffer:
         
         # Allocation tracking
         self.registrations: Dict[str, ModelRegistration] = {}  # model_id -> registration
+
+        # model_id -> reason, for registrations whose attachment failed after
+        # the ring was mutated and whose detachment could NOT be proved. Their
+        # backing stays owned and the id stays refused: a half-bound model must
+        # not be silently re-offered as a usable one. Recovery is explicit
+        # (worker restart), never an automatic warm retry.
+        self._poisoned_model_ids: Dict[str, str] = {}
         
         # Per-model state for runtime
         self.active_model_id: Optional[str] = None
@@ -415,7 +429,8 @@ class WeightRingBuffer:
         self,
         model_id: str,
         state_dict: Dict[str, torch.Tensor],
-        layer_order: Optional[List[str]] = None
+        layer_order: Optional[List[str]] = None,
+        content_digest: Optional[str] = None,
     ) -> ModelRegistration:
         """
         Register a model's weights for ring buffer streaming.
@@ -427,17 +442,36 @@ class WeightRingBuffer:
             model_id: Unique model identifier
             state_dict: PyTorch model state dict
             layer_order: Optional explicit layer ordering. If None, uses state_dict order.
+            content_digest: Authoritative full-content identity of ``state_dict``,
+                supplied by the registering authority (ModelCacheV23). Required to
+                REUSE an existing registration under the same id; a model_id alone
+                never authorizes reuse of somebody else's resident bytes.
         
         Returns:
             ModelRegistration with layer metadata and GPU events
         
         Raises:
             ValueError: If model too large and fractional residency disabled
+            RuntimeError: If the id is poisoned, or same-id reuse cannot be
+                proved to refer to the same content.
         """
         with self.lock:
+            poison = self._poisoned_model_ids.get(model_id)
+            if poison is not None:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_POISONED: {model_id!r} has a failed "
+                    f"registration whose detachment could not be proved "
+                    f"({poison}); its backing is still owned. Explicit recovery "
+                    f"(worker restart) is required -- a retry must not be served "
+                    f"from a half-bound registration."
+                )
             if model_id in self.registrations:
+                existing = self.registrations[model_id]
+                self._assert_reusable_registration(
+                    model_id, existing, state_dict, layer_order, content_digest,
+                )
                 logger.debug(f"Model {model_id} already registered, returning cached")
-                return self.registrations[model_id]
+                return existing
             
             # Determine layer order
             if layer_order is None:
@@ -473,7 +507,9 @@ class WeightRingBuffer:
                 if self.resident_aliases == "exact":
                     raise ValueError("exact resident aliases require fractional residency")
                 # Simple case: everything fits
-                return self._register_fully_resident(model_id, state_dict, layer_order, total_bytes)
+                registration = self._register_fully_resident(model_id, state_dict, layer_order, total_bytes)
+                registration.content_digest = content_digest
+                return registration
             else:
                 # Oversubscribed case: fractional residency
                 config_dict = self.config.get_config() if isinstance(self.config, RingBufferConfig) else self.config
@@ -486,9 +522,142 @@ class WeightRingBuffer:
                         f"Enable fractional residency to allow partial model loading."
                     )
                 
-                return self._register_with_fractional_residency(
+                registration = self._register_with_fractional_residency(
                     model_id, state_dict, layer_order, total_bytes
                 )
+                registration.content_digest = content_digest
+                return registration
+
+    def _assert_reusable_registration(
+        self, model_id, existing, state_dict, layer_order, content_digest,
+    ) -> None:
+        """Refuse same-id reuse that cannot be shown to mean the same weights.
+
+        Caller holds the ring lock. Reuse hands a NEW caller the resident bytes
+        an EARLIER one wrote. The id is a name chosen by the requester, so it
+        proves nothing about content; before this check a second model offered
+        under a recycled id silently executed on the first model's weights.
+
+        Authoritative check: the full content digest supplied by the registering
+        authority. When the incumbent carries one, a reuser must match it and
+        must not omit it.
+
+        Structural fallback (legacy direct callers that never supply a digest):
+        the offered names/dtypes/shapes must match exactly. This catches a
+        different model, NOT different values under the same architecture --
+        it is a consistency check, not an identity proof, and is logged as such.
+        Content confusion under identical structure is prevented upstream, by
+        never leaving a usable registration behind a failed attachment.
+        """
+        if existing.content_digest is not None or content_digest is not None:
+            if content_digest is None:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_UNVERIFIED: {model_id!r} is registered "
+                    f"under a verified content identity; reusing it requires the "
+                    f"offered content digest, not the model id alone"
+                )
+            if existing.content_digest is None:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_UNVERIFIED: {model_id!r} was registered "
+                    f"without a verified content identity and cannot be reused "
+                    f"under digest {content_digest[:16]}..."
+                )
+            if existing.content_digest != content_digest:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_IDENTITY_CONFLICT: {model_id!r} holds "
+                    f"content {existing.content_digest[:16]}... but registration "
+                    f"offers {content_digest[:16]}...; refusing to bind the "
+                    f"offered model to different resident weights"
+                )
+            return
+
+        order = list(state_dict.keys()) if layer_order is None else list(layer_order)
+        offered = [
+            (name, str(state_dict[name].dtype), tuple(state_dict[name].shape))
+            for name in order if name in state_dict
+        ]
+        held = [
+            (name, str(allocation.dtype), tuple(allocation.shape))
+            for name, allocation in existing.layer_allocations.items()
+        ]
+        if sorted(offered) != sorted(held):
+            raise RuntimeError(
+                f"RING_REGISTRATION_IDENTITY_CONFLICT: {model_id!r} is registered "
+                f"with {len(held)} differently shaped tensors than the "
+                f"{len(offered)} offered; refusing same-id reuse"
+            )
+        logger.warning(
+            "Ring registration %r reused on a structural match only: no "
+            "authority supplied a content digest, so identical values are NOT "
+            "verified. Pass content_digest to make this reuse content-bound.",
+            model_id,
+        )
+
+    def poison_registration(self, model_id: str, reason: str) -> None:
+        """Refuse this id permanently; keep its backing owned.
+
+        For a registration whose attachment failed after the ring was mutated
+        and whose detachment could not be proved. Storage that a module may
+        still alias is NOT freed or reused -- that would hand live views to the
+        next registrant. The registration object is retained (and marked) so
+        that ownership, not just the refusal, survives.
+        """
+        with self.lock:
+            self._poisoned_model_ids[model_id] = reason
+            logger.error(
+                "RING_REGISTRATION_POISONED %r: %s. Backing remains owned; "
+                "explicit recovery is required.", model_id, reason,
+            )
+
+    def discard_failed_registration(self, model_id: str, *, model=None) -> bool:
+        """Roll back a registration that was never bound to anything.
+
+        Complete rollback is only safe where detachment is PROVED, so this
+        refuses unless no hook manager or model was ever published as an owner
+        and no live tensor of ``model`` aliases this ring's storage. When that
+        cannot be shown the id is poisoned instead and False is returned; the
+        caller must not report the ring clean.
+        """
+        with self.lock:
+            registration = self.registrations.get(model_id)
+            if registration is None:
+                return model_id not in self._poisoned_model_ids
+            owners = getattr(self, '_bound_hook_managers', {}).get(model_id, ())
+            models = getattr(self, '_bound_ring_models', {}).get(model_id, ())
+            bound = any(True for _ in owners) or any(True for _ in models)
+            aliased = False
+            if model is not None:
+                storage = self.buffer.untyped_storage()._cdata
+                aliased = any(
+                    t.untyped_storage()._cdata == storage
+                    for t in list(model.parameters()) + list(model.buffers())
+                )
+            if bound or aliased:
+                self._poisoned_model_ids[model_id] = (
+                    "failed attachment left live ring bindings"
+                    if bound else "failed attachment left aliased module tensors"
+                )
+                logger.error(
+                    "RING_REGISTRATION_POISONED %r: cannot roll back a "
+                    "registration with live bindings/aliases.", model_id,
+                )
+                return False
+            end = max([registration.buffer_end_offset] +
+                      [slot.offset + slot.capacity_bytes
+                       for slot in registration.streaming_slots])
+            del self.registrations[model_id]
+            if self.active_model_id == model_id:
+                self.active_model_id = next(iter(self.registrations), None)
+            if not self.registrations:
+                self._global_allocation_offset = 0
+            elif self._global_allocation_offset == end:
+                self._global_allocation_offset = registration.buffer_start_offset
+            logger.info(
+                "Rolled back unbound ring registration %r (%d bytes reusable); "
+                "no module held a view of it.",
+                model_id, end - registration.buffer_start_offset,
+            )
+            return True
     
     def _partition_into_blocks(
         self,

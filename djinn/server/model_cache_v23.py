@@ -406,6 +406,11 @@ class ModelCacheV23:
                 mgr = attach_ring_streaming(
                     model=model, fingerprint=fingerprint,
                     device=self.vmu.device, capacity_bytes=capacity_bytes,
+                    # The cache is the identity authority here: it has already
+                    # verified these exact bytes. Handing the digest down is what
+                    # lets the ring refuse same-fingerprint reuse that would bind
+                    # this model to a previous attempt's resident weights.
+                    content_digest=digest,
                 )
                 streaming = bool(getattr(mgr, "streaming_active", False))
             except Exception:
@@ -850,7 +855,8 @@ class ModelCacheV23:
             try:
                 manager = attach_ring_streaming(
                     model=model, fingerprint=fingerprint,
-                    device=metadata['device'], capacity_bytes=metadata['capacity_bytes'])
+                    device=metadata['device'], capacity_bytes=metadata['capacity_bytes'],
+                    content_digest=self._digests.get(fingerprint))
                 # Retirement also moved non-persistent buffers (e.g. GPT-2's
                 # causal attention masks) to host. They are absent from the
                 # ring's state_dict and therefore not restored by weight hooks.

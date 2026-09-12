@@ -1959,7 +1959,24 @@ class DjinnServer:
             cache.bind_registration_identity(fingerprint, identity)
         except BaseException:
             if prior is None and cache.get_model(fingerprint) is model:
-                cache.unregister_model(fingerprint)
+                try:
+                    cache.unregister_model(fingerprint)
+                except Exception:
+                    # Ordinary retirement is not a generic rollback: a
+                    # ring-backed entry refuses it, because its shared
+                    # registration and outstanding module/slot views outlive
+                    # this cache entry. Removing the entry would strand them.
+                    # Keep the entry -- its CONTENT was fully verified before
+                    # publication -- and leave the descriptor unbound, so any
+                    # later registration offering a descriptor refuses instead
+                    # of reusing it. Report the binding failure that actually
+                    # happened rather than this refusal.
+                    logger.exception(
+                        "Registration identity binding failed for %s and the "
+                        "entry cannot be retired here; it stays published with "
+                        "verified content and an UNBOUND descriptor.",
+                        fingerprint[:16],
+                    )
             raise
         return True
     
