@@ -13,7 +13,7 @@ def coordinator(monkeypatch, delay=0.04):
     c=object.__new__(DjinnCoordinator)
     c._get_server_address=lambda:'fixture:1'
     c.completed=False
-    async def impl(*args):
+    async def impl(*args, **kwargs):  # _send_tcp_request_impl also takes execution_timeout
         try:
             await asyncio.sleep(delay)
             return MessageType.REGISTER_MODEL, SecureSerializer.serialize_response({'status':'success'})

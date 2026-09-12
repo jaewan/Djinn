@@ -24,6 +24,51 @@ from .worker_registry import WorkerAddressSpec, WorkerRegistry
 
 logger = logging.getLogger(__name__)
 
+# Explicitly selected, disclosed execution budget. Unset means unchanged
+# behaviour: the ordinary MODEL_RPC_TIMEOUT_SECONDS default applies, so no
+# existing request silently gains a longer deadline by upgrading.
+EXECUTION_TIMEOUT_ENV = "DJINN_MODEL_EXECUTION_TIMEOUT_S"
+
+
+def _validated_execution_budget(msg_type, budget):
+    """Refuse a budget that is not a finite positive number on EXECUTE_MODEL.
+
+    Deliberately strict, in the shape of the registration budget: a silently
+    coerced or misapplied deadline is how a long request ends up cut off at a
+    default it was supposed to replace, or how an unrelated control operation
+    quietly loses its cap.
+    """
+    import math
+    from djinn.wire.transport.protocol import MessageType
+    if (msg_type != MessageType.EXECUTE_MODEL
+            or isinstance(budget, bool)
+            or not isinstance(budget, (float, int))
+            or not math.isfinite(budget) or budget <= 0):
+        raise ValueError(
+            'execution timeout requires EXECUTE_MODEL and a finite positive budget')
+    return float(budget)
+
+
+def _configured_execution_budget():
+    """The selected budget, or None to leave this request's deadline unchanged.
+
+    A malformed value is refused rather than rounded to a default: choosing the
+    limit is the point of setting it.
+    """
+    import math
+    raw = os.environ.get(EXECUTION_TIMEOUT_ENV)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        budget = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'{EXECUTION_TIMEOUT_ENV}={raw!r} is not a number') from None
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError(
+            f'{EXECUTION_TIMEOUT_ENV}={raw!r} must be finite and positive')
+    return budget
+
 
 def _raise_worker_generation_failure(response: Dict[str, Any]) -> None:
     if response.get("code") != "WORKER_GENERATION_FAILED":
@@ -1497,10 +1542,14 @@ class DjinnCoordinator:
         return "unknown"
     
     async def _send_tcp_request(self, server_address: str, msg_type: int, data: bytes,
-                                *, registration_timeout: Optional[float] = None):
+                                *, registration_timeout: Optional[float] = None,
+                                execution_timeout: Optional[float] = None):
         """Bound connection, channel admission, request, response and cleanup."""
         from djinn.wire.owned_response import MODEL_RPC_TIMEOUT_SECONDS
         timeout = MODEL_RPC_TIMEOUT_SECONDS
+        stage = 'model_rpc_default'
+        if registration_timeout is not None and execution_timeout is not None:
+            raise ValueError('a request has one deadline: registration or execution, not both')
         if registration_timeout is not None:
             import math
             from djinn.wire.transport.protocol import MessageType
@@ -1513,10 +1562,34 @@ class DjinnCoordinator:
             # truncate it to the model-execution default inside this wrapper.
             # Ordinary execution and other control operations retain their cap.
             timeout = registration_timeout
-        async with asyncio.timeout(timeout):
-            return await self._send_tcp_request_impl(server_address, msg_type, data)
+            stage = 'model_registration'
+        if execution_timeout is not None:
+            # The registration repair deliberately left execution alone, so a
+            # long generation still met this wrapper's 300 s default and then
+            # the owning receiver's identical default inside it. A measured
+            # native G50 of 758.223 s cannot complete under either. This budget
+            # is an explicitly selected engineering limit that must reach BOTH
+            # waits; it is not a service-level objective, and it enables no
+            # retry.
+            timeout = _validated_execution_budget(msg_type, execution_timeout)
+            stage = 'model_execution'
+        start = time.perf_counter()
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._send_tcp_request_impl(
+                    server_address, msg_type, data,
+                    execution_timeout=execution_timeout)
+        except asyncio.TimeoutError:
+            # Which deadline fired is part of the evidence: a queueing, transfer
+            # or acquisition wait inside the worker is a different finding from
+            # this transport budget expiring.
+            raise TimeoutError(
+                f'DJINN_DEADLINE stage={stage} budget={timeout:.3f}s '
+                f'elapsed={time.perf_counter() - start:.3f}s msg_type={int(msg_type)}'
+            ) from None
 
-    async def _send_tcp_request_impl(self, server_address: str, msg_type: int, data: bytes):
+    async def _send_tcp_request_impl(self, server_address: str, msg_type: int, data: bytes,
+                                     *, execution_timeout: Optional[float] = None):
         """
         Send TCP request to server using message-type protocol.
 
@@ -1567,6 +1640,7 @@ class DjinnCoordinator:
                     )
             response_type, response = await request_owned_model(
                 server_address, data, hash_frame=enabled, on_request_sent=on_sent,
+                timeout=execution_timeout,
             )
             if enabled:
                 owned = isinstance(response, OwnedModelResponse)
@@ -3022,7 +3096,8 @@ class DjinnCoordinator:
             response_msg_type, response_data = await self._send_tcp_request(
                 server_address,
                 MessageType.EXECUTE_MODEL,
-                serialized
+                serialized,
+                execution_timeout=_configured_execution_budget(),
             )
             
             if response_msg_type == MessageType.ERROR:
