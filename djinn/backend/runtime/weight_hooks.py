@@ -286,6 +286,11 @@ class RingBufferHookManager:
         # Validate the configured lookahead before any forward, so a bad
         # override fails at install rather than inside a pre-hook.
         _prefetch_lookahead(len(registration.streaming_slots))
+        # Same reasoning for the bounded staging reservation: acquire it here,
+        # not part-way through the first decode.
+        reserved = self.streamer.prepare_staging(registration)
+        if reserved:
+            logger.info("Reserved %d bytes of bounded pinned staging", reserved)
         logger.info("Bound %d resident tensors to their ring views", bound)
         self._install_block_hooks()
         self.streaming_active = True
@@ -666,14 +671,25 @@ class RingBufferHookManager:
                     raise RuntimeError('RING_RETIREMENT_ALIAS: non-exact alias is unsupported')
             elif allocation is not None and not allocation.is_resident:
                 block = blocks_by_name.get(name)
-                host = getattr(block, 'host_buffer', None)
-                span = getattr(block, 'param_offsets', {}).get(name)
-                if (host is None or host.dtype != torch.uint8 or host.device.type != 'cpu'
-                        or not host.is_contiguous() or host.numel() != block.total_bytes
-                        or span is None or span[0] < 0 or span[1] > host.numel()
-                        or span[1] - span[0] != allocation.size_bytes):
-                    raise RuntimeError('RING_RETIREMENT_HOST: streamed authoritative backing is invalid')
-                source = host[span[0]:span[1]].view(allocation.dtype).view(allocation.shape)
+                slice_source = getattr(block, 'host_sources', {}).get(name)
+                if slice_source is not None:
+                    # Bounded host backing keeps the checkpoint's own slice,
+                    # which is at least as authoritative as a concatenated copy
+                    # of it.
+                    if (slice_source.device.type != 'cpu'
+                            or slice_source.numel() * slice_source.element_size()
+                            != allocation.size_bytes):
+                        raise RuntimeError('RING_RETIREMENT_HOST: streamed authoritative backing is invalid')
+                    source = slice_source.view(allocation.dtype).view(allocation.shape)
+                else:
+                    host = getattr(block, 'host_buffer', None)
+                    span = getattr(block, 'param_offsets', {}).get(name)
+                    if (host is None or host.dtype != torch.uint8 or host.device.type != 'cpu'
+                            or not host.is_contiguous() or host.numel() != block.total_bytes
+                            or span is None or span[0] < 0 or span[1] > host.numel()
+                            or span[1] - span[0] != allocation.size_bytes):
+                        raise RuntimeError('RING_RETIREMENT_HOST: streamed authoritative backing is invalid')
+                    source = host[span[0]:span[1]].view(allocation.dtype).view(allocation.shape)
             elif allocation is not None:
                 start, end = allocation.offset, allocation.end_offset()
                 if start < 0 or end > self.ring_buffer.buffer.numel():

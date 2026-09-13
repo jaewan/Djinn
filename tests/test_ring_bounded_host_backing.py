@@ -1,0 +1,337 @@
+"""Bounded host backing: same weights, without pinning the whole model.
+
+Under the default "pinned" policy every streamed block gets its own
+concatenated, pinned host copy, so pinned host memory scales with the streamed
+payload -- about 98 GiB for Llama-2-70B against a 34 GiB ring, unswappable and
+irreclaimable. Measured on this A40, that host cost is roughly 2.2x the card's
+own HBM, which is what the oversized-execution claim actually costs the host.
+
+"bounded" keeps the checkpoint's own slices (normally mmap views, so the bytes
+stay reclaimable page cache) and stages transfers through a fixed pinned pool
+sized by the ring's slot geometry rather than by the model. It buys that with
+one host copy per block per pass.
+
+The contract these tests hold to: identical bytes and identical outputs under
+either policy, a staging pool that does not grow with the model, and refusals
+rather than silent partial transfers when a block's sources cannot reconstruct
+it exactly.
+"""
+import copy
+
+import pytest
+import torch
+import torch.nn as nn
+
+from djinn.backend.runtime.ring_buffer import WeightRingBuffer
+from djinn.backend.runtime.weight_hooks import RingBufferHookManager
+from djinn.backend.runtime.weight_streamer import RingPrefetchError, WeightStreamer
+
+RING_BYTES = 3072
+
+
+class Blocks(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [nn.Linear(16, 16, bias=False) for _ in range(4)]
+        )
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+def build(policy, model, device="cpu", capacity=RING_BYTES):
+    ring = WeightRingBuffer(capacity, device, streaming_slots=2,
+                            slot_sizing="exact", host_backing=policy)
+    registration = ring.register_model("m", model.state_dict())
+    streamer = WeightStreamer(ring_buffer=ring, device=torch.device(device))
+    hooks = RingBufferHookManager(model=model, ring_buffer=ring, model_id="m",
+                                  streamer=streamer,
+                                  layer_names=registration.layer_names)
+    hooks.install_hooks()
+    return ring, registration, streamer, hooks
+
+
+def test_policy_must_be_recognised():
+    with pytest.raises(ValueError):
+        WeightRingBuffer(RING_BYTES, "cpu", host_backing="whatever")
+
+
+def test_default_policy_is_unchanged():
+    """Every qualified capture so far used pinned backing; keep it the default."""
+    assert WeightRingBuffer(RING_BYTES, "cpu").host_backing == "pinned"
+
+
+def test_bounded_does_not_build_a_per_block_host_copy():
+    torch.manual_seed(11)
+    ring, registration, _, _ = build("bounded", Blocks().eval())
+    streamed = [b for b in registration.blocks if not b.is_resident]
+    assert streamed
+    for block in streamed:
+        assert block.host_buffer is None
+        assert set(block.host_sources) == set(block.param_offsets)
+
+
+def test_pinned_policy_still_builds_one(monkeypatch):
+    torch.manual_seed(11)
+    ring, registration, _, _ = build("pinned", Blocks().eval())
+    streamed = [b for b in registration.blocks if not b.is_resident]
+    for block in streamed:
+        assert block.host_buffer is not None
+        assert block.host_sources == {}
+
+
+def test_ledger_reports_the_host_cost_of_each_policy():
+    """The device ledger never showed what the placement costs the host."""
+    torch.manual_seed(11)
+    model = Blocks().eval()
+    pinned, _, _, _ = build("pinned", copy.deepcopy(model))
+    bounded, breg, _, _ = build("bounded", copy.deepcopy(model))
+
+    p = pinned.registrations["m"].streaming_layout
+    b = breg.streaming_layout
+    assert p["host_backing_policy"] == "pinned"
+    assert b["host_backing_policy"] == "bounded"
+    # Bounded retains the same payload, but as source slices rather than a
+    # second pinned copy of it.
+    assert b["host_source_bytes"] == p["streamed_weight_bytes_per_pass"]
+    assert b["pinned_host_bytes"] == 0
+
+
+def test_both_policies_produce_identical_output():
+    """The whole change is a memory-placement decision, not a numerical one."""
+    torch.manual_seed(4242)
+    model = Blocks().eval()
+    oracle = copy.deepcopy(model)
+    x = torch.randn(3, 16)
+    with torch.no_grad():
+        expected = oracle(x)
+
+    outputs = []
+    for policy in ("pinned", "bounded"):
+        candidate = copy.deepcopy(model)
+        build(policy, candidate)
+        with torch.no_grad():
+            outputs.append(candidate(x))
+    assert torch.equal(outputs[0], expected)
+    assert torch.equal(outputs[1], expected)
+    assert torch.equal(outputs[0], outputs[1])
+
+
+def test_bounded_survives_repeated_passes_through_reused_slots():
+    """Slot reuse is where a staging-buffer lifetime error would show up."""
+    torch.manual_seed(99)
+    model = Blocks().eval()
+    oracle = copy.deepcopy(model)
+    build("bounded", model)
+    x = torch.randn(2, 16)
+    with torch.no_grad():
+        expected = oracle(x)
+        for _ in range(5):
+            assert torch.equal(model(x), expected)
+
+
+def test_staging_pool_is_bounded_by_slot_geometry_not_model_size():
+    torch.manual_seed(7)
+    model = Blocks().eval()
+    ring, registration, streamer, _ = build("bounded", model)
+    with torch.no_grad():
+        model(torch.randn(1, 16))
+    pool = streamer._staging_pool
+    slot_capacity = registration.streaming_slots[0].capacity_bytes
+    assert len(pool) == WeightStreamer.STAGING_BUFFERS
+    assert all(buffer.numel() == slot_capacity for buffer in pool)
+    streamed_bytes = registration.streamed_bytes
+    assert sum(b.numel() for b in pool) < streamed_bytes
+
+
+def test_staging_pool_is_not_reallocated_after_first_use():
+    """Regrowing it would free buffers an in-flight copy is still reading."""
+    torch.manual_seed(7)
+    model = Blocks().eval()
+    _, _, streamer, _ = build("bounded", model)
+    with torch.no_grad():
+        model(torch.randn(1, 16))
+    first = [b.data_ptr() for b in streamer._staging_pool]
+    with torch.no_grad():
+        model(torch.randn(1, 16))
+    assert [b.data_ptr() for b in streamer._staging_pool] == first
+
+
+@pytest.mark.parametrize("defect", ["missing", "short", "noncontiguous"])
+def test_unreconstructable_sources_are_refused(defect):
+    torch.manual_seed(7)
+    model = Blocks().eval()
+    ring, registration, streamer, _ = build("bounded", model)
+    block = next(b for b in registration.blocks if not b.is_resident)
+    name = next(iter(block.param_offsets))
+    if defect == "missing":
+        del block.host_sources[name]
+    elif defect == "short":
+        block.host_sources[name] = block.host_sources[name][:2]
+    else:
+        block.host_sources[name] = block.host_sources[name].view(-1, 2).t()
+
+    with torch.no_grad(), pytest.raises(RingPrefetchError):
+        model(torch.randn(1, 16))
+
+
+def test_block_larger_than_the_staging_pool_is_refused():
+    """The pool is fixed at first use, so an oversized block must refuse.
+
+    It cannot be grown to fit: reallocating would drop buffers that an
+    in-flight, non-blocking H2D copy is still reading.
+    """
+    torch.manual_seed(7)
+    model = Blocks().eval()
+    ring, registration, _, _ = build("bounded", model)
+    block = next(b for b in registration.blocks if not b.is_resident)
+
+    fresh = WeightStreamer(ring_buffer=ring, device=torch.device("cpu"))
+    fresh._staging_buffer(block.total_bytes - 1)
+    with pytest.raises(RingPrefetchError):
+        fresh._stage_block(block, block.total_bytes - 1)
+
+
+def test_bounded_blocks_retire_to_their_checkpoint_slices():
+    """Retirement reconstructed host weights from the concatenated copy only."""
+    torch.manual_seed(21)
+    model = Blocks().eval()
+    before = copy.deepcopy(model.state_dict())
+    ring, registration, _, hooks = build("bounded", model)
+    streamed = next(b for b in registration.blocks if not b.is_resident)
+    name = next(iter(streamed.param_offsets))
+    allocation = registration.layer_allocations[name]
+    source = streamed.host_sources[name]
+    recovered = source.view(allocation.dtype).view(allocation.shape)
+    assert torch.equal(recovered, before[name])
+
+
+# --------------------------------------------------------------------------
+# The staging pool's event discipline only exists on a real stream: on CPU
+# there is no prefetch stream, so none of the reuse hazards above are
+# reachable. These run the same contract against actual pinned memory,
+# asynchronous H2D copies and slot reuse.
+# --------------------------------------------------------------------------
+
+requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(),
+                                   reason="requires CUDA")
+
+
+@requires_cuda
+@pytest.mark.gpu
+def test_gpu_bounded_matches_pinned_and_the_unstreamed_model():
+    torch.manual_seed(31337)
+    model = Blocks().eval()
+    oracle = copy.deepcopy(model).cuda()
+    x = torch.randn(3, 16, device="cuda")
+    with torch.no_grad():
+        expected = oracle(x)
+
+    results = {}
+    for policy in ("pinned", "bounded"):
+        candidate = copy.deepcopy(model)
+        build(policy, candidate, device="cuda:0")
+        with torch.no_grad():
+            results[policy] = candidate(x)
+    assert torch.equal(results["pinned"], expected)
+    assert torch.equal(results["bounded"], expected)
+
+
+@requires_cuda
+@pytest.mark.gpu
+def test_gpu_bounded_staging_is_pinned_bounded_and_reused_safely():
+    torch.manual_seed(1234)
+    model = Blocks().eval()
+    oracle = copy.deepcopy(model).cuda()
+    ring, registration, streamer, _ = build("bounded", model, device="cuda:0")
+    x = torch.randn(2, 16, device="cuda")
+    with torch.no_grad():
+        expected = oracle(x)
+        # Many passes over two slots and two staging buffers: a missing event
+        # wait would let a refill race an in-flight copy and corrupt weights.
+        for _ in range(25):
+            assert torch.equal(model(x), expected)
+
+    pool = streamer._staging_pool
+    assert all(buffer.is_pinned() for buffer in pool)
+    assert len(pool) == WeightStreamer.STAGING_BUFFERS
+    assert sum(b.numel() for b in pool) < registration.streamed_bytes
+    assert registration.streaming_layout["pinned_host_bytes"] == 0
+    assert streamer.stats["staged_host_bytes"] > 0
+
+
+class Wide(nn.Module):
+    """Blocks big enough that an H2D copy is still in flight at the next refill."""
+
+    def __init__(self, n=8, d=2048):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [nn.Linear(d, d, bias=False) for _ in range(n)]
+        )
+        with torch.no_grad():
+            for i, layer in enumerate(self.layers):
+                layer.weight.fill_(float(i + 1) / 100.0)
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return x
+
+
+@requires_cuda
+@pytest.mark.gpu
+def test_gpu_staging_reuse_waits_for_the_transfer_it_would_overwrite():
+    """The staging event is load-bearing, and this is the case that shows it.
+
+    With two staging buffers and two slots the two indices advance in lockstep,
+    so a buffer is only refilled after compute has already read the slot it fed
+    -- the wait is redundant and its absence is invisible. At the default THREE
+    slots the indices desynchronise, and refilling a buffer whose H2D copy is
+    still in flight silently hands one block another block's bytes.
+
+    Measured with the wait removed: 28 of 30 passes returned wrong values.
+    """
+    torch.manual_seed(5)
+    model = Wide().eval()
+    oracle = copy.deepcopy(model).cuda()
+    x = torch.randn(1, 2048, device="cuda")
+    with torch.no_grad():
+        expected = oracle(x)
+
+    ring = WeightRingBuffer(64 * 2**20, "cuda:0", streaming_slots=3,
+                            slot_sizing="exact", host_backing="bounded")
+    registration = ring.register_model("m", model.state_dict())
+    streamer = WeightStreamer(ring_buffer=ring, device=torch.device("cuda:0"))
+    hooks = RingBufferHookManager(model=model, ring_buffer=ring, model_id="m",
+                                  streamer=streamer,
+                                  layer_names=registration.layer_names)
+    hooks.install_hooks()
+    assert len(registration.streaming_slots) == 3
+    assert WeightStreamer.STAGING_BUFFERS != len(registration.streaming_slots)
+
+    with torch.no_grad():
+        for _ in range(10):
+            assert torch.equal(model(x), expected)
+
+
+def test_staging_is_reserved_at_install_not_mid_decode():
+    """A declared resource is acquired when it is declared.
+
+    Lazy allocation put a pinned reservation inside the first decode and left
+    it invisible to any observation taken before the first request.
+    """
+    torch.manual_seed(7)
+    model = Blocks().eval()
+    ring, registration, streamer, _ = build("bounded", model)
+    assert getattr(streamer, "_staging_pool", None), "pool should exist before any forward"
+    slot_capacity = registration.streaming_slots[0].capacity_bytes
+    assert all(b.numel() == slot_capacity for b in streamer._staging_pool)
+
+
+def test_pinned_policy_reserves_no_staging_pool():
+    torch.manual_seed(7)
+    _, _, streamer, _ = build("pinned", Blocks().eval())
+    assert getattr(streamer, "_staging_pool", None) is None

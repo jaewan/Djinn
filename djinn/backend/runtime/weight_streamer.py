@@ -170,6 +170,96 @@ class WeightStreamer:
         
         logger.info("✅ Weight streamer stopped")
     
+    def prepare_staging(self, registration) -> int:
+        """Reserve the bounded staging pool up front, before any execution.
+
+        Allocating it lazily on the first prefetch puts a pinned-memory
+        reservation in the middle of a decode, where failing to get it is both
+        surprising and expensive, and leaves the reservation invisible to any
+        observation taken between registration and the first request. A declared
+        resource should be acquired when it is declared.
+
+        Returns the bytes reserved; zero when this registration does not stream.
+        """
+        slots = getattr(registration, 'streaming_slots', None) or []
+        if not slots or getattr(self.ring_buffer, 'host_backing', 'pinned') != 'bounded':
+            return 0
+        capacity = max(slot.capacity_bytes for slot in slots)
+        pool = self._staging_buffer(capacity)
+        return sum(buffer.numel() for buffer in pool)
+
+    def _validate_bounded_sources(self, block, block_idx) -> None:
+        """Refuse a bounded block whose slices cannot reconstruct it exactly."""
+        covered = 0
+        for name, span in block.param_offsets.items():
+            source = block.host_sources.get(name)
+            if source is None:
+                raise RingPrefetchError(
+                    f"block {block_idx} has no host source for {name!r}")
+            nbytes = source.numel() * source.element_size()
+            if (source.device.type != 'cpu' or not source.is_contiguous()
+                    or span[0] < 0 or span[1] > block.total_bytes
+                    or span[1] - span[0] != nbytes):
+                raise RingPrefetchError(
+                    f"block {block_idx} source {name!r} does not match its span")
+            covered += nbytes
+        if covered != block.total_bytes:
+            raise RingPrefetchError(
+                f"block {block_idx} sources cover {covered} of {block.total_bytes} bytes")
+
+    #: Double buffering: one staging buffer being filled while the other is
+    #: still being read by an in-flight transfer.
+    STAGING_BUFFERS = 2
+
+    def _staging_buffer(self, slot_capacity):
+        """One fixed pinned pool, sized by slot capacity, not by model size.
+
+        This is the whole point of bounded backing: staging cost is a constant
+        of the ring's geometry, so an oversized model does not turn into an
+        equally oversized pinned host allocation.
+
+        Allocated once, at the slot capacity every block is already required to
+        fit. It must never be grown afterwards: a reallocation would drop the
+        buffers an in-flight, non-blocking H2D copy is still reading.
+        """
+        pool = getattr(self, '_staging_pool', None)
+        if pool is None:
+            if self.device is not None and self.device.type == 'cuda':
+                pool = [torch.empty(slot_capacity, dtype=torch.uint8).pin_memory()
+                        for _ in range(self.STAGING_BUFFERS)]
+                self._staging_events = [torch.cuda.Event()
+                                        for _ in range(self.STAGING_BUFFERS)]
+            else:
+                pool = [torch.empty(slot_capacity, dtype=torch.uint8)
+                        for _ in range(self.STAGING_BUFFERS)]
+                self._staging_events = [None] * self.STAGING_BUFFERS
+            self._staging_pool = pool
+            self._staging_next = 0
+        return pool
+
+    def _stage_block(self, block, slot_capacity):
+        """Fill a staging buffer from the block's checkpoint slices."""
+        pool = self._staging_buffer(slot_capacity)
+        if block.total_bytes > pool[0].numel():
+            raise RingPrefetchError(
+                f"block needs {block.total_bytes} staging bytes but the pool "
+                f"holds {pool[0].numel()}")
+        index = self._staging_next
+        self._staging_next = (index + 1) % len(pool)
+        event = self._staging_events[index]
+        if event is not None:
+            # Wait for the previous transfer out of this buffer to finish before
+            # overwriting it. With one buffer per slot this is normally already
+            # satisfied; it is never optional.
+            event.synchronize()
+        staged = pool[index][:block.total_bytes]
+        for name, (start, end) in block.param_offsets.items():
+            source = block.host_sources[name]
+            staged[start:end].copy_(source.flatten().view(torch.uint8))
+        self.stats['staged_host_bytes'] = (
+            self.stats.get('staged_host_bytes', 0) + block.total_bytes)
+        return index, staged
+
     def prefetch_block(self, model_id: str, block_idx: int) -> None:
         """
         Trigger prefetch of an entire transformer block into a streaming slot.
@@ -222,10 +312,15 @@ class WeightStreamer:
 
         # Validate before invalidating the previous occupant or touching bytes.
         # A logged error followed by a return let the hook run with stale .data.
-        host = block.host_buffer
-        if (host is None or host.dtype != torch.uint8 or host.device.type != 'cpu'
-                or not host.is_contiguous() or host.numel() != block.total_bytes):
-            raise RingPrefetchError(f"block {block_idx} has missing/invalid host backing")
+        bounded = bool(getattr(block, 'host_sources', None))
+        if bounded:
+            self._validate_bounded_sources(block, block_idx)
+            host = None
+        else:
+            host = block.host_buffer
+            if (host is None or host.dtype != torch.uint8 or host.device.type != 'cpu'
+                    or not host.is_contiguous() or host.numel() != block.total_bytes):
+                raise RingPrefetchError(f"block {block_idx} has missing/invalid host backing")
         if (block.total_bytes > slot.capacity_bytes or slot.offset < 0
                 or slot.offset + block.total_bytes > self.ring_buffer.buffer.numel()):
             raise RingPrefetchError(f"block {block_idx} does not fit its slot")
@@ -255,11 +350,25 @@ class WeightStreamer:
             slot.offset : slot.offset + block.total_bytes
         ]
         
+        # Under the bounded policy the block has no pinned copy of its own, so
+        # assemble it into a staging buffer from the checkpoint's slices first.
+        # This is the host copy that bounded backing trades for not pinning the
+        # whole streamed model; it is on the caller's thread, so it is charged
+        # to this prefetch rather than hidden.
+        release_index = None
+        if bounded:
+            release_index, host = self._stage_block(block, slot.capacity_bytes)
+
         # Async copy on prefetch stream
         if self.prefetch_stream is not None:
             with torch.cuda.stream(self.prefetch_stream):
                 slot_view.copy_(host, non_blocking=True)
                 slot.ready_event.record(self.prefetch_stream)
+                if release_index is not None:
+                    # The staging buffer may not be refilled until this copy has
+                    # actually read it. Recording here, inside the stream, is
+                    # what makes reuse safe without blocking the host now.
+                    self._staging_events[release_index].record(self.prefetch_stream)
         else:
             # CPU fallback
             slot_view.copy_(host)

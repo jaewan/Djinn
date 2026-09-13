@@ -144,6 +144,11 @@ class TransformerBlock:
     # For streamed blocks:
     host_buffer: Optional[torch.Tensor] = None  # Concatenated pinned weights
     param_offsets: Dict[str, Tuple[int, int]] = field(default_factory=dict)  # param → (start, end) in host_buffer
+    # Bounded host backing: the checkpoint's own per-parameter slices, in
+    # param_offsets order, instead of one concatenated pinned copy of the block.
+    # These are normally mmap views of the safetensors blob, so the bytes stay
+    # reclaimable page cache rather than becoming pinned anonymous memory.
+    host_sources: Dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 @dataclass
@@ -255,6 +260,7 @@ class WeightRingBuffer:
         slot_sizing: Optional[str] = None,
         residency_policy: Optional[str] = None,
         resident_aliases: Optional[str] = None,
+        host_backing: Optional[str] = None,
     ):
         """
         Initialize ring buffer.
@@ -296,6 +302,19 @@ class WeightRingBuffer:
                             if slot_sizing is None else slot_sizing)
         if self.slot_sizing not in ("legacy", "exact"):
             raise ValueError("slot_sizing must be 'legacy' or 'exact'")
+        # "pinned": every streamed block gets its own concatenated pinned host
+        # copy, so pinned host memory scales with the streamed model -- about
+        # 98 GiB for Llama-2-70B against a 34 GiB ring. That is unswappable and
+        # irreclaimable, and it is what an oversized-execution claim actually
+        # costs the host.
+        # "bounded": blocks keep the checkpoint's own slices and transfers stage
+        # through a small fixed pinned pool, so host residency stays reclaimable
+        # page cache. It adds one host copy per block per pass.
+        # Default remains "pinned": every qualified capture to date used it.
+        self.host_backing = (os.environ.get("DJINN_RING_HOST_BACKING", "pinned")
+                             if host_backing is None else host_backing)
+        if self.host_backing not in ("pinned", "bounded"):
+            raise ValueError("host_backing must be 'pinned' or 'bounded'")
         self.residency_policy = (os.environ.get("DJINN_RING_RESIDENCY_POLICY", "registration")
                                  if residency_policy is None else residency_policy)
         if self.residency_policy not in ("registration", "tail_layers"):
@@ -1142,8 +1161,17 @@ class WeightRingBuffer:
                     registration.layer_names.append(param_name)
                     registration.streamed_layers.append(param_name)
                 
-                # Concatenate all params into one buffer and pin
-                if block_tensors:
+                if block_tensors and self.host_backing == "bounded":
+                    # Keep the source slices. No torch.cat (which materialises
+                    # the block in anonymous memory) and no pin_memory (which
+                    # copies it again and makes it unreclaimable). The streamer
+                    # assembles each block into a bounded pinned staging buffer
+                    # at transfer time instead.
+                    block.host_sources = {
+                        name: tensor for name, tensor
+                        in zip(block.param_offsets, block_tensors)
+                    }
+                elif block_tensors:
                     # Convert to bytes for concatenation
                     byte_tensors = [t.view(torch.uint8) for t in block_tensors]
                     concatenated = torch.cat(byte_tensors, dim=0)
@@ -1283,6 +1311,17 @@ class WeightRingBuffer:
             "slot_capacity_bytes": slot_capacity,
             "staging_bytes": len(registration.streaming_slots) * slot_capacity,
             "unused_bytes": self.capacity_bytes - current_offset,
+            # Host cost of this placement, which the device-side ledger above
+            # does not show. Under "pinned" this tracks the streamed payload;
+            # under "bounded" it is the fixed staging pool instead.
+            "host_backing_policy": self.host_backing,
+            "pinned_host_bytes": sum(
+                b.host_buffer.numel() for b in blocks
+                if getattr(b, "host_buffer", None) is not None
+                and b.host_buffer.is_pinned()),
+            "host_source_bytes": sum(
+                sum(t.numel() * t.element_size() for t in b.host_sources.values())
+                for b in blocks if b.host_sources),
         }
         logger.info("RING_LAYOUT=%s", json.dumps(registration.streaming_layout,
                                                sort_keys=True))
