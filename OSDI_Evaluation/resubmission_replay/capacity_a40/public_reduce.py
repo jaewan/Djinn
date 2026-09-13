@@ -155,7 +155,13 @@ def _persistent_names(capture, snapshot):
         config = AutoConfig.from_pretrained(snapshot, local_files_only=True)
         with torch.device('meta'):
             model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float16)
-        return set(model.state_dict())
+        # Nonpersistent buffers are the only legitimate reason for a checkpoint
+        # tensor to be absent from the runtime state. Returning just the state
+        # names would silently drop ANY unmatched name, including a weight the
+        # loader genuinely failed to place -- which weakens the gate in exactly
+        # the way it was strengthened to prevent.
+        return dict(persistent=set(model.state_dict()),
+                    nonpersistent=set(dict(model.named_buffers())) - set(model.state_dict()))
     except Exception:
         return None
 
@@ -186,7 +192,18 @@ def physical_checks(observations, scope, server_source, inventory,
     # Whether a streamed block should carry its own pinned host copy is exactly
     # what the host-backing policy decides, so this cannot be one universal
     # rule. Each policy keeps its own strict obligation.
-    policy = (obs.get('streaming_layout') or {}).get('host_backing_policy', 'pinned')
+    observed_policy = (obs.get('streaming_layout') or {}).get('host_backing_policy')
+    # The reader used to take the policy from the observation and then check the
+    # observation against itself. A capture whose scope and environment declared
+    # `bounded` while its observations reported `pinned` qualified 52/52: the
+    # declaration was never evidence of anything. Bind them.
+    declared = (scope.get('env') or {}).get('DJINN_RING_HOST_BACKING',
+                                            scope.get('host_backing'))
+    if declared is None or observed_policy is None:
+        unknown.append('host_backing_declared_matches_observed')
+    else:
+        checks['host_backing_declared_matches_observed'] = declared == observed_policy
+    policy = observed_policy or 'pinned'
     streamed_blocks = [b for b in blocks if not b.get('resident')]
     if policy == 'bounded':
         # No per-block pinned copy may exist, and the fixed staging pool that
@@ -223,10 +240,16 @@ def physical_checks(observations, scope, server_source, inventory,
     if inventory is None or not geometry_verified or persistent is None:
         unknown += ['inventory_total_bytes', 'inventory_alloc_count',
                     'block_param_coverage', 'block_sizes_match_checkpoint',
-                    'slots_fit_largest_block']
+                    'slots_fit_largest_block', 'slots_disjoint_from_resident',
+                    'checkpoint_omissions_are_nonpersistent']
     else:
+        names = persistent['persistent']
+        excluded = sorted(set(inventory) - names)
+        # Every omission must be explained by a nonpersistent buffer.
+        checks['checkpoint_omissions_are_nonpersistent'] = all(
+            n in persistent['nonpersistent'] for n in excluded)
         expected = {n: v['numel'] * ELEMENT_BYTES_FP16
-                    for n, v in inventory.items() if n in persistent}
+                    for n, v in inventory.items() if n in names}
         expected_bytes = sum(expected.values())
         observed_bytes = sum(b['bytes'] for b in blocks if type(b.get('bytes')) is int)
         checks['inventory_total_bytes'] = checks['blocks_well_formed'] and observed_bytes == expected_bytes
@@ -258,6 +281,22 @@ def physical_checks(observations, scope, server_source, inventory,
         else:
             checks['slots_fit_largest_block'] = all(
                 (s.get('capacity_bytes') or 0) >= max(streamed_sizes) for s in slots)
+
+        # Staging must not be placed on top of resident weights. Containment
+        # within the ring and slot-to-slot disjointness were checked; the
+        # resident region was not, so a layout that stages into live weights
+        # satisfied every address check.
+        layout = obs.get('streaming_layout') or {}
+        start = obs.get('buffer_start_offset')
+        footprint = layout.get('resident_footprint_bytes')
+        if type(start) is not int or type(footprint) is not int:
+            unknown.append('slots_disjoint_from_resident')
+        else:
+            resident_end = start + footprint
+            checks['slots_disjoint_from_resident'] = all(
+                (s.get('offset') or 0) >= resident_end
+                or (s.get('offset') or 0) + (s.get('capacity_bytes') or 0) <= start
+                for s in slots)
 
     layout = obs.get('streaming_layout')
     if isinstance(layout, dict) and 'host_backing_policy' in layout:
@@ -406,7 +445,8 @@ def compare_v3(public, native, public_guard, native_guard, snapshot=None):
         checkpoint_geometry=('verified against the checkpoint' if geometry_verified
                              else ('recorded but UNVERIFIED' if inventory is not None
                                    else 'unavailable')),
-        runtime_persistent_tensors=(None if persistent is None else len(persistent)),
+        runtime_persistent_tensors=(None if persistent is None
+                                    else len(persistent['persistent'])),
         source_manifest=manifest_note,
         public_tokens=tokens, native_tokens=ns['tokens'], prefix_only=tokens < ns['tokens'],
         status='QUALIFIED' if all(checks.values()) and not unknown else 'NOT_ESTABLISHED',
@@ -427,9 +467,17 @@ def main(argv=None):
     p.add_argument('--snapshot', type=Path, default=None,
                    help='checkpoint snapshot; without it the geometry gates '
                         'cannot be established and the capture cannot qualify')
+    p.add_argument('--schema', choices=['2', '3'], default='3',
+                   help="acceptance boundary; 2 reproduces historical verdicts "
+                        "and is NOT a safe default for new review")
     a = p.parse_args(argv)
-    result = compare_v3(a.public, a.native, a.public_guard, a.native_guard,
-                        snapshot=a.snapshot)
+    if a.schema == '2':
+        # Kept so recorded /2 verdicts stay reproducible. It accepts evidence /3
+        # refuses; that is the point of having replaced it.
+        result = compare(a.public, a.native, a.public_guard, a.native_guard)
+    else:
+        result = compare_v3(a.public, a.native, a.public_guard, a.native_guard,
+                            snapshot=a.snapshot)
     with a.out.open('x') as f:
         json.dump(result, f, indent=2)
     print(json.dumps(result, indent=2))

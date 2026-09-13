@@ -476,3 +476,38 @@ def test_staging_pool_refuses_a_larger_slot_geometry_at_install():
     with pytest.raises(RingPrefetchError, match="RING_STAGING_TOO_SMALL"):
         m2.install_hooks()
     assert not m2.streaming_active
+
+
+# --------------------------------------------------------------------------
+# External review: "bounded backing only bounds its staging pool: its retained
+# sources are reclaimable checkpoint mappings only when the loader actually
+# provides that backing." A GPU input or a noncontiguous tensor is copied to
+# host during registration, and the resulting anonymous memory is not
+# reclaimable -- the opposite of the policy's central property.
+# --------------------------------------------------------------------------
+
+def test_bounded_records_which_sources_are_views_and_which_are_copies():
+    torch.manual_seed(5)
+    model = Blocks().eval()
+    ring, registration, _, _ = build("bounded", model)
+    layout = registration.streaming_layout
+    assert layout['host_source_copied_bytes'] == 0, "contiguous CPU sources are views"
+    assert layout['host_source_view_bytes'] == layout['host_source_bytes']
+
+
+def test_noncontiguous_sources_are_reported_as_copies_not_mappings():
+    """`.contiguous()` materialises anonymous memory; the ledger must say so."""
+    torch.manual_seed(5)
+    model = Blocks().eval()
+    state = model.state_dict()
+    # A transposed view of each weight: same bytes, not contiguous.
+    state = {k: v.t() for k, v in state.items()}
+
+    ring = WeightRingBuffer(RING_BYTES, "cpu", streaming_slots=2,
+                            slot_sizing="exact", host_backing="bounded")
+    registration = ring.register_model("m", state)
+    layout = registration.streaming_layout
+    assert layout['host_source_copied_bytes'] > 0
+    assert layout['host_source_view_bytes'] == 0
+    # The claim that bounded's host cost is reclaimable does not hold here.
+    assert layout['host_source_copied_bytes'] == layout['host_source_bytes']

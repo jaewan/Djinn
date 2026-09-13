@@ -507,6 +507,21 @@ class RingBufferModelCache:
             }
         
         except Exception as e:
+            # A refusal must not be routed around. Identity conflicts, poisoned
+            # ids and unsupported topology are decisions, not transient ring
+            # failures: falling back to another cache would publish the very
+            # model the ring just refused to bind, through a different door.
+            # The fallback also never reconciled a partially bound ring
+            # registration, so it could leave one behind on its way out.
+            refusal = ('RING_REGISTRATION_IDENTITY_CONFLICT',
+                       'RING_REGISTRATION_UNVERIFIED',
+                       'RING_REGISTRATION_POISONED',
+                       'RING_COVERAGE_UNSUPPORTED',
+                       'RING_EXCLUSIVE_STREAMING')
+            if any(token in str(e) for token in refusal):
+                logger.error("Ring buffer registration refused for %s: %s",
+                             fingerprint[:16], e)
+                raise
             logger.error(f"❌ Ring buffer registration failed: {e}")
             logger.info("Falling back to standard cache...")
             return self._register_with_standard_cache(

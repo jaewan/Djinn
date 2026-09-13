@@ -1017,6 +1017,7 @@ class WeightRingBuffer:
         )
         
         # Phase 1: Partition model into transformer blocks
+        source_view_bytes = source_copied_bytes = 0
         blocks = self._partition_into_blocks(state_dict, layer_order)
         registration.blocks = blocks
         aliases = self._exact_resident_aliases(state_dict, layer_order, blocks)
@@ -1139,6 +1140,19 @@ class WeightRingBuffer:
                     if tensor.is_cuda:
                         tensor = tensor.cpu()
                     flattened = tensor.flatten().contiguous()
+                    # Bounded backing claims its retained sources are the
+                    # checkpoint's own mappings, hence reclaimable page cache.
+                    # That is only true when this is a VIEW. A GPU input was
+                    # already copied to host above, and a noncontiguous tensor
+                    # is materialised by `.contiguous()`; either produces
+                    # anonymous memory that is NOT reclaimable, silently
+                    # converting the policy's central property into its
+                    # opposite. Record which happened rather than assume.
+                    if (flattened.untyped_storage().data_ptr()
+                            == tensor.untyped_storage().data_ptr()):
+                        source_view_bytes += param_bytes
+                    else:
+                        source_copied_bytes += param_bytes
                     block_tensors.append(flattened)
                     # Keyed HERE, next to the span it belongs to. Pairing this
                     # by position after the fact would be silently wrong the
@@ -1330,6 +1344,11 @@ class WeightRingBuffer:
             "host_source_bytes": sum(
                 sum(t.numel() * t.element_size() for t in b.host_sources.values())
                 for b in blocks if b.host_sources),
+            # Only the view bytes are reclaimable checkpoint mappings. Copied
+            # bytes are anonymous and cost exactly what pinning would, minus the
+            # pinning.
+            "host_source_view_bytes": source_view_bytes,
+            "host_source_copied_bytes": source_copied_bytes,
         }
         logger.info("RING_LAYOUT=%s", json.dumps(registration.streaming_layout,
                                                sort_keys=True))

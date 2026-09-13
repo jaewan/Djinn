@@ -42,7 +42,9 @@ class CaptureFixture:
         torch.save(logits, self.native/'raw_logits.pt')
 
         common = dict(model='fixture', revision='rev', torch='2.8.0', transformers='4.44.2')
-        self.put(self.public, 'scope.json', dict(tokens=2, ring_gib=RING_GIB, **common))
+        self.put(self.public, 'scope.json', dict(
+            tokens=2, ring_gib=RING_GIB,
+            env={'DJINN_RING_HOST_BACKING': 'pinned'}, **common))
         self.put(self.native, 'scope.json', dict(tokens=2, ring_gib=RING_GIB, **common))
         self.put(self.public, 'result.json', dict(
             schema='capacity-public-final-logits/1', generated_ids=ids,
@@ -111,7 +113,8 @@ class CaptureFixture:
     #: directly by GeometryGateTests.
     GEOMETRY = {'inventory_total_bytes', 'inventory_alloc_count',
                 'block_param_coverage', 'block_sizes_match_checkpoint',
-                'slots_fit_largest_block'}
+                'slots_fit_largest_block', 'slots_disjoint_from_resident',
+                'checkpoint_omissions_are_nonpersistent'}
 
     def result(self):
         return compare_v3(self.public, self.native, self.pg, self.ng)
@@ -197,7 +200,16 @@ class ReducerV3Tests(CaptureFixture, unittest.TestCase):
         self.assert_rejected('layout_partition')
 
     def make_bounded(self, **overrides):
-        """A capture that used bounded host backing instead of pinning."""
+        """A capture that used bounded host backing instead of pinning.
+
+        The scope must declare it too: the reader now binds the declaration to
+        the observation, so a capture that reports one policy and declares
+        another is refused.
+        """
+        scope = json.loads((self.public/'scope.json').read_text())
+        scope['env'] = dict(scope.get('env') or {},
+                            DJINN_RING_HOST_BACKING='bounded')
+        self.put(self.public, 'scope.json', scope)
         obs = self.observations()
         obs[0]['streaming_layout'].update(
             host_backing_policy='bounded', pinned_host_bytes=0,
@@ -424,17 +436,20 @@ from OSDI_Evaluation.resubmission_replay.capacity_a40.public_reduce import (
     physical_checks,
 )
 
-SCOPE = dict(ring_gib=RING_GIB)
+SCOPE = dict(ring_gib=RING_GIB, env={'DJINN_RING_HOST_BACKING': 'pinned'})
 
 
 def observation(blocks, slots, layout=None, **extra):
     base = dict(param_dtypes=['torch.float16'], ring_alloc_dtypes=['torch.float16'],
                 ring_capacity_bytes=RING_BYTES, ring_resident_allocs=1,
                 ring_streamed_allocs=2, physical_blocks=blocks, ring_slots=slots,
+                buffer_start_offset=0,
                 streaming_layout=dict(
                     resident_weight_bytes=sum(b['bytes'] for b in blocks if b['resident']),
                     streamed_weight_bytes_per_pass=sum(
                         b['bytes'] for b in blocks if not b['resident']),
+                    resident_footprint_bytes=sum(
+                        b['bytes'] for b in blocks if b['resident']),
                     allocated_slots=len(slots), host_backing_policy='pinned',
                     pinned_host_bytes=sum(b['bytes'] for b in blocks if not b['resident']),
                     host_source_bytes=0, **(layout or {})))
@@ -451,7 +466,7 @@ def good_blocks():
 INV = {'a.weight': dict(dtype='F16', shape=[2, 4], numel=8),
        'b.weight': dict(dtype='F16', shape=[2, 4], numel=8),
        'c.weight': dict(dtype='F16', shape=[2, 4], numel=8)}
-PERSISTENT = set(INV)
+PERSISTENT = dict(persistent=set(INV), nonpersistent=set())
 
 
 def evaluate(blocks, slots, inventory=INV, persistent=PERSISTENT, verified=True):
@@ -463,14 +478,14 @@ def evaluate(blocks, slots, inventory=INV, persistent=PERSISTENT, verified=True)
 class GeometryGateTests(unittest.TestCase):
     def test_intact_geometry_passes(self):
         checks, unknown = evaluate(good_blocks(),
-                                   [dict(slot_id=0, offset=0, capacity_bytes=32)])
+                                   [dict(slot_id=0, offset=16, capacity_bytes=32)])
         self.assertTrue(all(checks.values()), sorted(k for k, v in checks.items() if not v))
         self.assertEqual(unknown, [])
 
     def test_one_byte_streaming_slots_are_rejected(self):
         """A slot must be able to hold the block it stages."""
         checks, _ = evaluate(good_blocks(),
-                             [dict(slot_id=0, offset=0, capacity_bytes=1)])
+                             [dict(slot_id=0, offset=16, capacity_bytes=1)])
         self.assertFalse(checks['slots_fit_largest_block'])
 
     def test_block_sizes_redistributed_but_total_kept_are_rejected(self):
@@ -478,13 +493,13 @@ class GeometryGateTests(unittest.TestCase):
         blocks = good_blocks()
         blocks[0]['bytes'] = 1
         blocks[1]['bytes'] = 47          # total still 48
-        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=0, capacity_bytes=64)])
+        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=16, capacity_bytes=64)])
         self.assertFalse(checks['block_sizes_match_checkpoint'])
 
     def test_unverified_geometry_cannot_qualify(self):
         """A capture's own inventory file is not independent evidence."""
         _, unknown = evaluate(good_blocks(),
-                              [dict(slot_id=0, offset=0, capacity_bytes=32)],
+                              [dict(slot_id=0, offset=16, capacity_bytes=32)],
                               verified=False)
         for name in ('inventory_total_bytes', 'block_param_coverage',
                      'block_sizes_match_checkpoint', 'slots_fit_largest_block'):
@@ -499,9 +514,12 @@ class GeometryGateTests(unittest.TestCase):
         """
         inventory = dict(INV)
         inventory['m.rotary_emb.inv_freq'] = dict(dtype='F32', shape=[64], numel=64)
+        persistent = dict(persistent=set(INV),
+                          nonpersistent={'m.rotary_emb.inv_freq'})
         checks, unknown = evaluate(
-            good_blocks(), [dict(slot_id=0, offset=0, capacity_bytes=32)],
-            inventory=inventory, persistent=PERSISTENT)
+            good_blocks(), [dict(slot_id=0, offset=16, capacity_bytes=32)],
+            inventory=inventory, persistent=persistent)
+        self.assertTrue(checks['checkpoint_omissions_are_nonpersistent'])
         self.assertTrue(checks['inventory_total_bytes'])
         self.assertTrue(checks['block_param_coverage'])
         self.assertTrue(checks['inventory_alloc_count'])
@@ -528,18 +546,18 @@ class GeometryGateAttackTests(unittest.TestCase):
     def test_two_invented_one_byte_blocks_are_rejected(self):
         blocks = [dict(name='x', bytes=1, resident=True, pinned=False, param_names=['a.weight']),
                   dict(name='y', bytes=1, resident=False, pinned=True, param_names=['b.weight'])]
-        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=16, capacity_bytes=32)])
         self.assertFalse(checks['inventory_total_bytes'])
         self.assertFalse(checks['block_sizes_match_checkpoint'])
 
     def test_missing_block_is_rejected(self):
         checks, _ = evaluate(good_blocks()[:1],
-                             [dict(slot_id=0, offset=0, capacity_bytes=32)])
+                             [dict(slot_id=0, offset=16, capacity_bytes=32)])
         self.assertFalse(checks['inventory_total_bytes'])
         self.assertFalse(checks['block_param_coverage'])
 
     def test_wrong_allocation_count_is_rejected(self):
-        obs = observation(good_blocks(), [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        obs = observation(good_blocks(), [dict(slot_id=0, offset=16, capacity_bytes=32)])
         obs[0]['ring_streamed_allocs'] = 99
         checks, _ = physical_checks(obs, SCOPE, 'registration_dtype="float16"',
                                     INV, persistent=PERSISTENT, geometry_verified=True)
@@ -548,5 +566,66 @@ class GeometryGateAttackTests(unittest.TestCase):
     def test_block_covering_an_unknown_parameter_is_rejected(self):
         blocks = good_blocks()
         blocks[1]['param_names'] = ['b.weight', 'not.in.checkpoint']
-        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=16, capacity_bytes=32)])
         self.assertFalse(checks['block_param_coverage'])
+
+
+class DeclaredPolicyTests(CaptureFixture, unittest.TestCase):
+    """A declaration the reader never checks is not evidence.
+
+    Reported by external review: a capture whose scope and environment declared
+    `bounded` while its observations reported `pinned` qualified on every check,
+    because the reader took the policy from the observation and then compared
+    the observation against itself.
+    """
+
+    def declare(self, policy):
+        scope = json.loads((self.public/'scope.json').read_text())
+        scope['env'] = dict(scope.get('env') or {},
+                            DJINN_RING_HOST_BACKING=policy)
+        self.put(self.public, 'scope.json', scope)
+
+    def test_declared_policy_must_match_the_observed_one(self):
+        self.declare('bounded')           # observations still report pinned
+        r = self.result()
+        self.assertFalse(r['checks']['host_backing_declared_matches_observed'])
+        self.assertEqual(r['status'], 'NOT_ESTABLISHED')
+
+    def test_matching_declaration_passes(self):
+        self.declare('pinned')
+        self.assertTrue(
+            self.result()['checks']['host_backing_declared_matches_observed'])
+
+    def test_undeclared_policy_is_unknown_not_assumed(self):
+        scope = json.loads((self.public/'scope.json').read_text())
+        scope.pop('env', None)
+        self.put(self.public, 'scope.json', scope)
+        r = self.result()
+        self.assertIn('host_backing_declared_matches_observed', r['unknown'])
+
+
+class AddressPartitionTests(unittest.TestCase):
+    """Staging must not be placed on top of resident weights."""
+
+    def test_slot_overlapping_the_resident_region_is_rejected(self):
+        checks, _ = evaluate(good_blocks(),
+                             [dict(slot_id=0, offset=8, capacity_bytes=32)])
+        self.assertFalse(checks['slots_disjoint_from_resident'])
+
+    def test_slot_clear_of_the_resident_region_passes(self):
+        checks, _ = evaluate(good_blocks(),
+                             [dict(slot_id=0, offset=16, capacity_bytes=32)])
+        self.assertTrue(checks['slots_disjoint_from_resident'])
+
+
+class OmissionValidationTests(unittest.TestCase):
+    """Unmatched checkpoint names must be explained, not dropped."""
+
+    def test_unexplained_checkpoint_omission_is_rejected(self):
+        inventory = dict(INV)
+        inventory['model.layers.0.mlp.down_proj.weight'] = dict(
+            dtype='F16', shape=[2, 4], numel=8)     # a real weight, not a buffer
+        checks, _ = evaluate(good_blocks(),
+                             [dict(slot_id=0, offset=16, capacity_bytes=32)],
+                             inventory=inventory)
+        self.assertFalse(checks['checkpoint_omissions_are_nonpersistent'])
