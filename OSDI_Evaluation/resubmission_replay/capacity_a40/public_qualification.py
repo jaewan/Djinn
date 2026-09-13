@@ -101,6 +101,12 @@ def run(a):
         # Frozen in the capture's scope: the host-memory policy is part of what
         # a capacity result costs, not an invisible default.
         DJINN_RING_HOST_BACKING=a.host_backing)
+    if a.execution_budget_s is not None:
+        # Ordinary EXECUTE_MODEL otherwise meets a 300 s default twice over.
+        # Disclosed in scope.json with everything else; absent leaves defaults.
+        if not (a.execution_budget_s > 0):
+            raise ValueError('execution budget must be positive')
+        env['DJINN_MODEL_EXECUTION_TIMEOUT_S'] = str(a.execution_budget_s)
     os.environ.update(env)
     arm.CLIENT_CODE, arm.SERVER_CODE = adapted_sources(arm)
     import torch, transformers
@@ -153,4 +159,5 @@ if __name__ == '__main__':
     p.add_argument('--ring-gib', type=float, required=True)
     p.add_argument('--tokens', type=int, default=4)
     p.add_argument('--host-backing', default='pinned', choices=['pinned', 'bounded'])
+    p.add_argument('--execution-budget-s', type=float, default=None)
     run(p.parse_args())

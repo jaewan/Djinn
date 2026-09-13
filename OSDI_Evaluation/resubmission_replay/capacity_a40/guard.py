@@ -13,6 +13,11 @@ import sys
 import time
 import psutil
 
+try:
+    from OSDI_Evaluation.resubmission_replay.capacity_a40.observe_host import _kv_bytes
+except ImportError:  # run as a script from this directory
+    from observe_host import _kv_bytes
+
 
 GUARD_SCHEMA='a40-capacity-guard/2'
 NVIDIA_SMI_TIMEOUT_S=20
@@ -93,10 +98,53 @@ def bounded_teardown(*,owned,pgid,deadline_s=CLEANUP_DEADLINE_S,gpu_pids_fn=gpu_
     return report
 
 
-def violation(available, rss, swap_growth, foreign):
+RSS_LIMIT_BYTES=112*2**30
+COMMITTED_LIMIT_BYTES=20*2**30
+
+
+def committed_bytes(pids):
+    """Owned memory the host cannot simply drop: RSS minus clean pages.
+
+    Raw RSS counts a mapped checkpoint's clean page cache as if it were a host
+    commitment. Measured on the 2026-09-12 70B attempt, that was 110.89 GiB of
+    the 111.97 GiB peak, against roughly 2.1 GiB actually committed, while host
+    availability never fell below 120.15 GiB. Bounded host backing then made the
+    distinction decisive rather than academic: it deliberately keeps the mapped
+    checkpoint, so raw RSS stays high while committed memory collapses, and the
+    raw-RSS rule scores the cheaper design worse.
+
+    Returns (bytes, unreadable_pids). An unreadable process is reported, never
+    counted as zero.
+    """
+    total,unreadable=0,[]
+    for pid in pids:
+        try:
+            fields,missing=_kv_bytes(f'/proc/{pid}/smaps_rollup',
+                                     ('Rss','Private_Clean','Shared_Clean'))
+        except (FileNotFoundError,PermissionError,ProcessLookupError,OSError):
+            unreadable.append(pid);continue
+        if missing:
+            unreadable.append(pid);continue
+        total+=max(0,fields['Rss']-fields['Private_Clean']-fields['Shared_Clean'])
+    return total,unreadable
+
+
+def violation(available, rss, swap_growth, foreign, *, committed=None,
+              mode='raw-rss', committed_limit=COMMITTED_LIMIT_BYTES):
+    """Resource refusals. `mode` selects WHICH owned-memory rule applies.
+
+    The host-availability floor, swap-growth limit and foreign-process refusal
+    are identical in both modes: those are what actually protect the machine and
+    the run's isolation, and neither mode relaxes them.
+    """
     if foreign: return 'foreign GPU process'
     if available<10*2**30: return 'host available below 10 GiB'
-    if rss>112*2**30: return 'owned RSS above 112 GiB'
+    if mode=='committed':
+        if committed is None: return 'owned committed memory could not be read'
+        if committed>committed_limit:
+            return f'owned committed memory above {committed_limit/2**30:.0f} GiB'
+    elif rss>RSS_LIMIT_BYTES:
+        return 'owned RSS above 112 GiB'
     if swap_growth>256*2**20: return 'host swap growth above 256 MiB'
     return None
 
@@ -115,6 +163,11 @@ def main():
     p.add_argument('--log-dir',required=True)
     p.add_argument('--timeout-s',type=int,default=3600)
     p.add_argument('--runner',choices=['native','public'],default='native')
+    # Default is the unchanged historical rule. "committed" is for a labelled
+    # correctness diagnostic, not for a comparison: it never becomes the rule a
+    # published comparison uses without being frozen for both arms first.
+    p.add_argument('--limit-mode',choices=['raw-rss','committed'],default='raw-rss')
+    p.add_argument('--committed-limit-gib',type=float,default=COMMITTED_LIMIT_BYTES/2**30)
     p.add_argument('args',nargs=argparse.REMAINDER)
     a=p.parse_args()
     args=a.args[1:] if a.args[:1]==['--'] else a.args
@@ -162,6 +215,10 @@ def main():
                 for x in processes:
                     try:rss+=x.memory_info().rss
                     except (psutil.Error,OSError):rss_unknown+=1
+                # Always measured, in both modes, so captures stay comparable.
+                committed,committed_unreadable=committed_bytes(
+                    [x.pid for x in processes])
+                if committed_unreadable: committed=None
                 available=psutil.virtual_memory().available
                 swap=psutil.swap_memory().used-base_swap
                 try:
@@ -178,10 +235,14 @@ def main():
                 elapsed=time.monotonic()-start
                 samples.write(json.dumps(dict(elapsed_s=elapsed,owned_rss=rss,
                     rss_unreadable_processes=rss_unknown,
+                    owned_committed=committed,
+                    committed_unreadable_processes=sorted(committed_unreadable),
                     available=available,swap_growth=swap,foreign_gpu_pids=sorted(foreign),
                     device_used_total_mib=gpu_mem))+'\n')
                 samples.flush()
-                failure=violation(available,rss,swap,foreign)
+                failure=violation(available,rss,swap,foreign,committed=committed,
+                                  mode=a.limit_mode,
+                                  committed_limit=int(a.committed_limit_gib*2**30))
                 if rss_unknown: failure=failure or f'{rss_unknown} owned processes unreadable'
                 if elapsed>a.timeout_s:failure='deadline exceeded'
                 if failure:break
@@ -203,6 +264,9 @@ def main():
         # child holding a CUDA context.
         teardown=bounded_teardown(owned=owned,pgid=proc.pid,escalate=escalate)
         report=dict(schema=GUARD_SCHEMA,runner=a.runner,runner_path=str(runner_path),
+                    limit_mode=a.limit_mode,
+                    rss_limit_bytes=RSS_LIMIT_BYTES,
+                    committed_limit_bytes=int(a.committed_limit_gib*2**30),
                     runner_sha256=hashlib.sha256(runner_path.read_bytes()).hexdigest(),
                     command=cmd,args=args,log_dir=str(log.resolve()),
                     capture_out=_capture_out(args),
