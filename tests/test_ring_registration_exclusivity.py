@@ -39,11 +39,29 @@ def test_conflict_refused_before_mutation(first_big, second_big, state):
 
 
 @pytest.mark.parametrize("oversized", [False, True])
-def test_same_identity_still_reuses_registration_without_writing(oversized):
+def test_verified_same_identity_reuses_registration_without_writing(oversized):
+    """Reuse is content-bound, and a refusal must not touch the ring.
+
+    This previously registered 1.0 and then 9.0 under one id and asserted the
+    second call reused the first registration -- i.e. it asserted the
+    wrong-weight reuse itself, under the name "same identity". A second model
+    is now refused; the no-write property it was really protecting is kept, and
+    genuine idempotent re-registration is expressed by matching digests.
+    """
     ring = WeightRingBuffer(512, "cpu", streaming_slots=2, slot_sizing="exact")
-    reg = ring.register_model("a", weights(oversized, 1.0))
+    reg = ring.register_model("a", weights(oversized, 1.0), content_digest="d1")
     before = ring.buffer.clone()
-    assert ring.register_model("a", weights(oversized, 9.0)) is reg
+
+    assert ring.register_model("a", weights(oversized, 1.0),
+                               content_digest="d1") is reg
+    assert torch.equal(ring.buffer, before)
+
+    with pytest.raises(RuntimeError, match="RING_REGISTRATION_IDENTITY_CONFLICT"):
+        ring.register_model("a", weights(oversized, 9.0), content_digest="d9")
+    assert torch.equal(ring.buffer, before)
+
+    with pytest.raises(RuntimeError, match="RING_REGISTRATION_UNVERIFIED"):
+        ring.register_model("a", weights(oversized, 9.0))
     assert torch.equal(ring.buffer, before)
 
 

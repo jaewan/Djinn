@@ -465,9 +465,15 @@ class RingBufferModelCache:
             
             # Register model in ring buffer
             logger.info(f"Registering {fingerprint[:16]}... in ring buffer...")
+            # This wrapper is a second, older route into the same ring and it
+            # supplied no identity, so same-id reuse here could bind a new model
+            # to a previous one's resident weights. It is the registering
+            # authority on this path, so it computes the digest itself.
+            from .model_cache_v23 import digest_state_dict, DIGEST_MODE_FULL
             registration = self.ring_buffer.register_model(
                 model_id=fingerprint,
-                state_dict=uncached_weights
+                state_dict=uncached_weights,
+                content_digest=digest_state_dict(uncached_weights, DIGEST_MODE_FULL),
             )
             logger.info(
                 f"✅ Ring buffer registration complete: "

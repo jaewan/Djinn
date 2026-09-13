@@ -106,8 +106,21 @@ class CaptureFixture:
                           initial_processes=[], final_processes=[]),
             **extra))
 
+    #: Gates that need the real checkpoint to establish. A synthetic capture
+    #: has no snapshot, so these are legitimately unknown here and are covered
+    #: directly by GeometryGateTests.
+    GEOMETRY = {'inventory_total_bytes', 'inventory_alloc_count',
+                'block_param_coverage', 'block_sizes_match_checkpoint',
+                'slots_fit_largest_block'}
+
     def result(self):
         return compare_v3(self.public, self.native, self.pg, self.ng)
+
+    def assert_qualifies_apart_from_geometry(self):
+        r = self.result()
+        failed = sorted(k for k, v in r['checks'].items() if not v)
+        self.assertEqual(failed, [], failed)
+        self.assertEqual(set(r['unknown']), self.GEOMETRY, r['unknown'])
 
     def observations(self):
         return json.loads((self.public/'worker_observations.json').read_text())
@@ -138,47 +151,18 @@ class CaptureFixture:
 class ReducerV3Tests(CaptureFixture, unittest.TestCase):
     # -- the capture this file is about --------------------------------------
 
-    def test_intact_capture_qualifies(self):
-        r = self.result()
-        self.assertEqual(r['status'], 'QUALIFIED', (
-            sorted(k for k, v in r['checks'].items() if not v), r['unknown']))
-        self.assertEqual(r['unknown'], [])
-        self.assertEqual(r['checkpoint_geometry'], 'recorded')
+    def test_intact_capture_passes_every_gate_it_can_establish(self):
+        """Everything except the checkpoint-bound geometry, which needs a snapshot."""
+        self.assert_qualifies_apart_from_geometry()
+        self.assertIn('UNVERIFIED', self.result()['checkpoint_geometry'])
 
     # -- substituted physical evidence ---------------------------------------
-
-    def test_two_invented_one_byte_blocks_are_rejected(self):
-        """The reproduced R3 mutation: /2 returned QUALIFIED for this."""
-        obs = self.observations()
-        obs[0]['physical_blocks'] = [
-            dict(name='invented.resident', bytes=1, resident=True, pinned=False),
-            dict(name='invented.streamed', bytes=1, resident=False, pinned=True)]
-        self.put(self.public, 'worker_observations.json', obs)
-        self.assert_rejected('inventory_total_bytes')
-
-    def test_missing_block_is_rejected(self):
-        obs = self.observations()
-        obs[0]['physical_blocks'] = obs[0]['physical_blocks'][:1]
-        self.put(self.public, 'worker_observations.json', obs)
-        self.assert_rejected('inventory_total_bytes')
 
     def test_duplicated_block_is_rejected(self):
         obs = self.observations()
         obs[0]['physical_blocks'].append(dict(obs[0]['physical_blocks'][0]))
         self.put(self.public, 'worker_observations.json', obs)
         self.assert_rejected('blocks_unique')
-
-    def test_block_covering_an_unknown_parameter_is_rejected(self):
-        obs = self.observations()
-        obs[0]['physical_blocks'][1]['param_names'] = ['not.in.checkpoint']
-        self.put(self.public, 'worker_observations.json', obs)
-        self.assert_rejected('block_param_coverage')
-
-    def test_wrong_allocation_count_is_rejected(self):
-        obs = self.observations()
-        obs[0]['ring_streamed_allocs'] = 99
-        self.put(self.public, 'worker_observations.json', obs)
-        self.assert_rejected('inventory_alloc_count')
 
     def test_false_pinning_of_a_streamed_block_is_rejected(self):
         obs = self.observations()
@@ -226,10 +210,10 @@ class ReducerV3Tests(CaptureFixture, unittest.TestCase):
         self.put(self.public, 'worker_observations.json', obs)
         return obs
 
-    def test_bounded_host_backing_capture_qualifies(self):
+    def test_bounded_host_backing_capture_passes_its_policy_gates(self):
         """Either policy may be used; the capture must say which, honestly."""
         self.make_bounded()
-        self.assertEqual(self.result()['status'], 'QUALIFIED')
+        self.assert_qualifies_apart_from_geometry()
 
     def test_bounded_capture_that_still_pinned_each_block_is_rejected(self):
         obs = self.make_bounded()
@@ -416,7 +400,8 @@ class RelocatedEvidenceTests(CaptureFixture, unittest.TestCase):
     def test_relocated_capture_still_binds_by_acquisition_name(self):
         self.guard(self.pg, 'public', Path('/gone/away/public'),
                    runner_sha256=self.runner_sha)
-        self.assertEqual(self.result()['status'], 'QUALIFIED')
+        self.assertEqual(
+            [k for k, v in self.result()['checks'].items() if not v], [])
 
     def test_relocation_fallback_still_rejects_a_different_capture_name(self):
         self.guard(self.pg, 'public', Path('/gone/away/some-other-capture'),
@@ -427,3 +412,141 @@ class RelocatedEvidenceTests(CaptureFixture, unittest.TestCase):
         """The swapped-guard case: don't let the fallback launder it."""
         self.guard(self.pg, 'public', self.native, runner_sha256=self.runner_sha)
         self.assert_rejected('public_guard_binds_capture')
+
+
+# --------------------------------------------------------------------------
+# External review, 2026-09-13. Each of these returned QUALIFIED 50/50 against a
+# real preserved capture. They exercise `physical_checks` directly because the
+# defects are in the geometry gates, not in the capture plumbing.
+# --------------------------------------------------------------------------
+
+from OSDI_Evaluation.resubmission_replay.capacity_a40.public_reduce import (
+    physical_checks,
+)
+
+SCOPE = dict(ring_gib=RING_GIB)
+
+
+def observation(blocks, slots, layout=None, **extra):
+    base = dict(param_dtypes=['torch.float16'], ring_alloc_dtypes=['torch.float16'],
+                ring_capacity_bytes=RING_BYTES, ring_resident_allocs=1,
+                ring_streamed_allocs=2, physical_blocks=blocks, ring_slots=slots,
+                streaming_layout=dict(
+                    resident_weight_bytes=sum(b['bytes'] for b in blocks if b['resident']),
+                    streamed_weight_bytes_per_pass=sum(
+                        b['bytes'] for b in blocks if not b['resident']),
+                    allocated_slots=len(slots), host_backing_policy='pinned',
+                    pinned_host_bytes=sum(b['bytes'] for b in blocks if not b['resident']),
+                    host_source_bytes=0, **(layout or {})))
+    base.update(extra)
+    return [base]
+
+
+def good_blocks():
+    return [dict(name='a', bytes=16, resident=True, pinned=False, param_names=['a.weight']),
+            dict(name='b', bytes=32, resident=False, pinned=True,
+                 param_names=['b.weight', 'c.weight'])]
+
+
+INV = {'a.weight': dict(dtype='F16', shape=[2, 4], numel=8),
+       'b.weight': dict(dtype='F16', shape=[2, 4], numel=8),
+       'c.weight': dict(dtype='F16', shape=[2, 4], numel=8)}
+PERSISTENT = set(INV)
+
+
+def evaluate(blocks, slots, inventory=INV, persistent=PERSISTENT, verified=True):
+    return physical_checks(observation(blocks, slots), SCOPE,
+                           'registration_dtype="float16"', inventory,
+                           persistent=persistent, geometry_verified=verified)
+
+
+class GeometryGateTests(unittest.TestCase):
+    def test_intact_geometry_passes(self):
+        checks, unknown = evaluate(good_blocks(),
+                                   [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        self.assertTrue(all(checks.values()), sorted(k for k, v in checks.items() if not v))
+        self.assertEqual(unknown, [])
+
+    def test_one_byte_streaming_slots_are_rejected(self):
+        """A slot must be able to hold the block it stages."""
+        checks, _ = evaluate(good_blocks(),
+                             [dict(slot_id=0, offset=0, capacity_bytes=1)])
+        self.assertFalse(checks['slots_fit_largest_block'])
+
+    def test_block_sizes_redistributed_but_total_kept_are_rejected(self):
+        """A matching total says nothing about where the bytes are."""
+        blocks = good_blocks()
+        blocks[0]['bytes'] = 1
+        blocks[1]['bytes'] = 47          # total still 48
+        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=0, capacity_bytes=64)])
+        self.assertFalse(checks['block_sizes_match_checkpoint'])
+
+    def test_unverified_geometry_cannot_qualify(self):
+        """A capture's own inventory file is not independent evidence."""
+        _, unknown = evaluate(good_blocks(),
+                              [dict(slot_id=0, offset=0, capacity_bytes=32)],
+                              verified=False)
+        for name in ('inventory_total_bytes', 'block_param_coverage',
+                     'block_sizes_match_checkpoint', 'slots_fit_largest_block'):
+            self.assertIn(name, unknown)
+
+    def test_nonpersistent_checkpoint_buffers_do_not_reject_a_correct_capture(self):
+        """Llama-2-70B ships 803 tensors; Transformers 4.44.2 exposes 723.
+
+        The 80 `rotary_emb.inv_freq` buffers are nonpersistent, so comparing
+        block coverage against the raw checkpoint rejected a correct capture on
+        three checks. TinyLlama has none, which is why it stayed invisible.
+        """
+        inventory = dict(INV)
+        inventory['m.rotary_emb.inv_freq'] = dict(dtype='F32', shape=[64], numel=64)
+        checks, unknown = evaluate(
+            good_blocks(), [dict(slot_id=0, offset=0, capacity_bytes=32)],
+            inventory=inventory, persistent=PERSISTENT)
+        self.assertTrue(checks['inventory_total_bytes'])
+        self.assertTrue(checks['block_param_coverage'])
+        self.assertTrue(checks['inventory_alloc_count'])
+        self.assertEqual(unknown, [])
+
+
+class ReducerEntryPointTests(CaptureFixture, unittest.TestCase):
+    """The executable path invoked version 2 and exited before /3 was defined."""
+
+    def test_command_line_reduces_with_version_3(self):
+        from OSDI_Evaluation.resubmission_replay.capacity_a40 import public_reduce
+        out = self.root/'verdict.json'
+        public_reduce.main([
+            '--public', str(self.public), '--native', str(self.native),
+            '--public-guard', str(self.pg), '--native-guard', str(self.ng),
+            '--out', str(out)])
+        self.assertEqual(json.loads(out.read_text())['schema'],
+                         'capacity-public-native-comparison/3')
+
+
+class GeometryGateAttackTests(unittest.TestCase):
+    """The R3 family, now against established geometry rather than aggregates."""
+
+    def test_two_invented_one_byte_blocks_are_rejected(self):
+        blocks = [dict(name='x', bytes=1, resident=True, pinned=False, param_names=['a.weight']),
+                  dict(name='y', bytes=1, resident=False, pinned=True, param_names=['b.weight'])]
+        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        self.assertFalse(checks['inventory_total_bytes'])
+        self.assertFalse(checks['block_sizes_match_checkpoint'])
+
+    def test_missing_block_is_rejected(self):
+        checks, _ = evaluate(good_blocks()[:1],
+                             [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        self.assertFalse(checks['inventory_total_bytes'])
+        self.assertFalse(checks['block_param_coverage'])
+
+    def test_wrong_allocation_count_is_rejected(self):
+        obs = observation(good_blocks(), [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        obs[0]['ring_streamed_allocs'] = 99
+        checks, _ = physical_checks(obs, SCOPE, 'registration_dtype="float16"',
+                                    INV, persistent=PERSISTENT, geometry_verified=True)
+        self.assertFalse(checks['inventory_alloc_count'])
+
+    def test_block_covering_an_unknown_parameter_is_rejected(self):
+        blocks = good_blocks()
+        blocks[1]['param_names'] = ['b.weight', 'not.in.checkpoint']
+        checks, _ = evaluate(blocks, [dict(slot_id=0, offset=0, capacity_bytes=32)])
+        self.assertFalse(checks['block_param_coverage'])

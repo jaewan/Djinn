@@ -63,14 +63,6 @@ def compare(public, native, public_guard, native_guard):
         publication_performance=False, independent_decode_implementations=True)
 
 
-if __name__ == '__main__':
-    p = argparse.ArgumentParser()
-    for k in ['public','native','public-guard','native-guard','out']: p.add_argument('--'+k, type=Path, required=True)
-    a = p.parse_args()
-    result = compare(a.public,a.native,a.public_guard,a.native_guard)
-    with a.out.open('x') as f: json.dump(result,f,indent=2)
-    print(json.dumps(result,indent=2))
-    raise SystemExit(0 if result['status'] == 'QUALIFIED' else 1)
 
 
 # ---------------------------------------------------------------------------
@@ -118,19 +110,58 @@ def _validate_manifest(capture):
 
 
 def _checkpoint_inventory(capture, snapshot):
-    """Independent per-tensor geometry, or None when it cannot be established."""
+    """Per-tensor geometry, and whether it was independently established.
+
+    Returns (inventory, verified). A capture ships its own
+    `checkpoint_inventory.json`, and trusting that file makes the whole
+    "independent geometry" gate circular: an invented four-byte inventory with
+    matching worker metadata passed every check. When the snapshot is available
+    the headers are re-read and the recorded file must MATCH them; when it is
+    not, the geometry is unverified and the checks that depend on it cannot
+    qualify.
+    """
     recorded = capture/'checkpoint_inventory.json'
-    if recorded.exists():
-        return json.loads(recorded.read_text())
+    stored = json.loads(recorded.read_text()) if recorded.exists() else None
     if snapshot is None:
-        return None
+        return stored, False
     from OSDI_Evaluation.resubmission_replay.capacity_a40.checkpoint import verify, inventory
     # Rehash before trusting the blob this geometry is read out of.
     verify(snapshot, capture/'checkpoint.json')
-    return inventory(snapshot)
+    fresh = inventory(snapshot)
+    if stored is not None and stored != fresh:
+        return fresh, False
+    return fresh, True
 
 
-def physical_checks(observations, scope, server_source, inventory):
+def _persistent_names(capture, snapshot):
+    """Tensor names the RUNTIME is expected to expose, from the architecture.
+
+    A checkpoint is not a state_dict. Llama-2-70B ships 803 tensors and
+    Transformers 4.44.2 exposes 723: the 80 `rotary_emb.inv_freq` buffers are
+    nonpersistent. Comparing block coverage against the raw checkpoint count
+    therefore REJECTS a correct 70B capture on three separate checks -- an
+    acceptance defect no amount of host memory could fix, and one that stayed
+    invisible on TinyLlama, whose checkpoint has no nonpersistent buffers.
+
+    Derived by constructing the architecture on the meta device, so it costs no
+    weights and does not come from the runtime whose claims are being checked.
+    Returns None when it cannot be established.
+    """
+    if snapshot is None:
+        return None
+    try:
+        import torch
+        from transformers import AutoConfig, AutoModelForCausalLM
+        config = AutoConfig.from_pretrained(snapshot, local_files_only=True)
+        with torch.device('meta'):
+            model = AutoModelForCausalLM.from_config(config, torch_dtype=torch.float16)
+        return set(model.state_dict())
+    except Exception:
+        return None
+
+
+def physical_checks(observations, scope, server_source, inventory,
+                    persistent=None, geometry_verified=False):
     """Structural placement gates, separate from numerical agreement.
 
     Returns (checks, unknown). Nothing here observes a copy actually happening;
@@ -186,24 +217,47 @@ def physical_checks(observations, scope, server_source, inventory):
     # Binds the element width used below to the source that was executed.
     checks['declared_fp16_registration'] = 'registration_dtype="float16"' in server_source
 
-    if inventory is None:
-        unknown += ['inventory_total_bytes', 'inventory_alloc_count', 'block_param_coverage']
+    # The expectation is the checkpoint's geometry restricted to what the
+    # runtime actually exposes, and only when the geometry itself was
+    # re-derived from the checkpoint rather than read out of the capture.
+    if inventory is None or not geometry_verified or persistent is None:
+        unknown += ['inventory_total_bytes', 'inventory_alloc_count',
+                    'block_param_coverage', 'block_sizes_match_checkpoint',
+                    'slots_fit_largest_block']
     else:
-        expected_numel = sum(v['numel'] for v in inventory.values())
-        expected_bytes = expected_numel * ELEMENT_BYTES_FP16
+        expected = {n: v['numel'] * ELEMENT_BYTES_FP16
+                    for n, v in inventory.items() if n in persistent}
+        expected_bytes = sum(expected.values())
         observed_bytes = sum(b['bytes'] for b in blocks if type(b.get('bytes')) is int)
-        # The check the invented two-block inventory cannot survive.
         checks['inventory_total_bytes'] = checks['blocks_well_formed'] and observed_bytes == expected_bytes
         allocs = (obs.get('ring_resident_allocs'), obs.get('ring_streamed_allocs'))
         checks['inventory_alloc_count'] = (
             all(type(x) is int and x >= 0 for x in allocs)
-            and sum(allocs) == len(inventory))
+            and sum(allocs) == len(expected))
         covered = [n for b in blocks for n in (b.get('param_names') or [])]
         if not covered:
-            unknown.append('block_param_coverage')
+            unknown += ['block_param_coverage', 'block_sizes_match_checkpoint']
         else:
             checks['block_param_coverage'] = (
-                len(covered) == len(set(covered)) and set(covered) == set(inventory))
+                len(covered) == len(set(covered)) and set(covered) == set(expected))
+            # PER BLOCK, not just in total. A matching sum says nothing about
+            # where the bytes are: moving payload between blocks while keeping
+            # the total, and keeping the resident/streamed split intact, passed
+            # every aggregate check.
+            checks['block_sizes_match_checkpoint'] = all(
+                b.get('bytes') == sum(expected.get(n, -1)
+                                      for n in (b.get('param_names') or []))
+                for b in blocks)
+
+        # A slot must be able to hold the block it stages. One-byte slots
+        # satisfied "inside the ring and non-overlapping" and were accepted.
+        streamed_sizes = [b['bytes'] for b in blocks if not b.get('resident')]
+        slots = obs.get('ring_slots') or []
+        if not slots or not streamed_sizes:
+            unknown.append('slots_fit_largest_block')
+        else:
+            checks['slots_fit_largest_block'] = all(
+                (s.get('capacity_bytes') or 0) >= max(streamed_sizes) for s in slots)
 
     layout = obs.get('streaming_layout')
     if isinstance(layout, dict) and 'host_backing_policy' in layout:
@@ -339,17 +393,48 @@ def compare_v3(public, native, public_guard, native_guard, snapshot=None):
     server_source = ''
     if (public/'server_executed.py').exists():
         server_source = (public/'server_executed.py').read_text()
-    inventory = _checkpoint_inventory(public, snapshot)
+    inventory, geometry_verified = _checkpoint_inventory(public, snapshot)
+    persistent = _persistent_names(public, snapshot)
     physical, punknown = physical_checks(
-        read(public,'worker_observations.json'), ps, server_source, inventory)
+        read(public,'worker_observations.json'), ps, server_source, inventory,
+        persistent=persistent, geometry_verified=geometry_verified)
     unknown += punknown
 
     checks = {**numerical, **source, **guards, **physical}
     return dict(schema='capacity-public-native-comparison/3', checks=checks,
         unknown=sorted(set(unknown)),
-        checkpoint_geometry='recorded' if (public/'checkpoint_inventory.json').exists()
-            else ('recomputed' if inventory is not None else 'unavailable'),
+        checkpoint_geometry=('verified against the checkpoint' if geometry_verified
+                             else ('recorded but UNVERIFIED' if inventory is not None
+                                   else 'unavailable')),
+        runtime_persistent_tensors=(None if persistent is None else len(persistent)),
         source_manifest=manifest_note,
         public_tokens=tokens, native_tokens=ns['tokens'], prefix_only=tokens < ns['tokens'],
         status='QUALIFIED' if all(checks.values()) and not unknown else 'NOT_ESTABLISHED',
         publication_performance=False, independent_decode_implementations=True)
+
+
+def main(argv=None):
+    """Reduce with the CURRENT acceptance boundary.
+
+    This entry point invoked `compare` (version 2) and exited before the /3
+    definitions were even reached, so running the module emitted the old
+    28-check verdict while the tests -- which import `compare_v3` directly --
+    reported the new one. The executable path is what an operator actually runs.
+    """
+    p = argparse.ArgumentParser()
+    for k in ['public','native','public-guard','native-guard','out']:
+        p.add_argument('--'+k, type=Path, required=True)
+    p.add_argument('--snapshot', type=Path, default=None,
+                   help='checkpoint snapshot; without it the geometry gates '
+                        'cannot be established and the capture cannot qualify')
+    a = p.parse_args(argv)
+    result = compare_v3(a.public, a.native, a.public_guard, a.native_guard,
+                        snapshot=a.snapshot)
+    with a.out.open('x') as f:
+        json.dump(result, f, indent=2)
+    print(json.dumps(result, indent=2))
+    return 0 if result['status'] == 'QUALIFIED' else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

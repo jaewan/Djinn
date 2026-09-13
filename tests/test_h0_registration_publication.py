@@ -236,18 +236,19 @@ def test_matching_digest_reuses_the_same_registration(ring):
     assert again is registration
 
 
-def test_legacy_reuse_refuses_a_structurally_different_model(ring):
-    """No digest available: structure is still checked before reuse.
+def test_digestless_reuse_is_refused_outright(ring):
+    """Structure is not identity, and the fallback that allowed it was reachable.
 
-    This is a consistency check, not an identity proof -- it cannot distinguish
-    equal-shaped weights. Content confusion under identical structure is
-    prevented upstream by never leaving a usable registration behind a failure.
+    Two models of one architecture are structurally identical, so the earlier
+    "structural match plus a warning" path handed the second one the first
+    one's resident bytes. RingBufferModelCache reaches this entry point without
+    a digest and is selectable through ResilientModelHandler, so this was a
+    production route, not a theoretical one.
     """
     model = Blocks(1.0).eval()
     ring.register_model(model_id=FP, state_dict=model.state_dict())
-    wider = nn.Linear(32, 32, bias=False)
-    with pytest.raises(RuntimeError, match="RING_REGISTRATION_IDENTITY_CONFLICT"):
-        ring.register_model(model_id=FP, state_dict={"layers.0.weight": wider.weight})
+    with pytest.raises(RuntimeError, match="RING_REGISTRATION_UNVERIFIED"):
+        ring.register_model(model_id=FP, state_dict=Blocks(2.0).eval().state_dict())
 
 
 # --------------------------------------------------------------------------

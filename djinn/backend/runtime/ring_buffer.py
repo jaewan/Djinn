@@ -590,26 +590,19 @@ class WeightRingBuffer:
                 )
             return
 
-        order = list(state_dict.keys()) if layer_order is None else list(layer_order)
-        offered = [
-            (name, str(state_dict[name].dtype), tuple(state_dict[name].shape))
-            for name in order if name in state_dict
-        ]
-        held = [
-            (name, str(allocation.dtype), tuple(allocation.shape))
-            for name, allocation in existing.layer_allocations.items()
-        ]
-        if sorted(offered) != sorted(held):
-            raise RuntimeError(
-                f"RING_REGISTRATION_IDENTITY_CONFLICT: {model_id!r} is registered "
-                f"with {len(held)} differently shaped tensors than the "
-                f"{len(offered)} offered; refusing same-id reuse"
-            )
-        logger.warning(
-            "Ring registration %r reused on a structural match only: no "
-            "authority supplied a content digest, so identical values are NOT "
-            "verified. Pass content_digest to make this reuse content-bound.",
-            model_id,
+        # No digest on either side means identity cannot be established, and a
+        # structural match does NOT establish it: two models with the same
+        # architecture and different weights are structurally identical, so the
+        # earlier "structural match plus a warning" fallback handed the second
+        # one the first one's resident bytes and logged that it had done so.
+        # Reachable in production, not only in theory: RingBufferModelCache
+        # registers through this entry point without a digest and is selectable
+        # through ResilientModelHandler.
+        raise RuntimeError(
+            f"RING_REGISTRATION_UNVERIFIED: {model_id!r} is already registered "
+            f"and neither side offers a content digest, so reuse cannot be "
+            f"shown to mean the same weights. Supply content_digest from the "
+            f"registering authority."
         )
 
     def poison_registration(self, model_id: str, reason: str) -> None:

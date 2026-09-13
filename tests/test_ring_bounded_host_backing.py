@@ -435,3 +435,44 @@ def test_bounded_retirement_restores_the_original_checkpoint_weights():
     finally:
         attachment._SHARED_RING.clear()
         attachment._SHARED_RING.update(saved)
+
+
+def test_staging_pool_refuses_a_larger_slot_geometry_at_install():
+    """Reported by external review: installation reported streaming active while
+    retaining a pool sized for the previous, smaller registration, and the
+    failure surfaced in the first forward instead.
+    """
+    torch.manual_seed(3)
+    ring = WeightRingBuffer(RING_BYTES, "cpu", streaming_slots=2,
+                            slot_sizing="exact", host_backing="bounded")
+    streamer = WeightStreamer(ring_buffer=ring, device=torch.device("cpu"))
+
+    small = Blocks().eval()
+    r1 = ring.register_model("small", small.state_dict())
+    assert r1.streaming_slots, "fixture must stream"
+    m1 = RingBufferHookManager(model=small, ring_buffer=ring, model_id="small",
+                               streamer=streamer, layer_names=r1.layer_names)
+    m1.install_hooks()
+    pool_before = [b.numel() for b in streamer._staging_pool]
+
+    class Wider(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList(
+                [nn.Linear(24, 24, bias=False) for _ in range(4)])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    m1.remove_hooks()
+    del ring.registrations["small"]
+    wider = Wider().eval()
+    r2 = ring.register_model("wide", wider.state_dict())
+    assert r2.streaming_slots[0].capacity_bytes > pool_before[0]
+    m2 = RingBufferHookManager(model=wider, ring_buffer=ring, model_id="wide",
+                               streamer=streamer, layer_names=r2.layer_names)
+    with pytest.raises(RingPrefetchError, match="RING_STAGING_TOO_SMALL"):
+        m2.install_hooks()
+    assert not m2.streaming_active

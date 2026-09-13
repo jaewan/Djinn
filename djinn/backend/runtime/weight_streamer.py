@@ -186,6 +186,18 @@ class WeightStreamer:
             return 0
         capacity = max(slot.capacity_bytes for slot in slots)
         pool = self._staging_buffer(capacity)
+        if pool[0].numel() < capacity:
+            # A pool sized for an earlier, smaller registration cannot stage
+            # this one. It must not be grown in place -- that would drop buffers
+            # an in-flight copy may still be reading -- and reporting streaming
+            # active with an undersized pool defers the failure to the first
+            # forward, which is exactly where a placement failure is least
+            # diagnosable. Refuse here instead.
+            raise RingPrefetchError(
+                f"RING_STAGING_TOO_SMALL: this registration needs {capacity} "
+                f"staging bytes per buffer but the pool holds {pool[0].numel()}; "
+                f"the streamer cannot be reused across a larger slot geometry"
+            )
         return sum(buffer.numel() for buffer in pool)
 
     def _validate_bounded_sources(self, block, block_idx) -> None:
