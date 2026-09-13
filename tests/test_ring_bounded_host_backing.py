@@ -195,20 +195,6 @@ def test_block_larger_than_the_staging_pool_is_refused():
         fresh._stage_block(block, block.total_bytes - 1)
 
 
-def test_bounded_blocks_retire_to_their_checkpoint_slices():
-    """Retirement reconstructed host weights from the concatenated copy only."""
-    torch.manual_seed(21)
-    model = Blocks().eval()
-    before = copy.deepcopy(model.state_dict())
-    ring, registration, _, hooks = build("bounded", model)
-    streamed = next(b for b in registration.blocks if not b.is_resident)
-    name = next(iter(streamed.param_offsets))
-    allocation = registration.layer_allocations[name]
-    source = streamed.host_sources[name]
-    recovered = source.view(allocation.dtype).view(allocation.shape)
-    assert torch.equal(recovered, before[name])
-
-
 # --------------------------------------------------------------------------
 # The staging pool's event discipline only exists on a real stream: on CPU
 # there is no prefetch stream, so none of the reuse hazards above are
@@ -335,3 +321,117 @@ def test_pinned_policy_reserves_no_staging_pool():
     torch.manual_seed(7)
     _, _, streamer, _ = build("pinned", Blocks().eval())
     assert getattr(streamer, "_staging_pool", None) is None
+
+
+class MultiParamBlocks(nn.Module):
+    """Blocks holding SEVERAL equal-sized parameters, as real layers do.
+
+    A block with one parameter cannot express a mis-pairing at all, so a
+    single-parameter fixture silently proves nothing about it.
+    """
+
+    def __init__(self, n=4):
+        super().__init__()
+        self.layers = nn.ModuleList([
+            nn.ModuleDict({
+                "q": nn.Linear(16, 16, bias=False),
+                "k": nn.Linear(16, 16, bias=False),
+                "o": nn.Linear(16, 16, bias=False),
+            }) for _ in range(n)
+        ])
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer["o"](layer["k"](layer["q"](x)))
+        return x
+
+
+def test_every_bounded_source_holds_its_own_parameter_bytes():
+    """Content, not just length: equal-sized parameters would hide a mis-pairing.
+
+    `host_sources` used to be built by zipping `param_offsets` against a
+    separately accumulated tensor list, so the mapping was positional. On Llama
+    `q_proj` and `o_proj` are both 8192x8192 and `k_proj`/`v_proj` both
+    8192x1024, so a swap between them passes every byte-length check and yields
+    silently wrong weights.
+    """
+    torch.manual_seed(17)
+    model = MultiParamBlocks().eval()
+    expected = {k: v.clone() for k, v in model.state_dict().items()}
+    ring, registration, _, _ = build("bounded", model, capacity=8192)
+
+    multi = [b for b in registration.blocks if len(b.host_sources) > 1]
+    assert multi, "fixture must produce blocks holding several parameters"
+
+    checked = 0
+    for block in registration.blocks:
+        for name, source in block.host_sources.items():
+            allocation = registration.layer_allocations[name]
+            recovered = source.view(allocation.dtype).view(allocation.shape)
+            assert torch.equal(recovered, expected[name]), name
+            checked += 1
+    assert checked, "expected streamed blocks with sources"
+
+
+def test_bounded_sources_are_distinct_storages_per_parameter():
+    """A mis-pairing can also show up as two names sharing one source."""
+    torch.manual_seed(17)
+    model = MultiParamBlocks().eval()
+    ring, registration, _, _ = build("bounded", model, capacity=8192)
+    seen = {}
+    for block in registration.blocks:
+        for name, source in block.host_sources.items():
+            key = (source.data_ptr(), source.numel())
+            assert key not in seen, f"{name} shares backing with {seen.get(key)}"
+            seen[key] = name
+
+
+# --------------------------------------------------------------------------
+# Retirement reconstructs a streamed parameter's authoritative host weights.
+# Under `pinned` it reads them out of the concatenated copy; under `bounded`
+# there is no such copy and it must use the checkpoint's own slice. That branch
+# was added with this policy and had no test exercising the actual protocol.
+# --------------------------------------------------------------------------
+
+def test_bounded_retirement_restores_the_original_checkpoint_weights():
+    import copy as _copy
+    from types import SimpleNamespace
+    from djinn.server.model_cache_v23 import ModelCacheV23
+    from djinn.server import ring_buffer_model_cache as attachment
+
+    torch.manual_seed(921)
+    model = Blocks().eval()
+    expected = _copy.deepcopy(model).eval()
+    ring = WeightRingBuffer(RING_BYTES, "cpu", streaming_slots=2,
+                            slot_sizing="exact", host_backing="bounded")
+    streamer = WeightStreamer(ring_buffer=ring, device=torch.device("cpu"))
+    registration = ring.register_model("a", model.state_dict())
+    manager = RingBufferHookManager(model=model, ring_buffer=ring, model_id="a",
+                                    streamer=streamer,
+                                    layer_names=registration.layer_names)
+    manager.install_hooks()
+    model._djinn_ring_streaming = manager
+
+    cache = ModelCacheV23(vmu=SimpleNamespace(device=torch.device("cpu")))
+    cache.models["a"] = model
+    saved = dict(attachment._SHARED_RING)
+    attachment._SHARED_RING[0] = (ring, streamer)
+    try:
+        assert any(not b.is_resident for b in registration.blocks)
+        value = torch.randn(3, 16)
+        with torch.no_grad():
+            assert torch.equal(model(value), expected(value))
+
+        with cache.ring_turnover_scope("a", assert_quiescent=lambda: None) as permit:
+            receipt = cache.retire_ring_model("a", permit=permit)
+        assert receipt["host_detached"]
+
+        storage = ring.buffer.untyped_storage()._cdata
+        for name, tensor in model.state_dict().items():
+            assert torch.equal(tensor, expected.state_dict()[name]), name
+            assert tensor.untyped_storage()._cdata != storage
+        with pytest.raises(RuntimeError, match="RING_MODEL_RETIRED"):
+            model(value)
+    finally:
+        attachment._SHARED_RING.clear()
+        attachment._SHARED_RING.update(saved)

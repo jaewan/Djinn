@@ -1127,6 +1127,7 @@ class WeightRingBuffer:
                 
                 # Concatenate all params in this block into one pinned buffer
                 block_tensors = []
+                block_sources = {}
                 param_offset = 0
                 block.param_offsets = {}
                 
@@ -1144,7 +1145,14 @@ class WeightRingBuffer:
                     # Flatten tensor for concatenation
                     if tensor.is_cuda:
                         tensor = tensor.cpu()
-                    block_tensors.append(tensor.flatten().contiguous())
+                    flattened = tensor.flatten().contiguous()
+                    block_tensors.append(flattened)
+                    # Keyed HERE, next to the span it belongs to. Pairing this
+                    # by position after the fact would be silently wrong the
+                    # moment the two collections diverge, and a swap between two
+                    # equal-sized parameters -- q_proj and o_proj are both
+                    # 8192x8192 on Llama -- passes every length check.
+                    block_sources[param_name] = flattened
                     
                     # Create allocation (no fixed offset, will use slot)
                     allocation = LayerAllocation(
@@ -1167,10 +1175,7 @@ class WeightRingBuffer:
                     # copies it again and makes it unreclaimable). The streamer
                     # assembles each block into a bounded pinned staging buffer
                     # at transfer time instead.
-                    block.host_sources = {
-                        name: tensor for name, tensor
-                        in zip(block.param_offsets, block_tensors)
-                    }
+                    block.host_sources = block_sources
                 elif block_tensors:
                     # Convert to bytes for concatenation
                     byte_tensors = [t.view(torch.uint8) for t in block_tensors]
