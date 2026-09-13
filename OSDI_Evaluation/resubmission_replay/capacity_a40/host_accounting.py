@@ -113,8 +113,32 @@ def accountings(totals, incomplete):
                 complete=not incomplete)
 
 
+def _irreclaimable(totals):
+    return totals['anonymous'] + totals['private_dirty'] + totals['shared_dirty']
+
+
+# Each rule's worst case lives at the peak of the quantity that rule is about.
+RULE_ANCHORS = {
+    'raw_owned_rss': lambda t: t['raw_rss'],
+    'irreclaimable_lower_bound': _irreclaimable,
+    'proportional_pss': lambda t: t['pss'],
+    'rss_less_clean_file_pages': lambda t: max(
+        0, t['raw_rss'] - t['shared_clean'] - t['private_clean']),
+}
+
+
 def summarize(rows):
-    """Peak-by-category summary over a whole observation file."""
+    """Peak-by-category summary over a whole observation file.
+
+    Every rule is evaluated at the peak of ITS OWN quantity, not at the
+    peak-RSS sample. Those are different moments: in the 2026-09-12 70B
+    diagnostic the peak-RSS sample and the peak-irreclaimable sample were 243
+    seconds apart. Anchoring everything to peak RSS answers "what else was true
+    when RSS was highest", which is the wrong question for a rule whose purpose
+    is to bound committed memory -- and the gap matters most in exactly the
+    phase this is for, where pinned staging peaks long after the mapped
+    checkpoint does.
+    """
     samples = [categorize(row) for row in rows]
     if not samples:
         raise ValueError('no host observations to summarise')
@@ -123,15 +147,32 @@ def summarize(rows):
     incomplete = sorted({c for s in samples for c in s['incomplete']})
     available = [s['host'].get('available') for s in samples
                  if isinstance(s['host'].get('available'), int)]
-    # Rules are evaluated AT the peak-RSS sample, so their completeness is that
-    # sample's. A short-lived child that failed to report once, minutes earlier,
-    # does not make the peak observation unmeasured -- though it is still worth
-    # reporting, which `incomplete_any_sample` does.
-    return dict(schema='capacity-host-accounting/1', samples=len(samples),
+
+    rules, anchors, caveats = {}, {}, None
+    for name, quantity in RULE_ANCHORS.items():
+        anchor = max(samples, key=lambda s: quantity(s['totals']))
+        # Two different questions, both worth answering separately:
+        #   complete     -- could this number be computed at its anchor sample?
+        #   peak_certain -- was every input measured in EVERY sample, so that
+        #                   this really is the peak and not just the highest
+        #                   value among the samples that happened to report?
+        # A category with a gap anywhere can hide a higher true peak, so a
+        # transient unreadable child weakens the peak claim even when the
+        # anchor sample itself is complete.
+        computed = accountings(anchor['totals'], anchor['incomplete'])
+        entry = dict(computed['rules'][name])
+        strict = accountings(anchor['totals'], incomplete)['rules'][name]
+        entry['peak_certain'] = strict['complete']
+        entry['unmeasured_in_some_sample'] = strict['unmeasured']
+        rules[name] = entry
+        anchors[name] = anchor['time_ns']
+        caveats = computed['caveats'] if caveats is None else caveats
+    return dict(schema='capacity-host-accounting/2', samples=len(samples),
                 peaks=peaks, at_peak_raw_rss=at_peak_rss,
+                rules=rules, rule_anchor_time_ns=anchors, caveats=caveats,
+                complete=all(r['complete'] for r in rules.values()),
                 min_host_available=min(available) if available else None,
-                incomplete_any_sample=incomplete,
-                **accountings(at_peak_rss['totals'], at_peak_rss['incomplete']))
+                incomplete_any_sample=incomplete)
 
 
 def load(path):

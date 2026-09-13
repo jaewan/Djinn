@@ -61,6 +61,10 @@ def adapted_sources(arm):
         'obs["buffer_start_offset"] = reg.buffer_start_offset',
         'obs["buffer_end_offset"] = reg.buffer_end_offset',
         'obs["registration_total_bytes"] = reg.total_bytes',
+        # Bounded backing claims its staging is a constant of ring geometry;
+        # record the pool so a reader can check that rather than trust it.
+        'obs["staging_pool"] = [dict(bytes=int(b.numel()), pinned=bool(b.is_pinned())) '
+        'for b in (getattr(mgr_.streamer, "_staging_pool", None) or [])]',
     ])
     server = replace_once(server, indent + 'allocs = reg.layer_allocations.values()',
                           observation + indent + 'allocs = reg.layer_allocations.values()')
@@ -87,11 +91,16 @@ def run(a):
     ids = AutoTokenizer.from_pretrained(a.snapshot, local_files_only=True)(PROMPT)['input_ids'][:48]
     if len(ids) != 48: raise ValueError('P48 required')
     (out/'inputs.json').write_text(json.dumps(dict(input_ids=ids, attention_mask=[1]*48)))
+    if a.host_backing not in ('pinned', 'bounded'):
+        raise ValueError("host backing must be 'pinned' or 'bounded'")
     env = dict(GENIE_VMU_RING_BUFFER='true', GENIE_VMU_RING_THRESHOLD='0',
         GENIE_VMU_RING_BUFFER_GB=str(a.ring_gib), GENIE_VMU_TEXT_RATIO='0.85',
         GENIE_VMU_DATA_RATIO='0.10', GENIE_VMU_STACK_RATIO='0.05',
         DJINN_RING_REQUIRE_VMU='1', DJINN_RING_STREAMING_SLOTS='2',
-        DJINN_RING_SLOT_SIZING='exact')
+        DJINN_RING_SLOT_SIZING='exact',
+        # Frozen in the capture's scope: the host-memory policy is part of what
+        # a capacity result costs, not an invisible default.
+        DJINN_RING_HOST_BACKING=a.host_backing)
     os.environ.update(env)
     arm.CLIENT_CODE, arm.SERVER_CODE = adapted_sources(arm)
     import torch, transformers
@@ -143,4 +152,5 @@ if __name__ == '__main__':
     for k in ['snapshot','model','revision','verified-checkpoint','out']: p.add_argument('--'+k, required=True)
     p.add_argument('--ring-gib', type=float, required=True)
     p.add_argument('--tokens', type=int, default=4)
+    p.add_argument('--host-backing', default='pinned', choices=['pinned', 'bounded'])
     run(p.parse_args())

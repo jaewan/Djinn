@@ -121,11 +121,29 @@ class SummarizeTests(unittest.TestCase):
         # Still surfaced, rather than silently dropped.
         self.assertIn('pss', s['incomplete_any_sample'])
 
-    def test_incompleteness_at_the_peak_does_unmeasure_the_rule(self):
+    def test_each_rule_anchors_at_the_peak_of_its_own_quantity(self):
+        """Peak RSS and peak committed memory are different moments."""
+        rows = [observation(process(1, rss=100, anon=90), time_ns=1),
+                observation(process(1, rss=500, anon=10), time_ns=2)]
+        s = summarize(rows)
+        self.assertEqual(s['rule_anchor_time_ns']['raw_owned_rss'], 2)
+        self.assertEqual(s['rule_anchor_time_ns']['irreclaimable_lower_bound'], 1)
+        self.assertEqual(s['rules']['raw_owned_rss']['bytes'], 500)
+
+    def test_a_gap_anywhere_makes_the_peak_uncertain_even_if_the_anchor_is_clean(self):
+        """A sample that could not report may hide a higher true peak."""
         rows = [observation(process(1, rss=100), time_ns=1),
                 observation(process(1, rss=500, rollup=False), time_ns=2)]
         s = summarize(rows)
-        self.assertFalse(s['rules']['proportional_pss']['complete'])
+        pss = s['rules']['proportional_pss']
+        # Computable at its anchor...
+        self.assertTrue(pss['complete'])
+        self.assertIsNotNone(pss['bytes'])
+        # ...but not certainly the peak.
+        self.assertFalse(pss['peak_certain'])
+        self.assertIn('pss', pss['unmeasured_in_some_sample'])
+        # Raw RSS was readable throughout, so its peak is certain.
+        self.assertTrue(s['rules']['raw_owned_rss']['peak_certain'])
         self.assertEqual(s['rules']['raw_owned_rss']['bytes'], 500)
 
     def test_empty_file_is_refused(self):

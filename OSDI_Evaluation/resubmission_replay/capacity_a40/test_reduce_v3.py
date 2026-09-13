@@ -24,7 +24,9 @@ SERVER_SOURCE = 'ServerConfig(node_id="x", registration_dtype="float16", ...)\n'
 RUNNER_REL = 'OSDI_Evaluation/resubmission_replay/capacity_a40/public_qualification.py'
 
 
-class ReducerV3Tests(unittest.TestCase):
+class CaptureFixture:
+    """Builds one capture that qualifies, for tests that then break one thing."""
+
     def setUp(self):
         import torch
         tmp = tempfile.TemporaryDirectory()
@@ -73,7 +75,9 @@ class ReducerV3Tests(unittest.TestCase):
                      param_names=['b.weight'])],
             streaming_layout=dict(resident_weight_bytes=16,
                                   streamed_weight_bytes_per_pass=16,
-                                  allocated_slots=1),
+                                  allocated_slots=1,
+                                  host_backing_policy='pinned',
+                                  pinned_host_bytes=16, host_source_bytes=0),
             ring_slots=[dict(slot_id=0, offset=0, capacity_bytes=16)])])
         (self.public/'server_executed.py').write_text(SERVER_SOURCE)
 
@@ -130,6 +134,8 @@ class ReducerV3Tests(unittest.TestCase):
             self.assertIn(name, r['unknown'])
             self.assertNotIn(name, r['checks'])
 
+
+class ReducerV3Tests(CaptureFixture, unittest.TestCase):
     # -- the capture this file is about --------------------------------------
 
     def test_intact_capture_qualifies(self):
@@ -205,6 +211,78 @@ class ReducerV3Tests(unittest.TestCase):
         obs[0]['streaming_layout']['streamed_weight_bytes_per_pass'] = 999
         self.put(self.public, 'worker_observations.json', obs)
         self.assert_rejected('layout_partition')
+
+    def make_bounded(self, **overrides):
+        """A capture that used bounded host backing instead of pinning."""
+        obs = self.observations()
+        obs[0]['streaming_layout'].update(
+            host_backing_policy='bounded', pinned_host_bytes=0,
+            host_source_bytes=16)
+        # No per-block pinned copy; a small pinned staging pool instead.
+        obs[0]['physical_blocks'][1]['pinned'] = False
+        obs[0]['staging_pool'] = [dict(bytes=8, pinned=True),
+                                  dict(bytes=8, pinned=True)]
+        obs[0].update(overrides)
+        self.put(self.public, 'worker_observations.json', obs)
+        return obs
+
+    def test_bounded_host_backing_capture_qualifies(self):
+        """Either policy may be used; the capture must say which, honestly."""
+        self.make_bounded()
+        self.assertEqual(self.result()['status'], 'QUALIFIED')
+
+    def test_bounded_capture_that_still_pinned_each_block_is_rejected(self):
+        obs = self.make_bounded()
+        obs[0]['physical_blocks'][1]['pinned'] = True
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_rejected('pinned_streamed')
+
+    def test_bounded_staging_pool_that_is_not_pinned_is_rejected(self):
+        obs = self.make_bounded()
+        obs[0]['staging_pool'] = [dict(bytes=8, pinned=False)]
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_rejected('bounded_staging_pool')
+
+    def test_staging_buffer_larger_than_a_slot_is_rejected(self):
+        """Staging must stay a function of ring geometry, not of model size."""
+        obs = self.make_bounded()
+        obs[0]['staging_pool'] = [dict(bytes=17, pinned=True)]
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_rejected('bounded_staging_pool')
+
+    def test_staging_pool_exceeding_the_ring_staging_area_is_rejected(self):
+        obs = self.make_bounded()
+        # One slot of 16 bytes in this fixture, so three buffers overrun it.
+        obs[0]['staging_pool'] = [dict(bytes=16, pinned=True)] * 3
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_rejected('bounded_staging_pool')
+
+    def test_bounded_capture_without_a_staging_pool_cannot_qualify(self):
+        obs = self.make_bounded()
+        obs[0].pop('staging_pool')
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_unknown('bounded_staging_pool')
+
+    def test_bounded_capture_that_actually_pinned_the_model_is_rejected(self):
+        obs = self.observations()
+        obs[0]['streaming_layout'].update(
+            host_backing_policy='bounded', pinned_host_bytes=16,
+            host_source_bytes=0)
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_rejected('host_backing_consistent')
+
+    def test_pinned_capture_reporting_no_pinned_bytes_is_rejected(self):
+        obs = self.observations()
+        obs[0]['streaming_layout']['pinned_host_bytes'] = 0
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_rejected('host_backing_consistent')
+
+    def test_undeclared_host_policy_cannot_qualify(self):
+        """The host cost of a placement is not an optional detail."""
+        obs = self.observations()
+        obs[0]['streaming_layout'].pop('host_backing_policy')
+        self.put(self.public, 'worker_observations.json', obs)
+        self.assert_unknown('host_backing_declared')
 
     def test_wrong_ring_capacity_is_rejected(self):
         obs = self.observations()
@@ -330,3 +408,22 @@ class ReducerV3Tests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RelocatedEvidenceTests(CaptureFixture, unittest.TestCase):
+    """Archiving a capture must not break re-reduction, or weaken the binding."""
+
+    def test_relocated_capture_still_binds_by_acquisition_name(self):
+        self.guard(self.pg, 'public', Path('/gone/away/public'),
+                   runner_sha256=self.runner_sha)
+        self.assertEqual(self.result()['status'], 'QUALIFIED')
+
+    def test_relocation_fallback_still_rejects_a_different_capture_name(self):
+        self.guard(self.pg, 'public', Path('/gone/away/some-other-capture'),
+                   runner_sha256=self.runner_sha)
+        self.assert_rejected('public_guard_binds_capture')
+
+    def test_a_guard_whose_recorded_capture_still_exists_stays_strict(self):
+        """The swapped-guard case: don't let the fallback launder it."""
+        self.guard(self.pg, 'public', self.native, runner_sha256=self.runner_sha)
+        self.assert_rejected('public_guard_binds_capture')

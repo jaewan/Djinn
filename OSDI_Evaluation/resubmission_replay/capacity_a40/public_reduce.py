@@ -152,8 +152,34 @@ def physical_checks(observations, scope, server_source, inventory):
     checks['blocks_unique'] = len(names) == len(set(names))
     checks['resident_and_streamed'] = bool(blocks) and any(
         b['resident'] for b in blocks) and any(not b['resident'] for b in blocks)
-    checks['pinned_streamed'] = bool(blocks) and all(
-        b['pinned'] for b in blocks if not b['resident'])
+    # Whether a streamed block should carry its own pinned host copy is exactly
+    # what the host-backing policy decides, so this cannot be one universal
+    # rule. Each policy keeps its own strict obligation.
+    policy = (obs.get('streaming_layout') or {}).get('host_backing_policy', 'pinned')
+    streamed_blocks = [b for b in blocks if not b.get('resident')]
+    if policy == 'bounded':
+        # No per-block pinned copy may exist, and the fixed staging pool that
+        # replaces it must itself be pinned and bounded by the slot geometry.
+        pool = obs.get('staging_pool')
+        checks['pinned_streamed'] = bool(streamed_blocks) and not any(
+            b['pinned'] for b in streamed_blocks)
+        if not isinstance(pool, list) or not pool:
+            unknown.append('bounded_staging_pool')
+        else:
+            slots = obs.get('ring_slots') or []
+            slot_capacity = max((s.get('capacity_bytes') or 0) for s in slots or [{}])
+            # The invariant is that staging is a function of RING GEOMETRY, not
+            # of model size: no buffer exceeds one slot, and the pool as a whole
+            # does not exceed the ring's own staging area. Comparing against the
+            # streamed payload instead would be unsatisfiable for a model with a
+            # single streamed block, and redundant for every larger one.
+            checks['bounded_staging_pool'] = bool(slots) and (
+                all(x.get('pinned') is True for x in pool)
+                and all(0 < (x.get('bytes') or 0) <= slot_capacity for x in pool)
+                and sum(x['bytes'] for x in pool) <= len(slots) * slot_capacity)
+    else:
+        checks['pinned_streamed'] = bool(blocks) and all(
+            b['pinned'] for b in streamed_blocks)
     checks['worker_fp16'] = obs.get('param_dtypes') == ['torch.float16']
     checks['ring_allocs_fp16'] = obs.get('ring_alloc_dtypes') == ['torch.float16']
     checks['actual_ring'] = obs.get('ring_capacity_bytes') == int(scope['ring_gib']*2**30)
@@ -180,6 +206,23 @@ def physical_checks(observations, scope, server_source, inventory):
                 len(covered) == len(set(covered)) and set(covered) == set(inventory))
 
     layout = obs.get('streaming_layout')
+    if isinstance(layout, dict) and 'host_backing_policy' in layout:
+        policy = layout['host_backing_policy']
+        checks['host_backing_declared'] = policy in ('pinned', 'bounded')
+        streamed = sum(b['bytes'] for b in blocks if not b.get('resident'))
+        if policy == 'bounded':
+            # Bounded must not have pinned a per-block copy of the model; its
+            # host payload is the checkpoint's own slices.
+            checks['host_backing_consistent'] = (
+                layout.get('pinned_host_bytes') == 0
+                and layout.get('host_source_bytes') == streamed)
+        else:
+            checks['host_backing_consistent'] = (
+                layout.get('pinned_host_bytes') == streamed
+                and layout.get('host_source_bytes') == 0)
+    else:
+        unknown.append('host_backing_declared')
+
     if not isinstance(layout, dict):
         unknown += ['layout_partition', 'slot_geometry']
     else:
@@ -214,8 +257,19 @@ def guard_checks(capture, guard_root, role):
         return checks, unknown, g
     checks[role+'_guard_role'] = g.get('runner') == role
     out = g.get('capture_out')
-    checks[role+'_guard_binds_capture'] = (
-        out is not None and Path(out).resolve() == capture.resolve())
+    # Captures get archived and re-reduced from a different root (the preserved
+    # native reference lives in another checkout), so an absolute-path identity
+    # would fail on a correctly relocated tree. Stay strict wherever the
+    # recorded path still resolves -- that is the case a swapped guard is in,
+    # because the capture it really belongs to is still sitting there -- and
+    # fall back to the acquisition-chosen directory name only when the original
+    # location is genuinely gone.
+    if out is None:
+        checks[role+'_guard_binds_capture'] = False
+    elif Path(out).exists():
+        checks[role+'_guard_binds_capture'] = Path(out).resolve() == capture.resolve()
+    else:
+        checks[role+'_guard_binds_capture'] = Path(out).name == capture.resolve().name
     teardown = g.get('teardown') or {}
     checks[role+'_guard_teardown'] = (
         teardown.get('cleared') is True and teardown.get('monitor_error') is None)
