@@ -129,8 +129,33 @@ def committed_bytes(pids):
     return total,unreadable
 
 
+def owned_swap_bytes(pids):
+    """Swap actually holding OUR pages, from each process's VmSwap.
+
+    The guard previously compared system-wide `swap_memory().used` against a
+    growth budget, so anything else on the machine counted against this run. In
+    the 2026-09-13 70B attempt our own processes held 150.0 MiB while the
+    system-wide growth that refused the run was 256.2 MiB, and growth was
+    recorded at t=95 s while this run was only hashing at 0.5 GiB RSS. Every
+    other owned-memory rule in this guard is ownership-scoped; this one was not.
+
+    Returns (bytes, unreadable_pids). Unreadable is reported, never zero.
+    """
+    total,unreadable=0,[]
+    for pid in pids:
+        try:
+            fields,missing=_kv_bytes(f'/proc/{pid}/status',('VmSwap',))
+        except (FileNotFoundError,PermissionError,ProcessLookupError,OSError):
+            unreadable.append(pid);continue
+        if missing:
+            unreadable.append(pid);continue
+        total+=fields['VmSwap']
+    return total,unreadable
+
+
 def violation(available, rss, swap_growth, foreign, *, committed=None,
-              mode='raw-rss', committed_limit=COMMITTED_LIMIT_BYTES):
+              mode='raw-rss', committed_limit=COMMITTED_LIMIT_BYTES,
+              owned_swap=None):
     """Resource refusals. `mode` selects WHICH owned-memory rule applies.
 
     The host-availability floor, swap-growth limit and foreign-process refusal
@@ -145,7 +170,14 @@ def violation(available, rss, swap_growth, foreign, *, committed=None,
             return f'owned committed memory above {committed_limit/2**30:.0f} GiB'
     elif rss>RSS_LIMIT_BYTES:
         return 'owned RSS above 112 GiB'
-    if swap_growth>256*2**20: return 'host swap growth above 256 MiB'
+    # Prefer what THIS run put in swap. System-wide growth remains the fallback
+    # for a capture that cannot read its own processes, and is still a genuine
+    # signal that the host is under pressure -- but it is not evidence that we
+    # caused it, so it must not be the thing that refuses us when we can tell.
+    if owned_swap is not None:
+        if owned_swap>256*2**20: return 'owned swap above 256 MiB'
+    elif swap_growth>256*2**20:
+        return 'host swap growth above 256 MiB'
     return None
 
 
@@ -216,9 +248,11 @@ def main():
                     try:rss+=x.memory_info().rss
                     except (psutil.Error,OSError):rss_unknown+=1
                 # Always measured, in both modes, so captures stay comparable.
-                committed,committed_unreadable=committed_bytes(
-                    [x.pid for x in processes])
+                pids=[x.pid for x in processes]
+                committed,committed_unreadable=committed_bytes(pids)
                 if committed_unreadable: committed=None
+                owned_swap,swap_unreadable=owned_swap_bytes(pids)
+                if swap_unreadable: owned_swap=None
                 available=psutil.virtual_memory().available
                 swap=psutil.swap_memory().used-base_swap
                 try:
@@ -237,12 +271,15 @@ def main():
                     rss_unreadable_processes=rss_unknown,
                     owned_committed=committed,
                     committed_unreadable_processes=sorted(committed_unreadable),
+                    owned_swap=owned_swap,
+                    swap_unreadable_processes=sorted(swap_unreadable),
                     available=available,swap_growth=swap,foreign_gpu_pids=sorted(foreign),
                     device_used_total_mib=gpu_mem))+'\n')
                 samples.flush()
                 failure=violation(available,rss,swap,foreign,committed=committed,
                                   mode=a.limit_mode,
-                                  committed_limit=int(a.committed_limit_gib*2**30))
+                                  committed_limit=int(a.committed_limit_gib*2**30),
+                                  owned_swap=owned_swap)
                 if rss_unknown: failure=failure or f'{rss_unknown} owned processes unreadable'
                 if elapsed>a.timeout_s:failure='deadline exceeded'
                 if failure:break

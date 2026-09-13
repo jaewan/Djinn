@@ -225,7 +225,10 @@ class WeightStreamer:
         pool = getattr(self, '_staging_pool', None)
         if pool is None:
             if self.device is not None and self.device.type == 'cuda':
-                pool = [torch.empty(slot_capacity, dtype=torch.uint8).pin_memory()
+                # Allocated pinned, not pinned afterwards: `.pin_memory()` on
+                # an existing tensor copies it.
+                pool = [torch.empty(slot_capacity, dtype=torch.uint8,
+                                    pin_memory=True)
                         for _ in range(self.STAGING_BUFFERS)]
                 self._staging_events = [torch.cuda.Event()
                                         for _ in range(self.STAGING_BUFFERS)]
