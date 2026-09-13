@@ -166,8 +166,28 @@ def _persistent_names(capture, snapshot):
         return None
 
 
+def declared_host_backing(guard_args, scope):
+    """The policy the run was LAUNCHED with, preferring the guard's own record.
+
+    Binding the observation to `scope.json` alone is still circular: the capture
+    writes both. The guard is a separate process that records the argv it
+    executed, so `--host-backing` there is evidence about the run rather than a
+    restatement of it. Scope remains the fallback for captures predating that.
+    """
+    args = list(guard_args or [])
+    for i, value in enumerate(args):
+        if value == '--host-backing' and i + 1 < len(args):
+            return args[i + 1], 'guard command'
+        if value.startswith('--host-backing='):
+            return value.split('=', 1)[1], 'guard command'
+    fallback = (scope.get('env') or {}).get('DJINN_RING_HOST_BACKING',
+                                            scope.get('host_backing'))
+    return fallback, ('capture scope' if fallback is not None else None)
+
+
 def physical_checks(observations, scope, server_source, inventory,
-                    persistent=None, geometry_verified=False):
+                    persistent=None, geometry_verified=False,
+                    declared_policy=None):
     """Structural placement gates, separate from numerical agreement.
 
     Returns (checks, unknown). Nothing here observes a copy actually happening;
@@ -197,8 +217,7 @@ def physical_checks(observations, scope, server_source, inventory,
     # observation against itself. A capture whose scope and environment declared
     # `bounded` while its observations reported `pinned` qualified 52/52: the
     # declaration was never evidence of anything. Bind them.
-    declared = (scope.get('env') or {}).get('DJINN_RING_HOST_BACKING',
-                                            scope.get('host_backing'))
+    declared = declared_policy
     if declared is None or observed_policy is None:
         unknown.append('host_backing_declared_matches_observed')
     else:
@@ -434,9 +453,12 @@ def compare_v3(public, native, public_guard, native_guard, snapshot=None):
         server_source = (public/'server_executed.py').read_text()
     inventory, geometry_verified = _checkpoint_inventory(public, snapshot)
     persistent = _persistent_names(public, snapshot)
+    declared_policy, policy_source = declared_host_backing(
+        json.loads((public_guard/'guard.json').read_text()).get('args'), ps)
     physical, punknown = physical_checks(
         read(public,'worker_observations.json'), ps, server_source, inventory,
-        persistent=persistent, geometry_verified=geometry_verified)
+        persistent=persistent, geometry_verified=geometry_verified,
+        declared_policy=declared_policy)
     unknown += punknown
 
     checks = {**numerical, **source, **guards, **physical}
@@ -447,6 +469,7 @@ def compare_v3(public, native, public_guard, native_guard, snapshot=None):
                                    else 'unavailable')),
         runtime_persistent_tensors=(None if persistent is None
                                     else len(persistent['persistent'])),
+        host_backing_declared_by=policy_source,
         source_manifest=manifest_note,
         public_tokens=tokens, native_tokens=ns['tokens'], prefix_only=tokens < ns['tokens'],
         status='QUALIFIED' if all(checks.values()) and not unknown else 'NOT_ESTABLISHED',

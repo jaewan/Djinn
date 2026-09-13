@@ -469,10 +469,12 @@ INV = {'a.weight': dict(dtype='F16', shape=[2, 4], numel=8),
 PERSISTENT = dict(persistent=set(INV), nonpersistent=set())
 
 
-def evaluate(blocks, slots, inventory=INV, persistent=PERSISTENT, verified=True):
+def evaluate(blocks, slots, inventory=INV, persistent=PERSISTENT, verified=True,
+             declared='pinned'):
     return physical_checks(observation(blocks, slots), SCOPE,
                            'registration_dtype="float16"', inventory,
-                           persistent=persistent, geometry_verified=verified)
+                           persistent=persistent, geometry_verified=verified,
+                           declared_policy=declared)
 
 
 class GeometryGateTests(unittest.TestCase):
@@ -560,7 +562,8 @@ class GeometryGateAttackTests(unittest.TestCase):
         obs = observation(good_blocks(), [dict(slot_id=0, offset=16, capacity_bytes=32)])
         obs[0]['ring_streamed_allocs'] = 99
         checks, _ = physical_checks(obs, SCOPE, 'registration_dtype="float16"',
-                                    INV, persistent=PERSISTENT, geometry_verified=True)
+                                    INV, persistent=PERSISTENT,
+                                    geometry_verified=True, declared_policy='pinned')
         self.assertFalse(checks['inventory_alloc_count'])
 
     def test_block_covering_an_unknown_parameter_is_rejected(self):
@@ -629,3 +632,36 @@ class OmissionValidationTests(unittest.TestCase):
                              [dict(slot_id=0, offset=16, capacity_bytes=32)],
                              inventory=inventory)
         self.assertFalse(checks['checkpoint_omissions_are_nonpersistent'])
+
+
+class GuardBoundPolicyTests(CaptureFixture, unittest.TestCase):
+    """The launch command is evidence about the run; the capture's scope is not.
+
+    Binding the observed policy to `scope.json` alone leaves the check circular,
+    because the capture writes both files. The guard is a separate process and
+    records the argv it actually executed.
+    """
+
+    def guard_with_args(self, policy):
+        g = json.loads((self.pg/'guard.json').read_text())
+        g['args'] = ['--ring-gib', '0.5', '--host-backing', policy]
+        self.put(self.pg, 'guard.json', g)
+
+    def test_guard_command_decides_the_declared_policy(self):
+        self.guard_with_args('bounded')       # observations report pinned
+        r = self.result()
+        self.assertFalse(r['checks']['host_backing_declared_matches_observed'])
+        self.assertEqual(r['host_backing_declared_by'], 'guard command')
+
+    def test_guard_command_overrides_a_disagreeing_scope(self):
+        self.guard_with_args('pinned')
+        scope = json.loads((self.public/'scope.json').read_text())
+        scope['env']['DJINN_RING_HOST_BACKING'] = 'bounded'   # capture lies
+        self.put(self.public, 'scope.json', scope)
+        r = self.result()
+        self.assertTrue(r['checks']['host_backing_declared_matches_observed'])
+        self.assertEqual(r['host_backing_declared_by'], 'guard command')
+
+    def test_scope_is_the_fallback_when_the_guard_records_no_policy(self):
+        r = self.result()
+        self.assertEqual(r['host_backing_declared_by'], 'capture scope')
