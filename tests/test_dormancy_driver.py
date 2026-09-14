@@ -152,3 +152,16 @@ def test_state_survival_is_reported_from_the_turns_the_driver_recorded():
     arm, work = RecordingArm(reused=True), Workload(sessions=2, turns=3, think_seconds=5.0)
     result = run_cell(arm, work, base_ids=list(range(8)), clock=FakeClock())
     assert result.state_survival() == 1.0
+
+
+def test_a_half_successful_setup_still_tears_down():
+    """A worker started before setup threw must not be left holding the device."""
+    class HalfSetup(RecordingArm):
+        def setup(self, work):
+            self.events.append(("setup", work.sessions))
+            raise RuntimeError("registration failed after the worker came up")
+
+    arm = HalfSetup()
+    result = run_cell(arm, Workload(sessions=1, turns=1), base_ids=[1], clock=FakeClock())
+    assert "registration failed" in result.failure
+    assert result.notes.get("torn") is True, "teardown must run even when setup fails"

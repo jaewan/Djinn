@@ -44,6 +44,21 @@ class _Due:
     turn: int
 
 
+# Only these reach the result file. A whitelist, not a blacklist: the arm's
+# detail dict carries whatever the server chose to send back, and a result
+# artifact is not the place to discover that a server started echoing paths.
+_RESUME_KEYS = ("status", "kv_action", "action", "reason", "code")
+
+
+def _resume_detail(detail) -> dict:
+    resume = (detail or {}).get("resume")
+    if not isinstance(resume, dict):
+        # Not a dict means the arm could not observe a resume answer at all --
+        # record what it was, so an unknown is diagnosable rather than silent.
+        return {"resume_type": type(resume).__name__} if resume is not None else {}
+    return {k: resume[k] for k in _RESUME_KEYS if k in resume}
+
+
 def turn_batch(arm, requests: Sequence[Tuple[object, int, List[int]]]) -> List[TurnOutcome]:
     """Offer several due turns at once, letting the arm batch if it can."""
     batched = getattr(arm, "turn_batch", None)
@@ -73,6 +88,14 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
         arm.setup(work)
     except Exception as exc:
         result.failure = f"setup: {exc!r}"
+        # Setup can fail HALFWAY -- the worker started, then registration threw --
+        # and returning here would leak whatever it had already brought up. A
+        # leaked worker holds the whole device and makes the NEXT arm refuse for
+        # a foreign process, so a failure in one cell poisons the following one.
+        try:
+            result.notes.update(arm.teardown() or {})
+        except Exception as teardown_exc:
+            result.notes["teardown_error"] = repr(teardown_exc)
         return result
 
     handles, generated, schedule = {}, {}, []
@@ -111,7 +134,8 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
                 result.turns.append(TurnResult(
                     session=item.session, turn=item.turn, submitted_at=submitted,
                     completed_at=completed, generated_ids=list(outcome.generated_ids),
-                    reused_state=outcome.reused_state))
+                    reused_state=outcome.reused_state,
+                    detail=_resume_detail(outcome.detail)))
                 emit("turn", dict(session=item.session, turn=item.turn,
                                   reused=outcome.reused_state))
                 if item.turn + 1 < work.turns:

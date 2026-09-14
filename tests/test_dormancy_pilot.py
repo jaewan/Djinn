@@ -82,7 +82,68 @@ def test_an_arm_that_refuses_is_recorded_and_the_others_still_run(tmp_path):
                      {"arm": "vllm_apc", "python": "/nonexistent/python"}]}
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(plan))
-    summary = run_pilot(plan_path, tmp_path / "out")
+    # Not exercising the device gate here -- see the two tests that do.
+    summary = run_pilot(plan_path, tmp_path / "out", require_exclusive_device=False)
     assert set(summary["arms"]) == {"djinn_declared", "vllm_apc"}
     for record in summary["arms"].values():
         assert "refused" in record, "a cell that cannot run must refuse, not score"
+
+
+def test_a_cell_that_leaves_the_device_busy_fails_itself(tmp_path, monkeypatch):
+    """Otherwise the next arm refuses for a process it did not create, and the
+    failure is attributed to the innocent arm that ran after."""
+    from OSDI_Evaluation.resubmission_replay.dormancy import pilot as mod
+
+    work = Workload(sessions=1, turns=2, think_seconds=1.0)
+    runner = SubprocessArm("x", sys.executable, tmp_path, base_ids=[1], repo=REPO)
+
+    def fake_run(*a, **k):
+        written_cell(tmp_path, "x", 1, work.identity())
+        class P: returncode, stderr, stdout = 0, "", ""
+        return P()
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr(Path, "is_file", lambda self: True)
+    monkeypatch.setattr(mod, "wait_for_device_drain", lambda *a, **k: False)
+    monkeypatch.setattr(mod, "device_holders", lambda: "4242, 22000 MiB")
+
+    result = runner(work)
+    assert result.failure is not None
+    assert "did not drain" in result.failure and "4242" in result.failure
+
+
+def test_pilot_refuses_to_start_on_a_card_another_user_holds():
+    """Never clean up, never blame an arm for, a colleague's process."""
+    from unittest.mock import patch
+    import pytest
+    from OSDI_Evaluation.resubmission_replay.dormancy import pilot
+
+    with patch.object(pilot, "_holder_rows", return_value=[(4242, "20000 MiB", 99999)]):
+        assert pilot.foreign_holders() == [(4242, "20000 MiB")]
+        with pytest.raises(pilot.DeviceNotAvailable, match="another user"):
+            _run_with(pilot)
+
+
+def _run_with(pilot):
+    import json, tempfile
+    from pathlib import Path
+    plan = {"base_ids": [1, 2], "workload": {"sessions": 1, "turns": 1,
+            "think_seconds": 1.0, "prompt_tokens": 2, "generated_tokens": 1,
+            "model": "m", "revision": "r", "dtype": "float16", "suffix_tokens": 1},
+            "arms": []}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "plan.json"
+        path.write_text(json.dumps(plan))
+        return pilot.run_pilot(path, Path(tmp) / "out")
+
+
+def test_pilot_refuses_to_start_on_a_card_still_occupied_by_us():
+    """Our own leftover is still a reason to stop -- it is not a capacity."""
+    from unittest.mock import patch
+    import os, pytest
+    from OSDI_Evaluation.resubmission_replay.dormancy import pilot
+
+    with patch.object(pilot, "_holder_rows", return_value=[(4242, "20000 MiB", os.getuid())]), \
+         patch.object(pilot, "wait_for_device_drain", return_value=False):
+        assert pilot.foreign_holders() == []          # ours, so not "another user"
+        with pytest.raises(pilot.DeviceNotAvailable, match="still occupied"):
+            _run_with(pilot)

@@ -57,6 +57,9 @@ class TurnResult:
     generated_ids: List[int] = field(default_factory=list)
     reused_state: Optional[bool] = None   # True=restored/cached, False=recomputed
     error: Optional[str] = None
+    # Whatever the arm learned reuse FROM. An unknown reuse is only actionable
+    # if the raw answer that produced it is visible.
+    detail: dict = field(default_factory=dict)
 
     @property
     def latency(self) -> Optional[float]:
@@ -99,26 +102,49 @@ class CellResult:
     def p50(self):
         return percentile([t.latency for t in self.turns if t.ok], 50)
 
+    def _resumable(self):
+        """Turns that had something to resume onto. Turn 0 never does."""
+        return [t for t in self.turns if t.turn > 0 and t.ok]
+
     def state_survival(self):
         """Fraction of resumed turns that reused persisted state.
 
         Turn 0 is excluded: it has nothing to resume, so counting it would
         flatter every arm equally and hide the difference this measures.
+
+        Computed over turns whose answer is KNOWN. Read it with
+        state_survival_coverage(), never alone: one known reuse among a hundred
+        unknowns also reads 1.0, and that is a claim about one turn wearing the
+        clothes of a claim about a hundred.
         """
-        resumed = [t for t in self.turns if t.turn > 0 and t.ok and t.reused_state is not None]
-        if not resumed:
+        known = [t for t in self._resumable() if t.reused_state is not None]
+        if not known:
             return None
-        return sum(1 for t in resumed if t.reused_state) / len(resumed)
+        return sum(1 for t in known if t.reused_state) / len(known)
+
+    def state_survival_coverage(self):
+        """Fraction of resumable turns that actually reported an answer.
+
+        Below 1.0, state_survival is computed from a subset and is not a
+        statement about the cell. None when there was nothing to resume.
+        """
+        resumable = self._resumable()
+        if not resumable:
+            return None
+        return sum(1 for t in resumable if t.reused_state is not None) / len(resumable)
 
     def to_json(self) -> dict:
         return dict(arm=self.arm, workload=self.workload_identity, sessions=self.sessions,
                     think_seconds=self.think_seconds, failure=self.failure,
                     completed_turns=sum(1 for t in self.turns if t.ok),
                     total_turns=len(self.turns), p50=self.p50(), p99=self.p99(),
-                    state_survival=self.state_survival(), gpu_bytes_idle=self.gpu_bytes_idle,
+                    state_survival=self.state_survival(),
+                    state_survival_coverage=self.state_survival_coverage(),
+                    gpu_bytes_idle=self.gpu_bytes_idle,
                     notes=self.notes,
                     turns=[dict(session=t.session, turn=t.turn, latency=t.latency,
-                                reused_state=t.reused_state, error=t.error) for t in self.turns])
+                                reused_state=t.reused_state, error=t.error,
+                                detail=t.detail) for t in self.turns])
 
 
 def write_cell(out: Path, result: CellResult) -> Path:

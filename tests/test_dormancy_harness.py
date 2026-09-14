@@ -199,3 +199,28 @@ def test_failing_only_the_absolute_slo_is_reported_as_such():
         find_n_max(run, Workload(sessions=1, turns=5, think_seconds=1.0),
                    slo_seconds=100.0, absolute_slo_seconds=1.0,
                    budget=Budget(max_cells=20))
+
+
+def test_state_survival_never_hides_how_thin_its_denominator_is():
+    """One known reuse among many unknowns must not read as a full-cell claim."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import CellResult, TurnResult
+
+    result = CellResult(arm="x", workload_identity="w", sessions=1, think_seconds=1.0)
+    for turn in range(1, 11):
+        result.turns.append(TurnResult(session=0, turn=turn, submitted_at=0.0,
+                                       completed_at=1.0,
+                                       reused_state=True if turn == 1 else None))
+    assert result.state_survival() == 1.0          # over the KNOWN turns
+    assert result.state_survival_coverage() == 0.1  # ...which is one turn in ten
+    assert result.to_json()["state_survival_coverage"] == 0.1
+
+
+def test_full_coverage_reports_one():
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import CellResult, TurnResult
+
+    result = CellResult(arm="x", workload_identity="w", sessions=1, think_seconds=1.0)
+    for turn, reused in ((1, True), (2, False)):
+        result.turns.append(TurnResult(session=0, turn=turn, submitted_at=0.0,
+                                       completed_at=1.0, reused_state=reused))
+    assert result.state_survival() == 0.5
+    assert result.state_survival_coverage() == 1.0

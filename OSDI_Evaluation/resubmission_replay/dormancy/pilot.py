@@ -84,7 +84,16 @@ class SubprocessArm:
                                 failure=f"cell produced no result (rc={proc.returncode}): "
                                         f"{proc.stderr.strip()[-400:]}")
             return result
-        wait_for_device_drain()
+        if not wait_for_device_drain():
+            # Returning the result anyway would hand the next cell an occupied
+            # card, which it correctly refuses -- so the real failure gets
+            # attributed to the innocent arm that ran next.
+            holders = device_holders()
+            return CellResult(arm=self.arm, workload_identity=work.identity(),
+                              sessions=work.sessions, think_seconds=work.think_seconds,
+                              failure=f"device did not drain after this cell; still held by "
+                                      f"{holders}. The next arm would refuse for a foreign "
+                                      f"process it did not create.")
         result = load_cell(result_path)
         if result.workload_identity and result.workload_identity != work.identity():
             raise SearchRefused(
@@ -117,7 +126,55 @@ def wait_for_device_drain(timeout: float = 180.0, poll: float = 2.0) -> bool:
     return False
 
 
-def run_pilot(plan_path: Path, out: Path) -> dict:
+def _holder_rows():
+    """(pid, used_memory, owner) for every compute process on the device."""
+    import os
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                              "--format=csv,noheader"], capture_output=True, text=True,
+                             timeout=30).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    rows = []
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        try:
+            owner = os.stat(f"/proc/{parts[0]}").st_uid
+        except OSError:
+            owner = None
+        rows.append((int(parts[0]), parts[1], owner))
+    return rows
+
+
+def device_holders():
+    """Pids still holding the device, for a failure message that names names."""
+    import os
+    rows = _holder_rows()
+    if rows is None:
+        return "unknown"
+    if not rows:
+        return "none"
+    me = os.getuid()
+    return "; ".join(f"{pid}, {mem}, {'ours' if uid == me else 'ANOTHER USER'}"
+                     for pid, mem, uid in rows)
+
+
+def foreign_holders():
+    """Device holders belonging to somebody else. Never ours to clean up."""
+    import os
+    rows = _holder_rows() or []
+    me = os.getuid()
+    return [(pid, mem) for pid, mem, uid in rows if uid is not None and uid != me]
+
+
+class DeviceNotAvailable(RuntimeError):
+    """The card is not exclusively available, so no cell may start."""
+
+
+def run_pilot(plan_path: Path, out: Path, *,
+              require_exclusive_device: bool = True) -> dict:
     plan = json.loads(plan_path.read_text())
     repo = Path(plan.get("repo", Path(__file__).resolve().parents[3])).resolve()
     base_ids = plan["base_ids"]
@@ -125,6 +182,19 @@ def run_pilot(plan_path: Path, out: Path) -> dict:
     budget = Budget(**plan.get("budget", {}))
     summary = {"workload_identity": base.identity(), "think_seconds": base.think_seconds,
                "arms": {}}
+
+    # Refuse before the first cell, not after the first confusing result. An
+    # occupied card makes every arm's number meaningless, and the drain gate
+    # between cells would blame whichever arm happened to run next. A holder
+    # belonging to another user is never ours to clean up -- we stop and say so.
+    foreign = foreign_holders() if require_exclusive_device else []
+    if foreign:
+        raise DeviceNotAvailable(
+            f"device is held by another user's process(es): {foreign}. "
+            f"Not ours to terminate; the pilot needs the card exclusively.")
+    if require_exclusive_device and not wait_for_device_drain(timeout=60.0):
+        raise DeviceNotAvailable(
+            f"device still occupied at pilot start: {device_holders()}")
 
     for entry in plan["arms"]:
         name = entry["arm"]
@@ -142,6 +212,7 @@ def run_pilot(plan_path: Path, out: Path) -> dict:
                           cells=[dict(sessions=c.sessions, complete=c.complete(
                               base.turns * c.sessions), p99=c.p99(),
                               state_survival=c.state_survival(),
+                              state_survival_coverage=c.state_survival_coverage(),
                               gpu_bytes_idle=c.gpu_bytes_idle, failure=c.failure)
                               for c in cells])
         except SearchRefused as exc:
@@ -155,7 +226,11 @@ def main(argv):
     if len(argv) != 3:
         print(__doc__)
         return 2
-    summary = run_pilot(Path(argv[1]).resolve(), Path(argv[2]).resolve())
+    try:
+        summary = run_pilot(Path(argv[1]).resolve(), Path(argv[2]).resolve())
+    except DeviceNotAvailable as exc:
+        print(json.dumps({"refused": str(exc)}, indent=2))
+        return 3
     print(json.dumps({k: {kk: vv for kk, vv in v.items() if kk != "cells"}
                       for k, v in summary["arms"].items()}, indent=2))
     return 0
