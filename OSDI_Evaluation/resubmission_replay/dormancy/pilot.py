@@ -72,9 +72,19 @@ class SubprocessArm:
         # surfacing only as "Engine core initialization failed" with an empty
         # failed-process list. Setting PATH here fixes it for this subprocess
         # alone; nothing about the venv or anyone else's environment changes.
-        bindir = str(Path(self.python).resolve().parent)
+        # NOT resolve(): a venv's bin/python is a symlink to the real
+        # interpreter elsewhere, so resolving it walks out of the venv entirely
+        # and names a bin/ that holds none of the venv's console scripts.
+        bindir = str(Path(self.python).parent)
         env = dict(os.environ, PYTHONPATH=str(self.repo), PYTHONDONTWRITEBYTECODE="1",
                    PATH=bindir + os.pathsep + os.environ.get("PATH", ""))
+        # ...and its CUDA headers. flashinfer JIT-compiles kernels at engine
+        # start and the compiler cannot find curand.h: the headers ship inside
+        # the venv as pip nvidia-* packages, which nothing puts on the include
+        # path. Without this the engine dies compiling its sampling kernels.
+        includes = _cuda_include_dirs(self.python)
+        if includes:
+            env["CPATH"] = os.pathsep.join(includes + [os.environ.get("CPATH", "")]).rstrip(os.pathsep)
         env.update(self.extra_env)
         try:
             proc = subprocess.run(
@@ -177,6 +187,15 @@ def foreign_holders():
     rows = _holder_rows() or []
     me = os.getuid()
     return [(pid, mem) for pid, mem, uid in rows if uid is not None and uid != me]
+
+
+def _cuda_include_dirs(python: str) -> list:
+    """Include directories of the pip nvidia-* packages in this interpreter's venv."""
+    root = Path(python).parent.parent / "lib"     # see bindir: never resolve()
+    found = []
+    for site in root.glob("python3.*/site-packages/nvidia"):
+        found.extend(str(d) for d in sorted(site.glob("*/include")) if d.is_dir())
+    return found
 
 
 class DeviceNotAvailable(RuntimeError):

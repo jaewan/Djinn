@@ -168,4 +168,11 @@ def test_the_arm_interpreter_bin_is_on_path(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", fake_run)
     runner = SubprocessArm("x", sys.executable, tmp_path, base_ids=[1], repo=REPO)
     runner(Workload(sessions=1, turns=2, think_seconds=1.0))
-    assert seen["path"].split(os.pathsep)[0] == str(Path(sys.executable).resolve().parent)
+    # Asserted against the venv layout, NOT against a re-derivation of what the
+    # code computes -- comparing the code to its own expression passes whatever
+    # it does, and did: resolve() walks a venv's python symlink out to the real
+    # interpreter, naming a bin/ with none of the venv's console scripts.
+    first = seen["path"].split(os.pathsep)[0]
+    assert first == str(Path(sys.executable).parent)
+    assert Path(first, "python").exists() or Path(first, "python3").exists()
+    assert "uv/python" not in first or "/.venv" in first
