@@ -1,0 +1,128 @@
+"""The dormancy workload: N sessions, K turns each, think time T between turns.
+
+Arm-independent on purpose. Every arm receives exactly this object, so no arm
+can quietly get different prompts, different token counts or a different think
+time -- the failure mode that makes capacity comparisons meaningless.
+
+Sessions are staggered across one think period rather than released in lockstep.
+Lockstep would make every session return at the same instant, which measures a
+thundering herd rather than a duty cycle, and would let one arm's batching look
+like a capacity advantage.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+from typing import List, Optional
+
+
+@dataclass(frozen=True)
+class Workload:
+    sessions: int                     # N
+    turns: int = 5                    # K
+    think_seconds: float = 600.0      # T
+    prompt_tokens: int = 8192
+    generated_tokens: int = 32        # G
+    model: str = "mistralai/Mistral-7B-v0.1"
+    revision: str = "27d67f1b5f57dc0953326b2601d68371d40ea8da"
+    dtype: str = "float16"
+    suffix_tokens: int = 8            # fixed continuation suffix, as in B1
+
+    def identity(self) -> str:
+        """Fingerprint of everything an arm could vary. Reported with results."""
+        payload = json.dumps(self.__dict__, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+    def start_offsets(self) -> List[float]:
+        """Stagger session starts uniformly across one think period."""
+        if self.sessions <= 1:
+            return [0.0]
+        step = self.think_seconds / self.sessions
+        return [i * step for i in range(self.sessions)]
+
+    def expected_wall_seconds(self) -> float:
+        """Rough cell duration, so a sweep can be costed before it is scheduled."""
+        return self.think_seconds + (self.turns - 1) * self.think_seconds + self.think_seconds
+
+
+@dataclass
+class TurnResult:
+    session: int
+    turn: int
+    submitted_at: float
+    first_token_at: Optional[float] = None
+    completed_at: Optional[float] = None
+    generated_ids: List[int] = field(default_factory=list)
+    reused_state: Optional[bool] = None   # True=restored/cached, False=recomputed
+    error: Optional[str] = None
+
+    @property
+    def latency(self) -> Optional[float]:
+        if self.completed_at is None:
+            return None
+        return self.completed_at - self.submitted_at
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and self.completed_at is not None
+
+
+def percentile(values, q):
+    """Nearest-rank percentile. No interpolation, so p99 of a short run is a
+    value that actually occurred rather than one that did not."""
+    ordered = sorted(v for v in values if v is not None)
+    if not ordered:
+        return None
+    index = min(len(ordered) - 1, max(0, int(round(q / 100.0 * len(ordered) + 0.5)) - 1))
+    return ordered[index]
+
+
+@dataclass
+class CellResult:
+    arm: str
+    workload_identity: str
+    sessions: int
+    think_seconds: float
+    turns: List[TurnResult] = field(default_factory=list)
+    failure: Optional[str] = None
+    gpu_bytes_idle: Optional[int] = None
+    notes: dict = field(default_factory=dict)
+
+    def complete(self, expected_turns: int) -> bool:
+        return self.failure is None and sum(1 for t in self.turns if t.ok) == expected_turns
+
+    def p99(self):
+        return percentile([t.latency for t in self.turns if t.ok], 99)
+
+    def p50(self):
+        return percentile([t.latency for t in self.turns if t.ok], 50)
+
+    def state_survival(self):
+        """Fraction of resumed turns that reused persisted state.
+
+        Turn 0 is excluded: it has nothing to resume, so counting it would
+        flatter every arm equally and hide the difference this measures.
+        """
+        resumed = [t for t in self.turns if t.turn > 0 and t.ok and t.reused_state is not None]
+        if not resumed:
+            return None
+        return sum(1 for t in resumed if t.reused_state) / len(resumed)
+
+    def to_json(self) -> dict:
+        return dict(arm=self.arm, workload=self.workload_identity, sessions=self.sessions,
+                    think_seconds=self.think_seconds, failure=self.failure,
+                    completed_turns=sum(1 for t in self.turns if t.ok),
+                    total_turns=len(self.turns), p50=self.p50(), p99=self.p99(),
+                    state_survival=self.state_survival(), gpu_bytes_idle=self.gpu_bytes_idle,
+                    notes=self.notes,
+                    turns=[dict(session=t.session, turn=t.turn, latency=t.latency,
+                                reused_state=t.reused_state, error=t.error) for t in self.turns])
+
+
+def write_cell(out: Path, result: CellResult) -> Path:
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / f"{result.arm}_N{result.sessions}_T{int(result.think_seconds)}.json"
+    path.write_text(json.dumps(result.to_json(), indent=2))
+    return path
