@@ -60,9 +60,11 @@ label covers both "KV still on the device" (a genuine reuse) and "no KV at all"
 (the session lost its state). Those are opposite answers to the question this
 experiment asks. The adapter records it as **unknown**, because calling it a
 reuse would let a lost session count as evidence for the mechanism under test.
-**Fix at the source before the pilot: have the handler distinguish resident from
-empty.** Until then a run may report a large unknown fraction, and that fraction
-must be published rather than rounded away.
+**Fixed at the source.** `KVSessionManager.session_residency()` answers
+`resident` / `swapped` / `absent`, and the handler now reports
+`already_resident`, `no_kv_state` or `swapped_not_restored` instead of one label
+for two outcomes. The adapter still maps the old ambiguous label to unknown, so
+a pre-fix worker is read honestly rather than guessed at.
 
 **Arm C' cannot report reuse at all.** Inferred dormancy has no `COMPUTE`
 response to read, so `state_survival` is `None` for every turn. C' can still be

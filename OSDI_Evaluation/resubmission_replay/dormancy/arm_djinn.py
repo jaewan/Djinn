@@ -22,8 +22,13 @@ from .workload import Workload
 # penalise a real reuse. It is a gap in the server's reporting, and the honest
 # response is to surface it, not to pick a side.
 _KV_ACTION_REUSE = {
-    "restored": True,
-    "no_kv_state": False,
+    "restored": True,            # came back from host
+    "already_resident": True,    # never left the device
+    "no_kv_state": False,        # the session lost its state
+    "swapped_not_restored": False,   # parked, and the restore did not happen
+    "kv_state_unknown": None,    # the manager could not say
+    # Pre-fix servers report one label for resident AND empty. Those are
+    # opposite answers, so it stays unknown rather than being guessed either way.
     "already_resident_or_empty": None,
 }
 

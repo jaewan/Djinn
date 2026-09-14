@@ -121,3 +121,29 @@ def test_teardown_closes_every_session_it_opened():
     for i in range(3):
         arm.open_session(i)
     assert arm.teardown()["sessions_closed"] == 3
+
+
+def test_residency_is_now_reported_unambiguously():
+    """The server splits what used to be one label for two opposite states."""
+    assert reduce_djinn_resume({"status": "ok", "kv_action": "already_resident"}) is True
+    assert reduce_djinn_resume({"status": "ok", "kv_action": "no_kv_state"}) is False
+    assert reduce_djinn_resume({"status": "ok", "kv_action": "swapped_not_restored"}) is False
+    assert reduce_djinn_resume({"status": "ok", "kv_action": "kv_state_unknown"}) is None
+
+
+def test_a_pre_fix_server_still_reads_as_unknown():
+    """Older workers emit the ambiguous label; it must not be guessed either way."""
+    assert reduce_djinn_resume(
+        {"status": "ok", "kv_action": "already_resident_or_empty"}) is None
+
+
+def test_the_kv_manager_distinguishes_the_three_states():
+    from types import SimpleNamespace
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+
+    manager = KVSessionManager.__new__(KVSessionManager)
+    manager._sessions = {"a": SimpleNamespace(is_swapped=True),
+                         "b": SimpleNamespace(is_swapped=False)}
+    assert manager.session_residency("a") == "swapped"
+    assert manager.session_residency("b") == "resident"
+    assert manager.session_residency("missing") == "absent"

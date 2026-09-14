@@ -286,7 +286,19 @@ class AgentPhaseHandler(PhaseHandler):
                         'message': str(restore_exc),
                     }
                 logger.info(f"COMPUTE signal: completed restore for {session_id[:12]}")
-                kv_action = "restored" if restored_bytes else "already_resident_or_empty"
+                if restored_bytes:
+                    kv_action = "restored"
+                else:
+                    # Not "already_resident_or_empty": that names two opposite
+                    # outcomes -- KV still on the device, which is a reuse, and
+                    # no KV at all, which means the session lost its state. A
+                    # caller deciding whether a turn reused state cannot act on
+                    # the ambiguous label, and defaulting it either way turns a
+                    # lost session into evidence, or a real reuse into a miss.
+                    kv_action = {"resident": "already_resident",
+                                 "absent": "no_kv_state",
+                                 "swapped": "swapped_not_restored"}.get(
+                        kv_manager.session_residency(session_id), "kv_state_unknown")
 
             action = (
                 'restored'
