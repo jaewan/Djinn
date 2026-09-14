@@ -33,11 +33,40 @@ class ErrorType(Enum):
     SECURITY_ERROR = "security_error"
 
 
-def _device_and_text_budget_gb(gpu_id: int) -> tuple:
-    """(total device GB, VMU Text-segment GB) for this GPU.
+def live_text_available_bytes(gpu_id: int):
+    """Room a resident or ring placement can actually take from the Text Segment now.
 
-    Falls back to the configured ratios when the VMU singleton is unavailable so
-    that a ring budget is still device-derived rather than a constant.
+    None when no VMU exists yet for this device. This deliberately reads only an
+    already-constructed singleton: a sizing query must not bring a VMU into
+    existence, because constructing one reserves device memory.
+    """
+    try:
+        from ..backend.runtime import unified_vmu
+    except Exception:
+        return None
+    vmu = getattr(unified_vmu, "_global_vmus", {}).get(gpu_id)
+    segment = getattr(vmu, "text_segment", None)
+    if segment is None:
+        return None
+    try:
+        return max(0, int(segment.usable_capacity) - int(segment.current_offset))
+    except Exception:
+        return None
+
+
+def _device_and_text_budget_gb(gpu_id: int) -> tuple:
+    """(total device GB, Text-segment GB a placement may actually take) for this GPU.
+
+    Prefers the live Text Segment, and falls back to the configured ratios only
+    when no VMU exists yet -- which is what this function always claimed to do
+    and never did.
+
+    The distinction is not cosmetic. UnifiedVMU sizes its Text Segment against
+    the driver's FREE memory at construction; the ratio fallback below derives a
+    budget from the device TOTAL. Whenever anything already holds device memory
+    the fallback promises more Text than exists, the ring is sized to that
+    promise, and registration dies inside TextSegment.reserve_tail with a
+    shortfall message rather than routing the model somewhere it fits.
     """
     import torch
     from ..config import get_config, bounded_text_capacity
@@ -46,6 +75,10 @@ def _device_and_text_budget_gb(gpu_id: int) -> tuple:
         total_gb = torch.cuda.get_device_properties(gpu_id).total_memory / (1024 ** 3)
     except Exception:
         return (0.0, 0.0)
+
+    live = live_text_available_bytes(gpu_id)
+    if live is not None:
+        return (total_gb, live / 1024**3)
 
     cfg = get_config()
     vmu = getattr(cfg, "vmu", None)
