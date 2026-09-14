@@ -64,7 +64,17 @@ class SubprocessArm:
             "workload": work.__dict__, "workload_identity": work.identity(),
             "base_ids": self.base_ids}, indent=2))
 
-        env = dict(os.environ, PYTHONPATH=str(self.repo), PYTHONDONTWRITEBYTECODE="1")
+        # Put the arm interpreter's own bin/ first on PATH. Running a venv's
+        # python by absolute path does NOT activate the venv, so its console
+        # scripts stay invisible -- vLLM's flashinfer backend shells out to
+        # `ninja` to JIT its attention kernels, the venv HAS ninja in bin/, and
+        # the engine still died with "No such file or directory: 'ninja'",
+        # surfacing only as "Engine core initialization failed" with an empty
+        # failed-process list. Setting PATH here fixes it for this subprocess
+        # alone; nothing about the venv or anyone else's environment changes.
+        bindir = str(Path(self.python).resolve().parent)
+        env = dict(os.environ, PYTHONPATH=str(self.repo), PYTHONDONTWRITEBYTECODE="1",
+                   PATH=bindir + os.pathsep + os.environ.get("PATH", ""))
         env.update(self.extra_env)
         try:
             proc = subprocess.run(

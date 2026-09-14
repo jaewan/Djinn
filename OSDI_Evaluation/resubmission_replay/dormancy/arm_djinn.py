@@ -392,6 +392,7 @@ class _LiveDjinn:
         import os
         import signal as _signal
         import time as _time
+        from pathlib import Path
 
         notes = {"idle_detector": self.idle_detector,
                  "host_swap_pool_gb": self.host_swap_pool_gb,
@@ -440,6 +441,21 @@ class _LiveDjinn:
         if survivors:
             notes["undead"] = list(survivors)
         notes["reaped_clean"] = not survivors
+        # Keep the worker's own log. It lived in a tempdir and was lost on
+        # teardown, so a cell that failed inside the server left nothing to read
+        # but the client's view of the error.
+        try:
+            if self._log is not None and self._log.is_file():
+                keep = os.environ.get("DORMANCY_LOG_DIR")
+                if keep:
+                    target = Path(keep) / f"worker_{os.getpid()}.log"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(self._log.read_text())
+                    notes["worker_log"] = str(target)
+                else:
+                    notes["worker_log_tail"] = self._log.read_text()[-4000:]
+        except OSError as exc:
+            notes["worker_log_error"] = repr(exc)
 
         if self._loop is not None:
             self._loop.close()

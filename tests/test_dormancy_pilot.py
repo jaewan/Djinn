@@ -147,3 +147,25 @@ def test_pilot_refuses_to_start_on_a_card_still_occupied_by_us():
         assert pilot.foreign_holders() == []          # ours, so not "another user"
         with pytest.raises(pilot.DeviceNotAvailable, match="still occupied"):
             _run_with(pilot)
+
+
+def test_the_arm_interpreter_bin_is_on_path(tmp_path, monkeypatch):
+    """A venv python run by absolute path does not activate its venv.
+
+    vLLM's flashinfer backend shells out to `ninja`; the venv had it in bin/ and
+    the engine still failed, reported only as "Engine core initialization
+    failed" with an empty failed-process list.
+    """
+    import os, subprocess, sys
+    from OSDI_Evaluation.resubmission_replay.dormancy.pilot import SubprocessArm
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    seen = {}
+    def fake_run(*a, **k):
+        seen["path"] = k["env"]["PATH"]
+        class P: returncode, stderr, stdout = 1, "", ""
+        return P()
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runner = SubprocessArm("x", sys.executable, tmp_path, base_ids=[1], repo=REPO)
+    runner(Workload(sessions=1, turns=2, think_seconds=1.0))
+    assert seen["path"].split(os.pathsep)[0] == str(Path(sys.executable).resolve().parent)

@@ -20,6 +20,12 @@ DJINN_PY = "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-py311/bi
 VLLM_PY = "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-r7-incumbent-complete-py311/bin/python"
 
 PROFILES = {
+    # Short prompt on purpose. Whether a session resumes onto prior state and
+    # whether an 8k eager-attention prefill fits in 44 GB are different
+    # questions, and answering them in one run answers neither.
+    "diagnostic": dict(workload=dict(sessions=1, turns=2, think_seconds=5.0,
+                                     generated_tokens=8, dtype="float16"),
+                       budget=dict(max_cells=2, max_sessions=2, max_wall_seconds=1200)),
     # A single short session: does the machinery run end to end at all.
     "smoke": dict(workload=dict(sessions=1, turns=2, think_seconds=5.0,
                                 generated_tokens=8, dtype="float16"),
@@ -30,6 +36,17 @@ PROFILES = {
                                 generated_tokens=32, dtype="float16"),
                   budget=dict(max_cells=10, max_sessions=96, max_wall_seconds=14400)),
 }
+
+
+def _context_limit(model: str, revision: str):
+    """The model's own context window, or None when it cannot be read."""
+    try:
+        import transformers
+        config = transformers.AutoConfig.from_pretrained(
+            model, revision=revision, local_files_only=True)
+    except Exception:
+        return None      # unknown, and unknown is recorded rather than assumed
+    return getattr(config, "max_position_embeddings", None)
 
 
 def build(fixture_path: Path, profile: str) -> dict:
@@ -47,6 +64,39 @@ def build(fixture_path: Path, profile: str) -> dict:
     workload = dict(spec["workload"], prompt_tokens=fixture["prompt_tokens"],
                     suffix_tokens=fixture["suffix_tokens"],
                     model=fixture["model"], revision=fixture["revision"])
+
+    # A multi-turn session GROWS. Each turn appends what the model generated
+    # plus the next suffix, so the last turn is the longest, and it is the last
+    # turn that has to fit the context window -- not the base prompt. A base
+    # prompt that fills the window on its own leaves no room to have a second
+    # turn at all: vLLM refused a max_model_len of 8224 against a 8192-token
+    # window, and Djinn simply ran off the end.
+    # Margin, not equality. The fixture is tokenised with
+    # add_special_tokens=False, but a serving path may still prepend BOS
+    # (Llama-3 prepends <|begin_of_text|>), and a plan that fits the window
+    # exactly overflows on the first extra token -- after the last turn of the
+    # longest cell, which is the most expensive possible place to find out.
+    MARGIN = 16
+    context = _context_limit(fixture["model"], fixture["revision"])
+    turns, grew = spec["workload"]["turns"], (
+        spec["workload"]["generated_tokens"] + fixture["suffix_tokens"])
+    longest = fixture["prompt_tokens"] + turns * grew
+    if context is not None and longest > context - MARGIN:
+        raise SystemExit(
+            f"the last turn would be {longest} tokens against a {context}-token "
+            f"window: {fixture['prompt_tokens']} prompt + {turns} turns x "
+            f"({spec['workload']['generated_tokens']} generated + "
+            f"{fixture['suffix_tokens']} suffix). Rebuild the fixture with at "
+            f"most {context - MARGIN - turns * grew} prompt tokens "
+            f"(a {MARGIN}-token margin is reserved for a serving path that "
+            f"prepends BOS).")
+    # NOT in `workload`: it is a dataclass of the parameters the arms agree on,
+    # and its identity() is what proves two arms ran the same thing. Adding a
+    # derived field would change that identity and make old cells incomparable
+    # for no reason.
+    context_note = {"limit": context, "longest_turn_tokens": longest,
+                    "margin_tokens": MARGIN,
+                    "headroom_tokens": None if context is None else context - longest}
     return {
         "repo": str(REPO),
         "base_ids": ids,
@@ -64,6 +114,7 @@ def build(fixture_path: Path, profile: str) -> dict:
                     "be unmeasurable no matter how the run looked.",
         },
         "workload": workload,
+        "context": context_note,
         "budget": dict(spec["budget"]),
         "arms": [
             {"arm": "djinn_declared", "python": DJINN_PY},

@@ -25,7 +25,7 @@ So the fixture is built for the design, not the design for the fixture. The text
 is deterministic and the construction is recorded, which is what reproducibility
 actually requires -- not inheriting someone else's frozen file.
 
-  python -m ...dormancy.make_fixture <out.json> [model] [revision]
+  python -m ...dormancy.make_fixture <out.json> [model] [revision] [prompt_tokens]
 """
 from __future__ import annotations
 
@@ -62,7 +62,8 @@ def source_text(paragraphs: int = 400) -> str:
     return "\n".join(lines)
 
 
-def build(out: Path, model: str = MODEL, revision: str = REVISION) -> dict:
+def build(out: Path, model: str = MODEL, revision: str = REVISION,
+          prompt_tokens: int = PROMPT_TOKENS) -> dict:
     import transformers
 
     # Refuse at fixture-build time, not three hours into a pilot. A model the
@@ -86,10 +87,10 @@ def build(out: Path, model: str = MODEL, revision: str = REVISION) -> dict:
     tok = transformers.AutoTokenizer.from_pretrained(
         model, revision=revision, local_files_only=True)
     ids = tok(source_text(), add_special_tokens=False)["input_ids"]
-    if len(ids) < PROMPT_TOKENS + SUFFIX_TOKENS:
+    if len(ids) < prompt_tokens + SUFFIX_TOKENS:
         raise SystemExit(f"source text produced only {len(ids)} tokens; lengthen it")
-    prompt_ids = ids[:PROMPT_TOKENS]
-    suffix_ids = ids[PROMPT_TOKENS:PROMPT_TOKENS + SUFFIX_TOKENS]
+    prompt_ids = ids[:prompt_tokens]
+    suffix_ids = ids[prompt_tokens:prompt_tokens + SUFFIX_TOKENS]
     vocab = max(tok.vocab_size, getattr(config, "vocab_size", 0))
     if max(prompt_ids + suffix_ids) >= vocab:
         raise SystemExit("tokenizer produced an out-of-vocabulary id")
@@ -109,12 +110,13 @@ def build(out: Path, model: str = MODEL, revision: str = REVISION) -> dict:
 
 
 def main(argv):
-    if not 2 <= len(argv) <= 4:
+    if not 2 <= len(argv) <= 5:
         print(__doc__)
         return 2
     model = argv[2] if len(argv) > 2 else MODEL
     revision = argv[3] if len(argv) > 3 else REVISION
-    fixture = build(Path(argv[1]).resolve(), model, revision)
+    tokens = int(argv[4]) if len(argv) > 4 else PROMPT_TOKENS
+    fixture = build(Path(argv[1]).resolve(), model, revision, tokens)
     print(json.dumps({k: v for k, v in fixture.items()
                       if k not in ("prompt_ids", "suffix_ids")}, indent=2))
     return 0
