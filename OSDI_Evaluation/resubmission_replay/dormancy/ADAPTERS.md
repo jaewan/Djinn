@@ -52,6 +52,26 @@ Reduced per arm to that definition:
 **Turn 0 is excluded everywhere** -- it has nothing to resume, and counting it
 would flatter every arm equally while hiding the difference this measures.
 
+### Two gaps found while building arm C
+
+**Djinn's `COMPUTE` response conflates two states.** `kv_action` is one of
+`restored`, `no_kv_state`, or `already_resident_or_empty` -- and that third
+label covers both "KV still on the device" (a genuine reuse) and "no KV at all"
+(the session lost its state). Those are opposite answers to the question this
+experiment asks. The adapter records it as **unknown**, because calling it a
+reuse would let a lost session count as evidence for the mechanism under test.
+**Fix at the source before the pilot: have the handler distinguish resident from
+empty.** Until then a run may report a large unknown fraction, and that fraction
+must be published rather than rounded away.
+
+**Arm C' cannot report reuse at all.** Inferred dormancy has no `COMPUTE`
+response to read, so `state_survival` is `None` for every turn. C' can still be
+scored on `N_max`, latency and idle GPU bytes -- but the headline metric is
+unavailable for it, which means **the value of the declaration cannot be
+measured as a reuse difference**, only as a capacity or latency difference. The
+same fix applies: if the execute path reported reuse in its metrics rather than
+only the phase handler, both arms would be scoreable on the same metric.
+
 **If an arm cannot report it, the cell records `None`, not `False`.** An unknown
 must never become evidence for the mechanism under test.
 
