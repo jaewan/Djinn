@@ -1,0 +1,466 @@
+"""Worker-side activation capture and patching for one forward pass.
+
+M0 requirement 4 asks for a tensor-level task that a completion endpoint cannot
+express.  Activation patching is the canonical one: run a model on a clean
+prompt, keep an internal activation, then run it again on a different prompt with
+that activation substituted at a chosen layer and token position.  A text-in /
+text-out API has no way to name, read, or replace an intermediate tensor.
+
+The naive way to serve this over a client/worker split is to ship the activation
+to the client and send it back on the next request.  For a residual stream that
+is (batch x sequence x hidden) fp16 per patched layer, and it hands the client
+bytes it never needs to see.  Instead the activation is captured *into the
+worker's own persistent-state store* and the second pass consumes it from there,
+so the tensor never crosses the wire in either direction.  The client holds only
+a handle, exactly as ``djinn.persist`` gives it one.
+
+Ownership follows the store's existing rules: a capture writes under the session
+named in the directive and a patch borrows under it, so the store refuses a
+directive that names another tenant's state, and a parked activation is restored
+on the worker rather than at the client.
+
+Deliberate limits:
+
+- One module per directive, addressed by dotted path, hooked on its *output*.
+  Patching a module's inputs, or a tensor with no module boundary, is not
+  expressible here.
+- Capturing and patching the same module in one pass is refused rather than
+  given an invented precedence.
+- A patch requires exact dtype and device agreement with the live activation.
+  Casting silently would make a precision change look like a modelling result.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from typing import Any, Dict, List, Optional, Sequence
+
+import torch
+import torch.nn as nn
+
+logger = logging.getLogger(__name__)
+
+# Which modules currently carry Djinn activation hooks, and for whom.
+#
+# Isolation here is otherwise accidental. Hooks are installed on the *cached model
+# object*, which two tenants share whenever they share a fingerprint, and they stay
+# installed for the duration of the model call. Today nothing can interleave,
+# because the executor's hooked region contains no await and the forward runs
+# inline on the event loop -- but that is a property of code elsewhere, not of this
+# module. Offloading the forward to a thread is the obvious next optimisation (a
+# synchronous forward currently blocks the whole worker loop), and it would
+# silently turn one tenant's capture into a read of another tenant's activations.
+#
+# So the invariant is enforced rather than assumed: a module may carry hooks for
+# one owner at a time, and a second concurrent attempt fails closed.
+_ACTIVE_HOOKS: Dict[int, str] = {}
+_ACTIVE_HOOKS_LOCK = threading.Lock()
+
+# The key under which the client's directives ride inside the executor's input
+# dict, mirroring the existing ``_generation_params`` convention.
+DIRECTIVES_INPUT_KEY = "_activation_directives"
+
+
+class ActivationDirectiveError(ValueError):
+    """A directive the worker refuses to execute.
+
+    Raised before or during the forward pass, so the client gets an error
+    response rather than a silently unpatched result.
+    """
+
+
+class ActivationHookConflict(ActivationDirectiveError):
+    """Another owner already has activation hooks on this module.
+
+    Refused rather than layered, because two owners' hooks on one shared module
+    would let one tenant capture or patch the other's activations. A cross-tenant
+    observability leak is the one failure this module must never produce, so it
+    fails the request instead.
+    """
+
+
+def _resolve_module(model: nn.Module, path: str) -> nn.Module:
+    """Return the submodule at ``path``, or refuse.
+
+    ``get_submodule`` raises ``AttributeError`` for a path that does not exist,
+    which would otherwise surface as a confusing error deep in the request
+    handler; name the actual problem instead.
+    """
+    if not path or not isinstance(path, str):
+        raise ActivationDirectiveError(
+            f"activation module path must be a non-empty string, got {path!r}"
+        )
+    try:
+        return model.get_submodule(path)
+    except AttributeError as exc:
+        raise ActivationDirectiveError(
+            f"model has no submodule {path!r}: {exc}"
+        ) from exc
+
+
+def _select(output: Any, index: int) -> torch.Tensor:
+    """Pull the tensor a directive addresses out of a module's output.
+
+    Transformer blocks conventionally return a tuple whose first element is the
+    residual stream, so ``index`` addresses that position; a bare tensor output
+    only accepts index 0.
+    """
+    if torch.is_tensor(output):
+        if index != 0:
+            raise ActivationDirectiveError(
+                f"module output is a single tensor, so output_index must be 0, got {index}"
+            )
+        return output
+    if isinstance(output, (tuple, list)):
+        if index >= len(output):
+            raise ActivationDirectiveError(
+                f"output_index {index} is out of range for a {len(output)}-element output"
+            )
+        selected = output[index]
+        if not torch.is_tensor(selected):
+            raise ActivationDirectiveError(
+                f"output_index {index} is {type(selected).__name__}, not a tensor"
+            )
+        return selected
+    raise ActivationDirectiveError(
+        f"cannot address a {type(output).__name__} module output; expected a tensor or tuple"
+    )
+
+
+def _replace(output: Any, index: int, replacement: torch.Tensor) -> Any:
+    """Rebuild ``output`` with ``replacement`` at ``index``, preserving its type."""
+    if torch.is_tensor(output):
+        return replacement
+    rebuilt = list(output)
+    rebuilt[index] = replacement
+    # Named tuples (HuggingFace uses them in places) reconstruct positionally.
+    if isinstance(output, tuple) and hasattr(output, "_fields"):
+        return type(output)(*rebuilt)
+    return type(output)(rebuilt)
+
+
+def _normalize_positions(
+    positions: Optional[Sequence[Any]], sequence_length: int, what: str
+) -> Optional[List[int]]:
+    """Validate token positions against a real sequence length.
+
+    ``None`` means every position.  An out-of-range position is refused rather
+        than clamped: a patch that quietly lands somewhere else is worse than a
+    failed request.
+    """
+    if positions is None:
+        return None
+    if isinstance(positions, (int, str)) or not isinstance(positions, Sequence):
+        raise ActivationDirectiveError(
+            f"{what} positions must be a sequence of integers, got {positions!r}"
+        )
+    normalized: List[int] = []
+    for raw in positions:
+        try:
+            index = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ActivationDirectiveError(
+                f"{what} position {raw!r} is not an integer"
+            ) from exc
+        if index < 0:
+            index += sequence_length
+        if not 0 <= index < sequence_length:
+            raise ActivationDirectiveError(
+                f"{what} position {raw!r} is outside the sequence length {sequence_length}"
+            )
+        normalized.append(index)
+    if not normalized:
+        raise ActivationDirectiveError(f"{what} positions list is empty")
+    return normalized
+
+
+class ActivationSession:
+    """Installs one forward pass' capture/patch hooks and removes them again.
+
+    Used as a context manager around the model call.  Hooks are removed on every
+    exit path, including an exception, because a leaked hook would silently
+    corrupt every later request for that cached model.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        directives: Optional[Dict[str, Any]],
+        *,
+        store: Any = None,
+    ) -> None:
+        self._model = model
+        self._directives = directives or {}
+        self._store = store
+        self._handles: List[Any] = []
+        self._captures: List[Dict[str, Any]] = []
+        # Modules this session has claimed, so __exit__ releases exactly those.
+        self._claimed: List[int] = []
+
+    @property
+    def captures(self) -> List[Dict[str, Any]]:
+        """What was captured, for the response metrics.
+
+        Shape and dtype are the worker's answer to something the client cannot
+        know in advance, and the client needs them to build a usable handle.
+        """
+        return list(self._captures)
+
+    @property
+    def active(self) -> bool:
+        return bool(self._directives.get("capture") or self._directives.get("patch"))
+
+    def __enter__(self) -> "ActivationSession":
+        if not self.active:
+            return self
+        try:
+            self._install()
+        except BaseException:
+            self._remove()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._remove()
+
+    def _resolved_store(self):
+        if self._store is not None:
+            return self._store
+        from .persistent_state_store import get_persistent_state_store
+
+        return get_persistent_state_store()
+
+    def _install(self) -> None:
+        captures = self._directives.get("capture") or []
+        patches = self._directives.get("patch") or []
+        if not isinstance(captures, list) or not isinstance(patches, list):
+            raise ActivationDirectiveError(
+                "activation directives must supply lists for 'capture' and 'patch'"
+            )
+
+        captured_modules = {str(item.get("module")) for item in captures}
+        patched_modules = {str(item.get("module")) for item in patches}
+        collision = captured_modules & patched_modules
+        if collision:
+            # Both orderings are defensible (capture the pre-patch value, or the
+            # post-patch one), so refuse rather than pick one silently.
+            raise ActivationDirectiveError(
+                "cannot capture and patch the same module in one pass: "
+                + ", ".join(sorted(collision))
+            )
+
+        # Claim every module up front, before any hook is installed, so a conflict
+        # cannot leave this pass half-hooked.
+        owner = self._owner_label()
+        for directive in list(captures) + list(patches):
+            module_path = str(directive.get("module"))
+            self._claim(_resolve_module(self._model, module_path), module_path, owner)
+
+        store = self._resolved_store()
+        for directive in captures:
+            self._install_capture(store, directive)
+        for directive in patches:
+            self._install_patch(store, directive)
+
+    def _owner_label(self) -> str:
+        """Identify the requester, for the conflict message.
+
+        The session id is what makes a conflict interpretable: "another tenant is
+        mid-forward on this model" is actionable, "hooks already present" is not.
+        """
+        for group in ("capture", "patch"):
+            for directive in self._directives.get(group) or []:
+                session_id = directive.get("session_id")
+                if session_id:
+                    return str(session_id)
+        return "unknown-session"
+
+    def _claim(self, module: nn.Module, module_path: str, owner: str) -> None:
+        with _ACTIVE_HOOKS_LOCK:
+            key = id(module)
+            holder = _ACTIVE_HOOKS.get(key)
+            if holder is not None:
+                raise ActivationHookConflict(
+                    f"module {module_path!r} already carries activation hooks for "
+                    f"session {holder!r}; refusing to install hooks for {owner!r}. "
+                    "Two owners' hooks on one shared model object would let one "
+                    "tenant read or overwrite the other's activations."
+                )
+            _ACTIVE_HOOKS[key] = owner
+            self._claimed.append(key)
+
+    def _install_capture(self, store: Any, directive: Dict[str, Any]) -> None:
+        module_path = str(directive.get("module"))
+        state_id = directive.get("state_id")
+        session_id = directive.get("session_id")
+        if not state_id or not session_id:
+            raise ActivationDirectiveError(
+                f"capture directive for {module_path!r} needs both state_id and session_id"
+            )
+        index = int(directive.get("output_index", 0))
+        name = directive.get("name")
+        positions_spec = directive.get("positions")
+        module = _resolve_module(self._model, module_path)
+
+        def hook(_module, _args, output):
+            activation = _select(output, index)
+            positions = _normalize_positions(
+                positions_spec, activation.shape[-2], f"capture {module_path}"
+            )
+            snapshot = activation if positions is None else activation[:, positions, :]
+            # store.persist copies, so the forward pass' buffer stays free to be
+            # reused or freed; the stored value is an independent snapshot.
+            entry = store.persist(
+                state_id=state_id,
+                session_id=session_id,
+                tensor=snapshot.detach(),
+                name=name,
+            )
+            self._captures.append(
+                {
+                    "module": module_path,
+                    "state_id": state_id,
+                    "session_id": session_id,
+                    "output_index": index,
+                    "positions": positions,
+                    "shape": list(snapshot.shape),
+                    "dtype": str(snapshot.dtype),
+                    "nbytes": int(entry.nbytes),
+                    "name": name,
+                }
+            )
+            logger.info(
+                "Captured activation %s from %s for session %s (%s, %d bytes)",
+                state_id,
+                module_path,
+                session_id,
+                tuple(snapshot.shape),
+                entry.nbytes,
+            )
+            # Capture observes; it must not alter the forward pass.
+            return None
+
+        self._handles.append(module.register_forward_hook(hook))
+
+    def _install_patch(self, store: Any, directive: Dict[str, Any]) -> None:
+        module_path = str(directive.get("module"))
+        state_id = directive.get("state_id")
+        session_id = directive.get("session_id")
+        if not state_id or not session_id:
+            raise ActivationDirectiveError(
+                f"patch directive for {module_path!r} needs both state_id and session_id"
+            )
+        index = int(directive.get("output_index", 0))
+        positions_spec = directive.get("positions")
+        module = _resolve_module(self._model, module_path)
+
+        def hook(_module, _args, output):
+            activation = _select(output, index)
+            if activation.dim() != 3:
+                raise ActivationDirectiveError(
+                    f"patching {module_path} expects a (batch, sequence, hidden) "
+                    f"activation, got shape {tuple(activation.shape)}"
+                )
+            positions = _normalize_positions(
+                positions_spec, activation.shape[-2], f"patch {module_path}"
+            )
+            # borrow_for_execution restores a parked value on the worker and
+            # returns the live tensor, so no bytes travel to the client.
+            source = store.borrow_for_execution(
+                state_id=state_id, session_id=session_id
+            )
+            if source.dtype != activation.dtype:
+                raise ActivationDirectiveError(
+                    f"patch source for {module_path} is {source.dtype} but the live "
+                    f"activation is {activation.dtype}; casting would disguise a "
+                    "precision change as a modelling result"
+                )
+            if source.device != activation.device:
+                raise ActivationDirectiveError(
+                    f"patch source for {module_path} is on {source.device} but the "
+                    f"activation is on {activation.device}"
+                )
+            if source.dim() != 3 or source.shape[0] != activation.shape[0]:
+                raise ActivationDirectiveError(
+                    f"patch source for {module_path} has shape {tuple(source.shape)}, "
+                    f"incompatible with activation {tuple(activation.shape)}"
+                )
+            if source.shape[-1] != activation.shape[-1]:
+                raise ActivationDirectiveError(
+                    f"patch source hidden size {source.shape[-1]} does not match "
+                    f"activation hidden size {activation.shape[-1]} at {module_path}"
+                )
+
+            # Out-of-place so the patch cannot corrupt a tensor the caller or an
+            # earlier hook still holds a reference to.
+            patched = activation.clone()
+            if positions is None:
+                if source.shape != activation.shape:
+                    raise ActivationDirectiveError(
+                        f"whole-activation patch at {module_path} needs matching "
+                        f"shapes, got source {tuple(source.shape)} and activation "
+                        f"{tuple(activation.shape)}"
+                    )
+                patched.copy_(source)
+                replaced = list(range(activation.shape[-2]))
+            else:
+                if source.shape[-2] == len(positions):
+                    # The stored value is exactly the patched slice: take it in order.
+                    slice_source = source
+                elif source.shape[-2] > max(positions):
+                    # The stored value is a full activation: take the same positions.
+                    slice_source = source[:, positions, :]
+                else:
+                    raise ActivationDirectiveError(
+                        f"patch source at {module_path} has sequence length "
+                        f"{source.shape[-2]}, which is neither the {len(positions)} "
+                        f"patched positions nor long enough to index them"
+                    )
+                patched[:, positions, :] = slice_source
+                replaced = positions
+
+            logger.info(
+                "Patched %s positions %s of %s from state %s",
+                len(replaced),
+                replaced,
+                module_path,
+                state_id,
+            )
+            return _replace(output, index, patched)
+
+        self._handles.append(module.register_forward_hook(hook))
+
+    def _remove(self) -> None:
+        while self._handles:
+            handle = self._handles.pop()
+            try:
+                handle.remove()
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("Failed to remove an activation hook")
+        # Release claims last and unconditionally: a module left marked as claimed
+        # would refuse every later request for that model, turning a transient fault
+        # into a permanent one.
+        if self._claimed:
+            with _ACTIVE_HOOKS_LOCK:
+                for key in self._claimed:
+                    _ACTIVE_HOOKS.pop(key, None)
+            self._claimed.clear()
+
+
+def directives_from_inputs(inputs: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Pop the activation directives out of an executor input dict.
+
+    Popping matters: the directives are not model inputs, and leaving the key in
+    place would pass an unexpected keyword to the model's forward.
+    """
+    if not isinstance(inputs, dict):
+        return None
+    directives = inputs.pop(DIRECTIVES_INPUT_KEY, None)
+    if directives is None:
+        return None
+    if not isinstance(directives, dict):
+        raise ActivationDirectiveError(
+            f"{DIRECTIVES_INPUT_KEY} must be a dict, got {type(directives).__name__}"
+        )
+    return directives

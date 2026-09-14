@@ -1,0 +1,1152 @@
+"""
+Hybrid Executor: Unified execution with lazy output references
+
+Implements the v2.3 architecture feature: "Hybrid Executor with Lazy Output"
+"""
+from __future__ import annotations
+
+"""
+
+Execution Flow:
+┌─────────────────────────────────────┐
+│ 1. Memory Plan                      │ ← From MetaSimulator
+│    (allocations, watermark)         │
+└─────────────────────────────────────┘
+            ↓
+┌─────────────────────────────────────┐
+│ 2. Allocate tensors (VMU)          │
+│    Persistent: KV cache             │
+│    Volatile: Activations            │
+└─────────────────────────────────────┘
+            ↓
+┌─────────────────────────────────────┐
+│ 3. Execute Graph                    │
+│    Operations on slab views         │
+│    Stream 1: DMA (H2D/D2H)          │
+│    Stream 2: Compute (GPU)          │
+└─────────────────────────────────────┘
+            ↓
+┌─────────────────────────────────────┐
+│ 4. Return RemoteRefs                │ ← Lazy output
+│    Not concrete tensors             │
+│    Only IDs + shapes (bytes)        │
+└─────────────────────────────────────┘
+            ↓
+┌─────────────────────────────────────┐
+│ 5. Cleanup                          │
+│    Reset volatile memory            │
+│    Keep persistent (KV)             │
+└─────────────────────────────────────┘
+
+Key Innovations:
+1. Slab-based execution: All tensors in single buffer
+2. Lazy outputs: RemoteRef instead of data transfer
+3. Watermark reset: Efficient volatile memory reuse
+4. Two CUDA streams: Overlap network and compute
+"""
+
+import logging
+import contextlib
+import asyncio
+import torch
+import torch.nn as nn
+from typing import Dict, Any, List, Optional, Tuple, Union
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+
+from .optimizations.phase_executor import PhaseAwareExecutor, ExecutionPhase
+from .meta_simulator import MemoryEstimationError
+
+logger = logging.getLogger(__name__)
+
+
+def eos_position_from_sequence(generated: "torch.Tensor", eos_ids: List[int]) -> Optional[int]:
+    """First index in `generated` holding an EOS id, or None.
+
+    Computed once from the finished sequence rather than per token. The
+    observation-only path must not add a Python branch on a CUDA tensor inside
+    the decode loop: `if (hit & unfinished).any()` forces a device
+    synchronisation every step, which is a real cost even though the emitted
+    token count is unchanged. Preserving output length is not preserving
+    performance.
+
+    Index convention: position within the GENERATED tokens, 0-based. If
+    `generated_ids[k]` is EOS then this returns k; it is not an index into the
+    full transcript.
+    """
+    if not eos_ids or generated is None or generated.numel() == 0:
+        return None
+    flat = generated.reshape(-1)
+    hit = torch.zeros_like(flat, dtype=torch.bool)
+    for e in eos_ids:
+        hit |= flat == e
+    idx = torch.nonzero(hit, as_tuple=False)
+    return int(idx[0].item()) if idx.numel() else None
+
+
+def _resolve_eos_ids(model, generation_params: Optional[Dict[str, Any]] = None) -> List[int]:
+    """EOS token ids for this model, most explicit source first.
+
+    Returns a list because modern instruction models declare several: Llama-3
+    ships both <|end_of_text|> and <|eot_id|>, and stopping on only one of them
+    runs past the end of a turn. An empty list means "no EOS is known", in which
+    case the caller must not claim a generation finished.
+
+    Order: the request's own generation params, then generation_config (which is
+    what .generate() consults), then the model config. Never guessed.
+    """
+    raw = None
+    if generation_params and generation_params.get('eos_token_id') is not None:
+        raw = generation_params['eos_token_id']
+    else:
+        for holder in (getattr(model, 'generation_config', None),
+                       getattr(model, 'config', None)):
+            candidate = getattr(holder, 'eos_token_id', None) if holder else None
+            if candidate is not None:
+                raw = candidate
+                break
+    if raw is None:
+        return []
+    ids = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    return [int(i) for i in ids if i is not None]
+
+
+@torch.no_grad()
+def run_generation_loop(model, gpu_inputs: Dict[str, Any],
+                        generation_params: Dict[str, Any]) -> Dict[str, Any]:
+    """Token-by-token decode with KV capture. THE production generation path.
+
+    Extracted from `execute_with_lazy_outputs` so tests can drive the real logic
+    instead of a copy: a mirrored loop in a test proves only that the copy works.
+
+    A forward loop is used rather than `model.generate()` because the KV cache
+    must be captured for the session scheduler.
+
+    Cache/pending boundary -- the reason this returns more than tokens. Each
+    step feeds y_k back as the next input, so after G steps the returned KV
+    covers `caller_input + y_1..y_{G-1}`: the final sampled token has been
+    produced but never attended over. It is therefore CLIENT-OWNED and must head
+    the next request's suffix. Resending only new tokens loses it; resending all
+    generated tokens duplicates y_1..y_{G-1}. Verified on TinyLlama: prompt=7,
+    G=3 -> returned KV covers 9.
+
+    `@torch.no_grad()` is on the function rather than left to the caller. The
+    production path already wraps this in `with activation_session,
+    torch.no_grad():` and nesting is harmless, but this is now a module-level
+    function that tests, benchmarks and future callers invoke directly, and
+    calling it without no_grad silently builds autograd graphs. Measured cost of
+    that mistake on TinyLlama at G=128: 19.49 ms/token against 14.40, +35% plus
+    the activation memory. It fooled this author's own first benchmark.
+
+    EOS: stopping is opt-in (`stop_on_eos`, default off) because it changes how
+    many tokens a request emits, and prior throughput numbers were measured
+    against a loop that always ran to `max_new_tokens`. Observation is
+    unconditional but happens once, after the loop -- a per-token Python branch
+    on a CUDA tensor would synchronise every step.
+    """
+    max_new_tokens = generation_params.get('max_new_tokens', 50)
+    do_sample = generation_params.get('do_sample', False)
+    temperature = generation_params.get('temperature', 1.0)
+    top_p = generation_params.get('top_p', 1.0)
+    top_k = generation_params.get('top_k', 0)
+    num_beams = generation_params.get('num_beams', 1)
+    # Both keys survive the client/server allowlists. Ignoring a non-default
+    # value would silently run a different algorithm. Keep the qualified greedy
+    # and temperature/top-k paths; nucleus and beam search need their own loop.
+    if isinstance(top_p, bool) or top_p != 1.0:
+        raise ValueError("GENERATION_OPTION_UNSUPPORTED: only top_p=1.0 is supported")
+    if isinstance(num_beams, bool) or not isinstance(num_beams, int) or num_beams != 1:
+        raise ValueError("GENERATION_OPTION_UNSUPPORTED: only num_beams=1 is supported")
+
+    input_ids = gpu_inputs.get('input_ids')
+    past_key_values = gpu_inputs.get('past_key_values', None)
+    if input_ids is None:
+        raise ValueError("input_ids required for generation")
+    if (not torch.is_tensor(input_ids) or input_ids.ndim != 2
+            or input_ids.shape[0] != 1 or input_ids.shape[1] == 0):
+        raise ValueError(
+            "GENERATION_INPUT_UNSUPPORTED: input_ids must be one nonempty "
+            "unpadded sequence with shape [1, tokens]")
+    # This loop relies on each supported model deriving positions from cache
+    # length. Silently dropping explicit masks/positions can produce plausible
+    # but incorrect continuations, including for a padded batch of size one.
+    # Supporting padded generation needs mask growth and cache/position rules;
+    # fail closed instead of advertising that unimplemented contract. Ordinary
+    # forward calls still pass their inputs through unchanged.
+    for key in ('attention_mask', 'position_ids', 'cache_position'):
+        if gpu_inputs.get(key) is not None:
+            raise ValueError(
+                f"GENERATION_INPUT_UNSUPPORTED: {key} is not supported by the "
+                "unpadded single-sequence generation loop; use ordinary "
+                "forward execution for explicit mask/position control")
+    if not isinstance(max_new_tokens, int) or max_new_tokens <= 0:
+        raise ValueError(
+            f"max_new_tokens must be a positive int, got {max_new_tokens!r}")
+
+    eos_ids = _resolve_eos_ids(model, generation_params)
+    stop_on_eos = bool(generation_params.get('stop_on_eos', False))
+    if stop_on_eos and not eos_ids:
+        raise ValueError(
+            "stop_on_eos was requested but no EOS id is configured for this "
+            "model and none was supplied; refusing to claim a generation "
+            "finished on an unknown token")
+    pad_id = generation_params.get('pad_token_id')
+    stop_reason = 'max_new_tokens'
+    unfinished = torch.ones(input_ids.shape[0], dtype=torch.bool,
+                            device=input_ids.device)
+
+    generated_ids = []
+    model_output = None
+    for _step in range(max_new_tokens):
+        model_output = model(input_ids=input_ids, past_key_values=past_key_values,
+                             use_cache=True, return_dict=True)
+        logits = model_output.logits[:, -1:, :]
+        past_key_values = model_output.past_key_values
+
+        if do_sample:
+            logits = logits / temperature
+            probs = torch.softmax(logits, dim=-1)
+            if top_k > 0:
+                top_k_probs, top_k_ids = torch.topk(probs, top_k)
+                probs = torch.zeros_like(probs).scatter(-1, top_k_ids, top_k_probs)
+                probs = probs / probs.sum(dim=-1, keepdim=True)
+            next_token = torch.multinomial(probs.squeeze(-2), num_samples=1)
+        else:
+            next_token = logits.argmax(dim=-1)
+
+        # Only the stopping path may branch per token: it must decide to break.
+        if stop_on_eos:
+            if pad_id is not None:
+                next_token = torch.where(
+                    unfinished.unsqueeze(-1), next_token,
+                    torch.full_like(next_token, int(pad_id)))
+            hit = torch.zeros_like(unfinished)
+            for e in eos_ids:
+                hit |= (next_token == e).any(dim=-1)
+            unfinished = unfinished & ~hit
+
+        generated_ids.append(next_token)
+        input_ids = next_token
+
+        # The EOS token itself is kept, matching generate().
+        if stop_on_eos and not unfinished.any():
+            stop_reason = 'eos'
+            break
+
+    if generated_ids:
+        generated_tokens = torch.cat(generated_ids, dim=-1)
+    else:
+        generated_tokens = torch.tensor([], dtype=torch.long,
+                                        device=getattr(model, 'device', 'cpu'))
+
+    eos_position = eos_position_from_sequence(generated_tokens, eos_ids)
+    if eos_position is not None and stop_reason != 'eos':
+        logger.info(
+            "Generation emitted EOS at generated index %d but continued to %d "
+            "tokens: stop_on_eos is off, so requested tokens are not completed "
+            "work here.", eos_position, generated_tokens.shape[-1])
+
+    n_gen = int(generated_tokens.shape[-1]) if generated_tokens.numel() else 0
+    return {
+        'generated_ids': generated_tokens,
+        'past_key_values': past_key_values,
+        'logits': model_output.logits if model_output is not None else None,
+        'requested_new_tokens': max_new_tokens,
+        'generated_token_count': n_gen,
+        'stop_reason': stop_reason,
+        'eos_position': eos_position,
+        'eos_index_convention': 'index into generated_ids, 0-based',
+        'stop_on_eos': stop_on_eos,
+        'eos_token_ids': list(eos_ids),
+        'pending_suffix': generated_tokens[..., -1:] if n_gen else generated_tokens,
+        'cached_generated_tokens': max(n_gen - 1, 0),
+    }
+
+
+def _begin_cuda_allocator_window(device: int = 0) -> Optional[int]:
+    """Start best-effort per-request allocator telemetry.
+
+    The production server holds its process-wide GPU execution guard around
+    this call.  Telemetry must never change request success semantics, so an
+    unavailable or failing CUDA metrics API disables the sample instead.
+    """
+    if not torch.cuda.is_available():
+        return None
+    try:
+        baseline = int(torch.cuda.memory_allocated(device))
+        torch.cuda.reset_peak_memory_stats(device)
+        return baseline
+    except Exception as exc:
+        logger.debug("CUDA allocator telemetry unavailable: %s", exc)
+        return None
+
+
+def _end_cuda_allocator_window_mb(
+    baseline_bytes: Optional[int], device: int = 0
+) -> float:
+    """Return peak bytes above the window baseline, expressed in MiB."""
+    if baseline_bytes is None:
+        return 0.0
+    try:
+        peak_bytes = int(torch.cuda.max_memory_allocated(device))
+    except Exception as exc:
+        logger.debug("CUDA allocator peak telemetry unavailable: %s", exc)
+        return 0.0
+    return max(0, peak_bytes - baseline_bytes) / 1024**2
+
+
+@dataclass
+class ExecutionMetrics:
+    """Metrics from execution."""
+    duration_ms: float
+    memory_peak_mb: float
+    memory_persistent_mb: float
+    memory_volatile_mb: float
+    activations_count: int
+    output_refs_count: int
+    success: bool
+    plan_summary: Optional[Dict[str, Any]] = None
+    timing_breakdown: Dict[str, float] = field(default_factory=dict)
+    # What djinn.capture_activation stored during this pass, so the client can
+    # build a handle for state whose shape only the worker knew.
+    activation_captures: Optional[List[Dict[str, Any]]] = None
+    continuation: Optional[Dict[str, Any]] = None
+
+
+class StageType(Enum):
+    ENCODER = "encoder"
+    DECODER = "decoder"
+
+
+@dataclass
+class StageExecutionResult:
+    """Result wrapper for partial stage execution."""
+
+    stage: StageType
+    state_handle: Optional['StageHandle'] = None  # Forward reference to avoid circular import
+    outputs: Optional[Any] = None
+
+
+class HybridExecutor:
+    """
+    Unified executor for graph and model cache execution.
+    
+    Handles:
+    - Slab-based memory allocation
+    - Watermark-aware execution
+    - Lazy output references
+    - Volatile memory reset
+    - Two-stream pipelined execution
+    """
+    
+    def __init__(self, vmu, meta_simulator=None):
+        """
+        Initialize hybrid executor.
+        
+        Args:
+            vmu: Unified VMU instance
+            meta_simulator: MetaSimulator for planning
+        """
+        self.vmu = vmu
+        self.meta_simulator = meta_simulator
+        self.stream_compute = torch.cuda.Stream() if torch.cuda.is_available() else None
+        self.stream_transfer = torch.cuda.Stream() if torch.cuda.is_available() else None
+        
+        # Model cache: avoid moving models to GPU repeatedly
+        self.model_cache = {}  # {model_id: gpu_model}
+        
+        total_gpu_mb = 24000
+        if torch.cuda.is_available():
+            try:
+                props = torch.cuda.get_device_properties(0)
+                total_gpu_mb = props.total_memory / (1024 * 1024)
+            except Exception:
+                pass
+        self.phase_executor = PhaseAwareExecutor(
+            total_gpu_memory_mb=total_gpu_mb,
+            enable_profiling=False
+        )
+        
+        logger.info("✅ HybridExecutor initialized")
+    
+    async def execute_with_lazy_outputs(self,
+                                        model: nn.Module,
+                                        inputs: Dict[str, torch.Tensor],
+                                        session_id: Optional[str] = None,
+                                        return_lazy: bool = True,
+                                        execution_phase: Optional[str] = None) -> Union[torch.Tensor, List]:
+        """
+        Execute model with lazy output references and stream locking.
+        
+        Strategy:
+        1. Acquire stream lock (one execution at a time)
+        2. Plan memory allocation
+        3. Execute forward pass
+        4. Skeletonize outputs (preserve structure, use RemoteRefStubs)
+        5. Reset volatile memory
+        6. Release stream lock
+        
+        Args:
+            model: Model to execute
+            inputs: Input tensors
+            session_id: Session ID for GC registration
+            return_lazy: Whether to return RemoteRefs (True) or concrete tensors (False)
+        
+        Returns:
+            RemoteRefs (or skeletonized structure) if return_lazy=True, else concrete tensors
+        """
+        from .completion_safe_launch import (
+            GpuCompletionUnknown, offloop_launch_requested, run_completion_safe)
+        offloop_launch = offloop_launch_requested(model, inputs, return_lazy=return_lazy)
+        completion_joined = False
+        start_time = time.perf_counter()
+        timing_breakdown = {}
+        # The server serializes this region with its process-wide GPU guard.
+        # Measure the real CUDA allocator high-water; the VMU stack offset stays
+        # zero for ordinary Hugging Face forwards and is not activation memory.
+        allocator_baseline_bytes = _begin_cuda_allocator_window()
+        continuation_result = None
+        continuation_executor = None
+        event = None
+        event_recorded = False
+        exec_stream = None
+        
+        try:
+            phase_enum = self._resolve_phase(execution_phase, inputs)
+            phase_label = phase_enum.value if phase_enum else "unknown"
+            logger.info(f"🚀 Hybrid execution starting (phase={phase_label})")
+
+            prepared_inputs = dict(self._prepare_inputs_for_phase(phase_enum, inputs))
+            continuation_request = prepared_inputs.pop('_continuation', None)
+            continuation_fingerprint = prepared_inputs.pop('_continuation_fingerprint', None)
+            if continuation_request is not None:
+                from .continuation_contract import validate_request
+                from .continuation_executor import get_continuation_executor
+                continuation_request = validate_request(continuation_request)
+                continuation_executor = get_continuation_executor()
+
+            loop = asyncio.get_running_loop()
+
+            # TIER 2 OPTIMIZATION: Remove lock from planning (read-only operation)
+            # Planning doesn't modify VMU state, so no lock needed.
+            # The plan here is used only for observability (plan.semantic_summary),
+            # NOT for admission — so a failed estimate must degrade to plan=None
+            # rather than aborting an otherwise-valid execution. Admission control
+            # fails closed separately on the real path (server._run_with_qos).
+            plan_start = time.perf_counter()
+            plan = None
+            # A handle-only suffix has no synthetic input_ids to plan. This
+            # estimator is observability only; admission and exact-size state /
+            # working-copy allocation checks remain on the real execution path.
+            if self.meta_simulator and not (continuation_request and continuation_request['op'] in {'resume', 'resume_heads'}):
+                try:
+                    plan = self.meta_simulator.get_plan(model, prepared_inputs, self.vmu)
+                except MemoryEstimationError as e:
+                    logger.debug(f"Meta-sim planning failed (observability only, continuing): {e}")
+            timing_breakdown['planning'] = (time.perf_counter() - plan_start) * 1000
+
+            placement_start = time.perf_counter()
+            gpu_model = self._ensure_model_on_gpu(model)
+            gpu_inputs = self._move_inputs_to_gpu(prepared_inputs)
+            timing_breakdown['placement'] = (time.perf_counter() - placement_start) * 1000
+
+            # Activation capture/patch directives are instructions about this
+            # forward pass, not inputs to it, so they are popped before the model
+            # is called. Hook installation lives in activation_hooks so this
+            # module keeps only the seam.
+            from .activation_hooks import ActivationSession, directives_from_inputs
+
+            activation_directives = directives_from_inputs(gpu_inputs)
+            if gpu_inputs.get('_generation_params'):
+                from .generation_projection import validate_generation_projection_request
+                projection_mode = validate_generation_projection_request(
+                    gpu_model, gpu_inputs['_generation_params'])
+                if projection_mode != 'full' and activation_directives:
+                    raise ValueError(
+                        'GENERATION_PROJECTION_UNSUPPORTED: named projection cannot '
+                        'be combined with activation directives')
+
+            # Reuse the executor's long-lived compute stream. Creating a fresh
+            # torch.cuda.Stream() per request cycles through PyTorch's native
+            # stream pool. cuBLAS workspaces are cached by (handle, native stream),
+            # so first uses can retain additional workspaces before pool reuse;
+            # this does NOT establish unbounded per-request growth. On this build
+            # the default non-Hopper workspace size is
+            # 4096 KiB * 2 + 16 KiB * 8 = 8,519,680 bytes -- exactly the
+            # increment observed in the short ring-layout captures. Validate
+            # allocation ownership and bounded behavior in the memory probe;
+            # the size match alone does not attribute every retained allocation.
+            #
+            # `self.stream_compute` is created once in __init__ and was already
+            # used by the phase-executor path.
+            exec_stream = self.stream_compute
+            if exec_stream is not None:
+                # Inputs are staged H2D on the CURRENT stream above, outside this
+                # stream's scope, and nothing ordered the two. With pageable
+                # source memory the copy is effectively synchronous so the race
+                # is latent; it becomes live the moment inputs arrive in pinned
+                # wire buffers. Order it explicitly rather than rely on that.
+                exec_stream.wait_stream(torch.cuda.current_stream())
+            event = torch.cuda.Event() if torch.cuda.is_available() else None
+
+            execution_output = None
+            # Hooks are installed for the duration of the model call and removed
+            # on every exit path: a leaked hook would silently alter every later
+            # request that reuses this cached model.
+            activation_session = ActivationSession(gpu_model, activation_directives)
+            def launch():
+                nonlocal execution_output, continuation_result, prepared_output, event_recorded
+                with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
+                    exec_start = time.perf_counter()
+                    with activation_session, torch.no_grad():
+                        # OSDI FIX: Support token-by-token generation with KV cache tracking
+                        # For semantic scheduler, we need KV caches to be extracted and stored
+                        generation_params = gpu_inputs.pop('_generation_params', None)
+                        if continuation_request is not None:
+                            if generation_params or activation_directives:
+                                from .continuation_contract import ContinuationError
+                                raise ContinuationError('mixed generation/activation directives')
+                            execution_output, continuation_result = continuation_executor.execute(
+                                gpu_model, gpu_inputs, owner=session_id,
+                                fingerprint=continuation_fingerprint, request=continuation_request)
+                        elif generation_params and hasattr(gpu_model, 'generate'):
+                            # ✅ FIXED: Use forward loop instead of generate() to capture KV cache
+                            logger.info(f"🎯 Using token-by-token forward loop with params: {generation_params}")
+
+                            from .generation_projection import run_generation_with_projection
+                            execution_output = run_generation_with_projection(
+                                gpu_model, gpu_inputs, generation_params)
+                        else:
+                            # Standard forward pass
+                            execution_output = gpu_model(**gpu_inputs)
+                    timing_breakdown['execution'] = (time.perf_counter() - exec_start) * 1000
+
+                    # TIER 3 OPTIMIZATION: Skip SRG analysis for decode phase (expensive and unnecessary)
+                    # Decode is a simple single-token operation with predictable memory pattern
+                    from djinn.core.types import ExecutionPhase
+                    if phase_enum == ExecutionPhase.LLM_DECODE:
+                        timing_breakdown['srg_analysis'] = 0.0
+                        logger.debug("Skipped SRG analysis for decode phase (optimization)")
+                    else:
+                        # ✅ Phase 3: Extract and analyze SRG for lifetime-based eviction (prefill only)
+                        try:
+                            from djinn.frontend.core.srg_view import build_srg_view
+                            srg_start = time.perf_counter()
+                            srg_nodes = build_srg_view(execution_output, max_nodes=1000)
+
+                            # Analyze tensor lifetimes for eviction priority
+                            if self.phase_executor and self.phase_executor.lifetime_evictor and srg_nodes:
+                                # Build edges from DAG
+                                srg_edges = []
+                                for node in srg_nodes:
+                                    node_id = node.get('id')
+                                    for inp_id in node.get('input_ids', []):
+                                        srg_edges.append({
+                                            'source_id': inp_id,
+                                            'target_id': node_id,
+                                            'tensor_id': f"{inp_id}_{node_id}"
+                                        })
+
+                                self.phase_executor.lifetime_evictor.analyze_graph_lifetimes(srg_nodes, srg_edges)
+                                logger.debug(f"SRG lifetime analysis complete for {len(srg_nodes)} nodes")
+
+                            timing_breakdown['srg_analysis'] = (time.perf_counter() - srg_start) * 1000
+                        except Exception as e:
+                            logger.debug(f"SRG analysis error (non-critical): {e}")
+
+                    skel_start = time.perf_counter()
+                    if return_lazy:
+                        prepared_output = self._skeletonize(execution_output, session_id)
+                    else:
+                        prepared_output = self._materialize_to_cpu(execution_output)
+                    timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
+
+                    if event:
+                        event.record(exec_stream)
+                        event_recorded = True
+
+            prepared_output = None
+            if offloop_launch:
+                # CUDA device/current stream are thread-local. The worker enters
+                # the captured device; launch enters this long-lived stream.
+                cuda_device = (exec_stream.device if exec_stream is not None
+                               else torch.cuda.current_device()) if torch.cuda.is_available() else None
+
+                def complete():
+                    nonlocal completion_joined
+                    if cuda_device is not None:
+                        # Ring hooks issue H2D on auxiliary streams. Join the
+                        # whole selected device after success OR partial launch,
+                        # so abandoned lookahead copies are also terminal.
+                        torch.cuda.synchronize(cuda_device)
+                    completion_joined = True
+
+                await run_completion_safe(launch, complete, cuda_device=cuda_device)
+            else:
+                launch()
+                if event:
+                    await loop.run_in_executor(None, event.synchronize)
+            if event:
+                torch.cuda.current_stream().wait_event(event)
+
+            cleanup_start = time.perf_counter()
+            with self.vmu.lock:
+                self.vmu.reset_stack()
+            timing_breakdown['cleanup'] = (time.perf_counter() - cleanup_start) * 1000
+
+            duration_ms = (time.perf_counter() - start_time) * 1000
+            stats = self.vmu.get_stats()
+            allocator_transient_peak_mb = _end_cuda_allocator_window_mb(
+                allocator_baseline_bytes
+            )
+            
+            metrics = ExecutionMetrics(
+                duration_ms=duration_ms,
+                memory_peak_mb=allocator_transient_peak_mb,
+                memory_persistent_mb=stats.get('persistent_allocated_bytes', 0) / 1024**2,
+                memory_volatile_mb=stats.get('volatile_allocated_bytes', 0) / 1024**2,
+                activations_count=self._count_activations(execution_output),
+                output_refs_count=1,
+                success=True,
+                plan_summary=plan.semantic_summary if plan else None,
+                timing_breakdown=dict(timing_breakdown),
+                activation_captures=activation_session.captures or None,
+                continuation=continuation_result,
+            )
+
+            vmu_stats = self.vmu.get_stats()
+            logger.info(
+                f"✅ Execution complete: {metrics.duration_ms:.1f}ms, "
+                f"peak memory {metrics.memory_peak_mb:.1f}MB"
+            )
+            logger.info(
+                f"   Timing breakdown: "
+                f"plan={timing_breakdown.get('planning', 0):.1f}ms, "
+                f"placement={timing_breakdown.get('placement', 0):.1f}ms, "
+                f"exec={timing_breakdown.get('execution', 0):.1f}ms, "
+                f"skel={timing_breakdown.get('skeletonization', 0):.1f}ms, "
+                f"cleanup={timing_breakdown.get('cleanup', 0):.1f}ms"
+            )
+            logger.info(
+                f"   VMU usage: {vmu_stats['vmu_total_allocated_mb']:.1f}MB / "
+                f"{vmu_stats['vmu_total_capacity_mb']:.1f}MB "
+                f"({vmu_stats['vmu_utilization_percent']:.1f}%), "
+                f"persistent={vmu_stats['persistent_allocated_mb']:.1f}MB"
+            )
+            
+            return prepared_output, metrics
+        
+        except BaseException as e:
+            if isinstance(e, GpuCompletionUnknown):
+                # The helper quarantines all launch owners; outer reservation
+                # and placement exits retain their charges. Do not reset VMU or
+                # abort captured state while issued GPU work is unjoined.
+                logger.critical("GPU completion unknown; worker restart required", exc_info=True)
+                raise
+            # Ordinary forward/generation can fail after enqueuing reads but
+            # before a block post-hook records slot completion. Finish issued
+            # work before the caller releases the GPU guard: next-request
+            # prefetch uses a different stream and may overwrite that slot.
+            # This covers the selected execution stream, not failures during
+            # earlier placement or recovery from a CUDA synchronization error.
+            if not completion_joined:
+                if event_recorded:
+                    event.synchronize()
+                elif exec_stream is not None:
+                    exec_stream.synchronize()
+            if continuation_executor is not None:
+                if continuation_result and continuation_result.get('op') in {'capture', 'capture_heads'}:
+                    continuation_executor.abort_capture(session_id, continuation_result['handle'])
+            logger.error(f"❌ Execution failed: {e}")
+            
+            metrics = ExecutionMetrics(
+                duration_ms=(time.perf_counter() - start_time) * 1000,
+                memory_peak_mb=0,
+                memory_persistent_mb=0,
+                memory_volatile_mb=0,
+                activations_count=0,
+                output_refs_count=0,
+                success=False,
+                plan_summary=None,
+                timing_breakdown=dict(timing_breakdown),
+            )
+            
+            raise
+
+    async def _execute_encoder_stage(
+        self,
+        model: nn.Module,
+        encoder_inputs: Dict[str, torch.Tensor],
+        session_id: str,
+        state_options: Dict[str, Any],
+    ) -> StageExecutionResult:
+        from .state_cache import get_state_cache
+        state_cache = get_state_cache()
+        state_id = state_options.get('state_id') or self._generate_stage_state_id("enc")
+
+        encoder_module = self._resolve_submodule(model, 'encoder')
+        gpu_inputs = self._move_inputs_to_gpu(encoder_inputs)
+
+        logger.info(
+            f"🔷 Executing encoder stage for session {session_id} (state={state_id})"
+        )
+        with torch.no_grad():
+            encoder_outputs = encoder_module(**gpu_inputs)
+
+        handle = state_cache.store_encoder_state(
+            session_id=session_id,
+            state_id=state_id,
+            encoder_outputs=encoder_outputs,
+            stage=StageType.ENCODER.value,
+            handle_metadata=state_options.get('handle_metadata'),
+        )
+
+        return StageExecutionResult(
+            stage=StageType.ENCODER,
+            state_handle=handle,
+        )
+
+    async def _execute_decoder_stage(
+        self,
+        model: nn.Module,
+        decoder_inputs: Dict[str, torch.Tensor],
+        session_id: str,
+        state_handle: 'StageHandle',
+        state_options: Optional[Dict[str, Any]] = None,
+    ) -> StageExecutionResult:
+        from .state_cache import get_state_cache, StageHandle
+        state_cache = get_state_cache()
+        if state_handle.stage and state_handle.stage != StageType.ENCODER.value:
+            raise ValueError(
+                f"Decoder stage requires encoder state, got {state_handle.stage}"
+            )
+
+        encoder_view = state_cache.get_state_by_handle(state_handle)
+        decoder_module = self._resolve_submodule(model, 'decoder')
+        gpu_inputs = self._move_inputs_to_gpu(decoder_inputs)
+        decoder_kwargs = dict(gpu_inputs)
+        # Map decoder_input_ids to input_ids for Whisper decoder
+        if 'decoder_input_ids' in decoder_kwargs and 'input_ids' not in decoder_kwargs:
+            decoder_kwargs['input_ids'] = decoder_kwargs.pop('decoder_input_ids')
+        decoder_kwargs.setdefault('encoder_hidden_states', encoder_view.last_hidden_state)
+
+        logger.info(
+            f"🔷 Executing decoder stage for session {session_id} "
+            f"(state={state_handle.state_id})"
+        )
+        with torch.no_grad():
+            decoder_outputs = decoder_module(**decoder_kwargs)
+
+        hidden = getattr(decoder_outputs, 'last_hidden_state', decoder_outputs)
+        logits = self._apply_lm_head(model, hidden)
+
+        return StageExecutionResult(
+            stage=StageType.DECODER,
+            outputs=logits,
+        )
+
+    def _resolve_submodule(self, model: nn.Module, name: str) -> nn.Module:
+        """Resolve nested encoder/decoder modules."""
+        if hasattr(model, 'model') and hasattr(model.model, name):
+            return getattr(model.model, name)
+        if hasattr(model, name):
+            return getattr(model, name)
+        raise RuntimeError(
+            f"Model does not expose submodule '{name}' required for stage execution"
+        )
+
+    def _generate_stage_state_id(self, prefix: str) -> str:
+        import uuid
+
+        return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+    def _apply_lm_head(self, model: nn.Module, decoder_hidden: Any) -> Any:
+        """Apply model-specific LM head if available."""
+        if hasattr(model, 'lm_head'):
+            return model.lm_head(decoder_hidden)
+        if hasattr(model, 'generator'):
+            return model.generator(decoder_hidden)
+        return decoder_hidden
+
+    def _skeletonize(self, obj: Any, session_id: Optional[str] = None) -> Any:
+        """
+        Convert tensor outputs to RemoteRefStubs while preserving structure.
+        
+        Implements Output Skeletonization:
+        - Tensors → RemoteRefStubs (lightweight references)
+        - Dicts → Dicts of stubs
+        - Tuples → Tuples of stubs
+        - Lists → Lists of stubs
+        - Custom classes → Preserved with stub attributes
+        
+        Args:
+            obj: Output object (tensor, dict, tuple, etc.)
+            session_id: Session ID for GC registration
+        
+        Returns:
+            Same structure but with RemoteRefStubs instead of tensors
+        """
+        if isinstance(obj, torch.Tensor):
+            # Generate unique reference ID
+            ref_id = self._generate_tensor_id()
+            
+            # CRITICAL: Store tensor in global registry for later retrieval
+            # This allows RemoteRefStub.to() to fetch the actual tensor data
+            store_tensor(ref_id, obj)
+            
+            # Register with session manager for distributed GC
+            if session_id:
+                session_mgr = get_session_manager()
+                session_mgr.register_ref(
+                    session_id, 
+                    ref_id,
+                    size_bytes=obj.numel() * obj.element_size()
+                )
+                logger.debug(
+                    f"Registered tensor {ref_id} with session {session_id} "
+                    f"({obj.numel() * obj.element_size() / 1024**2:.1f}MB)"
+                )
+            
+            # Create lightweight stub
+            stub = RemoteRefStub(
+                ref_id=ref_id,
+                shape=tuple(obj.shape),
+                dtype=obj.dtype
+            )
+            
+            return stub
+        
+        elif isinstance(obj, dict):
+            # Preserve dictionary structure
+            return {k: self._skeletonize(v, session_id) for k, v in obj.items()}
+        
+        elif isinstance(obj, (list, tuple)):
+            # Preserve sequence type
+            skeletonized = [self._skeletonize(v, session_id) for v in obj]
+            return type(obj)(skeletonized)
+        
+        else:
+            # Pass through non-tensor types (strings, ints, floats, etc.)
+            return obj
+    
+    def _generate_tensor_id(self) -> str:
+        """Generate unique tensor ID."""
+        import uuid
+        return f"tensor_{uuid.uuid4().hex[:12]}"
+    
+    def _count_activations(self, output: Any) -> int:
+        """Count number of activation tensors."""
+        if isinstance(output, torch.Tensor):
+            return 1
+        elif isinstance(output, (tuple, list)):
+            return len(output)
+        elif isinstance(output, dict):
+            return len(output)
+        else:
+            return 0
+    
+    def _ensure_model_on_gpu(self, model: nn.Module) -> nn.Module:
+        if not torch.cuda.is_available():
+            return model
+        model_id = id(model)
+        if model_id in self.model_cache:
+            return self.model_cache[model_id]
+        gpu_model = model
+        # A ring-streamed model must NOT be moved wholesale to the device: its
+        # parameters are deliberately left on the host and are bound to ring
+        # memory by the block hooks at forward time (resident blocks to a fixed
+        # view, streamed blocks to a slot). Moving them here both duplicates the
+        # resident copy and defeats streaming entirely -- for a model larger than
+        # the card it simply OOMs, which is how OPT-30B failed here despite the
+        # ring reporting 39 of 52 blocks streamed. Buffers are still placed: they
+        # are small, are not redirected by the weight hooks, and a buffer left on
+        # the host is a device-mismatch error inside the forward.
+        if getattr(model, '_djinn_ring_streaming', None) is not None:
+            logger.info(
+                "Model is ring-streamed; leaving parameters to the block hooks "
+                "and placing buffers only (no whole-model move to %s).",
+                self.vmu.device,
+            )
+            for buffer in gpu_model.buffers():
+                if buffer.device.type != 'cuda':
+                    buffer.data = buffer.data.to(self.vmu.device)
+            gpu_model.eval()
+            self.model_cache[model_id] = gpu_model
+            return gpu_model
+        model_device = next(model.parameters()).device if list(model.parameters()) else None
+        if model_device is None or model_device.type != 'cuda':
+            logger.info(f"Moving model from {model_device} to {self.vmu.device}...")
+            for param in gpu_model.parameters():
+                param.data = param.data.to(self.vmu.device)
+            for buffer in gpu_model.buffers():
+                buffer.data = buffer.data.to(self.vmu.device)
+            gpu_model = gpu_model.to(self.vmu.device)
+        gpu_model.eval()
+        self.model_cache[model_id] = gpu_model
+        return gpu_model
+
+    def _move_inputs_to_gpu(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
+        if not torch.cuda.is_available():
+            return inputs
+
+        def _move(value: Any) -> Any:
+            if isinstance(value, torch.Tensor):
+                return value.to(self.vmu.device, non_blocking=True)
+            if isinstance(value, (list, tuple)):
+                converted = [_move(elem) for elem in value]
+                return type(value)(converted)
+            if isinstance(value, dict):
+                return {k: _move(v) for k, v in value.items()}
+            return value
+
+        return {key: _move(value) for key, value in inputs.items()}
+
+    def _materialize_to_cpu(self, output: Any) -> Any:
+        def _to_cpu(t: torch.Tensor) -> torch.Tensor:
+            if t.device.type == 'cpu':
+                # CPU model outputs can alias mutable parameters, inputs, or
+                # reusable scratch. Delivery owns a snapshot through the final
+                # socket write; keeping a borrowed tensor alive is insufficient.
+                return t.detach().clone()
+            # A device-to-host conversion already creates independent backing.
+            # execute_with_lazy_outputs joins the completion event before return.
+            return t.to('cpu', non_blocking=True)
+
+        if isinstance(output, torch.Tensor):
+            return _to_cpu(output)
+        if isinstance(output, dict):
+            converted = {
+                # KV is authoritative worker state and is stripped by the
+                # server response sanitizer. Keep it on the execution device;
+                # moving it D2H here only to launch an unsynchronized H2D copy
+                # in KVSessionManager created a cross-stream correctness race.
+                k: v if k in ("past_key_values", "past_key_value", "pkv")
+                else HybridExecutor._materialize_to_cpu(self, v)
+                for k, v in output.items()
+            }
+            if type(output) is dict:
+                return converted
+            # A HuggingFace ModelOutput is a dict subclass, so rebuilding it as a
+            # plain dict discarded the class. The response then could not say
+            # which output type it came from, and the client could not restore
+            # ``outputs.logits``. Sequence types below were already preserved;
+            # mappings were not -- and only on this CUDA path, so the CPU and GPU
+            # paths returned different types for the same model.
+            try:
+                return type(output)(**converted)
+            except Exception:
+                try:
+                    return type(output)(converted)
+                except Exception:
+                    return converted
+        if isinstance(output, (list, tuple)):
+            converted = [
+                HybridExecutor._materialize_to_cpu(self, v) for v in output
+            ]
+            if isinstance(output, tuple) and hasattr(output, '_fields'):
+                return type(output)(*converted)
+            return type(output)(converted)
+        return output
+    
+    def execute_graph_on_slab(self,
+                             operations: List[Tuple[str, List, Dict]],
+                             slab_offset_map: Dict[str, Tuple[int, int]]) -> torch.Tensor:
+        """
+        Execute computation graph using slab allocations.
+        
+        Args:
+            operations: List of (op_name, inputs, kwargs)
+            slab_offset_map: Mapping of tensor_name -> (offset, size)
+        
+        Returns:
+            Output tensor
+        """
+        logger.debug(f"Executing {len(operations)} operations on slab")
+        
+        # Execute operations in order
+        tensor_cache = {}  # Cache computed tensors
+        
+        try:
+            for op_idx, (op_name, inputs, kwargs) in enumerate(operations):
+                # Get input tensors (from cache or create new)
+                materialized_inputs = []
+                for inp in inputs:
+                    if isinstance(inp, str):
+                        # Reference to previous tensor
+                        if inp in tensor_cache:
+                            materialized_inputs.append(tensor_cache[inp])
+                        elif inp in slab_offset_map:
+                            # Create slab view
+                            offset, size = slab_offset_map[inp]
+                            view = self.vmu.get_slab_view(offset, size, torch.float32)
+                            materialized_inputs.append(view)
+                        else:
+                            logger.warning(f"Unknown tensor reference: {inp}")
+                    else:
+                        materialized_inputs.append(inp)
+                
+                # Execute operation
+                logger.debug(f"Executing op {op_idx}: {op_name}")
+                
+                # Use compute stream
+                if self.stream_compute:
+                    with torch.cuda.stream(self.stream_compute):
+                        result = self._execute_operation(op_name, materialized_inputs, kwargs)
+                else:
+                    result = self._execute_operation(op_name, materialized_inputs, kwargs)
+                
+                # Cache result
+                tensor_cache[f"op_{op_idx}"] = result
+            
+            # Return last result
+            return tensor_cache[f"op_{len(operations) - 1}"]
+        
+        except Exception as e:
+            logger.error(f"Graph execution failed: {e}")
+            raise
+    
+    def _execute_operation(self, op_name: str, inputs: List, kwargs: Dict) -> torch.Tensor:
+        """Execute a single operation."""
+        try:
+            if op_name == 'matmul':
+                return torch.matmul(inputs[0], inputs[1])
+            elif op_name == 'add':
+                return inputs[0] + inputs[1]
+            elif op_name == 'mul':
+                return inputs[0] * inputs[1]
+            elif op_name == 'gelu':
+                return torch.nn.functional.gelu(inputs[0])
+            elif op_name == 'attention':
+                # Simplified attention
+                q, k, v = inputs[0], inputs[1], inputs[2]
+                scores = torch.matmul(q, k.transpose(-2, -1)) / (k.shape[-1] ** 0.5)
+                weights = torch.softmax(scores, dim=-1)
+                return torch.matmul(weights, v)
+            else:
+                logger.warning(f"Unknown operation: {op_name}")
+                return inputs[0]
+        
+        except Exception as e:
+            logger.error(f"Operation execution failed: {op_name}: {e}")
+            raise
+
+    def _resolve_phase(self, execution_phase: Optional[str], inputs: Dict[str, Any]) -> Optional[ExecutionPhase]:
+        """Resolve execution phase from explicit hint or heuristics."""
+        if execution_phase:
+            try:
+                return ExecutionPhase(execution_phase)
+            except ValueError:
+                pass
+        if self.phase_executor:
+            try:
+                return self.phase_executor._detect_phase(None, inputs)
+            except Exception:
+                pass
+        return None
+
+    def _extract_kv_from_model(self, model: nn.Module) -> Optional[Any]:
+        """
+        Extract KV cache from model internals after generation.
+        
+        HuggingFace LLMs store KV cache in various ways:
+        - model.past_key_values (if explicitly stored)
+        - model.cache (for newer HF versions with DynamicCache)
+        - model._cache (private attribute)
+        """
+        try:
+            # Try public attributes first
+            if hasattr(model, 'past_key_values') and model.past_key_values is not None:
+                return model.past_key_values
+            if hasattr(model, 'cache') and model.cache is not None:
+                return model.cache
+            if hasattr(model, '_cache') and model._cache is not None:
+                return model._cache
+            
+            # Try model.decoder or similar (for encoder-decoder models)
+            if hasattr(model, 'decoder'):
+                decoder = model.decoder
+                if hasattr(decoder, 'cache') and decoder.cache is not None:
+                    return decoder.cache
+            
+            # Try model.model (HF models wrap actual model in .model)
+            if hasattr(model, 'model'):
+                inner_model = model.model
+                if hasattr(inner_model, 'cache') and inner_model.cache is not None:
+                    return inner_model.cache
+                if hasattr(inner_model, 'past_key_values'):
+                    return inner_model.past_key_values
+        except Exception as e:
+            logger.debug(f"Failed to extract KV cache from model: {e}")
+        
+        return None
+
+    def _prepare_inputs_for_phase(self, phase: Optional[ExecutionPhase], inputs: Dict[str, Any]) -> Dict[str, Any]:
+        # ``past_key_values`` makes a request incremental, but it does not imply
+        # that the supplied suffix contains exactly one token.  Tool results and
+        # other agent turns commonly append several tokens at once, all of which
+        # must be evaluated against the cached prefix.  The attention mask may
+        # likewise describe the complete cached-prefix-plus-suffix sequence.
+        # Silently slicing either tensor changed model semantics and made every
+        # multi-token continuation disagree with the resident reference.
+        #
+        # Callers are responsible for passing only the new suffix when using a
+        # cache.  Preserve that contract verbatim for every execution phase.
+        return inputs
+
+    async def execute_stage(
+        self,
+        model: nn.Module,
+        stage: StageType,
+        inputs: Dict[str, torch.Tensor],
+        session_id: str,
+        *,
+        state_handle: Optional['StageHandle'] = None,
+        state_options: Optional[Dict[str, Any]] = None,
+    ) -> StageExecutionResult:
+        """
+        Execute a semantic stage (encoder/decoder) with optional cached state.
+        """
+        if not session_id:
+            raise ValueError("session_id is required for stage execution")
+
+        stage_options = state_options or {}
+
+        if stage == StageType.ENCODER:
+            return await self._execute_encoder_stage(
+                model=model,
+                encoder_inputs=inputs,
+                session_id=session_id,
+                state_options=stage_options,
+            )
+        if stage == StageType.DECODER:
+            if state_handle is None:
+                raise ValueError("state_handle required for decoder stage execution")
+            return await self._execute_decoder_stage(
+                model=model,
+                decoder_inputs=inputs,
+                session_id=session_id,
+                state_handle=state_handle,
+                state_options=stage_options,
+            )
+
+        raise ValueError(f"Unsupported stage type: {stage}")
+
+
+# Global executor instance
+_global_executor: Optional[HybridExecutor] = None
+
+
+def get_hybrid_executor() -> HybridExecutor:
+    """Get or create global hybrid executor."""
+    global _global_executor
+    
+    if _global_executor is None:
+        from ..backend.runtime.unified_vmu import get_vmu
+        from .meta_simulator import get_meta_simulator
+        
+        vmu = get_vmu()
+        simulator = get_meta_simulator()
+        _global_executor = HybridExecutor(vmu=vmu, meta_simulator=simulator)
+    
+    return _global_executor

@@ -1,0 +1,5699 @@
+"""
+Djinn Server - Main server component for disaggregated GPU cluster.
+
+Manages:
+- GPU resource discovery and allocation
+- Network transport initialization
+- Control plane for coordination
+- Remote computation execution
+"""
+
+import asyncio
+import logging
+import os
+import struct
+import json
+import math
+import queue
+import numpy as np
+import time
+import uuid
+import concurrent.futures
+from dataclasses import dataclass
+from contextlib import nullcontext
+from typing import Dict, List, Optional, Any
+
+import torch
+
+from ..core.coordinator import DjinnCoordinator, CoordinatorConfig
+from .optimizations.optimization_executor import OptimizationExecutor
+from .capability_provider import CapabilityProvider
+from ..core.metadata_types import ResultMetadata, ErrorMetadata, create_result_metadata, create_error_metadata
+from djinn.core.model_execution_serializer import ModelExecutionSerializer
+from djinn.wire.response_framing import (
+    RESPONSE_CHUNK_BYTES,
+    RESPONSE_CLOSE_TIMEOUT_SECONDS,
+    abort_response,
+    write_bounded_response,
+)
+from ..backend.runtime.unified_vmu import get_vmu
+from .qos import BasicQosScheduler, QoSClass
+from .session_manager import get_session_manager, SessionLeaseInvalid
+from .multi_tenant.kv_session_manager import get_kv_session_manager
+from .memory_metrics import get_metrics
+from .diagnostics_server import DiagnosticsServer
+from .architecture_registry import get_architecture_registry
+from .kv_cache_estimator import (
+    build_transformer_kv_spec,
+    kv_bytes_per_token,
+    normalize_config_sources,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool):
+    """Attach authoritative KV to every continuation, independent of token count.
+
+    A tool result commonly contains several tokens and is therefore classified
+    as prefill, but it is still a continuation of the named session. Restricting
+    KV attachment to one-token decode silently reset context at every tool turn.
+    """
+    cache_obj = kv_session.kv_cache
+    # A failed first admission increments the manager's lookup counter but
+    # never produces KV. Retrying it is still a first forward, not a lost
+    # continuation. Older/foreign state objects lacking explicit history keep
+    # the conservative legacy rule; real KVSession instances track actual KV.
+    had_kv = getattr(kv_session, "had_authoritative_kv", None)
+    if had_kv is None:
+        had_kv = int(getattr(kv_session, "step_count", 0)) > 1
+    cache_expected = bool(
+        restore_attempted
+        or kv_session.is_swapped
+        or had_kv
+    )
+    if cache_obj is None:
+        if cache_expected:
+            return None, {
+                "status": "error",
+                "code": "SESSION_STATE_LOST",
+                "reason": "kv_cache_missing_for_continuation",
+                "message": (
+                    f"session {kv_session.session_id[:12]} has no authoritative "
+                    "KV cache for a continuation"
+                ),
+            }
+        return inputs, None
+    bound = dict(inputs)
+    bound["past_key_values"] = cache_obj
+    return bound, None
+
+
+@dataclass
+class ServerConfig:
+    """Configuration for Djinn server."""
+    node_id: Optional[str] = None  # Use centralized config if None
+    control_port: Optional[int] = None  # Use centralized config if None
+    data_port: Optional[int] = None     # Use centralized config if None
+    gpu_indices: Optional[List[int]] = None  # Which GPUs to use (None = all available)
+    prefer_dpdk: Optional[bool] = None  # Use centralized config if None
+    tcp_fallback: Optional[bool] = None  # Use centralized config if None
+    max_concurrent_transfers: Optional[int] = None  # Use centralized config if None
+    # Explicit experiment configuration; None preserves HF's ordinary choice.
+    registration_attention_implementation: Optional[str] = None
+    # Fixed for this worker's lifetime, not a per-request/client precision hint.
+    # None preserves the historical loaders, including their fallback defaults.
+    registration_dtype: Optional[str] = None
+
+    def get_config(self):
+        """Get configuration using centralized config as fallback."""
+        from ..config import get_config
+        config = get_config()
+
+        return {
+            'node_id': self.node_id or config.server.node_id,
+            'control_port': self.control_port or config.network.control_port,
+            'data_port': self.data_port or config.network.data_port,
+            'gpu_indices': self.gpu_indices or [],
+            'prefer_dpdk': self.prefer_dpdk if self.prefer_dpdk is not None else config.network.prefer_dpdk,
+            'tcp_fallback': self.tcp_fallback if self.tcp_fallback is not None else config.network.tcp_fallback,
+            'max_concurrent_transfers': self.max_concurrent_transfers or config.server.max_concurrent_transfers,
+        }
+
+
+class DjinnServer:
+    """
+    Main server for Djinn disaggregated GPU cluster.
+
+    Handles remote tensor execution and data transfers.
+    """
+
+    def __init__(self, config: ServerConfig):
+        self.config = config
+        # Get centralized configuration
+        from ..config import get_config
+        self._central_config = get_config()
+
+        # Resolve configuration values
+        resolved_config = config.get_config()
+        self.node_id = resolved_config['node_id']
+        self.control_port = resolved_config['control_port']
+        self.data_port = resolved_config['data_port']
+        self.max_concurrent_transfers = resolved_config['max_concurrent_transfers']
+
+        self.capabilities = None
+        self.coordinator = None
+        self.control_plane = None
+        self.executor = None  # Remote executor for operations
+        self.is_running = False
+        self.tcp_server = None  # Server's own TCP server
+        self.tcp_transport = None  # TCP transport for sending results
+        self._model_handler = None  # Shared model handler instance
+        
+        from .flow_control import get_flow_controller
+        # One credit is one MiB of in-flight request payload. The previous value of
+        # 100 was a byte budget of 100 MiB, so a single 512 MiB djinn.persist could
+        # never be admitted and failed with "please retry" forever. Sizing comes
+        # from the flow controller's own default (DJINN_FLOW_CONTROL_MAX_MIB) so the
+        # budget is configurable per deployment rather than hard-coded here.
+        self.flow_controller = get_flow_controller()
+        
+        # Caller-addressable async execution registry. N1 intentionally keeps
+        # this process-local, but its retention is an explicit contract.
+        self._pending_tasks: Dict[tuple, asyncio.Task] = {}  # (session_id, execution_id)
+        self._task_results: Dict[tuple, Any] = {}  # (session_id, execution_id)
+        self._task_lock = asyncio.Lock()
+        retention_raw = os.getenv("DJINN_EXECUTION_RESULT_RETENTION_SECONDS", "60")
+        try:
+            self.execution_result_retention_seconds = float(retention_raw)
+        except ValueError as exc:
+            raise ValueError(
+                "DJINN_EXECUTION_RESULT_RETENTION_SECONDS must be a positive finite number"
+            ) from exc
+        if (
+            not math.isfinite(self.execution_result_retention_seconds)
+            or self.execution_result_retention_seconds <= 0
+        ):
+            raise ValueError(
+                "DJINN_EXECUTION_RESULT_RETENTION_SECONDS must be a positive finite number"
+            )
+        self._kv_overhead_ratio = 0.2
+        self._kv_per_token_cache: Dict[str, int] = {}
+        self._diagnostics_server: Optional[DiagnosticsServer] = None
+        self._lease_cleanup_queue: "queue.SimpleQueue[str]" = queue.SimpleQueue()
+        self._lease_cleanup_callback = self._lease_cleanup_queue.put
+        self._lease_cleanup_task: Optional[asyncio.Task] = None
+        
+        # : Server health reporter for fleet coordination
+        self._health_reporter = None
+        from .resource_report import ResourceReporter
+        self._resource_reporter = ResourceReporter(self.node_id)
+
+        # QoS scheduler (initialized based on config)
+        self.qos_scheduler: Optional[BasicQosScheduler] = None
+        self._default_qos_class: QoSClass = QoSClass.INTERACTIVE
+        self._configure_qos_scheduler()
+        
+        # Tenant resource policy (Phase 1: multi-tenant isolation)
+        from .tenant_resource_policy import TenantResourcePolicy, TenantLimits
+        self.tenant_resource_policy = TenantResourcePolicy()
+        self._configure_default_tenants()
+        
+        # PHASE 2: Background registration infrastructure
+        self._registration_queue: Optional[asyncio.Queue] = None
+        self._registration_workers: List[asyncio.Task] = []
+        self._registration_locks: Dict[str, asyncio.Lock] = {}  # fingerprint -> Lock
+        self._registration_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._registration_enabled = True  # Can be disabled for testing
+        self._configure_registration_backend()
+        
+        # GPU-work serialization is handled process-wide by djinn.server.
+        # gpu_serialization (shared by the forward path here and KV evict/restore
+        # in kv_session_manager); see that module for why a single-GPU worker must
+        # serialize forward/evict/restore. Nothing to construct here.
+        from .gpu_serialization import gpu_serialization_enabled
+        logger.info(
+            "Physical GPU admission enabled: serialize_gpu_execution=%s",
+            gpu_serialization_enabled(),
+        )
+
+    def _compute_optimal_prefill_concurrency(self) -> int:
+        """
+        TIER 3 OPTIMIZATION: Compute optimal prefill concurrency based on GPU memory.
+        
+        Strategy:
+        - Get total GPU memory
+        - Reserve 30% for model weights and overhead
+        - Allocate remaining 70% for concurrent prefills
+        - Assume ~3GB per prefill for Llama-13B (2048 tokens)
+        
+        Returns:
+            Optimal number of concurrent prefills (minimum 2, maximum 16)
+        """
+        try:
+            if not torch.cuda.is_available():
+                return 4  # Default fallback
+            
+            # Get total GPU memory in GB
+            total_memory_bytes = torch.cuda.get_device_properties(0).total_memory
+            total_memory_gb = total_memory_bytes / (1024**3)
+            
+            # Reserve 30% for model weights and overhead
+            available_for_prefills_gb = total_memory_gb * 0.70
+            
+            # ✅ OPTIMIZATION: Reduced from 4.0 to 3.0 GB per prefill
+            # Llama-13B @ 2048 tokens needs: ~2GB activation + ~1GB KV cache = ~3GB total
+            # This allows more concurrent prefills, reducing queue time
+            memory_per_prefill_gb = 3.0
+            
+            optimal_concurrency = int(available_for_prefills_gb / memory_per_prefill_gb)
+            
+            # ✅ OPTIMIZATION: Increased cap from 12 to 16 for H100 (80GB)
+            # Clamp to reasonable bounds: [2, 16]
+            optimal_concurrency = max(2, min(16, optimal_concurrency))
+            
+            logger.info(
+                f"Computed optimal prefill concurrency: {optimal_concurrency} "
+                f"(GPU: {total_memory_gb:.1f}GB, available: {available_for_prefills_gb:.1f}GB, "
+                f"per_prefill: {memory_per_prefill_gb:.1f}GB)"
+            )
+            
+            return optimal_concurrency
+
+        except Exception as e:
+            logger.warning(f"Failed to compute optimal prefill concurrency: {e}, using default=4")
+            return 4
+
+    def _configure_qos_scheduler(self) -> None:
+        """Initialize the QoS scheduler if enabled in config."""
+        qos_cfg = getattr(self._central_config, 'server', None)
+        default_cls = QoSClass.from_string(
+            getattr(qos_cfg, 'qos_default_class', None) if qos_cfg else None
+        )
+        self._default_qos_class = default_cls or QoSClass.INTERACTIVE
+
+        if not qos_cfg or not getattr(qos_cfg, 'enable_qos', False):
+            logger.info("QoS scheduler disabled via configuration")
+            self.qos_scheduler = None
+            return
+
+        try:
+            # Phase 3: Add LIFO parameters from config
+            use_lifo = getattr(qos_cfg, 'use_lifo_on_overload', True)
+            
+            self.qos_scheduler = BasicQosScheduler(
+                max_concurrency=max(1, qos_cfg.qos_max_concurrency),
+                class_shares=qos_cfg.qos_class_shares,
+                escalation_delay_ms=qos_cfg.qos_escalation_delay_ms,
+                use_lifo_on_overload=use_lifo,
+            )
+            logger.info(
+                "QoS scheduler enabled (max_concurrency=%d, lifo_on_overload=%s)",
+                qos_cfg.qos_max_concurrency,
+                use_lifo,
+            )
+        except Exception as qos_error:
+            logger.error(f"Failed to initialize QoS scheduler: {qos_error}")
+            self.qos_scheduler = None
+    
+    def _configure_default_tenants(self) -> None:
+        """Set up default tenant limits."""
+        from .tenant_resource_policy import TenantLimits
+
+        # Default tenant (for backward compatibility)
+        # OSDI FIX: Increased limits to support high-concurrency agent scaling experiments
+        #
+        # BUGFIX (2026-08-09, root-caused during the ASPLOS statistical-rigor
+        # campaign): max_concurrent_requests was a hardcoded 64 with no
+        # env-var override -- exactly the "cap masquerade" this project's own
+        # design philosophy forbids elsewhere (host-pool-gb, max-swapped are
+        # both deliberately env-configurable so a density run reports a real
+        # bound, not a stale constant). Every N tested in this campaign
+        # (80/96/112/128) exceeds 64, and this counter tracks ALL in-flight
+        # requests for the tenant (prefill, decode, the harness's own
+        # preregistration probe -- not just concurrent forward passes), so it
+        # binds well before genuine GPU capacity does. Confirmed via
+        # server.log: "Concurrency limit exceeded: 64 active requests >= 64
+        # limit" fired 0/2/22/54 times at N=80/96/112/128 respectively -- a
+        # clean, monotonic escalation with how far N exceeds 64, hitting both
+        # arms identically (it's tenant-level, unaware of djinn vs pinned).
+        # Worse, when this rejects a client's PREREGISTRATION request
+        # specifically, that client can exit cleanly (code 0) without ever
+        # writing its barrier-ready file, stalling the entire cohort's start
+        # for the full --reg-timeout-s + 120s (here, ~1020s) until the
+        # harness's fallback gives up waiting and releases anyway -- which
+        # incidentally handed some N=112/128 trials a long, clean memory-reset
+        # window before real load began, and is very likely why those trials
+        # looked BETTER than N=80/96 despite higher N: an artifact of this
+        # bug's stall, not the system's real behavior. See
+        # ASPLOS_HERO_RESULTS.md's rigor-campaign note for the full derivation.
+        # Now env-configurable with a default far above anything tested here;
+        # 512 is deliberately generous -- the real ceiling should be actual
+        # GPU memory (this tenant policy's VRAM budget below, and the
+        # HBM-safety-margin check in _execute_model_impl), not an arbitrary
+        # request count.
+        max_concurrent_requests = int(
+            os.environ.get("GENIE_TENANT_MAX_CONCURRENT_REQUESTS", 512)
+        )
+
+        # BUGFIX (2026-08-09, same investigation): max_vram_gb was ALSO
+        # hardcoded, to 80.0 ("Full A100-80GB allocation") -- on this box's
+        # actual 40GB A100, that budget is double the card's total physical
+        # capacity, so the VRAM-quota check in TenantResourcePolicy.
+        # check_admission could never bind: it was silently a no-op the
+        # entire time, on every card smaller than 80GB. That check is
+        # otherwise a well-designed, atomic (single asyncio.Lock),
+        # per-request-estimate admission gate -- it just needed a budget
+        # that reflects reality. Auto-detect actual GPU memory and reserve
+        # half of it for resident model weights + host-side overhead
+        # (matching _compute_optimal_prefill_concurrency's own "reserve for
+        # weights, budget the rest" convention elsewhere in this file); the
+        # remaining half becomes the budget for concurrent requests'
+        # estimated footprint. Also see _estimate_vram_usage's KV-cache-size
+        # fix -- a correctly-sized budget still needs an estimate that
+        # accounts for the KV cache, or it under-admits based on a number
+        # that was never measuring the real cost in the first place.
+        try:
+            if torch.cuda.is_available():
+                total_gpu_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            else:
+                total_gpu_gb = 40.0  # sane fallback for CPU-only test runs
+        except Exception as e:
+            logger.warning(f"Failed to detect GPU memory, defaulting max_vram_gb budget base to 40GB: {e}")
+            total_gpu_gb = 40.0
+        max_vram_gb = float(
+            os.environ.get("GENIE_TENANT_MAX_VRAM_GB", total_gpu_gb * 0.5)
+        )
+
+        self.tenant_resource_policy.configure_tenant('default', TenantLimits(
+            max_vram_gb=max_vram_gb,
+            max_concurrent_requests=max_concurrent_requests,
+            priority=1,
+        ))
+
+        logger.info(
+            f"Tenant resource policy initialized with default tenant "
+            f"(max_vram_gb={max_vram_gb:.1f} of {total_gpu_gb:.1f} detected, "
+            f"max_concurrent_requests={max_concurrent_requests})"
+        )
+    
+    def _configure_registration_backend(self) -> None:
+        """PHASE 2: Configure background registration infrastructure."""
+        if not self._registration_enabled:
+            logger.info("Registration backend disabled (testing mode)")
+            return
+        
+        # Create registration queue and workers
+        self._registration_queue = asyncio.Queue(maxsize=100)  # Limit queue size
+        self._registration_stopping = False
+        
+        # Thread pool for CPU-bound work (HuggingFace loading, deserialization)
+        self._registration_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="djinn-registration"
+        )
+        
+        # Start background registration workers
+        num_workers = 2  # Concurrent registration workers
+        for i in range(num_workers):
+            worker_task = asyncio.create_task(
+                self._registration_worker(f"worker-{i}")
+            )
+            self._registration_workers.append(worker_task)
+        
+        logger.info(
+            f"PHASE 2: Registration backend initialized "
+            f"({num_workers} workers, thread pool: {self._registration_executor._max_workers} threads)"
+        )
+    
+    async def _registration_worker(self, worker_name: str) -> None:
+        """PHASE 2: Background worker for processing registration requests."""
+        logger.debug(f"Registration worker {worker_name} started")
+        
+        while True:
+            try:
+                # Get registration request from queue
+                request_data = await self._registration_queue.get()
+                
+                # Unpack request data
+                request = request_data['request']
+                response_future = request_data['future']
+                client_addr = request_data.get('client_addr', 'unknown')
+                
+                try:
+                    # Process registration
+                    result = await self._handle_register_model_binary(request)
+                    
+                    # Send result back via future
+                    if not response_future.done():
+                        response_future.set_result(result)
+                except asyncio.CancelledError:
+                    # The registration body joins its blocking worker before
+                    # propagating cancellation. Wake its charged connection now.
+                    if not response_future.done():
+                        response_future.set_result({
+                            'status': 'error', 'code': 'REGISTRATION_CANCELLED',
+                            'message': 'Registration worker stopped before publication',
+                        })
+                    raise
+                except Exception as e:
+                    logger.error(
+                        f"Registration worker {worker_name} failed for {client_addr}: {e}",
+                        exc_info=True
+                    )
+                    error_result = {
+                        'status': 'error',
+                        'message': f'Registration failed: {str(e)}'
+                    }
+                    if not response_future.done():
+                        response_future.set_result(error_result)
+                
+                finally:
+                    # Mark task as done
+                    self._registration_queue.task_done()
+                    # An idle coroutine otherwise keeps the last request (and
+                    # possibly its large binary body) in frame locals after the
+                    # connection has released its ingress reservation.
+                    request_data = request = response_future = result = error_result = None
+                    
+            except asyncio.CancelledError:
+                logger.info(f"Registration worker {worker_name} cancelled")
+                break
+            except Exception as e:
+                logger.error(f"Registration worker {worker_name} error: {e}", exc_info=True)
+                # Continue processing other requests
+
+    async def _stop_registration_backend(self):
+        """Resolve every queued owner and join active registration before close."""
+        self._registration_stopping = True
+        cancellation = None
+        workers = list(self._registration_workers)
+        for worker in workers:
+            worker.cancel()
+        joined = asyncio.gather(*workers, return_exceptions=True)
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        joined.result()
+        self._registration_workers.clear()
+        queue = self._registration_queue
+        if queue is not None:
+            while True:
+                try:
+                    item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                try:
+                    future = item['future']
+                    if not future.done():
+                        future.set_result({
+                            'status': 'error', 'code': 'REGISTRATION_STOPPED',
+                            'message': 'Server stopped before queued registration began',
+                        })
+                finally:
+                    queue.task_done()
+                    item = future = None
+        if self._registration_executor is not None:
+            self._registration_executor.shutdown(wait=True, cancel_futures=True)
+            self._registration_executor = None
+        self._registration_queue = None
+        self._registration_locks.clear()
+        if cancellation is not None:
+            raise cancellation
+    
+    def _estimate_vram_usage(self, fingerprint: str, inputs: Dict) -> float:
+        """
+        Estimate VRAM usage for request (conservative heuristic).
+        
+        IMPORTANT: This is a CONSERVATIVE heuristic for Phase 1.
+        Better to reject slightly early than to OOM.
+        
+        Strategy:
+        1. Check cache for known models (use actual measured VRAM if available)
+        2. Use input size as proxy if unknown (heuristic)
+        3. Add conservative buffer for safety
+        
+        TODO (Phase 2+): Refine estimation using actual VMU telemetry
+        - Log estimate vs actual VRAM usage
+        - Build model-specific estimation functions
+        - Use historical data for better accuracy
+        """
+        # Check if model is registered and has cached VRAM estimate
+        if fingerprint and self._model_handler:
+            try:
+                model_ref = self._model_handler.model_cache.get_model_reference(fingerprint)
+                if model_ref is not None:
+                    cached_vram = getattr(model_ref, '_djinn_vram_gb', None)
+                    if cached_vram is not None:
+                        logger.debug(f"Using cached VRAM estimate for {fingerprint[:8]}: {cached_vram:.2f}GB")
+                        return cached_vram
+            except Exception as e:
+                logger.debug(f"Could not get cached VRAM estimate: {e}")
+        
+        # Estimate from input size (heuristic - will be refined in Phase 2)
+        try:
+            import torch
+            input_bytes = sum(
+                t.numel() * t.element_size()
+                for t in inputs.values()
+                if isinstance(t, torch.Tensor)
+            )
+
+            # BUGFIX (2026-08-09, root-caused during the ASPLOS
+            # statistical-rigor campaign): a decode-phase call's restored KV
+            # cache (inputs['past_key_values']) is a HuggingFace Cache /
+            # DynamicCache object, or a legacy tuple-of-tensors -- NOT a
+            # torch.Tensor -- so the isinstance filter above silently skips
+            # it entirely. That undercounts the DOMINANT real cost of any
+            # decode call carrying meaningful context by orders of magnitude
+            # (measured: ~1GB/session at 2048 tokens for this model, vs a
+            # few KB for the actual new-token input_ids). This mechanism's
+            # admission budget (`max_vram_gb`, fixed alongside this) would
+            # still admit far too many concurrent decode requests without
+            # this fix, since their estimated cost looked tiny regardless of
+            # how much KV context they actually carried.
+            kv_bytes = self._estimate_kv_cache_bytes(inputs.get('past_key_values'))
+
+            # Conservative rule of thumb: 10x input size for activations
+            # (This is rough - actual usage varies significantly by model architecture).
+            # M7 CAVEAT: this input-size heuristic cannot bound operators with
+            # data-dependent output shapes (torch.nonzero/unique, MoE routing,
+            # sparse attention), whose peak allocation is not a function of input
+            # bytes. A worst-case reservation for those requires the operation
+            # graph and therefore lives in the meta-simulator's admission path
+            # (see the scoped non-OOM guarantee in the design section); this
+            # server-side estimate is a fail-closed heuristic, not the guarantee.
+            #
+            # KV cache bytes are NOT scaled 10x -- unlike a small input tensor
+            # that explodes into much larger intermediate activations during
+            # a forward pass, the KV cache is already the concrete,
+            # already-materialized resident byte count.
+            estimate_gb = (input_bytes * 10 + kv_bytes) / (1024**3)
+
+            # Add conservative safety buffer (50% overhead)
+            # Better to reject slightly early than to OOM
+            final_estimate = estimate_gb * 1.5
+
+            logger.debug(
+                f"VRAM estimate for {fingerprint[:8] if fingerprint else 'unknown'}: "
+                f"input={input_bytes/(1024**2):.1f}MB, kv_cache={kv_bytes/(1024**2):.1f}MB, "
+                f"estimate={final_estimate:.2f}GB "
+                f"(heuristic - will be refined with actual telemetry)"
+            )
+
+            return final_estimate
+        except Exception as e:
+            # FAIL CLOSED: never return a tiny "safe-looking" default here.
+            # A bogus small estimate (previously 1.0GB) lets oversized work be
+            # admitted and then OOM the device. Raise a typed error so the
+            # admission path rejects the request (or reserves worst-case).
+            logger.error(f"VRAM estimation failed (failing closed): {e}")
+            from .meta_simulator import MemoryEstimationError
+            raise MemoryEstimationError(
+                f"VRAM estimation failed for "
+                f"{fingerprint[:8] if fingerprint else 'unknown'}: {e}"
+            ) from e
+
+    def _estimate_kv_cache_bytes(self, kv_cache: Any) -> int:
+        """
+        Exact byte size of an ALREADY-MATERIALIZED KV cache object passed as
+        inputs['past_key_values'] for a decode-phase call (added 2026-08-09,
+        see _estimate_vram_usage's note on why this matters).
+
+        Distinct from _estimate_kv_bytes above: that one is a hint/heuristic
+        predictor for a FUTURE cache that doesn't exist yet (uses
+        _expected_tokens + model architecture metadata). This one measures a
+        cache that already exists in the current request, so exact
+        byte-counting is both possible and more accurate than a heuristic.
+
+        Handles a torch.Tensor, a legacy tuple/list of tensors, or a
+        HuggingFace Cache/DynamicCache object -- reuses host_swap_pool_v2's
+        existing, battle-tested Cache-format conversion rather than
+        reimplementing the transformers-version-dependent unwrapping logic.
+        """
+        if kv_cache is None:
+            return 0
+        try:
+            import torch
+            from .host_swap_pool_v2 import _is_hf_cache, _dynamic_cache_to_legacy
+
+            data = kv_cache
+            if _is_hf_cache(data):
+                data = _dynamic_cache_to_legacy(data)
+
+            total = 0
+
+            def _sum_bytes(obj):
+                nonlocal total
+                if isinstance(obj, torch.Tensor):
+                    total += obj.numel() * obj.element_size()
+                elif isinstance(obj, (tuple, list)):
+                    for item in obj:
+                        _sum_bytes(item)
+
+            _sum_bytes(data)
+            return total
+        except Exception as e:
+            # Fail OPEN here (return 0, not fail-closed like the outer
+            # estimator): an unrecognized cache format is a genuine unknown,
+            # but the downstream HBM-safety-margin check (the last-resort,
+            # actual-free-memory gate immediately before dispatch) still
+            # catches the case where this silently underestimates -- unlike
+            # the outer estimator's own failure, where NO other layer would
+            # have seen the request at all.
+            logger.debug(f"KV cache size estimation failed (treating as 0): {e}")
+            return 0
+
+    def _estimate_kv_bytes(self, fingerprint: str, request: Dict) -> Optional[int]:
+        """
+        Estimate KV arena size (bytes) using semantic hints and model metadata.
+
+        Uses model architecture information for accurate KV cache sizing when available.
+        Falls back to heuristics if model metadata unavailable.
+        """
+        # First priority: explicit hint from client
+        kv_cache_mb = request.get('_kv_cache_size_mb')
+        if kv_cache_mb is not None:
+            try:
+                return int(float(kv_cache_mb) * 1024 * 1024)
+            except (TypeError, ValueError):
+                pass
+
+        expected_tokens = request.get('_expected_tokens')
+        if expected_tokens is not None:
+            try:
+                tokens = max(int(expected_tokens), 0)
+                if tokens > 0:
+                    # Try to get accurate estimate from model metadata
+                    model_kv_bytes = self._estimate_kv_bytes_from_model(fingerprint, tokens)
+                    if model_kv_bytes is not None:
+                        return model_kv_bytes
+
+                    # Fallback: heuristic of ~1 MB per token
+                    return tokens * 1024 * 1024
+            except (TypeError, ValueError):
+                pass
+
+        return None
+
+    def _estimate_kv_bytes_from_model(self, fingerprint: str, expected_tokens: int) -> Optional[int]:
+        """
+        Estimate KV cache size using architecture metadata and runtime model info.
+        """
+        if not fingerprint or expected_tokens <= 0:
+            return None
+
+        per_token_cached = self._kv_per_token_cache.get(fingerprint)
+        if per_token_cached is not None:
+            return int(per_token_cached * expected_tokens * (1 + self._kv_overhead_ratio))
+
+        registry = get_architecture_registry()
+        base_config = registry.get_model_config(fingerprint) or {}
+        runtime_config = self._gather_runtime_model_config(fingerprint)
+        merged_config = normalize_config_sources(base_config, runtime_config)
+
+        spec = build_transformer_kv_spec(merged_config)
+        if not spec:
+            return None
+
+        per_token_bytes = kv_bytes_per_token(spec)
+        self._kv_per_token_cache[fingerprint] = per_token_bytes
+        total_kv_bytes = int(per_token_bytes * expected_tokens * (1 + self._kv_overhead_ratio))
+
+        logger.debug(
+            "KV cache estimate for %s: %d layers, %d heads (%d kv-heads), head_dim=%d, dtype=%d bytes "
+            "-> %.1f MB for %d tokens",
+            fingerprint[:8],
+            spec.num_layers,
+            spec.num_heads,
+            spec.num_kv_heads,
+            spec.head_dim,
+            spec.dtype_bytes,
+            total_kv_bytes / 1024**2,
+            expected_tokens,
+        )
+
+        return total_kv_bytes
+
+    def _gather_runtime_model_config(self, fingerprint: str) -> Dict[str, Any]:
+        config: Dict[str, Any] = {}
+        if not fingerprint:
+            return config
+
+        try:
+            from .model_cache_v23 import get_model_cache_v23
+
+            cache = get_model_cache_v23()
+            model = cache.get_model(fingerprint)
+            if model is None:
+                return config
+        except Exception as exc:
+            logger.debug("Failed to load model %s for KV estimation: %s", fingerprint[:8], exc)
+            return config
+
+        hf_config = getattr(model, "config", None)
+        config.update(self._extract_hf_config(hf_config))
+        config.update(self._extract_module_config(model))
+
+        dtype = self._infer_model_dtype(model)
+        if dtype is not None:
+            config["dtype"] = dtype
+        return config
+
+    @staticmethod
+    def _extract_hf_config(hf_config: Any) -> Dict[str, Any]:
+        if hf_config is None:
+            return {}
+
+        mapping = {
+            "num_layers": ["num_hidden_layers", "n_layer", "num_layers"],
+            "num_heads": ["num_attention_heads", "n_head", "num_heads"],
+            "num_key_value_heads": ["num_key_value_heads", "n_head_kv", "num_kv_heads"],
+            "hidden_size": ["hidden_size", "n_embd", "d_model", "embed_dim"],
+            "head_dim": ["head_dim", "attention_head_size"],
+        }
+
+        normalized: Dict[str, Any] = {}
+        for target, aliases in mapping.items():
+            for attr in aliases:
+                if hasattr(hf_config, attr):
+                    value = getattr(hf_config, attr)
+                    if value is not None:
+                        normalized[target] = value
+                        break
+
+        torch_dtype = getattr(hf_config, "torch_dtype", None)
+        if torch_dtype is not None:
+            normalized["dtype"] = torch_dtype
+
+        return normalized
+
+    @staticmethod
+    def _extract_module_config(model: Any) -> Dict[str, Any]:
+        attributes = ["num_layers", "num_heads", "num_key_value_heads", "hidden_size", "head_dim"]
+        config: Dict[str, Any] = {}
+        for attr in attributes:
+            if hasattr(model, attr):
+                value = getattr(model, attr)
+                if value is not None:
+                    config[attr] = value
+        return config
+
+    @staticmethod
+    def _infer_model_dtype(model: Any):
+        try:
+            first_param = next(model.parameters())
+            return getattr(first_param, "dtype", None)
+        except StopIteration:
+            return None
+        except Exception:
+            return None
+
+    async def start(self) -> bool:
+        """Start the Djinn server."""
+        try:
+            import time
+            start_time = time.time()
+            logger.info(f"Starting Djinn server: {self.node_id}")
+            logger.info(f"[STARTUP] T+0.0s: Initialization beginning")
+
+            # 1. Discover capabilities
+            logger.info("Discovering capabilities...")
+            t1 = time.time()
+            self.capabilities = CapabilityProvider.discover()
+            t2 = time.time()
+            logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: Discovered {self.capabilities.gpu_count} GPUs ({(t2-t1)*1000:.0f}ms)")
+
+            # Initialize global server state so warmup + diagnostics know which GPU to use
+            try:
+                t1 = time.time()
+                from .server_state import ServerState
+                server_state = ServerState.get_instance()
+                # After CUDA_VISIBLE_DEVICES is set, PyTorch sees only the selected GPU as ID 0
+                # So always use gpu_id=0 for ServerState.initialize()
+                logger.info(f"Using GPU ID 0 (after CUDA_VISIBLE_DEVICES restriction)")
+                server_state.initialize(gpu_id=0)
+                t2 = time.time()
+                logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: ServerState initialized with GPU 0 ({(t2-t1)*1000:.0f}ms)")
+            except Exception as init_err:
+                logger.warning(f"[STARTUP] ⚠️  Failed to initialize server state GPU context: {init_err}")
+                import traceback
+                logger.warning(traceback.format_exc())
+
+            t1 = time.time()
+            if os.getenv("GENIE_SKIP_TCP_GATEWAY", "0") == "1":
+                logger.info("Skipping built-in TCP gateway (GENIE_SKIP_TCP_GATEWAY=1)")
+            else:
+                # 2. Start TCP server for listening to incoming operation requests
+                logger.info(f"[STARTUP] T+{t1-start_time:.1f}s: Starting TCP server for operation requests...")
+                # Configure socket options for high-performance network transfer
+                async def optimize_connection(reader, writer):
+                    """Optimize incoming connection with Phase 3 TCP optimizations."""
+                    import socket
+                    sock = writer.get_extra_info('socket')
+                    if sock:
+                        try:
+                            # 1. Disable Nagle's algorithm (reduce latency)
+                            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            
+                            # 2. Increase send buffer to 16MB (better TCP window utilization)
+                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)
+                            
+                            # 3. Increase receive buffer to 16MB (better TCP window utilization)
+                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
+                            
+                            # 4. Enable TCP window scaling (Linux-specific)
+                            try:
+                                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, 64 * 1024 * 1024)  # 64MB window
+                            except (AttributeError, OSError):
+                                pass  # Not available on this system
+                            
+                            # Get actual buffer sizes (may be adjusted by OS)
+                            actual_sndbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+                            actual_rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                            logger.debug(
+                                f"✅ Server TCP optimized: NODELAY=1, SNDBUF={actual_sndbuf/(1024*1024):.1f}MB, "
+                                f"RCVBUF={actual_rcvbuf/(1024*1024):.1f}MB"
+                            )
+                        except Exception as e:
+                            logger.warning(f"⚠️  Failed to optimize server TCP socket: {e}")
+                    await self._handle_connection(reader, writer)
+                
+                # ✅ FIX: Server's main TCP handler should listen on data_port for message-type protocol
+                # This is where clients connect for REGISTER_MODEL, EXECUTE_MODEL, etc.
+                ports_to_try = [self.data_port, self.control_port, 5557, 5558, 5559, 5560]
+                self.tcp_server = None
+                actual_port = None
+
+                bind_host = os.getenv("GENIE_DATA_BIND_HOST", "0.0.0.0")
+                for port in ports_to_try:
+                    try:
+                        self.tcp_server = await asyncio.start_server(
+                            optimize_connection,
+                            bind_host,
+                            port
+                        )
+                        actual_port = port
+                        break
+                    except OSError as e:
+                        if e.errno == 98:  # Address already in use
+                            logger.warning(f"Port {port} in use, trying next port...")
+                            continue
+                        else:
+                            raise
+
+                if self.tcp_server is None:
+                    raise RuntimeError(f"Could not bind to any port in {ports_to_try}")
+
+                # Log which port we're using
+                if actual_port != self.data_port:
+                    logger.warning(f"TCP server bound to port {actual_port} instead of data_port {self.data_port}")
+                t2 = time.time()
+                logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: TCP server listening on port {actual_port} ({(t2-t1)*1000:.0f}ms)")
+
+            # Set up transport for handling operation requests and sending results
+            t1 = time.time()
+            from .transport.tcp_transport import TCPTransport
+            from ..core.coordinator import CoordinatorConfig
+
+            # Create transport config for server operations
+            server_config = CoordinatorConfig(
+                node_id=f"{self.node_id}-server",
+                control_port=self.control_port,
+                data_port=self.data_port,
+                prefer_dpdk=False,
+                tcp_fallback=True,
+                is_server=True
+            )
+
+            # Initialize transport that can handle both incoming requests and outgoing results
+            logger.debug(f"[STARTUP] T+{t1-start_time:.1f}s: Initializing TCPTransport...")
+            self.transport = TCPTransport(server_config)
+            await self.transport.initialize()
+
+            # ✅ WIRE: Connect operation callback to transport
+            self.transport._operation_callback = self._handle_operation_request
+
+            # Also set up result transport for sending responses back to clients
+            result_config = CoordinatorConfig(
+                node_id=f"{self.node_id}-result-sender",
+                control_port=self.control_port + self._central_config.network.result_port_offset,
+                data_port=self.data_port + self._central_config.network.result_port_offset,
+                prefer_dpdk=False,
+                tcp_fallback=True,
+                is_server=False
+            )
+
+            self.result_transport = TCPTransport(result_config)
+            # Don't initialize as server - this is for sending results only
+            t2 = time.time()
+            logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: Transport initialized ({(t2-t1)*1000:.0f}ms)")
+
+            # Server doesn't need control plane for basic operation
+            # Control plane is handled by the coordinator if needed
+
+            # 4. Initialize optimization executor (with tensor registry and fusion compiler)
+            t1 = time.time()
+            logger.info(f"[STARTUP] T+{t1-start_time:.1f}s: Initializing optimization executor...")
+            # Use GPU ID 0 (after CUDA_VISIBLE_DEVICES restriction)
+            self.executor = OptimizationExecutor(gpu_id=0)
+            t2 = time.time()
+            logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: Optimization executor ready (GPU {self.executor.gpu_id}) ({(t2-t1)*1000:.0f}ms)")
+
+            self.is_running = True
+            # SessionManager's lease monitor is a background thread, whereas
+            # KV teardown owns asyncio primitives on this server loop.  The
+            # callback therefore only enqueues; this loop performs the same
+            # authoritative idempotent close used by explicit finalization.
+            session_manager = get_session_manager()
+            session_manager.register_cleanup_callback(self._lease_cleanup_callback)
+            self._lease_cleanup_task = asyncio.create_task(
+                self._lease_cleanup_loop(),
+                name="djinn-lease-resource-cleanup",
+            )
+            t3 = time.time()
+            logger.info(f"\n🎉 Djinn server ready on {self.node_id}")
+            logger.info(f"   Control plane: {self.control_port}")
+            logger.info(f"   Data plane: {self.data_port}")
+            logger.info(f"   GPUs: {len(self.capabilities.gpu_indices)}")
+            logger.info(f"   Memory: {self.capabilities.total_memory_gb}GB")
+            logger.info(f"[STARTUP] T+{t3-start_time:.1f}s: Core initialization complete")
+
+            # Start background tasks
+            logger.debug(f"[STARTUP] T+{time.time()-start_time:.1f}s: Starting background tasks...")
+            asyncio.create_task(self._heartbeat_loop())
+            asyncio.create_task(self._transfer_handler_loop())
+            
+            # ✅ Phase 3: Start health reporting to global coordinator
+            logger.debug(f"[STARTUP] T+{time.time()-start_time:.1f}s: Starting health reporting...")
+            await self._start_health_reporting()
+            logger.debug(f"[STARTUP] T+{time.time()-start_time:.1f}s: Starting diagnostics server...")
+            await self._start_diagnostics_server()
+
+            total_time = time.time() - start_time
+            logger.info(f"[STARTUP] ✅ Server startup complete in {total_time:.1f}s")
+            return True
+
+        except Exception as e:
+            logger.error(f"Failed to start server: {e}")
+            await self.stop()
+            return False
+
+    async def stop(self):
+        """Stop the Djinn server."""
+        logger.info(f"Stopping Djinn server: {self.node_id}")
+
+        self.is_running = False
+
+        get_session_manager().unregister_cleanup_callback(self._lease_cleanup_callback)
+        if self._lease_cleanup_task is not None:
+            self._lease_cleanup_task.cancel()
+            await asyncio.gather(self._lease_cleanup_task, return_exceptions=True)
+            self._lease_cleanup_task = None
+
+        await self._stop_registration_backend()
+
+        # Server doesn't use control plane for basic operation
+        # if self.control_plane:
+        #     await self.control_plane.stop()
+
+        # Server doesn't use coordinator for basic operation
+        # if self.coordinator:
+        #     await self.coordinator.stop()
+
+        if hasattr(self, 'tcp_server') and self.tcp_server:
+            self.tcp_server.close()
+            await self.tcp_server.wait_closed()
+
+        if hasattr(self, 'transport') and self.transport:
+            if hasattr(self.transport, 'stop'):
+                await self.transport.stop()
+
+        if hasattr(self, 'result_transport') and self.result_transport:
+            if self.result_transport.server:
+                self.result_transport.server.close()
+                await self.result_transport.server.wait_closed()
+        
+        # ✅ Phase 3: Stop health reporting
+        if self._health_reporter:
+            await self._health_reporter.stop()
+        
+        await self._stop_diagnostics_server()
+
+        logger.info("✓ Server stopped")
+
+    async def _write_ingress_response(self, writer, message_type, body):
+        """Keep small-frame behavior while bounding every response drain."""
+        if not isinstance(body, bytes) or len(body) > RESPONSE_CHUNK_BYTES:
+            return await write_bounded_response(writer, message_type, body)
+        from djinn.wire.response_framing import RESPONSE_WRITE_TIMEOUT_SECONDS
+        try:
+            async with asyncio.timeout(RESPONSE_WRITE_TIMEOUT_SECONDS):
+                writer.write(bytes([message_type]))
+                writer.write(len(body).to_bytes(8, 'big'))
+                writer.write(body)
+                await writer.drain()
+        except BaseException:
+            abort_response(writer)
+            raise
+
+    async def _handle_connection(self, reader, writer):
+        """Handle incoming TCP connections for operation requests."""
+        addr = writer.get_extra_info('peername')
+        logger.info(f"TCP CONNECTION: New connection from {addr}")
+
+        try:
+            from .transport.protocol import MessageType
+            while True:
+                try:
+                    first_byte = await reader.readexactly(1)
+                except asyncio.IncompleteReadError as exc:
+                    if not exc.partial:
+                        break
+                    raise
+                msg_type_value = struct.unpack('B', first_byte)[0]
+
+                logger.info(
+                    f"📥 SERVER: Received first byte from {addr}: "
+                    f"0x{msg_type_value:02x} ({msg_type_value})"
+                )
+
+                try:
+                    msg_type = MessageType(msg_type_value)
+                except ValueError:
+                    raise ValueError(
+                        f"Invalid protocol: 0x{msg_type_value:02x} is not supported"
+                    )
+
+                logger.info(
+                    f"🔍 Detected message type: {msg_type.name} "
+                    f"(0x{msg_type_value:02x}) from {addr}"
+                )
+
+                from .model_turnover import wire_request_scope
+                with wire_request_scope(self, msg_type):
+                    if msg_type == MessageType.CACHE_QUERY:
+                        await self._handle_cache_query_raw(reader, writer, addr)
+                        break
+                    if msg_type == MessageType.EXECUTE_SUBGRAPH:
+                        await self._handle_execute_subgraph_raw(reader, writer, addr)
+                        break
+                    keep_alive = await self._handle_message_type_protocol(
+                        reader, writer, msg_type.value, addr
+                    )
+                if not keep_alive:
+                    break
+
+        except Exception as e:
+            logger.error(f"Error handling connection from {addr}: {e}")
+            # Send error response to client before closing connection
+            try:
+                from djinn.core.secure_serializer import SecureSerializer
+                error_response = {
+                    'status': 'error',
+                    'message': str(e)
+                }
+                if getattr(e, 'code', None):
+                    error_response['code'] = e.code
+                error_bytes = SecureSerializer.serialize_response(error_response)
+                await self._write_ingress_response(writer, MessageType.ERROR, error_bytes)
+                logger.info("✅ Error response sent to client")
+            except Exception as send_error:
+                logger.debug(f"Could not send error response: {send_error}")
+                # Fall through to close connection anyway
+        finally:
+            try:
+                # Flush any buffered response bytes, then close. The client reads a
+                # length-prefixed response, so an immediate close after drain is safe.
+                # (Previously slept a fixed 0.1s here, needlessly throttling per-request
+                # turnover under concurrency.)
+                async with asyncio.timeout(RESPONSE_CLOSE_TIMEOUT_SECONDS):
+                    if not writer.is_closing():
+                        await writer.drain()
+                        writer.close()
+                    # Keep every await in the timeout body. Awaiting close in
+                    # a finally after drain was cancelled can outlive the one
+                    # timeout cancellation when close also stalls.
+                    await writer.wait_closed()
+            except asyncio.CancelledError:
+                abort_response(writer)
+                raise
+            except Exception:
+                abort_response(writer)
+    
+    async def _handle_message_type_protocol(self, reader, writer, msg_type, addr):
+        """Handle new message type protocol (REGISTER_MODEL, EXECUTE_MODEL).
+        
+        Uses secure JSON + binary serialization (no pickle for security).
+        """
+        from djinn.core.secure_serializer import SecureSerializer
+        from .transport.protocol import MessageType
+        response_started = False
+        request_charge = 0
+        from .request_admission import RequestBudget
+        if not hasattr(self, "_request_budget"):
+            self._request_budget = RequestBudget()
+        
+        try:
+            logger.info(f"📥 Handling message type 0x{msg_type:02x} from {addr}")
+            
+            # Read length (8 bytes, big-endian)
+            # Use timeout for large reads to prevent hanging
+            import asyncio
+            try:
+                logger.info(f"Reading message length header (msg_type=0x{msg_type:02x}) from {addr}...")
+                length_bytes = await asyncio.wait_for(
+                    reader.readexactly(8),
+                    timeout=10.0  # 10s timeout for length header
+                )
+                length = int.from_bytes(length_bytes, 'big')
+                
+                # ✅ BUG FIX: Log the raw bytes for debugging protocol mismatches
+                logger.debug(f"Length header bytes: {length_bytes.hex()} = {length} bytes ({length / (1024*1024):.2f} MB)")
+                
+                # Reserve before any body read or binary deserialization. Hold the
+                # charge through dispatch and response publication, including errors.
+                request_charge = self._request_budget.reserve(length)
+                from .transport.protocol import MessageType
+
+                # ✅ INFO: For registration messages, log large payloads for debugging
+                # Models like Llama-13B can be 26GB or larger, which is expected
+                if msg_type == MessageType.REGISTER_MODEL and length > 1 * 1024 * 1024:  # > 1MB
+                    logger.info(
+                        f"📦 REGISTER_MODEL message detected: length={length} bytes ({length / (1024*1024):.1f} MB), "
+                        f"will check for binary protocol"
+                    )
+                
+                logger.info(
+                    f"📊 Message length: {length} bytes ({length / (1024*1024):.1f} MB, "
+                    f"msg_type=0x{msg_type:02x}) from {addr}"
+                )
+                
+                # The aggregate reservation covers StreamReader assembly and
+                # decoding. Use one deadline for the complete request, not a fresh
+                # timeout for every fragment a slow sender chooses to provide.
+                request_bytes = await asyncio.wait_for(
+                    reader.readexactly(length), timeout=300.0
+                )
+
+                logger.info(f"Deserializing request (msg_type=0x{msg_type:02x})...")
+                try:
+                    from djinn.core.model_execution_serializer import ModelExecutionSerializer
+                    if msg_type == MessageType.RESUME_FROM_CHECKPOINT:
+                        logger.info("🔍 Detected resume-from-checkpoint binary request")
+                        session_id, fingerprint, modified_activation, layer_index, use_stored_activation, return_last_token_only = ModelExecutionSerializer.deserialize_resume_from_checkpoint_request(request_bytes)
+                        request = {
+                            'session_id': session_id,
+                            'fingerprint': fingerprint,
+                            'modified_activation': modified_activation,
+                            'layer_index': layer_index,
+                            'use_stored_activation': use_stored_activation,
+                            'return_last_token_only': return_last_token_only,
+                            '_binary_protocol': True,
+                        }
+                        self._ensure_request_id(request)
+                    elif len(request_bytes) >= 1 and request_bytes[0] == 0x02:  # Protocol version
+                        logger.info("🔍 Detected binary protocol message (v2.3)")
+                        try:
+                            # Try to detect if it's a breakpoint request by checking structure
+                            # Breakpoint requests have specific metadata with breakpoint_layer_index field
+                            is_breakpoint_request = False
+                            try:
+                                # Peek at metadata to detect breakpoint vs regular execute
+                                if len(request_bytes) >= 9:
+                                    metadata_len = int.from_bytes(request_bytes[1:5], 'big')
+                                    if 9 + metadata_len <= len(request_bytes):
+                                        metadata_json = request_bytes[9:9+metadata_len].decode('utf-8', errors='ignore')
+                                        is_breakpoint_request = 'breakpoint_layer_index' in metadata_json
+                            except:
+                                pass  # If peek fails, try normal deserialization
+                            
+                            if is_breakpoint_request:
+                                logger.info("🔍 Detected breakpoint request (binary protocol)")
+                                fingerprint, inputs, breakpoint_layer_index, wait_for_resume, session_id, profile_id, exec_options = ModelExecutionSerializer.deserialize_execute_with_breakpoint_request(request_bytes)
+                                request = {
+                                    'fingerprint': fingerprint,
+                                    'inputs': inputs,
+                                    'breakpoint_layer_index': breakpoint_layer_index,
+                                    'wait_for_resume': wait_for_resume,
+                                    'session_id': session_id,
+                                    'profile_id': profile_id,
+                                    '_message_type': MessageType.EXECUTE_WITH_BREAKPOINT,
+                                }
+                                request['_binary_protocol'] = True
+                                self._normalize_qos_metadata(request, exec_options)
+                                self._ensure_request_id(request)
+                                logger.info("✅ Breakpoint binary protocol request deserialized successfully")
+                            else:
+                                logger.info("🔍 Detected regular execute request (binary protocol)")
+                                fingerprint, inputs, profile_id, exec_options = ModelExecutionSerializer.deserialize_execute_request(request_bytes)
+                                request = {
+                                    'fingerprint': fingerprint,
+                                    'inputs': inputs,
+                                    'profile_id': profile_id
+                                }
+                                request['_binary_protocol'] = True
+                                self._normalize_qos_metadata(request, exec_options)
+                                self._ensure_request_id(request)
+                                self._attach_stage_metadata(request, exec_options)
+                                logger.info("✅ Binary protocol request deserialized successfully")
+                            
+                            # Store request for keep-alive decision
+                        except Exception as binary_error:
+                            logger.error(f"Binary protocol deserialization failed: {binary_error}", exc_info=True)
+                            raise binary_error
+                    else:
+                        # ✅ SECOND: Try secure JSON protocol (v2.0+)
+                        from djinn.core.secure_serializer import SecureSerializer
+                        logger.info(f"🔍 Attempting SecureSerializer.deserialize_request() for msg_type=0x{msg_type:02x}, length={len(request_bytes)} bytes")
+                        request = SecureSerializer.deserialize_request(request_bytes)
+                        self._normalize_qos_metadata(request)
+                        self._ensure_request_id(request)
+                        logger.info(f"✅ Request deserialized: type={request.get('type')}, has_weights_binary={'weights_binary' in request}, model_id={request.get('model_id', 'N/A')[:30]}, keys={list(request.keys())[:10]}")
+                        # Store request for keep-alive decision
+                except Exception as deserialize_error:
+                    logger.error(f"Failed to deserialize request: {deserialize_error}")
+                    # ✅ REMOVED: Pickle fallback code (dead code + security risk)
+                    # Pickle fallback was disabled by default and never used.
+                    # All clients now use secure JSON + binary protocol.
+                    raise ValueError(
+                        f"Failed to deserialize request with secure protocol: {deserialize_error}. "
+                        "Legacy pickle protocol is not supported. Please upgrade client to use secure protocol."
+                    )
+                
+            except asyncio.TimeoutError:
+                logger.error(f"Timeout reading message from {addr} (type={msg_type:02x})")
+                raise RuntimeError("Request timeout - payload too large or connection too slow")
+            except asyncio.IncompleteReadError as e:
+                # ✅ BUG FIX: Better error message for protocol mismatch detection
+                partial_len = len(e.partial) if e.partial else 0
+                expected_len = e.expected if e.expected else 0
+                
+                # Check if this is a suspicious round number (protocol mismatch indicator)
+                SUSPICIOUS_SIZES = [
+                    64 * 1024 * 1024,      # 64MB (2^26)
+                    128 * 1024 * 1024,     # 128MB (2^27)
+                    256 * 1024 * 1024,     # 256MB (2^28)
+                ]
+                
+                if expected_len in SUSPICIOUS_SIZES and partial_len < 1000:
+                    # This is almost certainly a protocol mismatch
+                    logger.error(
+                        f"⚠️  PROTOCOL MISMATCH detected from {addr}: "
+                        f"Expected {expected_len} bytes ({expected_len / (1024*1024):.1f} MB, round number), "
+                        f"but only got {partial_len} bytes. "
+                        f"This indicates the client is using a different protocol or connection state is corrupted. "
+                        f"Message type: 0x{msg_type:02x}. "
+                        f"Closing connection and requesting client to reconnect."
+                    )
+                    # Close connection to force client to reconnect with clean state
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except:
+                        pass
+                    raise ValueError(
+                        f"Protocol mismatch: expected {expected_len} bytes (suspicious round number), "
+                        f"got {partial_len} bytes. Connection closed. Please reconnect."
+                    )
+                elif expected_len > 100 * 1024 * 1024:  # > 100MB is suspicious
+                    logger.error(
+                        f"⚠️  Suspicious large expected size ({expected_len} bytes = {expected_len / (1024*1024):.1f} MB) "
+                        f"suggests protocol mismatch. "
+                        f"Got {partial_len} bytes. "
+                        f"Check if binary protocol detection is working correctly or if there's leftover data."
+                    )
+                else:
+                    logger.error(
+                        f"Incomplete read from {addr}: got {partial_len} bytes, expected {expected_len} bytes "
+                        f"({expected_len / (1024*1024):.1f} MB). "
+                        f"Possible causes: protocol mismatch, connection closed, or leftover data."
+                    )
+                raise RuntimeError(
+                    f"Incomplete read: connection closed during transfer "
+                    f"(got {partial_len} bytes, expected {expected_len} bytes)"
+                )
+            
+            logger.debug(f"✅ Received message type 0x{msg_type:02x} from {addr}, length={length} bytes")
+            
+            # Import protocol constants
+            from .transport.protocol import MessageType
+            
+            # Log finalization messages specifically
+            if msg_type == MessageType.REGISTER_MODEL_FINALIZE:
+                logger.info(f"🔍 FINALIZE message detected at TCP level: type=0x{msg_type:02x}, length={length} bytes from {addr}")
+            
+            # Extract request ID for correlation (if present)
+            request_id = request.get('_request_id', 'unknown')
+            if request_id != 'unknown':
+                logger.debug(f"Request ID: {request_id}")
+            from djinn.wire.traffic_accounting import (
+                frame_payload_sha256,
+                record_application_frame,
+                tensor_payload_bytes,
+                traffic_receipts_enabled,
+            )
+            _traffic = traffic_receipts_enabled()
+            if _traffic:
+                record_application_frame(
+                    endpoint="server",
+                    direction="client_to_server",
+                    message_type=int(msg_type),
+                    serialized_frame_bytes=1 + 8 + len(request_bytes),
+                    logical_tensor_payload_bytes=tensor_payload_bytes(request),
+                    request_id=str(request_id),
+                    frame_sha256=frame_payload_sha256(request_bytes),
+                )
+
+            target_worker = request.get('_worker_id')
+            if target_worker is not None and target_worker != self.node_id:
+                response = {
+                    'status': 'error',
+                    'code': 'WRONG_WORKER',
+                    'reason': 'worker_identity_mismatch',
+                    'message': (
+                        f"request targets worker {target_worker!r}, "
+                        f"but reached {self.node_id!r}"
+                    ),
+                }
+                response_bytes = SecureSerializer.serialize_response(response)
+                response_started = True
+                await self._write_ingress_response(writer, MessageType.ERROR, response_bytes)
+                return
+
+            # These optional routes retain request bodies beyond dispatch or
+            # accumulate chunks without transferred admission. Refuse before
+            # scheduling effects until that backing ownership is supported.
+            ingress_refusal = None
+            if msg_type == MessageType.EXECUTE_MODEL and request.get('_async_mode', False):
+                ingress_refusal = {
+                    'status': 'error', 'code': 'UNSUPPORTED_ASYNC_INGRESS',
+                    'message': 'Framed async execution requires retained-input admission; use synchronous execution',
+                }
+            elif msg_type in (MessageType.REGISTER_MODEL_CHUNKED, MessageType.REGISTER_MODEL_CHUNK,
+                              MessageType.REGISTER_MODEL_FINALIZE):
+                ingress_refusal = {
+                    'status': 'error', 'code': 'UNSUPPORTED_CHUNKED_REGISTRATION',
+                    'message': 'Chunked registration requires retained-body admission; use bounded complete registration',
+                }
+            elif (msg_type == MessageType.REGISTER_MODEL
+                  and getattr(self, '_registration_stopping', False)):
+                ingress_refusal = {
+                    'status': 'error', 'code': 'REGISTRATION_STOPPED',
+                    'message': 'Server registration backend is stopping',
+                }
+            
+            # ✅ FIX: Initialize flow control variables
+            # Check flow control AFTER deserialization so we can detect binary protocol
+            client_id = f"{addr[0]}:{addr[1]}"
+            credits_needed = max(1, length // (1024 * 1024))  # 1 credit per MB, min 1
+            credits_acquired = False
+            
+            # ✅ Bypass flow control for chunk transfers and binary protocol (they're already rate-limited by client)
+            # Chunk transfers are expected to be concurrent, and the client's semaphore already
+            # limits concurrency. Server-side flow control would block legitimate parallel transfers.
+            # Binary protocol (single large message) should also bypass flow control to avoid blocking.
+            request_type = request.get('type', '')
+            is_chunk_transfer = request_type in ['REGISTER_MODEL_CHUNK', 'REGISTER_MODEL_CHUNKED']
+            is_binary_protocol = request.get('_binary_protocol', False) or 'weights_binary' in request
+            
+            if not is_chunk_transfer and not is_binary_protocol:
+                # ✅ Acquire flow control credits before processing (skip for chunk transfers)
+                from .flow_control import RequestTooLargeError
+
+                overload_message = 'Server overloaded, please retry'
+                try:
+                    try:
+                        credits_acquired = await self.flow_controller.acquire(
+                            size=credits_needed,
+                            client_id=client_id,
+                            timeout=5.0
+                        )
+                    except RequestTooLargeError as too_large:
+                        # Never admissible, so "please retry" would be a lie that
+                        # invites an infinite retry loop. Say what is actually wrong.
+                        credits_acquired = False
+                        overload_message = str(too_large)
+                        logger.error(
+                            "Rejecting request from %s: %s", client_id, too_large
+                        )
+
+                    if not credits_acquired:
+                        # Server overloaded - send error response
+                        logger.warning(f"Server overloaded, rejecting request from {client_id}")
+                        error_response = {
+                            'status': 'error',
+                            'message': overload_message,
+                            '_request_id': request.get('_request_id')
+                        }
+                        response_bytes = SecureSerializer.serialize_response(error_response)
+                        response_len = len(response_bytes)
+                        response_started = True
+                        await self._write_ingress_response(writer, MessageType.ERROR, response_bytes)
+                        return
+                except Exception as flow_error:
+                    logger.error(f"Flow control error: {flow_error}")
+                    if response_started:
+                        raise
+                    # An admission failure must not become permission to execute.
+                    raise
+            else:
+                # Chunk transfers and binary-protocol requests bypass flow control.
+                #
+                # This must stay False. It used to be set True with the comment
+                # "Mark as acquired to skip release later", but the `finally` below
+                # releases precisely WHEN the flag is true, so the comment described
+                # the opposite of the effect: every bypassed request -- which is
+                # every binary REGISTER_MODEL -- handed back credits it had never
+                # taken. Because release() can only clamp against the GLOBAL
+                # outstanding total, those phantom credits were taken out of
+                # whatever another tenant genuinely held, so the pool reported free
+                # capacity that was actually in flight, and the real holder's own
+                # release was then clamped and left an unreturnable residual.
+                logger.debug(f"Bypassing flow control for chunk transfer from {client_id}")
+                credits_acquired = False
+            
+            # Handle based on message type
+            logger.info(f"Processing message type 0x{msg_type:02x}...")
+            try:
+                if ingress_refusal is not None:
+                    response = ingress_refusal
+                elif msg_type == MessageType.REGISTER_MODEL:
+                    # ✅ OPTIMIZATION: Check if this is direct binary protocol
+                    has_weights_binary = 'weights_binary' in request
+                    request_keys_sample = [k for k in list(request.keys())[:15] if k not in ['weights_binary', 'architecture_data']]  # Sample keys excluding large binary fields
+                    logger.info(
+                        f"   🔍 REGISTER_MODEL routing check: "
+                        f"has_weights_binary={has_weights_binary}, "
+                        f"model_id={request.get('model_id', 'N/A')[:40]}, "
+                        f"model_class={request.get('model_class', 'N/A')[:60]}, "
+                        f"sample_keys={request_keys_sample}"
+                    )
+                    if has_weights_binary:
+                        logger.info(f"   ✅ Routing to _handle_register_model_binary() - binary protocol detected")
+                        # PHASE 2: Use background queue for registration (non-blocking)
+                        if self._registration_queue is not None:
+                            # Queue for background processing
+                            response_future = asyncio.Future()
+                            try:
+                                await self._registration_queue.put({
+                                    'request': request,
+                                    'future': response_future,
+                                    'client_addr': addr
+                                })
+                                logger.debug(f"Registration queued for background processing (fingerprint={request.get('fingerprint', 'unknown')[:8]})")
+                                # Wait for background worker to complete
+                                cancellation = None
+                                while not response_future.done():
+                                    try:
+                                        await asyncio.shield(response_future)
+                                    except asyncio.CancelledError as exc:
+                                        cancellation = exc
+                                response = response_future.result()
+                                if cancellation is not None:
+                                    raise cancellation
+                            except asyncio.QueueFull:
+                                logger.warning("Registration queue full, falling back to synchronous processing")
+                                response = await self._handle_register_model_binary(request)
+                        else:
+                            # Fallback to synchronous processing if queue not available
+                            response = await self._handle_register_model_binary(request)
+                    else:
+                        logger.info(f"   ⚠️  Routing to _handle_register_model() - non-binary path (no weights_binary in request)")
+                        response = await self._handle_register_model(request)
+                elif msg_type == MessageType.EXECUTE_MODEL:
+                    response = await self._handle_execute_model(request)
+                elif msg_type == MessageType.EXECUTE_WITH_BREAKPOINT:
+                    response = await self._handle_execute_with_breakpoint(request)
+                elif msg_type == MessageType.EXECUTE_STAGE:
+                    response = await self._handle_execute_stage(request)
+                elif msg_type == MessageType.INIT_MODEL:
+                    response = await self._handle_init_model(request)
+                elif msg_type == MessageType.WARMUP_GPU:
+                    response = await self._handle_warmup_gpu(request)
+                elif msg_type == MessageType.GET_CAPABILITIES:
+                    response = await self._handle_get_capabilities(request)
+                elif msg_type == MessageType.CACHE_QUERY:
+                    response = await self._handle_cache_query(request)
+                elif msg_type in (
+                    MessageType.PERSIST_STATE,
+                    MessageType.READ_STATE,
+                    MessageType.WRITE_STATE,
+                    MessageType.RELEASE_STATE,
+                ):
+                    response = await self._handle_persistent_state(msg_type, request)
+                elif msg_type == MessageType.COMPARE_AND_SWAP_STATE:
+                    response = await self._handle_compare_and_swap_state(request)
+                elif msg_type == MessageType.EXECUTE_STATE_PROGRAM:
+                    response = await self._handle_execute_state_program(request)
+                elif msg_type == MessageType.TENSOR_PROCESS_ADOPT:
+                    response = await self._handle_tensor_process_adopt(request)
+                elif msg_type == MessageType.TENSOR_PROCESS_EXECUTE:
+                    response = await self._handle_tensor_process_execute(request)
+                elif msg_type == MessageType.FENCE:
+                    response = await self._handle_fence(request)
+                elif msg_type == MessageType.RESOURCE_REPORT:
+                    response = await self._handle_resource_report(request)
+                elif msg_type == MessageType.EXPORT_STATE:
+                    response = await self._handle_export_state(request)
+                elif msg_type == MessageType.IMPORT_STATE:
+                    response = await self._handle_import_state(request)
+                elif msg_type == MessageType.CLOSE_SESSION:
+                    response = await self._handle_close_session(request)
+                elif msg_type == MessageType.QUERY_RESULT:
+                    response = await self._handle_query_result(request)
+                elif msg_type == MessageType.SIGNAL_PHASE:
+                    response = await self._handle_signal_phase(request)
+                elif msg_type == MessageType.EXECUTE_BATCH:
+                    response = await self._handle_execute_batch(request)
+                elif msg_type == MessageType.RESUME_FROM_CHECKPOINT:
+                    response = await self._handle_resume_from_checkpoint(request)
+                elif msg_type == MessageType.REGISTER_MODEL_CHUNKED:
+                    logger.info(f"Handling REGISTER_MODEL_CHUNKED message...")
+                    response = await self._handle_register_model_chunked(request, reader, writer, addr)
+                elif msg_type == MessageType.REGISTER_MODEL_CHUNK:
+                    logger.info(f"📥 Handling REGISTER_MODEL_CHUNK message from {addr}...")
+                    # ✅ OPTIMIZATION: Process chunk asynchronously (fire-and-forget)
+                    # Don't wait for processing, send response immediately
+                    # This allows client to send next chunk without waiting
+                    response_task = asyncio.create_task(self._handle_register_model_chunk(request))
+                    # Send immediate success response (chunk received, processing async)
+                    response = {
+                        'status': 'success',
+                        'message': 'Chunk received (processing async)'
+                    }
+                    logger.info(f"✅ REGISTER_MODEL_CHUNK received (processing async)")
+                elif msg_type == MessageType.REGISTER_MODEL_FINALIZE:
+                    logger.info(f"Handling REGISTER_MODEL_FINALIZE message...")
+                    response = await self._handle_register_model_finalize(request)
+                else:
+                    logger.warning(f"Unknown message type: 0x{msg_type:02x}")
+                    response = {
+                        'status': 'error',
+                        'message': f'Unknown message type: {msg_type:02x}'
+                    }
+            finally:
+                # ✅ Always release flow control credits
+                if credits_acquired:
+                    try:
+                        await self.flow_controller.release(credits_needed, client_id=client_id)
+                    except Exception as release_error:
+                        logger.error(f"Error releasing flow control credits: {release_error}")
+            
+            # ✅ OPTIMIZATION: Skip response for fire-and-forget requests
+            if request.get('_fire_and_forget', False) and ingress_refusal is None:
+                logger.debug(f"Skipping response for fire-and-forget request (chunk_id={request.get('chunk_id', 'unknown')})")
+                return  # Client closed connection, no response needed
+            
+            logger.info(f"Sending response (status={response.get('status', 'unknown')})...")
+            # Add request ID to response for correlation
+            if '_request_id' in request:
+                response['_request_id'] = request['_request_id']
+            
+            # Send response (message type + length + serialized data)
+            try:
+                # Use binary protocol for EXECUTE_MODEL and EXECUTE_WITH_BREAKPOINT responses (2-3x faster)
+                if msg_type == MessageType.EXECUTE_MODEL:
+                    from djinn.core.model_execution_serializer import ModelExecutionSerializer
+                    # Extract result, metrics, status from response dict
+                    result = response.get('result')
+                    metrics = dict(response.get('metrics', {}))
+                    if response.get('code'):
+                        metrics['error_code'] = response['code']
+                    if response.get('reason'):
+                        metrics['error_reason'] = response['reason']
+                    if response.get('epoch') is not None:
+                        metrics['epoch'] = response['epoch']
+                    status = response.get('status', 'success')
+                    response_bytes = ModelExecutionSerializer.serialize_execute_response_segments(
+                        result=result,
+                        metrics=metrics,
+                        status=status,
+                        message=response.get('message')
+                    )
+                    logger.info("✅ Response serialized using binary protocol (EXECUTE_MODEL)")
+                elif msg_type == MessageType.EXECUTE_WITH_BREAKPOINT:
+                    # Use pre-serialized binary response from handler
+                    if '_serialized_response' in response:
+                        response_bytes = response['_serialized_response']
+                        logger.info("✅ Response using pre-serialized binary protocol (EXECUTE_WITH_BREAKPOINT)")
+                    else:
+                        # Fallback: error response using binary protocol (same as success path)
+                        from djinn.core.model_execution_serializer import ModelExecutionSerializer
+                        response_bytes = ModelExecutionSerializer.serialize_execute_with_breakpoint_response(
+                            result=None,
+                            checkpoint_time_ms=0.0,
+                            restore_time_ms=0.0,
+                            checkpoint_size_mb=0.0,
+                            overhead_percent=0.0,
+                            metrics={},
+                            status='error',
+                            message=response.get('message', 'Breakpoint execution failed')
+                        )
+                        logger.warning("⚠️  Using error response with binary protocol (EXECUTE_WITH_BREAKPOINT)")
+                elif msg_type == MessageType.RESUME_FROM_CHECKPOINT:
+                    if '_serialized_response' in response:
+                        response_bytes = response['_serialized_response']
+                        logger.info("✅ Response using pre-serialized binary protocol (RESUME_FROM_CHECKPOINT)")
+                    else:
+                        response_bytes = ModelExecutionSerializer.serialize_resume_from_checkpoint_response(
+                            result=None,
+                            status=response.get('status', 'error'),
+                            message=response.get('message', 'Resume from checkpoint failed')
+                        )
+                else:
+                    # Use secure JSON protocol for other message types
+                    from djinn.core.secure_serializer import SecureSerializer
+                    response_bytes = SecureSerializer.serialize_response(response)
+                response_len = len(response_bytes)
+                if _traffic:
+                    record_application_frame(
+                        endpoint="server",
+                        direction="server_to_client",
+                        message_type=int(msg_type),
+                        serialized_frame_bytes=1 + 8 + response_len,
+                        logical_tensor_payload_bytes=tensor_payload_bytes(response),
+                        request_id=str(request.get('_request_id', 'unknown')),
+                        status=str(response.get('status', 'unknown')),
+                        frame_sha256=(response_bytes.frame_sha256()
+                                      if hasattr(response_bytes, 'frame_sha256')
+                                      else frame_payload_sha256(response_bytes)),
+                    )
+                
+                logger.debug(f"📤 Writing response: type=0x{msg_type:02x}, length={response_len} bytes ({response_len / (1024*1024):.2f} MB)")
+                
+                # ✅ DIAGNOSTIC: Log response size breakdown
+                if msg_type == MessageType.EXECUTE_MODEL and 'result' in response:
+                    result = response.get('result', {})
+                    if isinstance(result, dict) and 'data' in result:
+                        result_size = len(result.get('data', b''))
+                        logger.info(f"🔍 [DIAGNOSTIC] Result tensor size: {result_size} bytes ({result_size / (1024*1024):.2f} MB)")
+                
+                # Keep the immutable serialized body and bound transport writes;
+                # do not reconstruct it in another full-size outer-frame buffer.
+                response_started = True
+                await self._write_ingress_response(writer, msg_type, response_bytes)
+                logger.debug("Flushing response...")
+                logger.info(f"✅ Response flushed successfully ({response_len} bytes)")
+                
+                # For finalize, give extra time for client to read
+                if msg_type == MessageType.REGISTER_MODEL_FINALIZE:
+                    await asyncio.sleep(0.1)  # Small delay to ensure response is fully sent
+                logger.info(f"✅ Response sent successfully")
+                # Persistence is a protocol property, not a client-selected
+                # option for arbitrary handlers. State-program invocations are
+                # replay-safe by invocation ID; legacy RPCs retain the original
+                # one-request-per-connection boundary.
+                return bool(
+                    request.get("_keep_alive", False)
+                    and msg_type in (
+                        MessageType.EXECUTE_STATE_PROGRAM,
+                        MessageType.TENSOR_PROCESS_ADOPT,
+                        MessageType.TENSOR_PROCESS_EXECUTE,
+                    )
+                )
+            except (ConnectionResetError, BrokenPipeError, OSError) as conn_error:
+                # ✅ Handle connection loss gracefully (expected for fire-and-forget)
+                # Only log as debug, not error, since this is expected behavior
+                logger.debug(f"Connection closed by client (expected for fire-and-forget): {conn_error}")
+                if response_started:
+                    abort_response(writer)
+            except Exception as send_error:
+                logger.error(f"Failed to send response: {send_error}")
+                # Don't re-raise - connection might be closed, but we tried
+                raise
+            
+        except asyncio.CancelledError:
+            if response_started:
+                abort_response(writer)
+            raise
+        except Exception as e:
+            logger.error(f"Error handling message type {msg_type:02x} from {addr}: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            if response_started:
+                # Once any response bytes may have escaped, a second ERROR
+                # frame would be interpreted as part of the incomplete body.
+                abort_response(writer)
+                return False
+            # Send error response
+            try:
+                error_response = {
+                    'status': 'error',
+                    'message': str(e)
+                }
+                try:
+                    error_bytes = SecureSerializer.serialize_response(error_response)
+                except Exception as serialize_error:
+                    # Should never happen, but log and use minimal error response
+                    logger.error(f"Failed to serialize error response: {serialize_error}")
+                    # Create minimal error response
+                    minimal_error = {
+                        'status': 'error',
+                        'message': str(e)
+                    }
+                    error_bytes = SecureSerializer.serialize_response(minimal_error)
+                error_len = len(error_bytes)
+                await self._write_ingress_response(writer, MessageType.ERROR, error_bytes)
+                logger.info("✅ Error response sent")
+            except (ConnectionResetError, BrokenPipeError, OSError) as conn_error:
+                # ✅ Handle connection loss gracefully (expected for fire-and-forget)
+                logger.debug(f"Connection closed by client (expected for fire-and-forget): {conn_error}")
+            except Exception as send_error:
+                logger.error(f"Failed to send error response: {send_error}")
+                # Connection might be closed, but we tried
+        finally:
+            self._request_budget.release(request_charge)
+
+    
+    async def _handle_register_model_binary(self, request: Dict) -> Dict:
+        from .model_turnover import run_registration
+        return await run_registration(self, request, self._handle_register_model_binary_body)
+
+    async def _run_registration_cpu(self, function, *args, **kwargs):
+        """Join configured registration workers before releasing request ownership."""
+        import contextvars
+        from functools import partial
+
+        future = asyncio.get_running_loop().run_in_executor(
+            self._registration_executor, contextvars.copy_context().run,
+            partial(function, *args, **kwargs),
+        )
+        cancellation = None
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+            except BaseException:
+                break
+        try:
+            result = future.result()
+        except BaseException as exc:
+            if cancellation is not None:
+                raise cancellation from exc
+            raise
+        if cancellation is not None:
+            # Load/deserialization has no published effect. The returned CPU
+            # object is discarded while the caller still owns its scope.
+            raise cancellation
+        return result
+
+    def _registration_identity(self, request, *, kind, model_id=None):
+        """Metadata binding in addition to full concrete bytes/pinned source."""
+        import hashlib
+
+        fingerprint = request.get('fingerprint')
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError('registration requires a nonempty fingerprint')
+        descriptor = request.get('descriptor', {})
+        if not isinstance(descriptor, dict):
+            raise ValueError('registration descriptor must be a dictionary')
+        model_class = request.get('model_class', descriptor.get('model_class'))
+        if not isinstance(model_class, str) or not model_class:
+            raise ValueError('registration requires a model class')
+        if descriptor.get('model_class', model_class) != model_class:
+            raise ValueError('top-level and descriptor model classes disagree')
+        config = request.get('config', descriptor.get('config'))
+        if 'config' in descriptor and descriptor['config'] != config:
+            raise ValueError('top-level and descriptor configurations disagree')
+        identity = {
+            'schema': 'djinn.registration/v1', 'kind': kind,
+            'model_id': model_id if model_id is not None else request.get('model_id'),
+            'model_class': model_class, 'config': config, 'descriptor': descriptor,
+        }
+        if kind == 'concrete':
+            architecture = request.get('architecture_data')
+            if architecture is not None and not isinstance(architecture, (bytes, bytearray)):
+                raise ValueError('binary architecture must be JSON bytes')
+            identity['architecture_sha256'] = (
+                hashlib.sha256(architecture).hexdigest() if architecture is not None else None)
+        else:
+            identity['revision'] = request.get('revision')
+            policy = getattr(self, 'config', None)
+            identity['load_dtype'] = getattr(policy, 'registration_dtype', None)
+            identity['attention_implementation'] = getattr(
+                policy, 'registration_attention_implementation', None)
+        # Copy only protocol metadata, never tokens, request IDs or caller-owned
+        # mutable dictionaries. Non-JSON metadata fails before publication.
+        return json.loads(json.dumps(identity, sort_keys=True, allow_nan=False))
+
+    @staticmethod
+    def _registration_conflict(fingerprint):
+        return {
+            'status': 'error', 'code': 'MODEL_IDENTITY_CONFLICT',
+            'message': f'Model {fingerprint[:8]} conflicts with its registered identity',
+        }
+
+    async def _handle_register_model_binary_body(self, request: Dict) -> Dict:
+        """
+        Handle model registration with direct binary protocol (optimized path).
+        
+        This is the fast path that avoids JSON overhead and intermediate dict structures.
+        
+        PHASE 2: Now includes deduplication locks and thread pool for CPU-bound work.
+        """
+        registration_start = time.time()
+        try:
+            fingerprint = request['fingerprint']
+            
+            # PHASE 2: Get or create lock for this fingerprint (deduplication)
+            if fingerprint not in self._registration_locks:
+                self._registration_locks[fingerprint] = asyncio.Lock()
+            
+            async with self._registration_locks[fingerprint]:
+                # Offered binary state must be decoded and checked even when
+                # this lookup fingerprint is already present.
+                return await self._register_model_binary_impl(request, registration_start)
+        except Exception as e:
+            logger.error(f"Registration failed: {e}", exc_info=True)
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+    
+    async def _register_model_binary_impl(self, request: Dict, registration_start: float) -> Dict:
+        """
+        PHASE 2: Internal implementation of binary registration.
+        
+        This method handles the actual registration work, which can be run in:
+        - Background worker (async)
+        - Thread pool (CPU-bound HuggingFace loading)
+        """
+        fingerprint = request['fingerprint']
+        descriptor = request['descriptor']
+        weight_ids = request['weight_ids']
+        weights_binary = request['weights_binary']
+        architecture_data = request.get('architecture_data')
+        identity = self._registration_identity(request, kind='concrete')
+        
+        logger.info(f"✅ PHASE 2: Received direct binary protocol registration ({len(weights_binary) / (1024*1024):.1f} MB)")
+        
+        # PHASE 2: Run CPU-bound deserialization in thread pool
+        from djinn.core.weight_deserializer import deserialize_weights_binary
+        
+        deserialize_start = time.time()
+        uncached_weights = await self._run_registration_cpu(
+            deserialize_weights_binary, weights_binary)
+        deserialize_time = (time.time() - deserialize_start) * 1000
+        
+        logger.info(f"✅ PHASE 2: Binary deserialization complete: {deserialize_time:.1f}ms for {len(uncached_weights)} weights")
+        
+        # A registration sends the entire concrete state. Partial cache hints
+        # cannot prove identity and are not accepted on this protocol.
+        names = list(weight_ids) if isinstance(weight_ids, (list, dict)) else None
+        if names is None or len(set(names)) != len(names) or set(names) != set(uncached_weights):
+            raise ValueError('binary registration requires complete unique state names')
+        from .model_cache_v23 import get_model_cache_v23, digest_state_dict
+        cache_v23 = get_model_cache_v23()
+        content_match = await self._run_registration_cpu(
+            cache_v23.validate_cached_registration, fingerprint, state_dict=uncached_weights)
+        if content_match is not None:
+            descriptor_match = cache_v23.validate_cached_registration(
+                fingerprint, registration_identity=identity)
+            if not content_match or descriptor_match is not True:
+                return self._registration_conflict(fingerprint)
+            return {
+                'status': 'success', 'fingerprint': fingerprint,
+                'message': 'already_registered',
+                'registration_time_ms': (time.time() - registration_start) * 1000.,
+            }
+
+        model_id = request.get('model_id')
+        model_class = request.get('model_class', '')
+        if ('transformers' in model_class or descriptor.get('framework') == 'transformers'):
+            return {
+                'status': 'error', 'code': 'UNSUPPORTED_CONCRETE_HF_REGISTRATION',
+                'message': ('Concrete Transformers reconstruction is not qualified; '
+                            'use an immutable pinned ghost checkpoint. Offered binary '
+                            'weights will not be replaced by pretrained hub values.'),
+            }
+        
+        model = await self._run_registration_cpu(
+            self._reconstruct_registration_model_sync, fingerprint, descriptor,
+            architecture_data, uncached_weights)
+        if not self._publish_verified_registration(cache_v23, fingerprint, model, model_id, identity):
+            return self._registration_conflict(fingerprint)
+        return {
+            'status': 'success', 'fingerprint': fingerprint,
+            'registration_time_ms': (time.time() - registration_start) * 1000.,
+        }
+
+    def _reconstruct_registration_model_sync(self, fingerprint, descriptor, architecture_data, state):
+        """Prepare a private CPU model; never publish into a provisional cache."""
+        from .model_security import ModelSecurityValidator
+        from .model_cache_v23 import digest_state_dict
+
+        ModelSecurityValidator().validate_model_registration(
+            fingerprint=fingerprint, architecture_data=architecture_data, state_dict=state)
+        # assign=True preserves offered dtypes/storage. Capture identity before
+        # load hooks can mutate those shared input buffers.
+        # Every path must agree on the mode, or two correct digests of the
+        # same bytes compare unequal and a valid registration is refused as a
+        # content conflict.
+        from .model_cache_v23 import full_content_mode
+        offered_digest = digest_state_dict(state, full_content_mode())
+        registry = get_architecture_registry()
+        # Do not let an old architecture cached under a reused fingerprint
+        # replace the architecture offered by this transaction.
+        staging_key = 'registration:' + uuid.uuid4().hex
+        try:
+            with torch.device('cpu'):
+                model = registry.load_architecture(staging_key, architecture_data, descriptor)
+                model.load_state_dict(state, strict=True, assign=True)
+                model.eval()
+            if offered_digest != digest_state_dict(model.state_dict(), full_content_mode()):
+                raise ValueError('reconstructed state differs from offered binary weights')
+            return model
+        finally:
+            registry.architecture_cache.pop(staging_key, None)
+            registry.config_cache.pop(staging_key, None)
+
+    @staticmethod
+    def _publish_verified_registration(cache, fingerprint, model, model_id, identity):
+        """Admit content and service identity in the cache's one publication."""
+        if identity is None:
+            raise ValueError('service registration requires a verified identity')
+        from .host_load_admission import finish_host_load
+        published = False
+        try:
+            published = cache.register_model(
+                fingerprint, model, model_id, registration_identity=identity)
+            return published
+        finally:
+            finish_host_load(model, published=published)
+    
+    def _load_huggingface_model_sync(self, model_id: str):
+        """PHASE 2: Synchronous HuggingFace model loading (runs in thread pool)."""
+        from transformers import AutoConfig, AutoModelForImageClassification, AutoModel, AutoModelForCausalLM, AutoModelForSeq2SeqLM
+        
+        config = AutoConfig.from_pretrained(model_id)
+        model_type = getattr(config, "model_type", "")
+        
+        if model_type == "whisper":
+            from transformers import WhisperForConditionalGeneration
+            return WhisperForConditionalGeneration.from_pretrained(model_id)
+        elif getattr(config, "is_encoder_decoder", False):
+            return AutoModelForSeq2SeqLM.from_pretrained(model_id)
+        elif model_type in {"resnet", "vit", "efficientnet", "convnext", "deit", "swin"}:
+            return AutoModelForImageClassification.from_pretrained(model_id)
+        else:
+            try:
+                return AutoModelForCausalLM.from_pretrained(model_id)
+            except:
+                try:
+                    return AutoModelForImageClassification.from_pretrained(model_id)
+                except:
+                    return AutoModel.from_pretrained(model_id)
+            logger.error(f"❌ Binary model registration failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+    
+    def _load_registration_model_sync(self, model_id, revision=None, hf_access_token=None):
+        """Load a HuggingFace model for registration.
+
+        Synchronous and CPU/IO-bound (a multi-GB checkpoint read): call it via
+        run_in_executor so the asyncio event loop is not blocked. Mirrors the
+        architecture detection the non-binary registration path has always used.
+        """
+        from transformers import (
+            AutoConfig, AutoModel, AutoModelForCausalLM,
+            AutoModelForSeq2SeqLM, AutoModelForImageClassification,
+        )
+        hf_common_kwargs = {}
+        precision = getattr(getattr(self, 'config', None), 'registration_dtype', None)
+        if precision not in (None, 'float16', 'float32'):
+            raise ValueError('unsupported fixed registration precision')
+        load_dtype = torch.float32 if precision == 'float32' else torch.float16
+        fallback_precision = {'torch_dtype': load_dtype} if precision is not None else {}
+        attention = getattr(getattr(self, 'config', None), 'registration_attention_implementation', None)
+        if attention is not None:
+            if attention not in {'eager', 'sdpa'}:
+                raise ValueError('unsupported registration attention implementation')
+            hf_common_kwargs['attn_implementation'] = attention
+        if revision:
+            hf_common_kwargs['revision'] = revision
+        if hf_access_token:
+            # Use 'token' (newer Transformers versions don't allow both).
+            hf_common_kwargs['token'] = hf_access_token
+
+        config = None
+        try:
+            config = AutoConfig.from_pretrained(model_id, **hf_common_kwargs)
+            logger.info(
+                "   AutoConfig loaded: model_type=%s is_encoder_decoder=%s",
+                getattr(config, "model_type", "unknown"),
+                getattr(config, "is_encoder_decoder", False),
+            )
+        except Exception as config_error:
+            logger.warning(f"   Failed to load AutoConfig for {model_id}: {config_error}")
+
+        model = None
+        if config is not None:
+            model_type = getattr(config, "model_type", "")
+            if model_type == "whisper":
+                from transformers import WhisperForConditionalGeneration
+                model = WhisperForConditionalGeneration.from_pretrained(
+                    model_id, torch_dtype=load_dtype, low_cpu_mem_usage=True, **hf_common_kwargs)
+            elif getattr(config, "is_encoder_decoder", False):
+                model = AutoModelForSeq2SeqLM.from_pretrained(
+                    model_id, torch_dtype=load_dtype, low_cpu_mem_usage=True, **hf_common_kwargs)
+            elif model_type in {"resnet", "vit", "efficientnet", "convnext", "deit", "swin"}:
+                try:
+                    model = AutoModelForImageClassification.from_pretrained(
+                        model_id, torch_dtype=load_dtype, low_cpu_mem_usage=True, **hf_common_kwargs)
+                except Exception as vision_error:
+                    logger.warning(f"   AutoModelForImageClassification failed ({vision_error}); falling back to AutoModel")
+                    model = AutoModel.from_pretrained(model_id, low_cpu_mem_usage=True, **fallback_precision, **hf_common_kwargs)
+
+        if model is None:
+            try:
+                # Decoder-only (GPT/Llama/etc) is the common case.
+                model = AutoModelForCausalLM.from_pretrained(
+                    model_id, torch_dtype=load_dtype, low_cpu_mem_usage=True, **hf_common_kwargs)
+            except Exception as causal_lm_error:
+                # This is the common-case loader, so its failure is usually the
+                # real root cause (e.g. a transient HF Hub error, a bad
+                # revision, a network hiccup) -- log it now, matching the
+                # config_error/vision_error blocks above and below. Without
+                # this, the exception is discarded here (a bare `except
+                # Exception:` with no `as` and no log statement previously)
+                # and only the FALLBACKS' errors ever reach the log, which are
+                # frequently misleading (e.g. AutoModelForImageClassification
+                # complaining about the wrong model class for what is, in
+                # fact, a perfectly valid causal-LM checkpoint that simply
+                # failed to load for an unrelated transient reason).
+                logger.warning(f"   AutoModelForCausalLM failed for {model_id}: {causal_lm_error}; trying fallbacks")
+                try:
+                    model = AutoModelForImageClassification.from_pretrained(
+                        model_id, torch_dtype=load_dtype, low_cpu_mem_usage=True, **hf_common_kwargs)
+                except Exception as vision_error:
+                    logger.warning(f"   AutoModelForImageClassification failed ({vision_error}); falling back to AutoModel")
+                    model = AutoModel.from_pretrained(model_id, low_cpu_mem_usage=True, **fallback_precision, **hf_common_kwargs)
+
+        model.eval()
+        logger.info(f"   Loaded model class: {model.__class__.__name__}")
+        return model
+
+    async def _handle_register_model(self, request: Dict) -> Dict:
+        from .model_turnover import run_registration
+        return await run_registration(self, request, self._handle_register_model_body)
+
+    async def _handle_register_model_body(self, request: Dict) -> Dict:
+        """Register a verified pinned ghost, or fully revalidate a local fixture.
+
+        A fingerprint lookup alone is never evidence of checkpoint identity.
+        Pinned hub descriptors permit bounded metadata-only retries after their
+        first verified load. A mutable local directory requires a full reload
+        and content check on every registration, preserving fixture support.
+        """
+        try:
+            import re
+            from pathlib import Path
+
+            fingerprint = request.get('fingerprint', '')
+            model_id = request.get('model_id', '')
+            model_class = request.get('model_class', '')
+            revision = request.get('revision')
+            hf_access_token = request.get('hf_access_token')
+
+            if any(key in request for key in ('weights_binary', 'uncached_weights', 'state_dict')):
+                raise ValueError('offered concrete state requires binary registration')
+            if not (isinstance(model_id, str) and model_id
+                    and isinstance(model_class, str) and model_class.startswith('transformers.')):
+                raise ValueError('ghost registration requires a HuggingFace model ID and class')
+            local = Path(model_id).is_dir()
+            if not local and (not isinstance(revision, str)
+                              or re.fullmatch(r'[0-9a-f]{40}', revision) is None):
+                return {
+                    'status': 'error', 'code': 'UNPINNED_MODEL_REVISION',
+                    'message': 'Ghost hub registration requires a full immutable 40-hex checkpoint revision',
+                }
+            if local and revision is not None:
+                raise ValueError('local checkpoints cannot claim a hub revision')
+            identity = self._registration_identity(
+                request, kind='local_checkpoint' if local else 'pinned_checkpoint',
+                model_id=str(Path(model_id).resolve()) if local else model_id)
+
+            from .model_cache_v23 import get_model_cache_v23
+            model_cache = get_model_cache_v23()
+
+            # (2) Coalesce concurrent registrations of the same fingerprint. The
+            # check-and-create is safe on the single-threaded loop (no await between).
+            if fingerprint not in self._registration_locks:
+                self._registration_locks[fingerprint] = asyncio.Lock()
+            async with self._registration_locks[fingerprint]:
+                # Unknown/unbound descriptors fail closed even if the lookup
+                # fingerprint already exists through a different entry point.
+                identity_match = model_cache.validate_cached_registration(
+                    fingerprint, registration_identity=identity)
+                if identity_match is False:
+                    return self._registration_conflict(fingerprint)
+                if identity_match is True and not local:
+                    return {'status': 'success', 'fingerprint': fingerprint, 'message': 'already_registered'}
+
+                logger.info(f"📝 Registering model {fingerprint[:8]} (v2.3, non-binary); loading {model_id} off the event loop")
+                from .host_load_admission import load_with_host_admission
+                model = await self._run_registration_cpu(
+                    load_with_host_admission, self._load_registration_model_sync,
+                    model_id, revision, hf_access_token,
+                    floating_dtype_bytes=(2 if getattr(getattr(self, 'config', None), 'registration_dtype', None) == 'float16'
+                                          else None))
+                if not local:
+                    observed_revision = getattr(getattr(model, 'config', None), '_commit_hash', None)
+                    if observed_revision != revision:
+                        raise ValueError('loaded checkpoint did not attest the requested immutable revision')
+
+                if not self._publish_verified_registration(
+                        model_cache, fingerprint, model, model_id, identity):
+                    # A refused registration must be an error response. Returning
+                    # success left the client believing the model was ready and turned
+                    # the real failure into "not found in cache" one request later.
+                    return self._registration_conflict(fingerprint)
+
+                logger.info(f"✅ Model {fingerprint[:8]} registered in v2.3 cache")
+                return {'status': 'success', 'fingerprint': fingerprint}
+
+        except Exception as e:
+            logger.error(f"Model registration failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+
+    async def _handle_init_model(self, request: Dict) -> Dict:
+        """Handle model initialization (warmup) request."""
+        try:
+            from .resilient_model_handler import ResilientModelHandler
+            # Use shared handler instance to ensure model cache is shared
+            if self._model_handler is None:
+                self._model_handler = ResilientModelHandler(gpu_id=0)
+                # Use executor's model_cache if available
+                if hasattr(self.executor, 'model_cache') and self.executor.model_cache:
+                    self._model_handler.model_cache = self.executor.model_cache
+            return await self._model_handler._init_model(request)
+        except Exception as e:
+            logger.error(f"Model initialization failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+    
+    async def _cleanup_task(self, execution_key: tuple) -> None:
+        """Expire a recorded outcome after the configured retention window."""
+        await asyncio.sleep(self.execution_result_retention_seconds)
+        async with self._task_lock:
+            self._pending_tasks.pop(execution_key, None)
+            self._task_results.pop(execution_key, None)
+            logger.debug("Expired execution result %s", execution_key)
+
+    @staticmethod
+    def _execution_not_found(execution_id: str) -> Dict:
+        return {
+            'status': 'error',
+            'code': 'EXECUTION_NOT_FOUND',
+            'reason': 'not_found_or_expired',
+            'execution_id': execution_id,
+            'message': f'Execution {execution_id} was not found or its result expired',
+        }
+    
+    async def _handle_query_result(self, request: Dict) -> Dict:
+        """Query a caller-supplied async execution identifier."""
+        execution_id = request.get('execution_id', '')
+        if not isinstance(execution_id, str) or not execution_id:
+            return {
+                'status': 'error',
+                'code': 'INVALID_EXECUTION_ID',
+                'reason': 'invalid_execution_id',
+                'message': 'execution_id must be a non-empty string',
+            }
+        session_id = request.get('session_id')
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        execution_key = (session_id, execution_id)
+
+        logger.debug("Querying result for execution %s", execution_id)
+        
+        async with self._task_lock:
+            # Check if result is ready
+            if execution_key in self._task_results:
+                result = self._task_results[execution_key]
+                logger.info("✅ Result ready for execution %s", execution_id)
+                return result
+            
+            # Check if task is still pending
+            if execution_key in self._pending_tasks:
+                task = self._pending_tasks[execution_key]
+                if not task.done():
+                    return {
+                        'status': 'pending',
+                        'execution_id': execution_id,
+                        'message': 'Still executing, try again later'
+                    }
+            
+            # Task not found
+            return self._execution_not_found(execution_id)
+
+    @staticmethod
+    def _stale_epoch_response(session_id: str, epoch: Any, message: str) -> Dict:
+        return {
+            'status': 'error',
+            'code': 'STALE_EPOCH',
+            'reason': 'stale_epoch',
+            'session_id': session_id,
+            'epoch': epoch,
+            'message': message,
+        }
+
+    def _accept_request_epoch(
+        self, request: Dict, session_id: Optional[str]
+    ) -> Optional[Dict]:
+        """Advance/check one session's optional epoch, returning an error response."""
+        if 'epoch' not in request or request.get('epoch') is None:
+            return None
+        epoch = request.get('epoch')
+        if not session_id:
+            return {
+                'status': 'error',
+                'code': 'SESSION_ID_REQUIRED',
+                'reason': 'missing_session_id',
+                'message': 'an epoch-bearing request requires session_id',
+            }
+
+        from djinn.errors import StaleEpochError
+
+        session_mgr = get_session_manager()
+        try:
+            if session_id not in session_mgr.sessions:
+                session_mgr.create_session(session_id=session_id)
+            session_mgr.accept_epoch(session_id, epoch)
+            session_info = session_mgr.get_session_info(session_id)
+            if session_info and session_info['state'] == 'cleaned':
+                session_mgr.create_session(session_id=session_id)
+        except StaleEpochError as exc:
+            return self._stale_epoch_response(session_id, epoch, str(exc))
+        except (TypeError, ValueError, RuntimeError) as exc:
+            return {
+                'status': 'error',
+                'code': 'INVALID_EPOCH',
+                'reason': 'invalid_epoch',
+                'session_id': session_id,
+                'epoch': epoch,
+                'message': str(exc),
+            }
+        return None
+
+    async def _handle_fence(self, request: Dict) -> Dict:
+        """Monotonically fence a logical session at a caller-supplied epoch."""
+        session_id = request.get('session_id')
+        from .completion_safe_launch import offloop_enabled, offloop_session_busy
+        if offloop_enabled() and offloop_session_busy(self, session_id):
+            return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
+                    'message': 'fence requires this session request/close to finish'}
+        if not session_id:
+            return {
+                'status': 'error',
+                'code': 'SESSION_ID_REQUIRED',
+                'reason': 'missing_session_id',
+                'message': 'FENCE requires session_id',
+            }
+        if 'epoch' not in request:
+            return {
+                'status': 'error',
+                'code': 'INVALID_EPOCH',
+                'reason': 'invalid_epoch',
+                'session_id': session_id,
+                'message': 'FENCE requires epoch',
+            }
+        error = self._accept_request_epoch(request, session_id)
+        if error is not None:
+            return error
+        current = get_session_manager().get_session_info(session_id)['epoch']
+        return {
+            'status': 'success',
+            'session_id': session_id,
+            'epoch': current,
+        }
+    
+    async def _handle_signal_phase(self, request: Dict) -> Dict:
+        """Handle semantic phase signal from client for proactive KV management."""
+        try:
+            session_id = request.get('session_id')
+            from .completion_safe_launch import offloop_enabled, offloop_session_busy
+            if offloop_enabled() and offloop_session_busy(self, session_id):
+                return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
+                        'message': 'phase changes require this session request/close to finish'}
+            phase = request.get('phase', '').upper()
+            estimated_resume_ms = request.get('estimated_resume_ms')
+            
+            if not session_id:
+                return {'status': 'error', 'message': 'Missing session_id'}
+            epoch_error = self._accept_request_epoch(request, session_id)
+            if epoch_error is not None:
+                return epoch_error
+            
+            logger.debug(f"Signal phase: {phase} for session {session_id[:12]}, "
+                       f"estimated_resume_ms={estimated_resume_ms}")
+            
+            # Record signal reception
+            try:
+                from .memory_metrics import get_metrics
+                metrics = get_metrics()
+                metrics.record_semantic_signal(phase)
+            except Exception as e:
+                logger.debug(f"Could not record signal metric: {e}")
+            
+            # Mark session as signal-managed (skip 1-second timeout fallback)
+            # TIER 2 OPTIMIZATION: Pass estimated_resume_ms for prefetch scheduling
+            try:
+                from .semantic_idle_detector import get_activity_tracker
+                tracker = get_activity_tracker()
+                if tracker:
+                    tracker.mark_signal_managed(session_id, estimated_resume_ms or 0)
+            except Exception as e:
+                logger.debug(f"Could not mark signal-managed: {e}")
+            
+            # Delegate to AgentPhaseHandler
+            from djinn.handlers.agent_handler import AgentPhaseHandler
+            
+            # Lazy-load handler instance
+            if not hasattr(self, '_phase_handler'):
+                self._phase_handler = AgentPhaseHandler()
+                logger.info("Loaded AgentPhaseHandler for semantic scheduling")
+            
+            # Build hints dict
+            hints = {}
+            if estimated_resume_ms:
+                hints['estimated_resume_ms'] = estimated_resume_ms
+            
+            # Delegate to handler
+            response = await self._phase_handler.on_phase_signal(session_id, phase, hints)
+            return response
+        
+        except Exception as e:
+            logger.error(f"Signal phase handler error: {e}")
+            return {'status': 'error', 'message': str(e)}
+    
+    def _handle_background_task_result(self, task: asyncio.Task, task_name: str) -> None:
+        """
+        Handle completion of fire-and-forget background tasks.
+        
+        HARDENED: Ensures exceptions in background tasks are logged, not silently swallowed.
+        """
+        try:
+            # Check if task had an exception
+            exc = task.exception()
+            if exc is not None:
+                logger.error(f"Background task '{task_name}' failed with exception: {exc}", exc_info=exc)
+        except asyncio.CancelledError:
+            logger.debug(f"Background task '{task_name}' was cancelled")
+        except asyncio.InvalidStateError:
+            # Task not done yet (shouldn't happen in done callback)
+            pass
+    
+    async def _handle_execute_batch(self, request: Dict) -> Dict:
+        """Handle batch execution request - execute multiple models/inputs in one pass."""
+        try:
+            # Extract batch requests
+            batch_requests = request.get('batch', [])
+            
+            if not batch_requests:
+                return {'status': 'error', 'message': 'Empty batch'}
+            
+            logger.info(f"📦 Executing batch of {len(batch_requests)} requests")
+            
+            # Group by model fingerprint for efficient execution
+            by_model: Dict[str, List] = {}
+            for i, req in enumerate(batch_requests):
+                fp = req.get('fingerprint', '')
+                if fp not in by_model:
+                    by_model[fp] = []
+                by_model[fp].append((i, req))
+            
+            # Execute each model's batch
+            from .hybrid_executor import get_hybrid_executor
+            from .model_cache_v23 import get_model_cache_v23
+            
+            results = {}
+            session_mgr = get_session_manager()
+            model_cache = get_model_cache_v23()
+            executor = get_hybrid_executor()
+            
+            for fingerprint, indexed_reqs in by_model.items():
+                # Get model
+                model = model_cache.get_model(fingerprint)
+                if model is None:
+                    for idx, req in indexed_reqs:
+                        results[idx] = {
+                            'status': 'error',
+                            'message': f'Model {fingerprint} not found'
+                        }
+                    continue
+                
+                # Stack inputs for batching
+                import torch
+                batch_inputs = {}
+                for key in indexed_reqs[0][1].get('inputs', {}).keys():
+                    # Stack all values for this key
+                    values = [req[1]['inputs'][key] for _, req in indexed_reqs]
+                    if isinstance(values[0], torch.Tensor):
+                        batch_inputs[key] = torch.cat(values, dim=0)
+                    else:
+                        batch_inputs[key] = values[0]  # Use first value for non-tensors
+                
+                # Execute batch
+                first_req = indexed_reqs[0][1]
+                kv_bytes = self._estimate_kv_bytes(fingerprint, first_req)
+                expected_tokens = first_req.get('_expected_tokens')
+                session_id = session_mgr.create_session(
+                    max_session_bytes=kv_bytes,
+                    model_kv_bytes=kv_bytes,
+                    expected_tokens=expected_tokens,
+                )
+                batch_output, metrics = await executor.execute_with_lazy_outputs(
+                    model=model,
+                    inputs=batch_inputs,
+                    session_id=session_id,
+                    return_lazy=False,
+                    execution_phase=None
+                )
+                
+                # Split batch output back to individual results
+                batch_size = len(indexed_reqs)
+                for i, (idx, req) in enumerate(indexed_reqs):
+                    # Extract item i from batch output
+                    if isinstance(batch_output, dict):
+                        item_output = {k: v[i] if isinstance(v, torch.Tensor) else v 
+                                      for k, v in batch_output.items()}
+                    elif isinstance(batch_output, torch.Tensor):
+                        item_output = batch_output[i]
+                    else:
+                        item_output = batch_output
+                    
+                    results[idx] = {
+                        'status': 'success',
+                        'result': item_output,
+                        'metrics': {
+                            'duration_ms': metrics.duration_ms / batch_size,  # Amortized
+                            'batch_size': batch_size
+                        }
+                    }
+                
+                logger.info(f"✅ Batch execution complete: {len(indexed_reqs)} items, {metrics.duration_ms:.2f}ms total")
+            
+            return {
+                'status': 'success',
+                'batch_results': [results.get(i, {'status': 'error', 'message': 'Missing result'}) 
+                                 for i in range(len(batch_requests))]
+            }
+        
+        except Exception as e:
+            logger.error(f"Batch execution failed: {e}")
+            return {'status': 'error', 'message': str(e)}
+    
+    async def _handle_warmup_gpu(self, request: Dict) -> Dict:
+        """Handle GPU warmup request (one-time, server-wide)."""
+        try:
+            from .server_state import ServerState
+            server_state = ServerState.get_instance()
+            success = server_state.warmup_gpu()
+            
+            if success:
+                return {
+                    'status': 'success',
+                    'message': 'GPU warmed up successfully',
+                    'already_warmed': server_state.is_gpu_warmed()
+                }
+            else:
+                return {
+                    'status': 'error',
+                    'message': 'GPU warmup failed'
+                }
+        except Exception as e:
+            logger.error(f"GPU warmup failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+
+    async def _handle_get_capabilities(self, request: Dict) -> Dict:
+        """Handle GET_CAPABILITIES request from client for initialization."""
+        try:
+            from djinn.wire.transport.protocol import (
+                WIRE_PROTOCOL_MIN_VERSION,
+                WIRE_PROTOCOL_VERSION,
+            )
+            client_min = request.get('protocol_min_version')
+            client_max = request.get('protocol_max_version')
+            if client_min is not None or client_max is not None:
+                if (
+                    isinstance(client_min, bool) or not isinstance(client_min, int)
+                    or isinstance(client_max, bool) or not isinstance(client_max, int)
+                    or client_min > client_max
+                ):
+                    return {
+                        'status': 'error', 'code': 'INCOMPATIBLE_VERSION',
+                        'reason': 'invalid_version_range',
+                        'message': 'client protocol version range is invalid',
+                    }
+                negotiated = min(WIRE_PROTOCOL_VERSION, client_max)
+                if negotiated < max(WIRE_PROTOCOL_MIN_VERSION, client_min):
+                    return {
+                        'status': 'error', 'code': 'INCOMPATIBLE_VERSION',
+                        'reason': 'no_common_version',
+                        'server_protocol_min_version': WIRE_PROTOCOL_MIN_VERSION,
+                        'server_protocol_max_version': WIRE_PROTOCOL_VERSION,
+                        'message': 'client and worker have no common wire protocol version',
+                    }
+            else:
+                # Legacy clients are accepted during the draft transition and
+                # receive the version range, but cannot claim negotiation.
+                negotiated = None
+            version_fields = {
+                'protocol_min_version': WIRE_PROTOCOL_MIN_VERSION,
+                'protocol_max_version': WIRE_PROTOCOL_VERSION,
+                'protocol_version': negotiated,
+            }
+            if getattr(self, '_resource_reporter', None) is None:
+                from .resource_report import ResourceReporter
+                self._resource_reporter = ResourceReporter(
+                    getattr(self, 'node_id', 'unknown')
+                )
+            version_fields['worker_generation'] = int(
+                os.environ.get('DJINN_WORKER_GENERATION', '1')
+            )
+            version_fields['worker_process_epoch'] = self._resource_reporter.process_epoch
+            # Return server capabilities gathered at startup
+            if self.capabilities is None:
+                logger.warning("Capabilities not yet initialized")
+                return {
+                    'status': 'success',
+                    'gpu_count': 0,
+                    'gpus': [],
+                    'networks': [],
+                    'total_memory_gb': 0,
+                    'supported_transports': ['tcp'],
+                    'hostname': 'unknown',
+                    'node_id': getattr(self, 'node_id', 'unknown'),
+                    **version_fields,
+                }
+            
+            # Convert capabilities object to dict
+            from dataclasses import asdict
+            try:
+                caps_dict = asdict(self.capabilities)
+                caps_dict['node_id'] = self.node_id
+                return {
+                    'status': 'success',
+                    **version_fields,
+                    **caps_dict
+                }
+            except Exception:
+                # Fallback: manual conversion
+                return {
+                    'status': 'success',
+                    'gpu_count': getattr(self.capabilities, 'gpu_count', 0),
+                    'gpus': getattr(self.capabilities, 'gpus', []),
+                    'networks': getattr(self.capabilities, 'networks', []),
+                    'total_memory_gb': getattr(self.capabilities, 'total_memory_gb', 0),
+                    'supported_transports': ['tcp'],
+                    'hostname': getattr(self.capabilities, 'hostname', 'unknown'),
+                    'node_id': self.node_id,
+                    **version_fields,
+                }
+        except Exception as e:
+            logger.error(f"Failed to handle GET_CAPABILITIES: {e}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+
+    async def _handle_resource_report(self, request: Dict) -> Dict:
+        """Return one monotonic, completed worker resource sample."""
+        if not hasattr(self, '_resource_reporter'):
+            from .resource_report import ResourceReporter
+            self._resource_reporter = ResourceReporter(self.node_id)
+        return self._resource_reporter.sample(self)
+
+    async def _handle_export_state(self, request: Dict) -> Dict:
+        """Export explicit state without changing source ownership."""
+        session_id = request.get('session_id')
+        if not session_id or 'epoch' not in request:
+            return {
+                'status': 'error', 'code': 'INVALID_TRANSFER',
+                'message': 'EXPORT_STATE requires session_id and epoch',
+            }
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        try:
+            from .persistent_state_store import get_persistent_state_store
+            store = get_persistent_state_store()
+            action = request.get('action', 'prepare')
+            if action == 'commit':
+                return store.commit_export(
+                    session_id, int(request['epoch']), request.get('bundle_digest')
+                )
+            if action == 'abort':
+                return store.abort_export(
+                    session_id, int(request['epoch']), request.get('bundle_digest')
+                )
+            if action != 'prepare':
+                raise ValueError(f"unsupported export action {action!r}")
+            bundle = store.export_session(
+                session_id, int(request['epoch'])
+            )
+            return {
+                'status': 'success', 'schema': bundle.schema,
+                'session_id': bundle.session_id, 'epoch': bundle.epoch,
+                'manifest': list(bundle.manifest),
+                'bundle_digest': bundle.digest,
+                'bundle_data': bundle.payload,
+            }
+        except Exception as exc:
+            return {'status': 'error', 'code': 'STATE_EXPORT_FAILED', 'message': str(exc)}
+
+    async def _handle_import_state(self, request: Dict) -> Dict:
+        """Validate and atomically publish an exported explicit-state bundle."""
+        session_id = request.get('session_id')
+        if not session_id or 'epoch' not in request:
+            return {
+                'status': 'error', 'code': 'INVALID_TRANSFER',
+                'message': 'IMPORT_STATE requires session_id and epoch',
+            }
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        try:
+            from .persistent_state_store import get_persistent_state_store
+            from .state_transfer import STATE_TRANSFER_SCHEMA, StateTransferBundle
+            if request.get('schema') != STATE_TRANSFER_SCHEMA:
+                raise ValueError(f"unsupported state-transfer schema {request.get('schema')!r}")
+            bundle = StateTransferBundle(
+                schema=request['schema'], session_id=session_id,
+                epoch=int(request['epoch']), manifest=tuple(request.get('manifest', [])),
+                payload=request.get('bundle_data'), digest=request.get('bundle_digest'),
+            )
+            return get_persistent_state_store().import_session(bundle)
+        except Exception as exc:
+            return {'status': 'error', 'code': 'STATE_IMPORT_FAILED', 'message': str(exc)}
+
+    async def _handle_persistent_state(self, msg_type, request: Dict) -> Dict:
+        """Serve the explicit persistent-state contract (0x13-0x16).
+
+        The worker, not the client, is where ownership has to hold: a client-side
+        check is only advice. A missing state is reported with reason
+        'not_found' so the caller raises instead of reading zeros.
+
+        There is deliberately no park/unpark message. Parking is a runtime
+        decision and must not be reachable from a client request.
+        """
+        from .persistent_state_store import (
+            StateNotFound,
+            StateOwnershipViolation,
+            get_persistent_state_store,
+        )
+        from .transport.protocol import MessageType
+
+        store = get_persistent_state_store()
+        state_id = request.get('state_id')
+        session_id = request.get('session_id')
+        if not state_id or not session_id:
+            return {
+                'status': 'error',
+                'message': 'state_id and session_id are required',
+            }
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+
+        try:
+            if msg_type == MessageType.PERSIST_STATE:
+                tensor = request.get('tensor')
+                if not torch.is_tensor(tensor):
+                    return {'status': 'error', 'message': 'PERSIST_STATE requires a tensor'}
+                entry = store.persist(
+                    state_id=state_id,
+                    session_id=session_id,
+                    tensor=tensor,
+                    name=request.get('name'),
+                )
+                return {
+                    'status': 'success', 'bytes': entry.nbytes, 'version': entry.version
+                }
+
+            if msg_type == MessageType.READ_STATE:
+                tensor, version = store.read_versioned(
+                    state_id=state_id, session_id=session_id
+                )
+                return {'status': 'success', 'tensor': tensor, 'version': version}
+
+            if msg_type == MessageType.WRITE_STATE:
+                tensor = request.get('tensor')
+                if not torch.is_tensor(tensor):
+                    return {'status': 'error', 'message': 'WRITE_STATE requires a tensor'}
+                entry = store.write(
+                    state_id=state_id, session_id=session_id, tensor=tensor
+                )
+                return {
+                    'status': 'success', 'bytes': entry.nbytes, 'version': entry.version
+                }
+
+            if msg_type == MessageType.RELEASE_STATE:
+                existed = store.release(state_id=state_id, session_id=session_id)
+                return {'status': 'success', 'released': existed}
+
+            return {
+                'status': 'error',
+                'message': f'unsupported persistent-state message 0x{int(msg_type):02x}',
+            }
+
+        except StateNotFound as exc:
+            return {'status': 'error', 'reason': 'not_found', 'message': str(exc)}
+        except StateOwnershipViolation as exc:
+            return {'status': 'error', 'message': str(exc)}
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.error(f"Persistent-state operation failed: {exc}")
+            return {'status': 'error', 'message': str(exc)}
+
+    async def _handle_compare_and_swap_state(self, request: Dict) -> Dict:
+        """Atomically publish a versioned set of explicit-state tensors."""
+        from .persistent_state_store import (
+            StateNotFound,
+            StateOwnershipViolation,
+            StateTransitionCollision,
+            StateVersionConflict,
+            get_persistent_state_store,
+        )
+
+        session_id = request.get("session_id")
+        tensors = request.get("tensors")
+        expected_versions = request.get("expected_versions")
+        transition_id = request.get("transition_id")
+        transition_digest = request.get("transition_digest")
+        if (
+            not session_id
+            or not transition_id
+            or not transition_digest
+            or request.get("epoch") is None
+        ):
+            return {
+                "status": "error",
+                "code": "INVALID_STATE_TRANSITION",
+                "message": (
+                    "session_id, epoch, transition_id, and transition_digest are required"
+                ),
+            }
+        if not isinstance(tensors, dict) or not isinstance(expected_versions, dict):
+            return {
+                "status": "error",
+                "code": "INVALID_STATE_TRANSITION",
+                "message": "tensors and expected_versions must be dictionaries",
+            }
+        if set(tensors) != set(expected_versions) or not tensors:
+            return {
+                "status": "error",
+                "code": "INVALID_STATE_TRANSITION",
+                "message": "tensor and expected-version state IDs must match and be non-empty",
+            }
+        if any(not torch.is_tensor(tensor) for tensor in tensors.values()):
+            return {
+                "status": "error",
+                "code": "INVALID_STATE_TRANSITION",
+                "message": "every state transition value must be a tensor",
+            }
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        try:
+            from djinn.core.state_transition import state_transition_digest
+
+            observed_digest = state_transition_digest(
+                session_id=session_id,
+                transition_id=transition_id,
+                expected_versions=expected_versions,
+                tensors=tensors,
+            )
+            if observed_digest != transition_digest:
+                return {
+                    "status": "error",
+                    "code": "STATE_TRANSITION_DIGEST_MISMATCH",
+                    "reason": "digest_mismatch",
+                    "message": "state transition digest does not match its decoded bytes",
+                }
+            updates = {
+                state_id: (expected_versions[state_id], tensor)
+                for state_id, tensor in tensors.items()
+            }
+            session_manager = get_session_manager()
+            store = get_persistent_state_store()
+            # Staging a transition can include synchronized H2D copies. Keep
+            # that blocking work off the asyncio request loop; the store still
+            # owns validation, deterministic locking, the epoch guard, and the
+            # single publication point inside this worker thread.
+            from .owned_thread import run_owned_thread
+            result, cancellation = await run_owned_thread(
+                store.compare_and_swap_many,
+                session_id=session_id,
+                updates=updates,
+                transition_id=transition_id,
+                transition_digest=transition_digest,
+                publication_guard=lambda: session_manager.publication_guard(
+                    session_id, request["epoch"]
+                ),
+            )
+            if cancellation is not None:
+                raise cancellation
+            return result
+        except StateVersionConflict as exc:
+            return {
+                "status": "error",
+                "code": "STATE_VERSION_CONFLICT",
+                "reason": "version_conflict",
+                "state_id": exc.state_id,
+                "expected_version": exc.expected,
+                "actual_version": exc.actual,
+                "message": str(exc),
+            }
+        except StateTransitionCollision as exc:
+            return {
+                "status": "error",
+                "code": "STATE_TRANSITION_COLLISION",
+                "reason": "transition_id_collision",
+                "message": str(exc),
+            }
+        except StateNotFound as exc:
+            return {"status": "error", "reason": "not_found", "message": str(exc)}
+        except StateOwnershipViolation as exc:
+            return {"status": "error", "reason": "ownership", "message": str(exc)}
+        except (TypeError, ValueError) as exc:
+            return {
+                "status": "error",
+                "code": "INVALID_STATE_TRANSITION",
+                "message": str(exc),
+            }
+
+    async def _handle_execute_state_program(self, request: Dict) -> Dict:
+        """Execute a bounded declarative DAG and atomically publish its outputs."""
+        from .persistent_state_store import (
+            StateNotFound,
+            StateOwnershipViolation,
+            StateTransitionCollision,
+            StateVersionConflict,
+            get_persistent_state_store,
+        )
+        from .state_program_executor import (
+            InvalidStateProgram,
+            execute_state_program,
+            execute_state_program_batch,
+        )
+
+        session_id = request.get("session_id")
+        if not session_id or request.get("epoch") is None:
+            return {
+                "status": "error",
+                "code": "INVALID_STATE_PROGRAM",
+                "message": "session_id and epoch are required",
+            }
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        session_manager = get_session_manager()
+        try:
+            from .gpu_serialization import gpu_execution_guard
+
+            executor_fn = (
+                execute_state_program_batch
+                if "steps" in request
+                else execute_state_program
+            )
+            async with gpu_execution_guard(phase="state_program"):
+                worker = asyncio.create_task(
+                    asyncio.to_thread(
+                        executor_fn,
+                        store=get_persistent_state_store(),
+                        executor=self._get_subgraph_executor(),
+                        request=request,
+                        publication_guard=lambda: session_manager.publication_guard(
+                            session_id, request["epoch"]
+                        ),
+                    ),
+                )
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError as cancellation:
+                    # Cancelling to_thread's awaiter does not stop its thread.
+                    # Preserve this task as a join handle and keep the GPU guard
+                    # until work finishes, even under repeated caller cancellation.
+                    joined = asyncio.gather(worker, return_exceptions=True)
+                    while not joined.done():
+                        try:
+                            await asyncio.shield(joined)
+                        except asyncio.CancelledError:
+                            pass
+                    # Retrieve a possible worker error without replacing the
+                    # caller's cancellation. This is completion, not immediate abort.
+                    joined.result()
+                    raise cancellation
+        except StateVersionConflict as exc:
+            return {
+                "status": "error",
+                "code": "STATE_VERSION_CONFLICT",
+                "reason": "version_conflict",
+                "state_id": exc.state_id,
+                "expected_version": exc.expected,
+                "actual_version": exc.actual,
+                "message": str(exc),
+            }
+        except StateTransitionCollision as exc:
+            return {
+                "status": "error",
+                "code": "STATE_TRANSITION_COLLISION",
+                "reason": "transition_id_collision",
+                "message": str(exc),
+            }
+        except StateNotFound as exc:
+            return {"status": "error", "reason": "not_found", "message": str(exc)}
+        except StateOwnershipViolation as exc:
+            return {"status": "error", "reason": "ownership", "message": str(exc)}
+        except InvalidStateProgram as exc:
+            return {
+                "status": "error",
+                "code": "INVALID_STATE_PROGRAM",
+                "reason": "invalid_program",
+                "message": str(exc),
+            }
+
+    def _ensure_tensor_process_runtime(self):
+        runtime = getattr(self, "_tensor_process_runtime", None)
+        if runtime is not None:
+            return runtime
+        from .persistent_state_store import get_persistent_state_store
+        from .resource_report import ResourceReporter
+        from .session_manager import get_session_manager
+        from .tensor_process_runtime import TensorProcessRuntime
+
+        sessions = get_session_manager()
+        store = get_persistent_state_store()
+        reporter = getattr(self, "_resource_reporter", None)
+        if reporter is None:
+            reporter = ResourceReporter(getattr(self, "node_id", "unknown"))
+            self._resource_reporter = reporter
+        runtime = TensorProcessRuntime(
+            device=store.device,
+            sessions=sessions,
+            store=store,
+            worker_generation=int(os.environ.get("DJINN_WORKER_GENERATION", "1")),
+            worker_process_epoch=reporter.process_epoch,
+            worker_id=str(getattr(self, "node_id", "unknown")),
+        )
+        self._tensor_process_runtime = runtime
+        return runtime
+
+    async def _handle_tensor_process_adopt(self, request: Dict) -> Dict:
+        session_id = request.get("session_id")
+        epoch_request = dict(request)
+        if "epoch" not in epoch_request and request.get("session_epoch") is not None:
+            epoch_request["epoch"] = request["session_epoch"]
+        if not session_id or epoch_request.get("epoch") is None:
+            return {
+                "status": "error",
+                "code": "UNKNOWN_IDENTITY",
+                "message": "session_id and session_epoch are required",
+            }
+        epoch_error = self._accept_request_epoch(epoch_request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        return await self._run_tensor_process("adopt", request)
+
+    async def _handle_tensor_process_execute(self, request: Dict) -> Dict:
+        session_id = request.get("session_id")
+        epoch_request = dict(request)
+        if "epoch" not in epoch_request and request.get("session_epoch") is not None:
+            epoch_request["epoch"] = request["session_epoch"]
+        if not session_id or epoch_request.get("epoch") is None:
+            return {
+                "status": "error",
+                "code": "UNKNOWN_IDENTITY",
+                "message": "session_id and session_epoch are required",
+            }
+        epoch_error = self._accept_request_epoch(epoch_request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        return await self._run_tensor_process("execute", request)
+
+    async def _run_tensor_process(self, op: str, request: Dict) -> Dict:
+        from .gpu_serialization import gpu_execution_guard
+        from .tensor_process_runtime import TensorProcessError
+        from .compiler_selective_capsule import (
+            SelectiveCertificationError, SelectiveExecutionError,
+        )
+        from .guarded_semantic_capsule import CapsuleGuardMismatch
+        from .persistent_state_store import StateTransitionCollision, StateVersionConflict
+        from djinn.errors import StaleEpochError
+
+        runtime = self._ensure_tensor_process_runtime()
+        method = runtime.adopt if op == "adopt" else runtime.execute
+        try:
+            async with gpu_execution_guard(phase=f"tensor_process_{op}"):
+                # Same GPU lock already serializes device work; a thread hop
+                # added milliseconds without extra concurrency. Keep the
+                # event-loop wait on the guard, run the Tensor Process body
+                # on this worker thread.
+                return method(request)
+        except TensorProcessError as exc:
+            return {"status": "error", "code": exc.code, "message": str(exc)}
+        except StaleEpochError as exc:
+            return self._stale_epoch_response(
+                request.get("session_id"), request.get("session_epoch"), str(exc),
+            )
+        except StateTransitionCollision as exc:
+            return {
+                "status": "error",
+                "code": "STATE_TRANSITION_COLLISION",
+                "reason": "transition_id_collision",
+                "message": str(exc),
+            }
+        except StateVersionConflict as exc:
+            return {
+                "status": "error",
+                "code": "STALE_DATA_VERSION",
+                "message": str(exc),
+            }
+        except (SelectiveCertificationError, SelectiveExecutionError, CapsuleGuardMismatch) as exc:
+            return {
+                "status": "error",
+                "code": "TENSOR_PROCESS_REFUSED",
+                "message": str(exc),
+            }
+
+    def _get_subgraph_executor(self):
+        """Lazily build the subgraph executor this server reuses per request."""
+        executor = getattr(self, '_subgraph_executor', None)
+        if executor is None:
+            from .subgraph_executor import SubgraphExecutor
+
+            executor = SubgraphExecutor(gpu_id=0)
+            self._subgraph_executor = executor
+        return executor
+
+    async def _handle_execute_subgraph_raw(self, reader, writer, addr):
+        """Execute a client-captured subgraph and return its output tensor.
+
+        This is the worker half of ``LazyTensor.materialize()``. The byte was
+        already being sent by DjinnCoordinator.execute_remote_subgraph, but no
+        handler existed, so materialization could only ever have worked against
+        a test double.
+
+        Framing, matching the client's reader exactly:
+            request  [0x03][8-byte length][FastSerializer subgraph payload]
+            result   [0x04][4-byte profiling length][profiling JSON]
+                           [4-byte tensor length][serialized tensor]
+            error    [0x05][4-byte length][utf-8 message]
+        """
+        from contextlib import ExitStack
+
+        borrow_stack = ExitStack()
+        try:
+            length_bytes = await asyncio.wait_for(reader.readexactly(8), timeout=30.0)
+            length = int.from_bytes(length_bytes, 'big')
+            if length > 8 * 1024 * 1024 * 1024:
+                raise ValueError(f"Subgraph payload too large: {length} bytes")
+
+            payload = await asyncio.wait_for(
+                reader.readexactly(length), timeout=300.0
+            )
+            logger.info(
+                f"📥 Handling EXECUTE_SUBGRAPH ({length} bytes) from {addr}"
+            )
+
+            from djinn.wire.fast_serialization import FastSerializer
+            from djinn.wire.serialization import serialize_tensor
+
+            message, input_tensors = FastSerializer.deserialize_subgraph(payload)
+
+            # The executor keys its tensor context by int object id, but the
+            # output id arrives as a string through the metadata JSON. Left as a
+            # string it misses every entry and raises KeyError after the whole
+            # subgraph has already run.
+            output_id = message.output_id
+            if isinstance(output_id, str) and output_id.lstrip('-').isdigit():
+                output_id = int(output_id)
+
+            # Inputs the client referenced instead of sending: resolve them from
+            # this worker's persistent-state store. Ownership is checked per
+            # reference, and a parked value is restored here, so designated state
+            # is consumed in place with no round trip and no bytes leaving.
+            state_inputs = getattr(message, 'state_inputs', None) or {}
+            if state_inputs:
+                from .persistent_state_store import get_persistent_state_store
+
+                store = get_persistent_state_store()
+                for tensor_id_str, reference in state_inputs.items():
+                    input_tensors[tensor_id_str] = borrow_stack.enter_context(
+                        store.borrow_for_execution(
+                            state_id=reference['state_id'],
+                            session_id=reference['session_id'],
+                        )
+                    )
+                logger.info(
+                    f"🔗 Resolved {len(state_inputs)} persistent-state input(s) locally"
+                )
+
+            subgraph_request = {
+                'operations': message.operations,
+                'output_id': output_id,
+                'input_tensors': input_tensors,
+            }
+            from djinn.wire.traffic_accounting import (
+                frame_payload_sha256,
+                record_application_frame,
+                tensor_payload_bytes,
+            )
+            traffic_request_id = str(getattr(message, 'graph_id', None) or 'subgraph')
+            record_application_frame(
+                endpoint="server",
+                direction="client_to_server",
+                message_type=0x03,
+                serialized_frame_bytes=1 + 8 + len(payload),
+                logical_tensor_payload_bytes=tensor_payload_bytes(input_tensors),
+                request_id=traffic_request_id,
+                frame_sha256=frame_payload_sha256(payload),
+            )
+
+            executor = self._get_subgraph_executor()
+            start = time.time()
+            # Executed inline: the dispatcher and its CUDA context are not known
+            # to be thread-safe, and correctness matters more here than keeping
+            # this connection's accept loop free.
+            result = executor.execute(subgraph_request, input_tensors)
+            duration_ms = (time.time() - start) * 1000.0
+            # Record completion of all worker-local uses as soon as execution
+            # returns. The state store keeps CUDA storage pinned behind events;
+            # response serialization and socket backpressure need not extend the
+            # logical borrow lifetime.
+            borrow_stack.close()
+
+            if not torch.is_tensor(result):
+                raise TypeError(
+                    f"subgraph executor returned {type(result).__name__}, expected a tensor"
+                )
+
+            profiling_json = json.dumps({'server_execute_ms': duration_ms}).encode('utf-8')
+            tensor_bytes = serialize_tensor(result)
+            record_application_frame(
+                endpoint="server",
+                direction="server_to_client",
+                message_type=0x03,
+                serialized_frame_bytes=(
+                    1 + 4 + len(profiling_json) + 4 + len(tensor_bytes)
+                ),
+                logical_tensor_payload_bytes=tensor_payload_bytes(result),
+                request_id=traffic_request_id,
+                status="success",
+                frame_sha256=frame_payload_sha256(profiling_json, tensor_bytes),
+            )
+
+            # NOT `.transport.protocol` (djinn/server/transport/protocol.py) --
+            # that module is a backward-compat shim that only re-exports
+            # MessageType (see its own docstring), not SubgraphReplyType,
+            # which lives solely in the canonical djinn.wire.transport.protocol.
+            # The wrong import here silently ImportError'd every successful
+            # EXECUTE_SUBGRAPH_RAW reply, which the broad `except Exception`
+            # below then reported as if execution itself had failed.
+            from djinn.wire.transport.protocol import SubgraphReplyType
+            writer.write(bytes([SubgraphReplyType.RESULT]))
+            writer.write(len(profiling_json).to_bytes(4, 'big'))
+            writer.write(profiling_json)
+            writer.write(len(tensor_bytes).to_bytes(4, 'big'))
+            writer.write(tensor_bytes)
+            await writer.drain()
+
+            logger.info(
+                f"✅ EXECUTE_SUBGRAPH complete in {duration_ms:.1f}ms "
+                f"({len(message.operations)} ops, result {tuple(result.shape)})"
+            )
+
+        except Exception as e:
+            logger.error(f"Subgraph execution failed: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+            try:
+                error_bytes = str(e).encode('utf-8')
+                # Same wrong-shim-module bug as the RESULT path above -- this
+                # is the fallback error reply, and it had the identical
+                # ImportError, so a genuine execution failure ALSO sent
+                # nothing back, leaving the client blocked on readexactly(1)
+                # until the connection closed ("0 bytes read on a total of
+                # 1 expected bytes").
+                from djinn.wire.transport.protocol import SubgraphReplyType
+                writer.write(bytes([SubgraphReplyType.ERROR]))
+                writer.write(len(error_bytes).to_bytes(4, 'big'))
+                writer.write(error_bytes)
+                await writer.drain()
+            except Exception as send_error:
+                logger.error(f"Failed to send subgraph error response: {send_error}")
+        finally:
+            # Also releases partially resolved inputs and failed executions.
+            borrow_stack.close()
+
+    async def _handle_cache_query_raw(self, reader, writer, addr):
+        """Handle CACHE_QUERY with raw JSON protocol (not secure protocol)."""
+        try:
+            logger.info(f"📥 Handling CACHE_QUERY (raw JSON protocol) from {addr}")
+
+            # Read length (8 bytes, big-endian)
+            length_bytes = await asyncio.wait_for(
+                reader.readexactly(8),
+                timeout=10.0
+            )
+            length = int.from_bytes(length_bytes, 'big')
+
+            # Validate length
+            if length > 1024 * 1024:  # 1MB limit for JSON
+                raise ValueError(f"Cache query too large: {length} bytes")
+
+            # Read JSON data
+            json_bytes = await asyncio.wait_for(
+                reader.readexactly(length),
+                timeout=10.0
+            )
+
+            # Parse JSON
+            request = json.loads(json_bytes.decode('utf-8'))
+
+            # Handle the cache query
+            response = await self._handle_cache_query(request)
+
+            # Send response as JSON
+            response_json = json.dumps(response).encode('utf-8')
+            response_length = len(response_json).to_bytes(8, 'big')
+
+            writer.write((0x04).to_bytes(1, 'big'))  # CACHE_QUERY response type
+            writer.write(response_length)
+            writer.write(response_json)
+            await writer.drain()
+
+            logger.info(f"✅ CACHE_QUERY response sent to {addr}")
+
+        except Exception as e:
+            logger.error(f"Cache query failed: {e}")
+            error_response = {
+                'status': 'error',
+                'message': str(e)
+            }
+            try:
+                response_json = json.dumps(error_response).encode('utf-8')
+                response_length = len(response_json).to_bytes(8, 'big')
+
+                writer.write((0x04).to_bytes(1, 'big'))  # CACHE_QUERY response type
+                writer.write(response_length)
+                writer.write(response_json)
+                await writer.drain()
+            except Exception as send_error:
+                logger.error(f"Failed to send error response: {send_error}")
+
+    async def _handle_cache_query(self, request: Dict) -> Dict:
+        """Handle cache query request - check which tensor identifiers are cached."""
+        try:
+            identifiers = request.get('identifiers', [])
+            if not isinstance(identifiers, list) or not all(
+                isinstance(identifier, str) for identifier in identifiers
+            ):
+                raise ValueError("identifiers must be a list of strings")
+            # Check GPU cache for each identifier
+            cached_identifiers = []
+            from .server_state import ServerState
+
+            server_state = ServerState.get_instance()
+            if server_state and server_state.gpu_cache:
+                cache = server_state.gpu_cache
+                for identifier in identifiers:
+                    # Check if identifier is in cache (legacy or new format)
+                    if hasattr(cache, 'cache_new') and identifier in cache.cache_new:
+                        cached_identifiers.append(identifier)
+            return {
+                'status': 'success',
+                'cached_identifiers': cached_identifiers
+            }
+        except Exception as e:
+            logger.error(f"Cache query failed: {e}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+
+    def _normalize_qos_metadata(self, request: Dict, extras: Optional[Dict[str, Any]] = None) -> None:
+        """Normalize QoS hints and semantic hints provided by client metadata."""
+        extras = extras or {}
+        raw_qos = extras.get('qos_class') or request.get('_qos_class') or request.get('qos_class')
+        if raw_qos:
+            request['_qos_class'] = str(raw_qos).strip().lower()
+
+        deadline = extras.get('deadline_ms')
+        if deadline is None:
+            deadline = request.get('_deadline_ms', request.get('deadline_ms'))
+        if deadline is not None:
+            try:
+                request['_deadline_ms'] = int(deadline)
+            except (TypeError, ValueError):
+                pass
+        
+        # Phase 3: Extract semantic hints from extras or request
+        execution_phase = extras.get('execution_phase') or request.get('execution_phase')
+        if execution_phase:
+            request['_execution_phase'] = str(execution_phase).strip().lower()
+        
+        priority = extras.get('priority') or request.get('priority')
+        if priority is not None:
+            # Priority can be int (enum value) or string
+            try:
+                request['_priority'] = int(priority)
+            except (TypeError, ValueError):
+                # Try to map string to enum value
+                priority_map = {'background': 0, 'normal': 1, 'interactive': 2, 'realtime': 3}
+                request['_priority'] = priority_map.get(str(priority).lower(), 1)
+        
+        kv_cache_size_mb = extras.get('kv_cache_size_mb') or request.get('kv_cache_size_mb')
+        if kv_cache_size_mb is not None:
+            try:
+                request['_kv_cache_size_mb'] = float(kv_cache_size_mb)
+            except (TypeError, ValueError):
+                pass
+        
+        expected_tokens = extras.get('expected_tokens') or request.get('expected_tokens')
+        if expected_tokens is not None:
+            try:
+                request['_expected_tokens'] = int(expected_tokens)
+            except (TypeError, ValueError):
+                pass
+        
+        # OSDI FIX: Extract generation parameters for causal LM workloads
+        # This enables fair comparison with native PyTorch .generate() baseline
+        use_generate = extras.get('use_generate') or request.get('use_generate')
+        if 'generation_projection' in extras or 'generation_projection' in request:
+            projection = (extras['generation_projection'] if 'generation_projection' in extras
+                          else request['generation_projection'])
+            from .generation_projection import generation_projection_mode
+            mode = generation_projection_mode({'generation_projection': projection})
+            if mode != 'full' and not use_generate:
+                raise ValueError('GENERATION_PROJECTION_UNSUPPORTED: named projection requires use_generate')
+        if use_generate:
+            generation_params = {}
+            # `extras.get(k) or request.get(k)` silently dropped every FALSY
+            # value: do_sample=False, top_k=0 and stop_on_eos=False all vanished,
+            # so a client could not turn an option off -- only omit it, which
+            # means something different once a default is non-false. Presence is
+            # decided by `is None`, not by truthiness.
+            for key in ['max_new_tokens', 'temperature', 'top_p', 'top_k',
+                        'do_sample', 'pad_token_id', 'num_beams',
+                        'stop_on_eos', 'eos_token_id', 'generation_projection']:
+                value = extras.get(key)
+                if value is None:
+                    value = request.get(key)
+                if value is not None:
+                    generation_params[key] = value
+            if generation_params:
+                request['_generation_params'] = generation_params
+
+        # Opt-in structured generation response. Off by default: the existing
+        # payload sanitizer prefers `logits` over `generated_ids`, so flipping
+        # this on for everyone would change what every current caller receives.
+        gen_response = extras.get('generation_response')
+        if gen_response is None:
+            gen_response = request.get('generation_response')
+        if gen_response is not None:
+            request['_generation_response'] = bool(gen_response)
+
+    def _attach_stage_metadata(self, request: Dict, extras: Optional[Dict[str, Any]]) -> None:
+        """Attach stage-execution metadata derived from serializer extras."""
+        if not extras:
+            return
+        stage = extras.get('stage')
+        if stage:
+            request['_stage'] = stage
+        stage_opts = extras.get('stage_options')
+        if stage_opts:
+            request['_stage_options'] = stage_opts
+        state_handle = extras.get('state_handle')
+        if state_handle:
+            request['_state_handle'] = state_handle
+        session_id = extras.get('session_id')
+        if session_id:
+            request['_session_id'] = session_id
+        if extras.get('session_finalize'):
+            request['_session_finalize'] = bool(extras.get('session_finalize'))
+        execution_id = extras.get('execution_id')
+        if execution_id is not None:
+            request['execution_id'] = execution_id
+        if extras.get('async_mode') is not None:
+            request['_async_mode'] = bool(extras.get('async_mode'))
+        if extras.get('epoch') is not None:
+            request['epoch'] = extras.get('epoch')
+        if extras.get('_worker_id') is not None:
+            request['_worker_id'] = extras.get('_worker_id')
+        # djinn.capture_activation / djinn.patch_activation directives. Each names
+        # a module and a persistent-state id; the state store enforces ownership,
+        # so a directive naming another tenant's state is refused there rather
+        # than here.
+        activation_directives = extras.get('activation_directives')
+        if activation_directives:
+            request['_activation_directives'] = activation_directives
+        if extras.get('continuation') is not None:
+            from .continuation_contract import validate_request
+            request['_continuation'] = validate_request(extras['continuation'])
+        # Opt-in response reduction (djinn.last_token_logits). Never inferred: the
+        # client must ask, and the descriptor reports what was actually done so the
+        # client can verify rather than assume.
+        logits_reduction = extras.get('logits_reduction')
+        if logits_reduction:
+            request['_logits_reduction'] = str(logits_reduction)
+
+    def _ensure_request_id(self, request: Dict) -> None:
+        """Attach a request identifier if the client did not supply one."""
+        if '_request_id' not in request:
+            request['_request_id'] = uuid.uuid4().hex[:12]
+
+    def _classify_qos(self, request: Dict) -> QoSClass:
+        """Derive QoS class from request metadata with deadline heuristics."""
+        # Phase 3: Check semantic hints priority first
+        priority = request.get('_priority')
+        if priority is not None:
+            # Map Priority enum to QoSClass
+            # Priority: BACKGROUND=0, NORMAL=1, INTERACTIVE=2, REALTIME=3
+            priority_to_qos = {
+                0: QoSClass.BATCH,      # BACKGROUND -> BATCH
+                1: QoSClass.BATCH,      # NORMAL -> BATCH
+                2: QoSClass.INTERACTIVE, # INTERACTIVE -> INTERACTIVE
+                3: QoSClass.REALTIME,   # REALTIME -> REALTIME
+            }
+            qos_from_priority = priority_to_qos.get(priority)
+            if qos_from_priority:
+                logger.debug(f"Using QoS class from semantic priority: {qos_from_priority.value}")
+                return qos_from_priority
+        
+        explicit = QoSClass.from_string(request.get('_qos_class'))
+        if explicit:
+            return explicit
+
+        deadline = request.get('_deadline_ms')
+        if isinstance(deadline, (int, float)):
+            if deadline <= 25:
+                return QoSClass.REALTIME
+            if deadline <= 250:
+                return QoSClass.INTERACTIVE
+            return QoSClass.BATCH
+    
+    def _extract_past_key_values(self, execution_result: Any) -> Optional[Any]:
+        """Extract past_key_values from execution outputs."""
+        if execution_result is None:
+            logger.warning("⚠️ execution_result is None")
+            return None
+
+        if isinstance(execution_result, dict):
+            logger.debug(f"dict result keys: {list(execution_result.keys())}")
+            kv = (
+                execution_result.get('past_key_values')
+                or execution_result.get('past_key_value')
+                or execution_result.get('pkv')
+            )
+            if kv is not None:
+                logger.info(f"✅ Extracted past_key_values from dict: type={type(kv)}, shape={getattr(kv, 'shape', 'N/A')}")
+            return kv
+
+        if hasattr(execution_result, 'past_key_values'):
+            kv = getattr(execution_result, 'past_key_values')
+            logger.info(f"✅ Extracted past_key_values from attr: type={type(kv)}, shape={getattr(kv, 'shape', 'N/A')}")
+            return kv
+
+        if isinstance(execution_result, (list, tuple)) and len(execution_result) >= 2:
+            candidate = execution_result[1]
+            if isinstance(candidate, (list, tuple)):
+                logger.info(f"✅ Extracted past_key_values from tuple[1]")
+                return candidate
+
+        logger.warning(f"⚠️ Could not extract past_key_values from result type={type(execution_result)}")
+        return None
+
+    async def _run_with_qos(self, request: Dict) -> Dict:
+        """Execute request via QoS scheduler if enabled, with tenant resource checks."""
+        # Extract tenant_id from request (default to 'default' for backward compatibility)
+        tenant_id = request.get('tenant_id', 'default')
+        fingerprint = request.get('fingerprint', '')
+        inputs = request.get('inputs', {})
+        
+        # Estimate VRAM needed. Estimation fails CLOSED: if we cannot produce a
+        # trustworthy estimate, reject admission rather than admitting work with
+        # a tiny default that could OOM the device.
+        from .meta_simulator import MemoryEstimationError
+        try:
+            vram_estimate = self._estimate_vram_usage(fingerprint, inputs)
+        except MemoryEstimationError as e:
+            logger.warning(
+                f"Request rejected for tenant {tenant_id}: VRAM estimation "
+                f"failed ({e}) "
+                f"(fingerprint={fingerprint[:8] if fingerprint else 'unknown'})"
+            )
+            return {
+                'status': 'error',
+                'error': 'ResourceQuotaError',
+                'code': 'ADMISSION_ERROR',
+                'reason': 'vram_estimation_failed',
+                'message': f'Admission rejected: VRAM estimation failed: {e}',
+            }
+        
+        # Record VRAM usage (observability)
+        try:
+            from ..core.observability import record_vram_usage
+            usage_bytes = int(vram_estimate * 1024 * 1024 * 1024)  # Convert GB to bytes
+            record_vram_usage(tenant_id, 'estimated', usage_bytes)
+        except Exception as e:
+            logger.debug(f"Failed to record VRAM usage metric: {e}")
+        
+        # Check tenant admission. live_free_vram_gb grounds the estimate
+        # tracking in the GPU's actual current state (see check_admission's
+        # docstring) -- best-effort: if unavailable, fall through to
+        # estimate-only admission rather than blocking the request.
+        live_free_vram_gb = None
+        try:
+            if torch.cuda.is_available():
+                _free_bytes, _ = torch.cuda.mem_get_info()
+                live_free_vram_gb = _free_bytes / (1024**3)
+        except Exception as e:
+            logger.debug(f"Could not read live GPU memory for admission check: {e}")
+
+        # Admission and reservation are one transaction. Splitting these calls
+        # lets queued contenders all pass against the same usage snapshot.
+        can_admit, reason = await self.tenant_resource_policy.admit_and_reserve(
+            tenant_id,
+            vram_estimate,
+            live_free_vram_gb=live_free_vram_gb,
+        )
+        
+        if not can_admit:
+            logger.warning(
+                f"Request rejected for tenant {tenant_id}: {reason} "
+                f"(fingerprint={fingerprint[:8] if fingerprint else 'unknown'})"
+            )
+            return {
+                'status': 'error',
+                'error': 'ResourceQuotaError',
+                'code': 'RESOURCE_EXHAUSTED',
+                'reason': 'tenant_resource_admission',
+                'message': reason,
+            }
+        
+        try:
+            # Classify QoS
+            qos_class = self._classify_qos(request) or self._default_qos_class
+            request['_resolved_qos_class'] = qos_class.value
+            
+            if not self.qos_scheduler:
+                return await self._execute_model_impl(request)
+            
+            # INSTRUMENTATION: Record queue entry time
+            queue_entry_time = time.time()
+            
+            metadata = {
+                'request_id': request.get('_request_id'),
+                'fingerprint': fingerprint,
+                'deadline_ms': request.get('_deadline_ms'),
+                'tenant_id': tenant_id,
+                # Phase 3: Include semantic hints in scheduler metadata
+                'execution_phase': request.get('_execution_phase'),
+                'priority': request.get('_priority'),
+                'kv_cache_size_mb': request.get('_kv_cache_size_mb'),
+                'expected_tokens': request.get('_expected_tokens'),
+            }
+            
+            # PHASE 1.5 FIX: Store request reference in metadata so scheduler can update it
+            metadata['_request_ref'] = request
+            from .completion_safe_launch import offloop_enabled, offloop_execution_scope
+            completion_safe = offloop_enabled()
+            request_owner = asyncio.current_task()
+
+            async def execute_with_timing():
+                # Queue latency will be set in request by scheduler before this is called
+                if completion_safe:
+                    session_id = request.get('_session_id') or request.get('session_id')
+                    with offloop_execution_scope(self, session_id, request_owner):
+                        return await self._execute_model_impl(request)
+                return await self._execute_model_impl(request)
+
+            scheduler_options = {'completion_safe': True} if completion_safe else {}
+            result = await self.qos_scheduler.run(
+                qos_class,
+                execute_with_timing,
+                metadata=metadata,
+                **scheduler_options,
+            )
+            
+            return result
+        except asyncio.CancelledError as exc:
+            from .completion_safe_launch import (
+                offloop_enabled, assert_gpu_completion_known, GpuCompletionUnknown)
+            if offloop_enabled():
+                # The scheduler has joined its real work before returning
+                # cancellation. Unknown CUDA completion still takes precedence.
+                if isinstance(exc.__cause__, GpuCompletionUnknown):
+                    # Preserve the original launch and fence failures together.
+                    raise exc.__cause__
+                assert_gpu_completion_known()
+            raise
+        finally:
+            from .completion_safe_launch import (
+                offloop_enabled, quarantine_if_completion_unknown, join_owned_cleanup)
+            unknown_completion = quarantine_if_completion_unknown(
+                (self.tenant_resource_policy, tenant_id, vram_estimate))
+            async def release_tenant_charge():
+                await self.tenant_resource_policy.release_resources(tenant_id, vram_estimate)
+                # Keep observability inside the joined finalizer as well.
+                try:
+                    from ..core.observability import record_vram_usage
+                    usage = await self.tenant_resource_policy.get_current_usage(tenant_id)
+                    usage_bytes = int(usage['vram_used_gb'] * 1024 * 1024 * 1024)
+                    record_vram_usage(tenant_id, 'current', usage_bytes)
+                except Exception as e:
+                    logger.debug(f"Failed to record VRAM usage after release: {e}")
+            if not unknown_completion:
+                if offloop_enabled():
+                    await join_owned_cleanup(release_tenant_charge())
+                else:
+                    await release_tenant_charge()
+
+    async def _close_session_resources(self, session_id: str) -> Dict[str, int]:
+        from .completion_safe_launch import offloop_enabled, close_offloop_session
+        if offloop_enabled():
+            return await close_offloop_session(
+                self, session_id,
+                lambda caller: self._close_session_resources_impl(
+                    session_id, closing_task=caller))
+        return await self._close_session_resources_impl(session_id)
+
+    async def _close_session_resources_impl(
+        self, session_id: str, *, closing_task=None
+    ) -> Dict[str, int]:
+        """Idempotently close every runtime-owned resource for one session.
+
+        This is the authoritative explicit-close path. It completes before the
+        finalizing execution response is sent, so a successful close is a real
+        lifecycle barrier rather than a request to eventual maintenance.
+        """
+        closed = {
+            "kv_bytes": 0,
+            "persistent_states": 0,
+            "pending_refs": 0,
+            "pending_executions_cancelled": 0,
+        }
+        failures = []
+
+        # A finalizing request may itself be the async task for this session;
+        # retain that one so it can publish its terminal response. Every other
+        # still-pending execution is no longer valid once the session closes.
+        current_task = closing_task or asyncio.current_task()
+        tasks_to_cancel = []
+        async with self._task_lock:
+            for execution_key, task in list(self._pending_tasks.items()):
+                if execution_key[0] == session_id and task is not current_task:
+                    self._pending_tasks.pop(execution_key, None)
+                    tasks_to_cancel.append(task)
+        for task in tasks_to_cancel:
+            task.cancel()
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+        closed["pending_executions_cancelled"] = len(tasks_to_cancel)
+
+        try:
+            from .multi_tenant.kv_session_manager import get_kv_session_manager
+
+            closed["kv_bytes"] = int(
+                await get_kv_session_manager().close_session(session_id)
+            )
+        except Exception as exc:
+            failures.append(f"kv: {exc}")
+
+        try:
+            from .persistent_state_store import get_persistent_state_store
+            store = get_persistent_state_store()
+            continuation = getattr(store, '_continuation_executor', None)
+            if continuation is not None:
+                # Do not take this lock around KV close (it owns the same
+                # non-reentrant guard). Fence R9 backing + metadata together.
+                from .gpu_serialization import gpu_execution_guard
+                async with gpu_execution_guard(phase='continuation_close'):
+                    closed['persistent_states'] = int(store.release_session(session_id))
+                    closed['continuation_records'] = continuation.release_session_metadata(session_id)
+            else:
+                closed['persistent_states'] = int(store.release_session(session_id))
+        except Exception as exc:
+            failures.append(f"persistent_state: {exc}")
+
+        try:
+            from .semantic_idle_detector import get_activity_tracker
+
+            tracker = get_activity_tracker()
+            if tracker is not None:
+                tracker.unregister_session(session_id)
+        except Exception as exc:
+            failures.append(f"activity: {exc}")
+
+        try:
+            closed["pending_refs"] = int(get_session_manager().kill_session(session_id))
+        except Exception as exc:
+            failures.append(f"session_manager: {exc}")
+
+        if failures:
+            raise RuntimeError(
+                f"session close incomplete for {session_id}: " + "; ".join(failures)
+            )
+        return closed
+
+    async def _handle_close_session(self, request: Dict) -> Dict:
+        """Acknowledge only after the complete idempotent lifecycle barrier."""
+        session_id = request.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return {
+                "status": "error",
+                "code": "INVALID_SESSION_ID",
+                "reason": "invalid_session_id",
+                "message": "session_id must be a non-empty string",
+            }
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        closed = await self._close_session_resources(session_id)
+        return {
+            "status": "success",
+            "session_id": session_id,
+            "closed": closed,
+        }
+
+    async def _lease_cleanup_loop(self) -> None:
+        """Drain lease/client-death cleanup requests on the server event loop."""
+        next_reconciliation = time.monotonic()
+        try:
+            while True:
+                drained = False
+                while True:
+                    try:
+                        session_id = self._lease_cleanup_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    drained = True
+                    try:
+                        await self._close_session_resources(session_id)
+                    except Exception:
+                        # SessionManager leaves failed cleanup in DEAD state and
+                        # retries it on its next monitor pass. Do not falsely
+                        # mark this lifecycle barrier complete.
+                        logger.exception(
+                            "Lease resource cleanup incomplete for %s", session_id
+                        )
+                if time.monotonic() >= next_reconciliation:
+                    next_reconciliation = time.monotonic() + 5.0
+                    try:
+                        await get_kv_session_manager().cleanup_orphaned_resources()
+                    except Exception:
+                        logger.exception("Bounded KV orphan reconciliation failed")
+                await asyncio.sleep(0 if drained else 0.1)
+        except asyncio.CancelledError:
+            raise
+
+    async def _execute_model_impl(self, request: Dict) -> Dict:
+        """Internal implementation of model execution (non-blocking)."""
+        executor_start = time.time()
+        try:
+            fingerprint = request.get('fingerprint', '')
+            inputs = request.get('inputs', {})
+            profile_id = request.get('profile_id')
+            
+            # Phase 3: Log semantic hints if available
+            execution_phase = request.get('_execution_phase')
+            priority = request.get('_priority')
+            session_id_from_client = request.get('_session_id')  # Client-provided session ID for decode persistence
+            
+            # Phase 3: Track activity for semantic idle detection
+            # NOTE: We'll register after updating KV to avoid race conditions
+            activity_tracker_temp = None
+            try:
+                from .semantic_idle_detector import get_activity_tracker
+                activity_tracker_temp = get_activity_tracker()
+                # Don't register yet - do it after KV is updated
+            except Exception as e:
+                logger.debug(f"Activity tracking error: {e}")
+            
+            if execution_phase or priority is not None:
+                logger.info(
+                    f"🚀 Executing model {fingerprint[:8]} via HybridExecutor (v2.3) "
+                    f"[phase={execution_phase}, priority={priority}, session={session_id_from_client[:12] if session_id_from_client else 'new'}]..."
+                )
+            else:
+                logger.info(f"🚀 Executing model {fingerprint[:8]} via HybridExecutor (v2.3)...")
+            
+            session_finalize = bool(request.get('_session_finalize'))
+            session_id: Optional[str] = None
+            # Get v2.3 components
+            if logger.isEnabledFor(logging.DEBUG):
+                try:
+                    vmu_metrics = get_vmu().get_metrics().to_dict()
+                    logger.debug(
+                        "VMU metrics: text_used=%.2f%%, data_reserved=%.2f%%, stack_used=%.2f%%, sessions=%d",
+                        (vmu_metrics["text_used_bytes"] / vmu_metrics["text_capacity_bytes"] * 100)
+                        if vmu_metrics["text_capacity_bytes"] else 0.0,
+                        (vmu_metrics["data_reserved_bytes"] / vmu_metrics["data_capacity_bytes"] * 100)
+                        if vmu_metrics["data_capacity_bytes"] else 0.0,
+                        (vmu_metrics["stack_allocated_bytes"] / vmu_metrics["stack_capacity_bytes"] * 100)
+                        if vmu_metrics["stack_capacity_bytes"] else 0.0,
+                        vmu_metrics["active_sessions"],
+                    )
+                except Exception as metric_exc:
+                    logger.debug("Unable to collect VMU metrics: %s", metric_exc)
+            from .hybrid_executor import get_hybrid_executor
+            from .model_cache_v23 import get_model_cache_v23
+            
+            # Get or reuse session
+            session_mgr = get_session_manager()
+            # For semantic phases, reuse client-provided session_id to persist state
+            phase_alias = (execution_phase or "").lower()
+            decode_phases = {'decode', 'llm_decode'}
+            prefill_phases = {'prefill', 'llm_prefill'}
+            
+            continuation = request.get('_continuation')
+            if continuation is not None:
+                from .continuation_contract import ContinuationError, validate_request
+                continuation = validate_request(continuation)
+                if (not isinstance(session_id_from_client, str) or not session_id_from_client
+                        or phase_alias in decode_phases.union(prefill_phases)
+                        or request.get('_generation_params') or request.get('use_generate')
+                        or request.get('_activation_directives')):
+                    raise ContinuationError('explicit owner and non-KV/non-generation execution required')
+                inputs = dict(inputs)
+                inputs['_continuation'] = continuation
+                inputs['_continuation_fingerprint'] = fingerprint
+
+            if continuation is not None:
+                # Refresh active leases or explicitly start a cleaned identity's
+                # new incarnation. Merely finding a tombstone is not a live lease.
+                session_id = session_mgr.create_session(session_id=session_id_from_client)
+            elif phase_alias in decode_phases.union(prefill_phases) and session_id_from_client:
+                if session_id_from_client not in session_mgr.sessions:
+                    logger.debug(f"Creating session {session_id_from_client[:12]} for phase {execution_phase}")
+                    session_id = session_mgr.create_session(
+                        session_id=session_id_from_client,
+                    )
+                else:
+                    session_id = session_id_from_client
+                    logger.debug(f"Reusing session {session_id[:12]} for phase {execution_phase}")
+            else:
+                session_id = session_mgr.create_session()
+            
+            # Semantic KV requests carry the exact lease observed at admission.
+            # This refuses stale publication; it does not pin an active lease.
+            session_publication_guard = nullcontext
+            if phase_alias in prefill_phases.union(decode_phases):
+                session_publication_guard = session_mgr.capture_request_publication_guard(
+                    session_id)
+
+            kv_manager = None
+            kv_session = None
+            restore_task = None  # ✅ TIER 3: Start restore task early
+            gpu_index = self.capabilities.gpu_indices[0] if (self.capabilities and self.capabilities.gpu_indices) else 0
+
+            if phase_alias in prefill_phases.union(decode_phases) and session_id:
+                kv_manager = get_kv_session_manager()
+                kv_session = await kv_manager.get_or_create(
+                    session_id, gpu_index, publication_guard=session_publication_guard)
+                if phase_alias in decode_phases:
+                    if kv_session.is_swapped:
+                        logger.debug(
+                            "Decode phase: session %s KV cache swapped out; scheduling async restore",
+                            session_id[:12] if session_id else "unknown",
+                        )
+                        # ✅ TIER 3: Start restore immediately (async), will wait later
+                        restore_task = asyncio.create_task(
+                            kv_manager.restore_kv_from_host(
+                                session_id, publication_guard=session_publication_guard)
+                        )
+                        logger.debug(f"Restore task scheduled (async) for {session_id[:12]}")
+
+            # Get model from cache (this happens in parallel with restore)
+            model_cache = get_model_cache_v23()
+            model = model_cache.get_model(fingerprint)
+            
+            # ✅ TIER 3: Wait for restore to complete (if scheduled)
+            # SAFETY (added 2026-08-08, same incident as the HBM-safety-margin
+            # check above): a failed restore (OOM -> host_swap_pool_v2 returns
+            # None/0 bytes, caught gracefully there) used to be logged here at
+            # [CRITICAL] level and then IGNORED -- execution fell through and
+            # decode ran with a missing/incomplete KV cache. That malformed
+            # input is what was actually corrupting the model's internal cache
+            # state and triggering the "device-side assert triggered" crash
+            # (observed inside transformers' cache_utils.py torch.cat, not the
+            # forward pass itself) that the HBM-margin check above does not
+            # cover, because pinned (which never restores) was fully protected
+            # by that check alone while djinn (which restores constantly)
+            # still crashed. "Fail loud" was a comment here, not enforced
+            # control flow -- reject cleanly instead of proceeding into the
+            # model with corrupted state.
+            restore_failed = False
+            if restore_task is not None:
+                try:
+                    bytes_restored = await restore_task
+                    if bytes_restored == 0:
+                        logger.error(
+                            "[CRITICAL] Restore returned 0 bytes for %s - swap may have failed",
+                            session_id[:12] if session_id else "unknown",
+                        )
+                        restore_failed = True
+                except SessionLeaseInvalid:
+                    raise
+                except Exception as restore_exc:
+                    from .gpu_reservation import GpuReservationRejected
+
+                    if isinstance(restore_exc, GpuReservationRejected):
+                        return restore_exc.response()
+                    logger.error(
+                        "[CRITICAL] Decode phase: failed to restore KV cache for session %s: %s",
+                        session_id[:12] if session_id else "unknown",
+                        restore_exc,
+                        exc_info=True,
+                    )
+                    restore_failed = True
+                if restore_failed:
+                    return {
+                        'status': 'error',
+                        'code': 'KV_RESTORE_FAILED',
+                        'reason': 'kv_restore_failed',
+                        'message': (
+                            f"KV cache restore failed for session "
+                            f"{session_id[:12] if session_id else 'unknown'} (likely GPU "
+                            f"OOM during restore) -- rejecting rather than proceeding "
+                            f"with a missing/corrupted cache, which can crash the "
+                            f"whole server via a downstream CUDA device-side assert."
+                        ),
+                    }
+
+            # Every subsequent model call in a named session is a continuation,
+            # including a multi-token tool result classified as prefill. Attach
+            # the authoritative KV based on session history, never token count.
+            if phase_alias in prefill_phases.union(decode_phases) and kv_manager and kv_session:
+                # BUGFIX (2026-08-08): the original version of this check
+                # rejected ANY decode-phase call with no KV cache, but
+                # "decode phase" is a client-side heuristic based purely on
+                # sequence length (seq_len==1 -> "decode", see
+                # djinn/frontend/core/lazy_tensor.py's PhaseDetector) -- it
+                # has no idea whether this session ever had real context to
+                # restore. A single-token call against a session that was
+                # NEVER swapped (e.g. this harness's own preregistration
+                # probe, `model(input_ids=one_token(0))` against a brand-new
+                # session) legitimately has no cache and never will --
+                # that's not a failure, there was nothing to restore. Only
+                # reject when a restore was actually expected: the session
+                # WAS swapped (kv_session.is_swapped) or this call actually
+                # attempted one (restore_task is not None) and it came back
+                # empty anyway. Getting this wrong turned a contained,
+                # pre-existing defect into cascading near-total session
+                # failure (DIRECTION_MEMO item 11) -- confirmed live: a
+                # djinn N=80 trial got stuck with has_kv==1 for its entire
+                # duration while every other session hit this rejection.
+                inputs, state_error = _bind_session_kv(
+                    inputs,
+                    kv_session,
+                    restore_attempted=restore_task is not None,
+                )
+                if state_error is not None:
+                    logger.error(
+                        "[CRITICAL] Session %s has no KV cache for continuation (swapped=%s)",
+                        session_id[:12] if session_id else "unknown",
+                        kv_session.is_swapped,
+                    )
+                    return state_error
+                elif kv_session.kv_cache is None:
+                    # Never swapped, no restore attempted -- a genuinely
+                    # fresh single-token call (e.g. the registration probe
+                    # above). Nothing to attach; let it proceed exactly as
+                    # before this fix existed.
+                    logger.debug(
+                        "Decode phase: session %s has no KV cache but none was expected "
+                        "(never swapped, no restore attempted) -- proceeding without context",
+                        session_id[:12] if session_id else "unknown",
+                    )
+                else:
+                    logger.debug(
+                        "Decode phase: session %s KV cache type=%s",
+                        session_id[:12] if session_id else "unknown",
+                        type(kv_session.kv_cache).__name__,
+                    )
+            
+            if model is None:
+                return {
+                    'status': 'error',
+                    'message': f'Model {fingerprint} not found in cache. Register it first.'
+                }
+            
+            # OSDI FIX: Pass generation parameters for causal LM fair comparison
+            # This enables model.generate() instead of model.forward() when requested
+            # Check for generation hints (use_generate, max_new_tokens, etc.)
+            generation_params = {}
+            if request.get('use_generate'):
+                generation_params['use_generate'] = True
+                # Extract generation parameters from request
+                if 'max_new_tokens' in request:
+                    generation_params['max_new_tokens'] = request['max_new_tokens']
+                if 'pad_token_id' in request:
+                    generation_params['pad_token_id'] = request['pad_token_id']
+                # Pass any other generation-related params (top_k, temperature, etc.)
+                # stop_on_eos/eos_token_id are opt-in: the forward loop reports
+                # EOS unconditionally but only STOPS when asked, because stopping
+                # changes token counts and every prior throughput number was
+                # measured against a loop that always ran to max_new_tokens.
+                for key in ['top_k', 'top_p', 'temperature', 'do_sample', 'num_beams',
+                            'stop_on_eos', 'eos_token_id', 'generation_projection']:
+                    if key in request:
+                        generation_params[key] = request[key]
+                
+            if generation_params or request.get('_generation_params'):
+                inputs = dict(inputs)  # Ensure we don't modify the original
+                if generation_params:
+                    inputs['_generation_params'] = generation_params
+                elif request.get('_generation_params'):
+                    inputs['_generation_params'] = request.get('_generation_params')
+
+            # Ride the same channel as _generation_params: an instruction about
+            # the forward pass, carried in the input dict and popped by the
+            # executor before the model is called. Copy first -- the executor pops
+            # this key, which would otherwise mutate the deserialized request.
+            if request.get('_activation_directives'):
+                inputs = dict(inputs)
+                inputs['_activation_directives'] = request['_activation_directives']
+
+            # Execute via HybridExecutor
+            executor = get_hybrid_executor()
+
+            class _HbmSafetyRejection(Exception):
+                """Raised inside _run_forward when free HBM is below the
+                safety margin -- see the note at _run_forward for why this
+                check must live INSIDE the GPU execution lock."""
+                def __init__(self, response: Dict):
+                    self.response = response
+
+            async def _run_forward():
+                # Serialize GPU forward and scoped model hooks with KV placement.
+                # The executor reuses its compute stream; copy streams still need
+                # ordering. This guard is a correctness boundary, not a claim that
+                # concurrent GPU execution could never improve throughput.
+                from .gpu_reservation import (
+                    GpuReservationRejected,
+                    get_gpu_reservation_controller,
+                )
+                from .gpu_serialization import gpu_execution_guard
+
+                # The physical-memory decision and launch are one transaction
+                # under the same guard as KV restore/eviction. There is no
+                # polling or retry path: a refusal occurs before launch and is
+                # returned as a typed, prospectively classifiable boundary.
+                controller = get_gpu_reservation_controller()
+                wait_start = time.perf_counter()
+                queue_timeout = None
+                if request.get('_deadline_ms') is not None:
+                    queue_timeout = max(0.001, float(request['_deadline_ms']) / 1000.0)
+                try:
+                    async with gpu_execution_guard(
+                        phase=execution_phase or "unknown",
+                        timeout_seconds=queue_timeout,
+                    ):
+                        request['_queue_latency_ms'] = (
+                            time.perf_counter() - wait_start
+                        ) * 1000.0
+                        with session_publication_guard():
+                            pass  # Refuse an owner invalidated while awaiting admission.
+                        required_workspace = controller.workspace_bytes(execution_phase)
+                        if inputs.get('_generation_params'):
+                            from .generation_workspace import generation_workspace_floor
+                            known_logits = generation_workspace_floor(
+                                model, inputs, inputs['_generation_params'])
+                            if known_logits is not None:
+                                # A request-shaped lower bound prevents obvious
+                                # full-logit underestimates, but cannot prove the
+                                # total forward fits. Never lower old high-water.
+                                required_workspace = max(required_workspace, known_logits)
+                        with model_cache.placement_lease(fingerprint, expected_model=model), controller.reservation(
+                            phase=execution_phase or "unknown",
+                            required_bytes=required_workspace,
+                            device=gpu_index,
+                        ):
+                            result, measured = await executor.execute_with_lazy_outputs(
+                                model=model,
+                                inputs=inputs,
+                                session_id=session_id,
+                                return_lazy=False,
+                                execution_phase=execution_phase,
+                            )
+                        controller.observe_workspace(
+                            execution_phase,
+                            int(max(0.0, measured.memory_peak_mb) * 1024**2),
+                        )
+                        return result, measured
+                except GpuReservationRejected as rejection:
+                    raise _HbmSafetyRejection(rejection.response()) from rejection
+
+            # One guard is the admission queue for every GPU-bearing phase.
+            # A separate prefill semaphore would be redundant and its private
+            # ``_value`` was not a stable or authoritative safety signal.
+            try:
+                execution_result, execution_metrics = await _run_forward()
+            except _HbmSafetyRejection as _rej:
+                return _rej.response
+
+            with session_publication_guard():
+                pass  # Also covers outputs without an extracted KV cache.
+
+            if kv_manager and execution_phase in ('prefill', 'llm_prefill', 'decode', 'llm_decode'):
+                kv_cache = self._extract_past_key_values(execution_result)
+                if kv_cache is not None:
+                    try:
+                        await kv_manager.update_kv(
+                            session_id, kv_cache,
+                            publication_guard=session_publication_guard)
+                        logger.debug(f"✅ KV cache stored for session {session_id[:12]}")
+                    except SessionLeaseInvalid:
+                        raise
+                    except Exception as e:
+                        logger.warning(f"⚠️ Failed to store KV cache: {e}")
+                else:
+                    logger.debug(f"⚠️ No KV cache found in execution result for session {session_id[:12]}")
+            
+            # ✅ CRITICAL FIX: Register activity REGARDLESS of KV extraction success
+            # Activity tracking (idle detection) is orthogonal to KV caching
+            # Sessions must be registered even if KV extraction failed
+            if activity_tracker_temp and session_id_from_client and execution_phase:
+                try:
+                    # record_operation auto-registers first-seen sessions (inline,
+                    # under its own lock), so an explicit register_session is redundant.
+                    activity_tracker_temp.record_operation(
+                        session_id_from_client, publication_guard=session_publication_guard)
+                    logger.info(f"✅ Session {session_id_from_client[:12]} registered for idle tracking (phase={execution_phase})")
+                except SessionLeaseInvalid:
+                    raise
+                except Exception as e:
+                    logger.debug(f"Activity tracker registration error: {e}")
+            
+            executor_time = (time.time() - executor_start) * 1000.0
+            # PHASE 1.5 FIX: Log slow executions for investigation
+            if executor_time > 1000.0:
+                logger.warning(
+                    f"⚠️  Slow execution detected: executor_time={executor_time:.2f}ms, "
+                    f"hybrid_executor_reported={execution_metrics.duration_ms:.2f}ms, "
+                    f"fingerprint={fingerprint[:8]}"
+                )
+            else:
+                logger.info(
+                    f"✅ Execution complete: executor_time={executor_time:.2f}ms, "
+                    f"hybrid_executor_reported={execution_metrics.duration_ms:.2f}ms"
+                )
+            
+            generation_contract = self._build_generation_contract(
+                execution_result, request.get('_generation_response'))
+            result_payload = self._sanitize_result_payload(execution_result)
+            result_descriptor = self._describe_result_payload(
+                execution_result, result_payload
+            )
+            # Reduce AFTER describing, so the descriptor records the original
+            # sequence length and the client can tell what it is no longer seeing.
+            result_payload, result_descriptor = self._apply_logits_reduction(
+                result_payload,
+                result_descriptor,
+                request.get('_logits_reduction'),
+            )
+            vmu_stats = get_vmu().get_stats()
+            
+            # INSTRUMENTATION: Extract queue latency from request metadata
+            queue_latency_ms = request.get('_queue_latency_ms', 0.0)
+            
+            response_metrics = {
+                'duration_ms': getattr(execution_metrics, 'duration_ms', 0.0),
+                'executor_time_ms': executor_time,  # INSTRUMENTATION: Total executor time
+                'queue_latency_ms': queue_latency_ms,  # INSTRUMENTATION: Time spent in queue
+                'memory_peak_mb': getattr(execution_metrics, 'memory_peak_mb', 0.0),
+                'executor': 'hybrid_v23',
+                'session_id': session_id,
+                'vmu_persistent_mb': vmu_stats.get('persistent_allocated_mb', 0.0),
+                'vmu_volatile_mb': vmu_stats.get('volatile_allocated_mb', 0.0),
+                'vmu_total_mb': vmu_stats.get('vmu_total_allocated_mb', 0.0),
+                'plan_summary': getattr(execution_metrics, 'plan_summary', None),
+                'qos_class': request.get('_resolved_qos_class', self._default_qos_class.value),
+            }
+            timing_breakdown = getattr(execution_metrics, 'timing_breakdown', None)
+            if timing_breakdown:
+                response_metrics['timing_breakdown_ms'] = timing_breakdown
+            if result_descriptor:
+                response_metrics['output_descriptor'] = result_descriptor
+            # Report captured activations so the client can build a handle for
+            # state whose shape and dtype only the worker knew. The activation
+            # values themselves stay here: only this descriptor travels.
+            activation_captures = getattr(
+                execution_metrics, 'activation_captures', None
+            )
+            if activation_captures:
+                response_metrics['activation_captures'] = activation_captures
+            continuation_result = getattr(execution_metrics, 'continuation', None)
+            if continuation_result is not None:
+                response_metrics['continuation'] = continuation_result
+
+            response = {
+                'status': 'success',
+                'result': result_payload,
+                'metrics': response_metrics
+            }
+            if generation_contract is not None:
+                # Carried inside `metrics` because that is the only part of the
+                # response the wire protocol serialises as free-form JSON
+                # (serialize_execute_response takes result/metrics/status/message
+                # and nothing else). Everything in the contract is ints, strings
+                # and lists, so it survives json.dumps intact. Also exposed at
+                # top level for in-process callers that never touch the wire.
+                # `result` keeps whatever the sanitizer chose, so forward-only
+                # and existing generation callers are unaffected.
+                response_metrics['generation'] = generation_contract
+                response['generation'] = generation_contract
+            with session_publication_guard():
+                return response
+
+        except SessionLeaseInvalid as exc:
+            # Identifier-only finalization could destroy a replacement lease.
+            # Expiry cleanup already owns the stale lease; do not adopt/retry it.
+            session_finalize = False
+            return exc.response()
+
+        except Exception as e:
+            logger.error(f"Model execution failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+        finally:
+            if session_finalize and session_id:
+                try:
+                    await self._close_session_resources(session_id)
+                    logger.debug(f"Session {session_id[:12]} finalized per client request")
+                except Exception as cleanup_exc:
+                    logger.warning(f"Failed to finalize session {session_id}: {cleanup_exc}")
+    
+    def _describe_result_payload(self, result, payload):
+        """Describe what the sanitized payload represents.
+
+        ``_sanitize_result_payload`` deliberately reduces the model output, often
+        to a bare tensor, and never includes KV. That leaves the client unable to
+        tell WHICH field of WHICH output class it received, so ordinary Hugging
+        Face code like ``outputs.logits`` has nothing to reconstruct from. This
+        descriptor travels in the response metrics and changes no payload bytes,
+        so older clients are unaffected.
+
+        Returns a JSON-safe dict, or None when there is nothing useful to say.
+        """
+        descriptor = {}
+
+        result_type = type(result)
+        module_name = getattr(result_type, '__module__', '') or ''
+        logger.debug(
+            "Describing result payload: result=%s.%s payload=%s",
+            module_name,
+            result_type.__name__,
+            type(payload).__name__,
+        )
+        # Only name a class the client can be expected to reconstruct.
+        if module_name.startswith('transformers.'):
+            descriptor['output_class'] = result_type.__name__
+            descriptor['output_module'] = module_name
+
+        # HuggingFace ModelOutput subclasses OrderedDict, so mapping access
+        # covers both plain dicts and real HF outputs.
+        fields = None
+        if isinstance(result, dict):
+            fields = result
+        elif hasattr(result, 'keys'):
+            try:
+                fields = {key: result[key] for key in result.keys()}
+            except Exception:  # pragma: no cover - defensive
+                fields = None
+
+        if fields is not None:
+            if torch.is_tensor(payload):
+                for name, value in fields.items():
+                    if value is payload:
+                        descriptor['payload_field'] = name
+                        break
+            # Be explicit that KV was intentionally kept server-side, so a
+            # client never reads a withheld field as a genuine absence.
+            withheld = [
+                name
+                for name, value in fields.items()
+                if value is not None
+                and name in ('past_key_values', 'past_key_value', 'pkv')
+            ]
+            if withheld:
+                descriptor['withheld_fields'] = sorted(withheld)
+        elif torch.is_tensor(payload) and getattr(result, 'logits', None) is payload:
+            descriptor['payload_field'] = 'logits'
+
+        return descriptor or None
+
+    def _apply_logits_reduction(self, payload, descriptor, reduction):
+        """Apply an opt-in response reduction, and report what was applied.
+
+        The warm request path is response-serialization-bound: full-sequence logits
+        for a 512-token prompt are 51 MB, which is most of the measured latency,
+        while a client that samples the next token needs one row. This slices; it
+        does not recompute, so the retained values are bit-identical to the
+        corresponding rows of the unreduced result.
+
+        Applied only when the client asked and only when the payload really is a
+        (batch, sequence, vocab) logits tensor -- identified from the descriptor
+        rather than guessed, so a bare tensor of unknown meaning is never sliced.
+        The descriptor always reports the outcome, including refusals, because a
+        client that cannot distinguish "reduced" from "not reduced" cannot trust
+        either the payload or a measurement taken from it.
+
+        Returns:
+            ``(payload, descriptor)``, both possibly unchanged.
+        """
+        if not reduction or reduction == 'full':
+            return payload, descriptor
+
+        descriptor = dict(descriptor or {})
+
+        if reduction != 'last_token':
+            logger.warning(
+                "Ignoring unsupported logits_reduction %r; returning full logits",
+                reduction,
+            )
+            descriptor['payload_reduction'] = 'full'
+            descriptor['payload_reduction_refused'] = f'unsupported: {reduction}'
+            return payload, descriptor
+
+        if descriptor.get('payload_field') != 'logits' or not torch.is_tensor(payload):
+            # e.g. a generation request whose payload is generated_ids. Say so
+            # rather than reducing something whose meaning is not logits.
+            descriptor['payload_reduction'] = 'full'
+            descriptor['payload_reduction_refused'] = 'payload is not a logits tensor'
+            return payload, descriptor
+
+        if payload.dim() != 3:
+            descriptor['payload_reduction'] = 'full'
+            descriptor['payload_reduction_refused'] = (
+                f'logits have {payload.dim()} dimensions, expected 3'
+            )
+            return payload, descriptor
+
+        original_length = int(payload.shape[1])
+        # Slice keeping the sequence dimension, so logits[:, -1, :] means the same
+        # thing to the client whether or not the reduction was applied.
+        reduced = payload[:, -1:, :].contiguous()
+        descriptor['payload_reduction'] = 'last_token'
+        descriptor['original_sequence_length'] = original_length
+        logger.debug(
+            "Reduced logits from %s to %s for transfer",
+            tuple(payload.shape),
+            tuple(reduced.shape),
+        )
+        return reduced, descriptor
+
+    GENERATION_CONTRACT_VERSION = "generation/1"
+
+    def _build_generation_contract(self, result, requested) -> Optional[Dict[str, Any]]:
+        """Client-facing generation result, or None when not requested.
+
+        Opt-in on purpose. `_sanitize_result_payload` prefers `logits` over
+        `generated_ids`, so a generation request currently returns logits and
+        the generated tokens never reach the client at all. Rather than change
+        that preference for every existing caller, this adds a separate,
+        explicitly requested structure.
+
+        Carries the cache/pending boundary, because the caller cannot infer it:
+        the decode loop leaves the LAST generated token out of the returned KV,
+        so that token is client-owned and must head the next request's suffix.
+
+        Never contains KV tensors. `generated_ids` and `pending_suffix` are
+        plain int lists so the token IDs survive serialisation exactly -- history
+        is never decoded to text and retokenised.
+        """
+        if not requested:
+            return None
+        if not isinstance(result, dict) or 'generated_ids' not in result:
+            raise ValueError(
+                "generation_response was requested but this execution produced no "
+                "generated_ids; it is a forward-only result. Send use_generate "
+                "with max_new_tokens, or drop generation_response."
+            )
+        # SINGLE SEQUENCE ONLY. This contract flattens token tensors to one list
+        # while generated_token_count reports a sequence length; for batch > 1
+        # those two disagree and eos_position becomes ambiguous (whose EOS?).
+        # Reject rather than return something whose meaning depends on a shape
+        # the caller cannot see. Batching is not redesigned here.
+        gen_t = result.get('generated_ids')
+        if torch.is_tensor(gen_t) and gen_t.dim() > 1 and gen_t.shape[0] != 1:
+            raise ValueError(
+                f"generation_response supports batch size 1 only; got batch "
+                f"{gen_t.shape[0]}. generated_token_count and eos_position have "
+                "no unambiguous meaning across a batch."
+            )
+
+        def ids(t):
+            if t is None:
+                return []
+            if torch.is_tensor(t):
+                return [int(x) for x in t.detach().reshape(-1).tolist()]
+            return [int(x) for x in t]
+
+        generated = ids(result.get('generated_ids'))
+        pending = ids(result.get('pending_suffix'))
+        contract = {
+            'contract': self.GENERATION_CONTRACT_VERSION,
+            'generated_ids': generated,
+            'requested_new_tokens': result.get('requested_new_tokens'),
+            'generated_token_count': result.get('generated_token_count', len(generated)),
+            'stop_reason': result.get('stop_reason'),
+            'eos_position': result.get('eos_position'),
+            'eos_index_convention': result.get(
+                'eos_index_convention', 'index into generated_ids, 0-based'),
+            'stop_on_eos': result.get('stop_on_eos'),
+            'eos_token_ids': result.get('eos_token_ids', []),
+            # The caller must resend exactly this, ahead of any new tokens.
+            'pending_suffix': pending,
+            'cached_generated_tokens': result.get('cached_generated_tokens'),
+        }
+        if 'generation_projection' in result:
+            # Adapter-owned host-only counts; no KV, logits or parameter handles.
+            contract['projection'] = dict(result['generation_projection'])
+        return contract
+
+    def _sanitize_result_payload(self, result):
+        """
+        Convert execution result into a serialization-friendly structure.
+        
+        ⚠️ IMPORTANT: Never send KV cache to client - it stays on server for semantic scheduler
+        
+        Preference order:
+            1. Direct tensor
+            2. Dict containing tensors (e.g., {'logits': ...}) - EXCLUDING past_key_values
+            3. Attributes on common output objects (e.g., HuggingFace)
+            4. First tensor found in list/tuple structures
+        """
+        if torch.is_tensor(result):
+            return result
+        
+        if isinstance(result, dict):
+            # ✅ CRITICAL: Exclude past_key_values from client response
+            # KV stays server-side for semantic scheduler to manage
+            tensor_items = {
+                k: v for k, v in result.items() 
+                if torch.is_tensor(v) and k not in ('past_key_values', 'past_key_value', 'pkv')
+            }
+            # Prefer a bare tensor for the common single-output case so the
+            # client receives a real torch.Tensor (with .shape), matching
+            # execute_model's declared return type. A 1-key dict (e.g. just
+            # 'logits' for a causal-LM) is unwrapped; genuine multi-tensor
+            # dicts are preserved unchanged.
+            if 'logits' in tensor_items:
+                return tensor_items['logits']
+            if 'generated_ids' in tensor_items:
+                return tensor_items['generated_ids']
+            if len(tensor_items) == 1:
+                return next(iter(tensor_items.values()))
+            if tensor_items:
+                return tensor_items
+            if 'logits' in result and torch.is_tensor(result['logits']):
+                return result['logits']
+            if 'generated_ids' in result and torch.is_tensor(result['generated_ids']):
+                return result['generated_ids']
+        
+        logits = getattr(result, 'logits', None)
+        if torch.is_tensor(logits):
+            return logits
+        
+        if isinstance(result, (list, tuple)):
+            for item in result:
+                if torch.is_tensor(item):
+                    return item
+                if isinstance(item, dict):
+                    tensor_items = {
+                        k: v for k, v in item.items() 
+                        if torch.is_tensor(v) and k not in ('past_key_values', 'past_key_value', 'pkv')
+                    }
+                    if tensor_items:
+                        return tensor_items
+        
+        return result
+    
+    async def _handle_execute_model(self, request: Dict) -> Dict:
+        """Handle model execution request - uses HybridExecutor (v2.3) with async execution."""
+        from .completion_safe_launch import offloop_enabled, offloop_request_scope
+        if offloop_enabled():
+            with offloop_request_scope(self, request.get('_session_id') or request.get('session_id')):
+                return await self._handle_execute_model_body(request)
+        return await self._handle_execute_model_body(request)
+
+    async def _handle_execute_model_body(self, request: Dict) -> Dict:
+        from .model_turnover import execution_refusal
+        refusal = execution_refusal(request)
+        if refusal is not None:
+            return refusal
+        session_id = request.get('_session_id') or request.get('session_id')
+        epoch_error = self._accept_request_epoch(request, session_id)
+        if epoch_error is not None:
+            return epoch_error
+        # Check if client supports async mode (opt-in via request flag)
+        async_mode = request.get('_async_mode', False)
+        
+        if not async_mode:
+            # Blocking mode for backward compatibility (default)
+            return await self._run_with_qos(request)
+        
+        # Async mode uses a caller-supplied stable identity so a transport retry
+        # cannot execute the same logical request twice.
+        execution_id = request.get('execution_id')
+        if not isinstance(execution_id, str) or not execution_id:
+            return {
+                'status': 'error',
+                'code': 'INVALID_EXECUTION_ID',
+                'reason': 'invalid_execution_id',
+                'message': 'async execution requires a non-empty caller-supplied execution_id',
+            }
+        execution_key = (session_id, execution_id)
+
+        async with self._task_lock:
+            if execution_key in self._task_results:
+                return self._task_results[execution_key]
+            if execution_key in self._pending_tasks:
+                return {
+                    'status': 'queued',
+                    'execution_id': execution_id,
+                    'metrics': {'execution_id': execution_id},
+                    'message': 'Execution already queued; poll with QUERY_RESULT',
+                }
+            task = asyncio.create_task(
+                self._run_and_record_execution(execution_key, execution_id, request)
+            )
+            self._pending_tasks[execution_key] = task
+        
+        # Return immediately with task_id
+        logger.info("📋 Execution %s queued (non-blocking)", execution_id)
+        return {
+            'status': 'queued',
+            'execution_id': execution_id,
+            'metrics': {'execution_id': execution_id},
+            'message': 'Execution queued, poll with QUERY_RESULT for status'
+        }
+
+    async def _run_and_record_execution(
+        self, execution_key: tuple, execution_id: str, request: Dict
+    ) -> Dict:
+        """Execute once, atomically publish its outcome, then start retention."""
+        try:
+            result = await self._run_with_qos(request)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Execution %s failed: %s", execution_id, exc)
+            result = {'status': 'error', 'message': str(exc)}
+
+        async with self._task_lock:
+            self._pending_tasks.pop(execution_key, None)
+            self._task_results[execution_key] = result
+            logger.info("✅ Result stored for execution %s", execution_id)
+        asyncio.create_task(self._cleanup_task(execution_key))
+        return result
+
+    async def _handle_execute_with_breakpoint(self, request: Dict) -> Dict:
+        """Handle breakpoint execution request - uses BreakpointExecutor."""
+        try:
+            from .breakpoint_executor import get_breakpoint_executor
+            from .model_cache_v23 import get_model_cache_v23
+            from .session_manager import get_session_manager
+            
+            # Extract breakpoint-specific fields from request
+            fingerprint = request.get('fingerprint')
+            if not fingerprint:
+                return {'status': 'error', 'message': 'fingerprint required'}
+            
+            breakpoint_layer_index = request.get('breakpoint_layer_index', 0)
+            wait_for_resume = request.get('wait_for_resume', True)
+            return_activation = request.get('return_activation', True)
+            return_last_token_only = request.get('return_last_token_only', False)
+            inputs = request.get('inputs', {})
+            session_id_provided = request.get('session_id')
+            
+            logger.info(f"[Breakpoint RPC] wait_for_resume={wait_for_resume} (type={type(wait_for_resume).__name__})")
+            
+            # Create/reuse session
+            session_mgr = get_session_manager()
+            if session_id_provided:
+                session_id = session_id_provided
+                if session_id not in session_mgr.sessions:
+                    session_id = session_mgr.create_session(session_id=session_id)
+            else:
+                session_id = session_mgr.create_session()
+            
+            # Get model from cache
+            model_cache = get_model_cache_v23()
+            model = model_cache.get_model(fingerprint)
+            if model is None:
+                return {
+                    'status': 'error',
+                    'message': f'Model {fingerprint} not found in cache. Register it first.'
+                }
+            
+            # Get breakpoint executor
+            executor = get_breakpoint_executor()
+            
+            logger.info(
+                f"[{session_id}] Executing model with breakpoint at layer {breakpoint_layer_index} (wait_for_resume={wait_for_resume})..."
+            )
+            
+            # Execute with breakpoint
+            model_output, metrics = executor.execute_with_breakpoint(
+                session_id=session_id,
+                model=model,
+                inputs=inputs,
+                breakpoint_layer_index=breakpoint_layer_index,
+                wait_for_resume=wait_for_resume,
+                return_activation=return_activation,
+                return_last_token_only=return_last_token_only,
+            )
+            
+            # Serialize response using breakpoint-specific serializer
+            checkpoint_time_ms = metrics.get('checkpoint_time_ms', 0.0)
+            restore_time_ms = metrics.get('restore_time_ms', 0.0)
+            checkpoint_size_mb = metrics.get('checkpoint_size_mb', 0.0)
+            overhead_percent = metrics.get('overhead_percent', 0.0)
+
+            # Filter metrics to only include JSON-serializable values (exclude tensors)
+            serializable_metrics = {
+                k: v for k, v in metrics.items()
+                if k != 'model_output' and isinstance(v, (int, float, str, bool, type(None)))
+            }
+
+            logger.debug(f"[{session_id}] Serializing breakpoint response:")
+            logger.debug(f"  model_output type: {type(model_output).__name__}")
+            if isinstance(model_output, dict):
+                logger.debug(f"  model_output keys: {list(model_output.keys())}")
+                for k, v in model_output.items():
+                    logger.debug(f"    {k}: {type(v).__name__}, shape={getattr(v, 'shape', 'N/A')}")
+            logger.debug(f"  serializable_metrics: {list(serializable_metrics.keys())}")
+
+            response_data = ModelExecutionSerializer.serialize_execute_with_breakpoint_response(
+                result=model_output,
+                checkpoint_time_ms=checkpoint_time_ms,
+                restore_time_ms=restore_time_ms,
+                checkpoint_size_mb=checkpoint_size_mb,
+                overhead_percent=overhead_percent,
+                metrics=serializable_metrics,
+                status='success',
+            )
+            logger.info(f"[{session_id}] Serialized response ({len(response_data)} bytes)")
+            
+            logger.info(
+                f"✅ Breakpoint execution complete for {session_id}:\n"
+                f"   Checkpoint: {checkpoint_time_ms:.1f}ms\n"
+                f"   Restore: {restore_time_ms:.1f}ms\n"
+                f"   Overhead: {overhead_percent:.1f}%"
+            )
+            
+            # Return serialized response (will be sent as binary by dispatcher)
+            return {
+                'status': 'success',
+                '_serialized_response': response_data,
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ Breakpoint execution failed: {e}", exc_info=True)
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+
+    async def _handle_resume_from_checkpoint(self, request: Dict) -> Dict:
+        """Handle resume-from-checkpoint requests for activation steering."""
+        try:
+            from .breakpoint_executor import get_breakpoint_executor
+            from .model_cache_v23 import get_model_cache_v23
+            from .session_manager import get_session_manager
+
+            session_id = request.get('session_id')
+            fingerprint = request.get('fingerprint')
+            layer_index = request.get('layer_index')
+            modified_activation = request.get('modified_activation')
+            use_stored_activation = request.get('use_stored_activation', False)
+            return_last_token_only = request.get('return_last_token_only', False)
+
+            if not session_id or not fingerprint:
+                return {'status': 'error', 'message': 'session_id and fingerprint required'}
+            if layer_index is None:
+                return {'status': 'error', 'message': 'layer_index required'}
+            
+            # If not using stored activation, activation tensor is required
+            if not use_stored_activation and modified_activation is None:
+                return {'status': 'error', 'message': 'modified_activation tensor required when use_stored_activation=False'}
+
+            # Ensure session exists
+            session_mgr = get_session_manager()
+            if session_id not in session_mgr.sessions:
+                return {'status': 'error', 'message': f'session {session_id} not found'}
+
+            # Fetch model
+            model_cache = get_model_cache_v23()
+            model = model_cache.get_model(fingerprint)
+            if model is None:
+                return {'status': 'error', 'message': f'Model {fingerprint} not found in cache'}
+
+            executor = get_breakpoint_executor()
+
+            activation_info = (
+                "using stored server-side activation" if use_stored_activation
+                else f"activation_shape={tuple(modified_activation.shape)}"
+            )
+            logger.info(
+                f"[{session_id}] Resuming from checkpoint via RPC "
+                f"(layer={layer_index}, {activation_info}, return_last_token_only={return_last_token_only})"
+            )
+
+            model_output, metrics = executor.resume_from_modified_activation(
+                session_id=session_id,
+                model=model,
+                layer_index=layer_index,
+                modified_activation=modified_activation,
+                return_last_token_only=return_last_token_only,
+            )
+
+            serialized = ModelExecutionSerializer.serialize_resume_from_checkpoint_response(
+                result=model_output,
+                metrics=metrics,
+                status='success',
+            )
+
+            return {
+                'status': 'success',
+                '_serialized_response': serialized,
+            }
+
+        except Exception as e:
+            logger.error(f"❌ Resume-from-checkpoint handler failed: {e}", exc_info=True)
+            serialized = ModelExecutionSerializer.serialize_resume_from_checkpoint_response(
+                result=None,
+                status='error',
+                message=str(e),
+            )
+            return {
+                'status': 'error',
+                'message': str(e),
+                '_serialized_response': serialized,
+            }
+
+    async def _handle_execute_stage(self, request: Dict) -> Dict:
+        """Execute a semantic stage (encoder/decoder) request."""
+        try:
+            from .hybrid_executor import get_hybrid_executor, StageType
+            from .model_cache_v23 import get_model_cache_v23
+            from .state_cache import StageHandle
+            from .session_manager import get_session_manager
+
+            fingerprint = request.get('fingerprint')
+            if not fingerprint:
+                return {'status': 'error', 'message': 'fingerprint required'}
+
+            stage_name = (request.get('_stage') or request.get('stage') or '').lower()
+            if not stage_name:
+                return {'status': 'error', 'message': 'stage metadata missing'}
+
+            try:
+                stage = StageType(stage_name)
+            except ValueError:
+                return {'status': 'error', 'message': f'Unsupported stage: {stage_name}'}
+
+            inputs = request.get('inputs', {})
+            session_mgr = get_session_manager()
+            session_id = request.get('_session_id') or request.get('session_id')
+            if not session_id:
+                session_id = session_mgr.create_session()
+
+            state_payload = request.get('_state_handle')
+            state_handle = StageHandle.from_dict(state_payload) if state_payload else None
+            stage_options = request.get('_stage_options') or {}
+
+            model_cache = get_model_cache_v23()
+            model = model_cache.get_model(fingerprint)
+            if model is None:
+                return {
+                    'status': 'error',
+                    'message': f'Model {fingerprint} not found in cache'
+                }
+
+            executor = get_hybrid_executor()
+            result = await executor.execute_stage(
+                model=model,
+                stage=stage,
+                inputs=inputs,
+                session_id=session_id,
+                state_handle=state_handle,
+                state_options=stage_options,
+            )
+
+            response: Dict[str, Any] = {
+                'status': 'success',
+                'stage': stage.value,
+                'session_id': session_id,
+            }
+            if result.state_handle is not None:
+                response['state_handle'] = result.state_handle.to_dict()
+            if result.outputs is not None:
+                response['result'] = self._sanitize_result_payload(result.outputs)
+            return response
+
+        except Exception as e:
+            logger.error(f"Stage execution failed: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+    
+    async def _handle_register_model_chunked(
+        self, 
+        request: Dict, 
+        reader: Optional[asyncio.StreamReader] = None,
+        writer: Optional[asyncio.StreamWriter] = None,
+        addr: Optional[tuple] = None
+    ) -> Dict:
+        """Handle chunked model registration header."""
+        try:
+            fingerprint = request['fingerprint']
+            total_chunks = request['total_chunks']
+            architecture_data = request.get('architecture_data')
+            
+            # Initialize chunked registration state
+            if not hasattr(self, '_chunked_registrations'):
+                self._chunked_registrations = {}
+            
+            self._chunked_registrations[fingerprint] = {
+                'fingerprint': fingerprint,
+                'descriptor': request['descriptor'],
+                'weight_ids': request['weight_ids'],
+                'architecture_data': architecture_data,  # May be None if sent separately
+                'total_chunks': total_chunks,
+                'deserialized_chunks': {},  # ✅ Progressive deserialization storage (binary protocol only)
+                'deserialization_tasks': {},  # ✅ Background deserialization tasks
+                'deserialization_lock': asyncio.Lock(),  # ✅ Thread-safe access
+                'start_time': time.time(),  # time is imported at top of file
+                # ✅ FIX: Store HuggingFace metadata for fallback loading
+                'model_id': request.get('model_id'),
+                'model_class': request.get('model_class', ''),
+                'config': request.get('config'),
+            }
+            
+            arch_size = len(architecture_data) if architecture_data else 0
+            logger.info(
+                f"Chunked registration started: {fingerprint}, "
+                f"{total_chunks} chunks expected, "
+                f"arch_data={arch_size / (1024*1024):.1f} MB"
+            )
+            
+            return {
+                'status': 'success',
+                'message': f'Chunked registration initialized, expecting {total_chunks} chunks'
+            }
+        except Exception as e:
+            logger.error(f"Chunked registration header failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+    
+    async def _handle_register_model_chunk(self, request: Dict) -> Dict:
+        """Handle a single chunk of model registration.
+        
+        Optimized for speed: minimal processing, immediate response.
+        Chunk data is already deserialized by SecureSerializer.
+        """
+        try:
+            fingerprint = request['fingerprint']
+            chunk_id = request['chunk_id']
+            total_chunks = request['total_chunks']
+            
+            # Check if this is architecture_data chunk (chunk_id = -1)
+            if chunk_id == -1:
+                architecture_data = request.get('architecture_data')
+                if not hasattr(self, '_chunked_registrations'):
+                    return {
+                        'status': 'error',
+                        'message': 'No chunked registration in progress'
+                    }
+                if fingerprint not in self._chunked_registrations:
+                    return {
+                        'status': 'error',
+                        'message': f'Chunked registration not initialized for {fingerprint}'
+                    }
+                reg_state = self._chunked_registrations[fingerprint]
+                reg_state['architecture_data'] = architecture_data
+                logger.info(f"Architecture data received for {fingerprint} ({len(architecture_data) / (1024*1024):.1f} MB)")
+                return {
+                    'status': 'success',
+                    'chunk_id': chunk_id,
+                    'message': 'Architecture data received'
+                }
+            
+            # Regular weight chunk - optimized for speed
+            # ✅ Binary protocol only (legacy dict-based removed)
+            if 'chunk_data_binary' not in request:
+                return {
+                    'status': 'error',
+                    'message': 'No chunk_data_binary provided (binary protocol required)'
+                }
+            
+            chunk_data_binary = request['chunk_data_binary']
+            logger.debug(f"✅ Received binary protocol chunk {chunk_id+1}/{total_chunks}")
+            
+            if not hasattr(self, '_chunked_registrations'):
+                return {
+                    'status': 'error',
+                    'message': 'No chunked registration in progress'
+                }
+            
+            if fingerprint not in self._chunked_registrations:
+                return {
+                    'status': 'error',
+                    'message': f'Chunked registration not initialized for {fingerprint}'
+                }
+            
+            # ✅ OPTIMIZATION: Store chunk and deserialize progressively (non-blocking)
+            reg_state = self._chunked_registrations[fingerprint]
+            
+            # ✅ Binary protocol only - direct deserialization
+            async def deserialize_chunk_background():
+                """Deserialize chunk in background for progressive processing."""
+                try:
+                    # Binary protocol - direct deserialization
+                    from djinn.core.weight_deserializer import deserialize_weights_binary
+                    weights = await asyncio.to_thread(deserialize_weights_binary, chunk_data_binary)
+                    
+                    # Store deserialized weights (thread-safe access)
+                    async with reg_state.get('deserialization_lock', asyncio.Lock()):
+                        reg_state['deserialized_chunks'][chunk_id] = weights
+                    
+                    logger.debug(f"✅ Chunk {chunk_id+1}/{total_chunks} deserialized (background, binary protocol)")
+                except Exception as e:
+                    logger.error(f"❌ Failed to deserialize chunk {chunk_id}: {e}")
+                    # Store error for later handling
+                    async with reg_state.get('deserialization_lock', asyncio.Lock()):
+                        reg_state['deserialized_chunks'][chunk_id] = None
+            
+            # Start background deserialization (fire-and-forget)
+            if chunk_id not in reg_state.get('deserialization_tasks', {}):
+                reg_state['deserialization_tasks'][chunk_id] = asyncio.create_task(
+                    deserialize_chunk_background()
+                )
+            
+            # ✅ OPTIMIZATION: Calculate size asynchronously (don't block response)
+            received_count = len(reg_state.get('deserialized_chunks', {}))
+            
+            # Log every chunk for debugging (can be reduced to every 10th in production)
+            if chunk_id % 10 == 0 or received_count == total_chunks or chunk_id < 5:
+                # Calculate size only when logging (lazy evaluation)
+                chunk_size_mb = len(chunk_data_binary) / (1024 * 1024)
+                logger.info(
+                    f"📥 Chunk {chunk_id+1}/{total_chunks} received for {fingerprint} "
+                    f"({received_count}/{total_chunks} total, ~{chunk_size_mb:.1f} MB, binary protocol)"
+                )
+            
+            return {
+                'status': 'success',
+                'chunk_id': chunk_id,
+                'deserialized_chunks': received_count,
+                'total_chunks': total_chunks
+            }
+        except Exception as e:
+            logger.error(f"Chunk registration failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+    
+    async def _handle_register_model_finalize(self, request: Dict) -> Dict:
+        """Finalize chunked model registration by reassembling and registering."""
+        try:
+            fingerprint = request['fingerprint']
+            logger.info(f"🔚 FINALIZE called for {fingerprint}")
+            logger.info(f"📥 FINALIZE request received: {request}")
+            
+            if not hasattr(self, '_chunked_registrations'):
+                logger.error("No chunked registrations state found")
+                return {
+                    'status': 'error',
+                    'message': 'No chunked registration in progress'
+                }
+            
+            if fingerprint not in self._chunked_registrations:
+                logger.error(f"Chunked registration not found for {fingerprint}")
+                logger.error(f"Available registrations: {list(self._chunked_registrations.keys())}")
+                return {
+                    'status': 'error',
+                    'message': f'Chunked registration not found for {fingerprint}'
+                }
+            
+            reg_state = self._chunked_registrations[fingerprint]
+            total_chunks = reg_state['total_chunks']
+            deserialized_chunks = reg_state.get('deserialized_chunks', {})
+            
+            logger.info(
+                f"📊 FINALIZE: {len(deserialized_chunks)}/{total_chunks} chunks deserialized "
+                f"for {fingerprint}"
+            )
+            
+            # Verify all chunks deserialized
+            if len(deserialized_chunks) != total_chunks:
+                missing = set(range(total_chunks)) - set(deserialized_chunks.keys())
+                logger.error(
+                    f"Missing chunks for {fingerprint}: {missing} "
+                    f"({len(deserialized_chunks)}/{total_chunks} deserialized)"
+                )
+                return {
+                    'status': 'error',
+                    'message': f'Missing chunks: {missing} ({len(deserialized_chunks)}/{total_chunks} deserialized)'
+                }
+            
+            # ✅ OPTIMIZATION: Progressive reassembly - use pre-deserialized chunks if available
+            logger.info(f"🔄 Reassembling {total_chunks} chunks for {fingerprint}...")
+            reassemble_start = time.time()
+            
+            # Check if chunks were deserialized progressively (background tasks)
+            deserialized_chunks = reg_state.get('deserialized_chunks', {})
+            deserialization_tasks = reg_state.get('deserialization_tasks', {})
+            
+            # Wait for any remaining background deserialization tasks
+            if deserialization_tasks:
+                logger.info(f"⏳ Waiting for {len(deserialization_tasks)} background deserialization tasks...")
+                wait_start = time.time()
+                try:
+                    # Wait with timeout to prevent hanging indefinitely
+                    await asyncio.wait_for(
+                        asyncio.gather(*deserialization_tasks.values(), return_exceptions=True),
+                        timeout=300.0  # 5 minute timeout
+                    )
+                    wait_time = time.time() - wait_start
+                    logger.info(f"✅ Background deserialization tasks completed in {wait_time:.1f}s")
+                except asyncio.TimeoutError:
+                    logger.warning(f"⚠️ Timeout waiting for deserialization tasks (after {time.time() - wait_start:.1f}s)")
+                    # Continue anyway - some chunks may be deserialized
+            
+            # Use pre-deserialized chunks if available, otherwise deserialize now
+            if len(deserialized_chunks) == total_chunks and all(
+                chunk_id in deserialized_chunks and deserialized_chunks[chunk_id] is not None 
+                for chunk_id in range(total_chunks)
+            ):
+                # All chunks already deserialized progressively - just reassemble
+                logger.info(f"✅ Using pre-deserialized chunks (progressive processing worked!)")
+                uncached_weights = {}
+                for chunk_id in sorted(deserialized_chunks.keys()):
+                    if deserialized_chunks[chunk_id] is not None:
+                        uncached_weights.update(deserialized_chunks[chunk_id])
+                deserialize_time = 0.0  # Already done
+            else:
+                # Some chunks not deserialized yet - wait for background tasks to complete
+                logger.info(f"🔄 Waiting for background deserialization to complete...")
+                deserialize_start = time.time()
+                
+                # Wait for all background deserialization tasks to complete
+                pending_tasks = [
+                    task for chunk_id, task in reg_state.get('deserialization_tasks', {}).items()
+                    if chunk_id not in deserialized_chunks or deserialized_chunks[chunk_id] is None
+                ]
+                
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                
+                # Check if all chunks are now deserialized
+                missing_chunks = [
+                    chunk_id for chunk_id in range(total_chunks)
+                    if chunk_id not in deserialized_chunks or deserialized_chunks[chunk_id] is None
+                ]
+                
+                if missing_chunks:
+                    logger.error(f"❌ Failed to deserialize chunks: {missing_chunks}")
+                    raise RuntimeError(f"Failed to deserialize chunks: {missing_chunks}")
+                
+                deserialize_time = time.time() - deserialize_start
+                logger.info(f"✅ All chunks deserialized (waited {deserialize_time:.1f}s for background tasks)")
+                
+                # Reassemble weights from all deserialized chunks
+                uncached_weights = {}
+                for chunk_id in sorted(deserialized_chunks.keys()):
+                    if deserialized_chunks[chunk_id] is not None:
+                        uncached_weights.update(deserialized_chunks[chunk_id])
+            
+            reassemble_time = time.time() - reassemble_start
+            logger.info(
+                f"✅ Reassembled {len(uncached_weights)} weights from {total_chunks} chunks "
+                f"in {reassemble_time:.1f}s (deserialize: {deserialize_time:.1f}s)"
+            )
+            
+            # Register model with reassembled weights
+            logger.info(f"Registering model with {len(uncached_weights)} weights...")
+            register_start = time.time()
+            
+            # ✅ FIX: Try HuggingFace loading first if model_id is available (same as _handle_register_model)
+            model_id = reg_state.get('model_id') or request.get('model_id')
+            model_class = reg_state.get('model_class', '') or request.get('model_class', '')
+            
+            if model_id and 'transformers' in model_class:
+                logger.info(f"   Finalize: Loading {model_id} from HuggingFace (skipping architecture reconstruction)")
+                try:
+                    from transformers import AutoConfig, AutoModelForImageClassification, AutoModel, AutoModelForCausalLM, AutoModelForSeq2SeqLM
+                    
+                    config = AutoConfig.from_pretrained(model_id)
+                    model_type = getattr(config, "model_type", "")
+                    
+                    model = None
+                    if model_type == "whisper":
+                        from transformers import WhisperForConditionalGeneration
+                        model = WhisperForConditionalGeneration.from_pretrained(model_id)
+                    elif getattr(config, "is_encoder_decoder", False):
+                        model = AutoModelForSeq2SeqLM.from_pretrained(model_id)
+                    elif model_type in {"resnet", "vit", "efficientnet", "convnext", "deit", "swin"}:
+                        model = AutoModelForImageClassification.from_pretrained(model_id)
+                    else:
+                        try:
+                            model = AutoModelForCausalLM.from_pretrained(model_id)
+                        except:
+                            try:
+                                model = AutoModelForImageClassification.from_pretrained(model_id)
+                            except:
+                                model = AutoModel.from_pretrained(model_id)
+                    
+                    if model is not None:
+                        model.eval()
+                        # Register directly with ModelCacheV23 (skip ResilientModelHandler)
+                        from .model_cache_v23 import get_model_cache_v23
+                        cache_v23 = get_model_cache_v23()
+                        if not cache_v23.register_model(fingerprint, model, model_id):
+                            raise RuntimeError(
+                                f"ModelCacheV23 refused registration of {fingerprint[:8]}; "
+                                "see worker log for the specific mismatch"
+                            )
+                        logger.info(f"✅ Model {fingerprint[:8]} registered via HuggingFace (finalize)")
+                        register_time = time.time() - register_start
+                        logger.info(f"Model registration completed in {register_time:.1f}s")
+                        
+                        # Cleanup on success
+                        if fingerprint in self._chunked_registrations:
+                            del self._chunked_registrations[fingerprint]
+                            logger.info(f"✅ Cleaned up chunked registration state for {fingerprint}")
+                        
+                        elapsed = time.time() - reg_state['start_time']
+                        logger.info(
+                            f"Chunked registration complete: {fingerprint} "
+                            f"({total_chunks} chunks, {elapsed:.1f}s)"
+                        )
+                        
+                        return {
+                            'status': 'success',
+                            'fingerprint': fingerprint
+                        }
+                except Exception as hf_error:
+                    logger.warning(f"   HuggingFace loading failed ({hf_error}), falling back to architecture reconstruction")
+            
+            # Fallback to architecture reconstruction via ResilientModelHandler
+            from .resilient_model_handler import ResilientModelHandler
+            if self._model_handler is None:
+                self._model_handler = ResilientModelHandler(gpu_id=0)
+                if hasattr(self.executor, 'model_cache') and self.executor.model_cache:
+                    self._model_handler.model_cache = self.executor.model_cache
+            
+            # Create registration request
+            registration_request = {
+                'fingerprint': fingerprint,
+                'descriptor': reg_state['descriptor'],
+                'weight_ids': reg_state['weight_ids'],
+                'uncached_weights': uncached_weights,
+                'architecture_data': reg_state.get('architecture_data')
+            }
+            
+            # Register using existing handler
+            try:
+                registration_response = await self._model_handler._register_with_recovery(registration_request)
+                register_time = time.time() - register_start
+                logger.info(f"Model registration completed in {register_time:.1f}s")
+            except Exception as e:
+                logger.error(f"Model registration failed during finalize: {e}")
+                logger.info(f"⚠️ Registration failed, but preserving state for {fingerprint} to allow retries")
+                import traceback
+                logger.error(f"Traceback:\n{traceback.format_exc()}")
+                # ✅ FIX: Don't raise - return error but preserve state for retry
+                # Raising would cause outer handler to catch, but we want to preserve state
+                return {
+                    'status': 'error',
+                    'message': str(e),
+                    'retry_safe': True  # Signal to client that retry is safe
+                }
+            
+            # ✅ Cleanup only on success
+            if fingerprint in self._chunked_registrations:
+                del self._chunked_registrations[fingerprint]
+                logger.info(f"✅ Cleaned up chunked registration state for {fingerprint}")
+            
+            elapsed = time.time() - reg_state['start_time']
+            logger.info(
+                f"Chunked registration complete: {fingerprint} "
+                f"({total_chunks} chunks, {elapsed:.1f}s)"
+            )
+            
+            return registration_response
+            
+        except Exception as e:
+            logger.error(f"Chunked registration finalization failed: {e}")
+            import traceback
+            logger.error(f"Traceback:\n{traceback.format_exc()}")
+            # ✅ FIX: Preserve state on error to allow client retries
+            # Only clean up on success (line 1069), not on error
+            # This allows client to retry finalization if registration fails (e.g., CUDA OOM)
+            logger.info(f"⚠️ Preserving chunked registration state for {fingerprint} to allow retries")
+            return {
+                'status': 'error',
+                'message': str(e)
+            }
+
+    async def _heartbeat_loop(self):
+        """Send periodic heartbeats to connected clients."""
+        while self.is_running:
+            try:
+                # Send heartbeat to all connected clients
+                await asyncio.sleep(30)  # Every 30 seconds
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Heartbeat error: {e}")
+    
+    async def _start_health_reporting(self):
+        """Start health reporting to global fleet coordinator (Phase 3)."""
+        try:
+            # Check if global coordinator is enabled
+            fleet_config = self._central_config.fleet
+            if not fleet_config.enable_global_coordinator:
+                logger.debug("Global fleet coordinator disabled, skipping health reporting")
+                return
+            
+            # Get global coordinator from coordinator if available
+            global_coordinator = None
+            if self.coordinator and hasattr(self.coordinator, 'global_coordinator'):
+                global_coordinator = self.coordinator.global_coordinator
+            
+            if not global_coordinator:
+                logger.debug("Global coordinator not available, skipping health reporting")
+                return
+            
+            # Get server address (host:port format)
+            import socket
+            hostname = socket.gethostname()
+            server_address = f"{hostname}:{self.data_port}"
+            
+            # Create and start health reporter
+            from ..fleet.server_reporter import ServerHealthReporter
+            self._health_reporter = ServerHealthReporter(
+                server_address=server_address,
+                global_coordinator=global_coordinator,
+                report_interval=30.0  # Report every 30 seconds
+            )
+            
+            await self._health_reporter.start()
+            logger.info(f"✅ Started health reporting to global coordinator")
+        except Exception as e:
+            logger.warning(f"⚠️  Failed to start health reporting: {e}")
+            import traceback
+            logger.debug(f"Traceback: {traceback.format_exc()}")
+
+    async def _start_diagnostics_server(self) -> None:
+        """Expose VMU metrics over a lightweight HTTP endpoint for experiments."""
+        if os.getenv("GENIE_DISABLE_DIAGNOSTICS", "false").lower() == "true":
+            logger.info("Diagnostics server disabled via GENIE_DISABLE_DIAGNOSTICS")
+            return
+
+        if self._diagnostics_server is not None:
+            return
+
+        metrics_port = getattr(self._central_config.network, "metrics_port", None)
+        if not metrics_port:
+            logger.debug("No diagnostics port configured; skipping diagnostics server")
+            return
+
+        host = os.getenv("GENIE_DIAGNOSTICS_HOST", "0.0.0.0")
+        self._diagnostics_server = DiagnosticsServer(
+            self._collect_vmu_metrics_snapshot,
+            host=host,
+            port=metrics_port,
+        )
+
+        try:
+            await self._diagnostics_server.start()
+        except OSError as exc:
+            logger.warning("Failed to start diagnostics server on %s:%s: %s", host, metrics_port, exc)
+            self._diagnostics_server = None
+
+    async def _stop_diagnostics_server(self) -> None:
+        if not self._diagnostics_server:
+            return
+        await self._diagnostics_server.stop()
+        self._diagnostics_server = None
+
+    def _collect_vmu_metrics_snapshot(self) -> Dict[str, Any]:
+        snapshot: Dict[str, Any] = {
+            "node_id": self.node_id,
+            "timestamp": time.time(),
+        }
+        try:
+            vmu = get_vmu()
+            vmu_metrics = vmu.get_metrics().to_dict()
+            snapshot["status"] = "ok"
+            snapshot["vmu"] = vmu_metrics
+            snapshot["summary"] = self._summarize_vmu_metrics(vmu_metrics)
+            
+            # ✅ Add Phase 3 semantic scheduler metrics
+            try:
+                from .semantic_idle_detector import get_activity_tracker
+                from .host_swap_pool_v2 import get_swap_pool
+                
+                activity_tracker = get_activity_tracker()
+                swap_pool = get_swap_pool()
+                
+                semantic_metrics = {}
+                if activity_tracker:
+                    semantic_metrics["activity_tracker"] = activity_tracker.get_stats()
+                if swap_pool:
+                    semantic_metrics["swap_pool"] = swap_pool.get_stats()
+                
+                snapshot["semantic_scheduler"] = semantic_metrics
+            except Exception as e:
+                logger.debug(f"Could not collect semantic scheduler metrics: {e}")
+            
+            # ✅ Add QoS scheduler stats
+            try:
+                if self.qos_scheduler:
+                    snapshot["scheduler"] = {
+                        "lifo_switches": self.qos_scheduler.stats.get("lifo_switches", 0),
+                        "lifo_scheduled": self.qos_scheduler.stats.get("lifo_scheduled", 0),
+                        "fifo_scheduled": self.qos_scheduler.stats.get("fifo_scheduled", 0),
+                        "max_concurrency": self.qos_scheduler._max_concurrency,
+                    }
+            except Exception as e:
+                logger.debug(f"Could not collect QoS scheduler metrics: {e}")
+            
+            # ✅ Add plan cache stats for ablation study
+            try:
+                from .meta_simulator import get_meta_simulator
+                simulator = get_meta_simulator()
+                snapshot["plan_cache"] = simulator.get_cache_stats()
+            except Exception as e:
+                logger.debug(f"Could not collect plan cache metrics: {e}")
+        except Exception as exc:  # pragma: no cover - defensive
+            snapshot["status"] = "error"
+            snapshot["error"] = str(exc)
+        return snapshot
+
+    @staticmethod
+    def _summarize_vmu_metrics(metrics: Dict[str, Any]) -> Dict[str, float]:
+        def pct(used: int, capacity: int) -> float:
+            if not capacity:
+                return 0.0
+            return round((used / capacity) * 100.0, 2)
+
+        summary = {
+            "text_utilization_pct": pct(
+                metrics.get("text_used_bytes", 0),
+                metrics.get("text_capacity_bytes", 0),
+            ),
+            "data_utilization_pct": pct(
+                metrics.get("data_reserved_bytes", 0),
+                metrics.get("data_capacity_bytes", 0),
+            ),
+            "stack_utilization_pct": pct(
+                metrics.get("stack_allocated_bytes", 0),
+                metrics.get("stack_capacity_bytes", 0),
+            ),
+            "active_sessions": float(metrics.get("active_sessions", 0)),
+            "models_loaded": float(metrics.get("models_loaded", 0)),
+        }
+        return summary
+
+    async def _transfer_handler_loop(self):
+        """Handle incoming transfer requests and execute operations."""
+        while self.is_running:
+            try:
+                # Check for completed transfers from coordinator
+                # In a real implementation, this would integrate with control_plane
+                # to get notified of completed transfers
+
+                # For now, we'll poll the coordinator for completed transfers
+                # This is a simplified implementation - in practice you'd use callbacks
+                if hasattr(self.coordinator, 'active_transfers'):
+                    for transfer_id, transfer in list(self.coordinator.active_transfers.items()):
+                        # Check if transfer is complete (simplified check)
+                        # In practice, this would be handled by proper callbacks
+
+                        # For demo purposes, we'll execute a simple operation on received tensors
+                        try:
+                            # Get received tensor (this would be implemented properly in coordinator)
+                            # tensor = await self.coordinator.receive_tensor(transfer_id, transfer.metadata)
+
+                            # Get operation from metadata
+                            operation = transfer.metadata.get('operation', 'aten::relu')
+
+                            # Execute operation (simplified - would need actual tensor)
+                            print(f"Executing {operation} for transfer {transfer_id}")
+
+                            # In a real implementation, you'd:
+                            # 1. Receive the actual tensor
+                            # 2. Execute the operation using the executor
+                            # 3. Send the result back to the client
+
+                        except Exception as e:
+                            logger.error(f"Error executing operation for {transfer_id}: {e}")
+
+                await asyncio.sleep(0.1)  # Small delay to avoid busy waiting
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Transfer handler error: {e}")
+
+    async def _handle_operation_request(
+        self,
+        transfer_id: str,
+        tensor_or_tensors,  # Can be single tensor or list of tensors
+        metadata: Dict
+    ):
+        """
+        Execute operation on received tensor(s) and send result back.
+
+        This is called when a client sends a remote operation request.
+
+        Args:
+            transfer_id: Unique transfer identifier
+            tensor_or_tensors: Single tensor or list of tensors from multi-tensor protocol
+            metadata: Operation metadata
+        """
+        import traceback
+        import numpy as np
+
+        from .model_turnover import enabled as turnover_enabled
+        if turnover_enabled():
+            raise RuntimeError(
+                "RING_TURNOVER_PROFILE_UNSUPPORTED: legacy tensor transfer execution "
+                "is outside the selected ghost-model turnover profile")
+
+        logger.info(f"OPERATION REQUEST: transfer_id={transfer_id}")
+        logger.info(f"OPERATION REQUEST: metadata={metadata}")
+        logger.info(f"OPERATION REQUEST: metadata keys={list(metadata.keys())}")
+
+        operation = metadata.get('operation')
+        result_id = metadata.get('result_id')
+        source_node = metadata.get('source_node', 'unknown')
+
+        # Use client_port if provided (more reliable than source_node)
+        client_port = metadata.get('client_port')
+        logger.debug(f"Received metadata keys: {list(metadata.keys())}")
+        logger.debug(f"Original source_node: {source_node}")
+        logger.debug(f"Client port from metadata: {client_port}")
+
+        # Always try to use client_port if available, otherwise use hardcoded for testing
+        client_port = metadata.get('client_port')
+        logger.info(f"OPERATION REQUEST: transfer_id={transfer_id}")
+        logger.info(f"OPERATION REQUEST: metadata={metadata}")
+        logger.info(f"OPERATION REQUEST: metadata keys={list(metadata.keys())}")
+        logger.info(f"OPERATION REQUEST: original source_node={source_node}")
+        logger.info(f"OPERATION REQUEST: client_port={client_port}")
+
+        # Always use the correct client port for localhost connections
+        if ':' in source_node:
+            client_ip = source_node.split(':')[0]
+        else:
+            client_ip = '127.0.0.1'  # localhost
+
+        # Use client_port from metadata if available (preferred method)
+        client_port = metadata.get('client_port')
+        if client_port:
+            source_node = f"{client_ip}:{client_port}"
+            logger.info(f"OPERATION REQUEST: Using client_port {client_port} from metadata")
+        else:
+            # Fallback: use the same port as the server for localhost
+            source_node = f"{client_ip}:{self.data_port}"
+            logger.info(f"OPERATION REQUEST: No client_port in metadata, using server data port {self.data_port}")
+
+        if not all([operation, result_id]):
+            logger.warning(f"Missing critical metadata for {transfer_id}: op={operation}, result_id={result_id}")
+            return
+
+        try:
+            # Handle both single and multi-tensor inputs
+            if isinstance(tensor_or_tensors, list):
+                tensors = tensor_or_tensors
+                logger.info(f"🔧 Executing {operation} on {len(tensors)} tensors: {[t.shape for t in tensors]}")
+            else:
+                tensors = [tensor_or_tensors]
+                logger.info(f"🔧 Executing {operation} on {tensor_or_tensors.shape}")
+
+            # Create subgraph request for the executor
+            subgraph_request = {
+                'operations': [{
+                    'op_id': 0,
+                    'operation': operation,
+                    'inputs': list(range(len(tensors))),  # Input indices
+                    'kwargs': {}
+                }],
+                'output_id': 0,
+                'semantic_metadata': {}  # Add basic semantic metadata
+            }
+
+            # Prepare input data dictionary
+            input_data = {str(i): tensor for i, tensor in enumerate(tensors)}
+
+            # Call executor with proper signature
+            result, stats = await self.executor.execute(
+                subgraph_request=subgraph_request,
+                input_data=input_data,
+                model_id=None,  # Single operation, no model context
+                timeout=30.0
+            )
+
+            logger.info(f"📤 Sending result {result.shape} to {source_node}")
+
+            # ✅ Send success result with result_id
+            result_metadata = create_result_metadata(
+                result_id=result_id,
+                original_transfer=transfer_id,
+                result=result
+            ).to_dict()
+
+            # ✅ FIX: Use client's listening port from metadata (not source_node)
+            client_port = metadata.get('client_port')
+            if client_port:
+                # Get client IP from source_node or use localhost
+                if ':' in source_node:
+                    client_ip = source_node.split(':')[0]
+                else:
+                    client_ip = '127.0.0.1'  # localhost
+                result_target = f"{client_ip}:{client_port}"
+                logger.info(f"📤 Sending result {result.shape} to {result_target}")
+            else:
+                logger.error(f"Missing client_port in metadata for {transfer_id}")
+                result_target = source_node
+                logger.info(f"📤 Sending result {result.shape} to {result_target} (fallback)")
+
+            # Send result back to client using the result transport
+            success = await self.result_transport.send(
+                result,
+                target=result_target,  # ✅ Use correct target with client port
+                transfer_id=result_id,
+                metadata=result_metadata
+            )
+
+            if success:
+                logger.info(f"✅ Result sent for {transfer_id}")
+            else:
+                logger.error(f"Failed to send result for {transfer_id}")
+
+        except Exception as e:
+            logger.error(f"❌ Operation execution failed: {e}")
+            logger.error(traceback.format_exc())
+
+            # ✅ Send error response to client
+            error_metadata = create_error_metadata(
+                result_id=result_id,
+                original_transfer=transfer_id,
+                error=e
+            ).to_dict()
+
+            # Send empty tensor with error metadata
+            error_tensor = torch.zeros(0)
+
+            try:
+                # ✅ FIX: Use same client port routing for error responses
+                client_port = metadata.get('client_port')
+                if client_port:
+                    if ':' in source_node:
+                        client_ip = source_node.split(':')[0]
+                    else:
+                        client_ip = '127.0.0.1'
+                    error_target = f"{client_ip}:{client_port}"
+                else:
+                    error_target = source_node
+
+                await self.result_transport.send(
+                    error_tensor,
+                    target=error_target,  # ✅ Use correct target for errors too
+                    transfer_id=result_id,
+                    metadata=error_metadata
+                )
+                logger.info(f"📤 Error response sent for {transfer_id}")
+            except Exception as send_error:
+                logger.error(f"Failed to send error response: {send_error}")
+
+
+def main():
+    """CLI entry point for Djinn server."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Djinn disaggregated GPU server")
+    parser.add_argument("--node-id", required=True, help="Unique server identifier")
+    parser.add_argument("--control-port", type=int, default=5555, help="Control plane port")
+    parser.add_argument("--data-port", type=int, default=5556, help="Data plane port")
+    parser.add_argument("--gpus", nargs="*", type=int, help="GPU indices to use (default: all)")
+    parser.add_argument("--no-dpdk", action="store_true", help="Disable DPDK (use TCP only)")
+
+    args = parser.parse_args()
+
+    # Create config (can be None to use centralized defaults)
+    config = ServerConfig(
+        node_id=args.node_id if args.node_id else None,
+        control_port=args.control_port if args.control_port != 5555 else None,
+        data_port=args.data_port if args.data_port != 5556 else None,
+        gpu_indices=args.gpus,
+        prefer_dpdk=not args.no_dpdk if args.no_dpdk else None,
+        tcp_fallback=True
+    )
+
+    # Start server
+    async def run_server():
+        server = DjinnServer(config)
+        success = await server.start()
+        if not success:
+            exit(1)
+
+        try:
+            # Keep server running
+            while True:
+                await asyncio.sleep(1)
+        except KeyboardInterrupt:
+            await server.stop()
+
+    # Run server
+    asyncio.run(run_server())
+
+
+if __name__ == "__main__":
+    main()
