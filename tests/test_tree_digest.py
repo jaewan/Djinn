@@ -151,3 +151,31 @@ def test_leaf_plan_covers_each_byte_exactly_once():
     covered = sum(end - start for ranges in spans.values() for start, end in ranges)
     expected = sum(v.numel() * v.element_size() for v in sd.values() if torch.is_tensor(v))
     assert covered == expected
+
+
+def test_immutable_source_reverifies_with_the_mode_that_made_its_digest(monkeypatch):
+    """A tree digest must not be re-verified as a sequential one, or a source
+    whose bytes never changed gets poisoned."""
+    from djinn.backend.runtime import host_weights
+
+    monkeypatch.setenv(cache.DIGEST_MODE_ENV, TREE)
+    sd = {"w": torch.arange(2048, dtype=torch.float16)}
+    content = cache.digest_state_dict(sd, cache.full_content_mode())
+    source = host_weights.ImmutableHostWeights(content, sd)
+    assert source.digest_mode == TREE
+    source.validate(verify_bytes=True)              # must not raise, must not poison
+    assert source.valid is True
+
+
+def test_immutable_source_still_detects_a_changed_byte_under_the_tree_mode(monkeypatch):
+    from djinn.backend.runtime import host_weights
+
+    monkeypatch.setenv(cache.DIGEST_MODE_ENV, TREE)
+    sd = {"w": torch.arange(2048, dtype=torch.float16)}
+    source = host_weights.ImmutableHostWeights(
+        cache.digest_state_dict(sd, cache.full_content_mode()), sd)
+    with torch.no_grad():
+        source.tensors["w"].data[17] = 999.0        # raw write, bypasses the version counter
+    with pytest.raises(RuntimeError, match="IMMUTABLE_HOST_WEIGHTS_CHANGED"):
+        source.validate(verify_bytes=True)
+    assert source.valid is False
