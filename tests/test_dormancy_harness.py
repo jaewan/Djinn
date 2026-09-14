@@ -111,3 +111,91 @@ def test_workload_identity_changes_with_anything_an_arm_could_vary():
 def test_percentile_returns_a_value_that_occurred():
     assert percentile([1.0, 2.0, 3.0, 100.0], 99) == 100.0
     assert percentile([], 99) is None
+
+
+# --- arm adapter contract -------------------------------------------------
+
+from OSDI_Evaluation.resubmission_replay.dormancy.arms import (  # noqa: E402
+    ArmFailure, reconcile, reduce_vllm_cached_tokens)
+
+
+def test_a_partial_prefix_hit_is_not_a_reuse():
+    """If any prior token was recomputed, the turn paid prefill for it."""
+    assert reduce_vllm_cached_tokens(cached_tokens=8192, prior_prefix_len=8192) is True
+    assert reduce_vllm_cached_tokens(cached_tokens=8191, prior_prefix_len=8192) is False
+    assert reduce_vllm_cached_tokens(cached_tokens=0, prior_prefix_len=8192) is False
+
+
+def test_an_over_long_cache_hit_still_counts():
+    assert reduce_vllm_cached_tokens(cached_tokens=9000, prior_prefix_len=8192) is True
+
+
+def test_an_unreported_cache_figure_is_unknown_not_false():
+    """An unknown must never become evidence for the mechanism under test."""
+    assert reduce_vllm_cached_tokens(cached_tokens=None, prior_prefix_len=8192) is None
+
+
+def test_the_first_turn_has_nothing_to_resume():
+    assert reduce_vllm_cached_tokens(cached_tokens=0, prior_prefix_len=0) is None
+
+
+def test_two_sources_that_disagree_fail_the_cell():
+    """Never pick the flattering source."""
+    with pytest.raises(ArmFailure, match="disagree"):
+        reconcile(engine_says=True, connector_says=False)
+    with pytest.raises(ArmFailure, match="disagree"):
+        reconcile(engine_says=False, connector_says=True)
+
+
+def test_one_source_missing_defers_to_the_other():
+    assert reconcile(None, True) is True
+    assert reconcile(False, None) is False
+    assert reconcile(None, None) is None
+
+
+def test_agreeing_sources_pass_through():
+    assert reconcile(True, True) is True
+    assert reconcile(False, False) is False
+
+
+def test_unmeasurable_device_bytes_is_unknown_not_a_sentinel_number():
+    """-1 reads as a byte count to anything that sums or compares it."""
+    from unittest.mock import patch
+    from OSDI_Evaluation.resubmission_replay.dormancy import arms
+
+    with patch.object(arms.subprocess, "run", side_effect=OSError("no nvidia-smi")):
+        assert arms.device_bytes_for([123]) is None
+    class Failed:
+        returncode, stdout = 9, ""
+    with patch.object(arms.subprocess, "run", return_value=Failed()):
+        assert arms.device_bytes_for([123]) is None
+
+
+def test_zero_device_bytes_is_a_real_answer_not_an_error():
+    """Inspected-and-holding-nothing must stay distinguishable from unknown."""
+    from unittest.mock import patch
+    from OSDI_Evaluation.resubmission_replay.dormancy import arms
+
+    class Ok:
+        returncode, stdout = 0, "999, 4096\n"
+    with patch.object(arms.subprocess, "run", return_value=Ok()):
+        assert arms.device_bytes_for([123]) == 0          # our pid absent
+        assert arms.device_bytes_for([999]) == 4096 * 1024 * 1024
+
+
+def test_an_arm_that_cannot_serve_one_session_refuses_rather_than_scoring_zero():
+    """N_max of 0 would be reported as a capacity. It is a failed arm."""
+    def run(work: Workload):
+        return cell("x", work.sessions, 0, failure=None)   # every turn drops
+    with pytest.raises(SearchRefused, match="not a capacity of 0"):
+        find_n_max(run, Workload(sessions=1, turns=5, think_seconds=1.0),
+                   slo_seconds=10.0, budget=Budget(max_cells=20))
+
+
+def test_failing_only_the_absolute_slo_is_reported_as_such():
+    def run(work: Workload):
+        return cell("x", work.sessions, work.sessions * 5, latency=5.0)
+    with pytest.raises(SearchRefused, match="absolute SLO"):
+        find_n_max(run, Workload(sessions=1, turns=5, think_seconds=1.0),
+                   slo_seconds=100.0, absolute_slo_seconds=1.0,
+                   budget=Budget(max_cells=20))

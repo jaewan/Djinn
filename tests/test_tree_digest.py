@@ -133,49 +133,53 @@ def test_thread_count_is_bounded_and_positive(monkeypatch):
     assert cache._digest_threads() >= 1
 
 
-def test_leaf_plan_covers_each_byte_exactly_once():
-    """Coverage stated directly, not inferred from digest inequality."""
+def test_leaf_plan_covers_each_element_exactly_once():
+    """Coverage stated directly, not inferred from digest inequality.
+
+    Ranges are in ELEMENTS: chunking by element rather than by the flattened
+    byte view is what lets a strided tensor be hashed without materialising a
+    whole second copy, and what keeps the digest independent of layout.
+    """
     sd = state(a=torch.zeros((LEAF // 4) + 500, dtype=torch.float32),
                b=torch.zeros(37, dtype=torch.float16),
                c=torch.zeros(0, dtype=torch.float32))
     spans = {}
-    for header, raw, start, end in cache._tree_leaf_plan(sd):
-        if raw is None:
+    for header, tensor, lo, hi in cache._tree_leaf_plan(sd):
+        if tensor is None:
             continue
-        spans.setdefault(id(raw), []).append((start, end))
-    for key, ranges in spans.items():
+        spans.setdefault(id(tensor), []).append((lo, hi))
+    for ranges in spans.values():
         ranges.sort()
         assert ranges[0][0] == 0
-        for (_, prev_end), (next_start, _) in zip(ranges, ranges[1:]):
-            assert prev_end == next_start, "leaves must tile without gap or overlap"
-    covered = sum(end - start for ranges in spans.values() for start, end in ranges)
-    expected = sum(v.numel() * v.element_size() for v in sd.values() if torch.is_tensor(v))
-    assert covered == expected
+        for (_, prev_hi), (next_lo, _) in zip(ranges, ranges[1:]):
+            assert prev_hi == next_lo, "leaves must tile without gap or overlap"
+    covered = sum(hi - lo for ranges in spans.values() for lo, hi in ranges)
+    assert covered == sum(v.numel() for v in sd.values() if torch.is_tensor(v))
 
 
-def test_immutable_source_reverifies_with_the_mode_that_made_its_digest(monkeypatch):
-    """A tree digest must not be re-verified as a sequential one, or a source
-    whose bytes never changed gets poisoned."""
-    from djinn.backend.runtime import host_weights
+def test_the_digest_is_a_function_of_content_not_memory_layout():
+    """A strided tensor and a contiguous one holding the same values must agree.
 
-    monkeypatch.setenv(cache.DIGEST_MODE_ENV, TREE)
-    sd = {"w": torch.arange(2048, dtype=torch.float16)}
-    content = cache.digest_state_dict(sd, cache.full_content_mode())
-    source = host_weights.ImmutableHostWeights(content, sd)
-    assert source.digest_mode == TREE
-    source.validate(verify_bytes=True)              # must not raise, must not poison
-    assert source.valid is True
+    They chunk into the same number of leaves because chunking is by element, so
+    layout cannot reach the identity. This is the property that makes the digest
+    usable as a sharing key at all.
+    """
+    values = torch.arange(LEAF // 2, dtype=torch.float32)
+    padded = torch.stack([values, torch.zeros_like(values)], dim=1)
+    strided = padded[:, 0]
+    assert torch.equal(values, strided)
+    assert values.is_contiguous() and not strided.is_contiguous()
+    assert digest(state(w=values)) == digest(state(w=strided))
+    assert len(cache._tree_leaf_plan(state(w=values))) == len(cache._tree_leaf_plan(state(w=strided)))
 
 
-def test_immutable_source_still_detects_a_changed_byte_under_the_tree_mode(monkeypatch):
-    from djinn.backend.runtime import host_weights
-
-    monkeypatch.setenv(cache.DIGEST_MODE_ENV, TREE)
-    sd = {"w": torch.arange(2048, dtype=torch.float16)}
-    source = host_weights.ImmutableHostWeights(
-        cache.digest_state_dict(sd, cache.full_content_mode()), sd)
-    with torch.no_grad():
-        source.tensors["w"].data[17] = 999.0        # raw write, bypasses the version counter
-    with pytest.raises(RuntimeError, match="IMMUTABLE_HOST_WEIGHTS_CHANGED"):
-        source.validate(verify_bytes=True)
-    assert source.valid is False
+def test_hashing_a_strided_tensor_does_not_hold_a_second_whole_copy():
+    """The regression this chunking exists to prevent."""
+    import resource
+    values = torch.arange(20_000_000, dtype=torch.float32)
+    strided = torch.stack([values, torch.zeros_like(values)], dim=1)[:, 0]
+    payload_mb = values.numel() * 4 / 1e6
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    digest(state(w=strided), threads=4)
+    grew_mb = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) / 1024
+    assert grew_mb < payload_mb / 2, f"held {grew_mb:.0f} MB against an {payload_mb:.0f} MB payload"

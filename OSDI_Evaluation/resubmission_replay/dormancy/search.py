@@ -94,7 +94,19 @@ def find_n_max(run: Callable[[Workload], CellResult], base: Workload, *,
         return low
 
     n_max = scan(slo_seconds)
+    if n_max < 1:
+        # Returning 0 would be reported as a capacity. It is not one -- it means
+        # the arm could not serve a single session inside its own SLO, which is
+        # a calibration failure and has to stop the search rather than become a
+        # data point that reads as "this arm has capacity zero".
+        raise SearchRefused(
+            "no feasible N: the arm did not complete one session within "
+            f"{slo_seconds:.3f}s p99; that is a failed arm, not a capacity of 0")
     n_absolute = None
     if absolute_slo_seconds is not None:
         n_absolute = scan(absolute_slo_seconds)
+        if n_absolute < 1:
+            raise SearchRefused(
+                "no feasible N under the absolute SLO of "
+                f"{absolute_slo_seconds:.3f}s; report the arm as failing it")
     return n_max, n_absolute, cells
