@@ -66,6 +66,42 @@ class VllmArm:
                                    "connector_hit": connector_hit,
                                    "seconds": time.perf_counter() - began})
 
+    def turn_batch(self, requests):
+        """Serve several due turns in ONE engine call.
+
+        Continuous batching is this engine's central strength. Driving it one
+        request at a time would measure a crippled vLLM and hand Djinn a margin
+        it did not earn, so the arm takes the whole batch and lets the scheduler
+        do what it is good at.
+        """
+        if not requests:
+            return []
+        for handle, _turn, _ids in requests:
+            if handle not in self._sessions:
+                raise ArmFailure(f"turn on an unopened session {handle!r}")
+        began = time.perf_counter()
+        replies = self._engine.generate_batch(
+            [list(ids) for _h, _t, ids in requests], self._work.generated_tokens)
+        if len(replies) != len(requests):
+            raise ArmFailure(f"engine returned {len(replies)} replies for {len(requests)} prompts")
+        elapsed = time.perf_counter() - began
+        outcomes = []
+        for (handle, turn, ids), (generated, cached, connector_hit) in zip(requests, replies):
+            if len(generated) != self._work.generated_tokens:
+                raise ArmFailure(
+                    f"engine generated {len(generated)} tokens, contract requires "
+                    f"{self._work.generated_tokens}")
+            prior = self._sessions[handle]["prior_prefix"]
+            engine_says = reduce_vllm_cached_tokens(cached, prior)
+            reused = reconcile(engine_says, connector_hit) if prior else None
+            self._sessions[handle]["prior_prefix"] = len(ids)
+            outcomes.append(TurnOutcome(
+                generated_ids=list(generated), reused_state=reused,
+                detail={"cached_tokens": cached, "prior_prefix": prior,
+                        "connector_hit": connector_hit, "batch": len(requests),
+                        "seconds": elapsed}))
+        return outcomes
+
     def go_idle(self, handle: str, expected_seconds: float) -> None:
         """Nothing to do: vLLM has no interface for a declared idle period."""
 
@@ -103,15 +139,18 @@ class _LiveVllm:
         return [os.getpid()]
 
     def generate(self, prompt_ids, generated_tokens):
+        return self.generate_batch([list(prompt_ids)], generated_tokens)[0]
+
+    def generate_batch(self, prompts, generated_tokens):
         from vllm import TokensPrompt
 
-        outputs = self._llm.generate(TokensPrompt(prompt_token_ids=list(prompt_ids)),
-                                     self._params, use_tqdm=False)
-        if len(outputs) != 1:
-            raise ArmFailure(f"engine returned {len(outputs)} outputs for one prompt")
-        out = outputs[0]
-        cached = getattr(out, "num_cached_tokens", None)
-        return list(out.outputs[0].token_ids), cached, None
+        outputs = self._llm.generate(
+            [TokensPrompt(prompt_token_ids=list(ids)) for ids in prompts],
+            self._params, use_tqdm=False)
+        if len(outputs) != len(prompts):
+            raise ArmFailure(f"engine returned {len(outputs)} outputs for {len(prompts)} prompts")
+        return [(list(o.outputs[0].token_ids), getattr(o, "num_cached_tokens", None), None)
+                for o in outputs]
 
     def stop(self) -> dict:
         notes = {"connector": self.connector,

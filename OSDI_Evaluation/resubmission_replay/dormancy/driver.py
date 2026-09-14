@@ -1,0 +1,139 @@
+"""Drive one cell: N sessions, K turns each, think time T, and collect the result.
+
+Two design points decide whether the numbers mean anything.
+
+**Turns are dispatched in batches, not one at a time.** Continuous batching is
+vLLM's central strength; a driver that handed it one request at a time would
+measure a crippled engine and hand Djinn a win it did not earn. Turns that come
+due within the same short window are offered together, and an arm may serve them
+however it likes. The default implementation loops, so an arm only overrides
+`turn_batch` if batching actually helps it.
+
+**Sessions are staggered, not released in lockstep.** Releasing N sessions at
+once measures a thundering herd; staggering them across one think period
+measures a duty cycle, which is the workload the claim is about.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import heapq
+import time
+from typing import Callable, List, Optional, Sequence, Tuple
+
+from .arms import ArmFailure, TurnOutcome
+from .workload import CellResult, TurnResult, Workload
+
+BATCH_WINDOW_SECONDS = 0.05
+
+
+class Clock:
+    """Real time. Injected so the driver is testable without waiting for it."""
+
+    def now(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        if seconds > 0:
+            time.sleep(seconds)
+
+
+@dataclass(order=True)
+class _Due:
+    at: float
+    session: int
+    turn: int
+
+
+def turn_batch(arm, requests: Sequence[Tuple[object, int, List[int]]]) -> List[TurnOutcome]:
+    """Offer several due turns at once, letting the arm batch if it can."""
+    batched = getattr(arm, "turn_batch", None)
+    if batched is not None:
+        return list(batched(requests))
+    return [arm.turn(handle, turn, ids) for handle, turn, ids in requests]
+
+
+def next_prompt(work: Workload, base_ids: List[int], prior_generated: List[int]) -> List[int]:
+    """Turn i+1 submits the previous output plus a fixed suffix, so the prefix
+    genuinely grows and genuinely has to persist."""
+    if not prior_generated:
+        return list(base_ids)
+    suffix = list(range(work.suffix_tokens))
+    return list(base_ids) + list(prior_generated) + suffix
+
+
+def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock] = None,
+             on_event: Optional[Callable[[str, dict], None]] = None) -> CellResult:
+    """Run one (arm, N, T) cell to completion or to its first failure."""
+    clock = clock or Clock()
+    result = CellResult(arm=getattr(arm, "name", "?"), workload_identity=work.identity(),
+                        sessions=work.sessions, think_seconds=work.think_seconds)
+    emit = on_event or (lambda kind, detail: None)
+
+    try:
+        arm.setup(work)
+    except Exception as exc:
+        result.failure = f"setup: {exc!r}"
+        return result
+
+    handles, generated, schedule = {}, {}, []
+    try:
+        start = clock.now()
+        for session, offset in enumerate(work.start_offsets()):
+            handles[session] = arm.open_session(session)
+            generated[session] = []
+            heapq.heappush(schedule, _Due(start + offset, session, 0))
+
+        idle_sampled = False
+        while schedule:
+            head = schedule[0]
+            clock.sleep(head.at - clock.now())
+            # Everything already due, so an arm that batches gets the chance to.
+            now = clock.now()
+            due = []
+            while schedule and schedule[0].at <= now + BATCH_WINDOW_SECONDS:
+                due.append(heapq.heappop(schedule))
+
+            for item in due:
+                waker = getattr(arm, "wake", None)
+                if waker is not None and item.turn > 0:
+                    waker(handles[item.session])
+
+            requests = [(handles[i.session], i.turn,
+                         next_prompt(work, base_ids, generated[i.session])) for i in due]
+            submitted = clock.now()
+            outcomes = turn_batch(arm, requests)
+            completed = clock.now()
+            if len(outcomes) != len(due):
+                raise ArmFailure(f"arm returned {len(outcomes)} outcomes for {len(due)} turns")
+
+            for item, outcome in zip(due, outcomes):
+                generated[item.session] = list(outcome.generated_ids)
+                result.turns.append(TurnResult(
+                    session=item.session, turn=item.turn, submitted_at=submitted,
+                    completed_at=completed, generated_ids=list(outcome.generated_ids),
+                    reused_state=outcome.reused_state))
+                emit("turn", dict(session=item.session, turn=item.turn,
+                                  reused=outcome.reused_state))
+                if item.turn + 1 < work.turns:
+                    idler = getattr(arm, "go_idle", None)
+                    if idler is not None:
+                        idler(handles[item.session], work.think_seconds)
+                    heapq.heappush(schedule,
+                                   _Due(completed + work.think_seconds, item.session, item.turn + 1))
+
+            # Sample idle bytes once, while every session is inside a think period.
+            if not idle_sampled and not due_now(schedule, clock.now()):
+                result.gpu_bytes_idle = arm.idle_gpu_bytes()
+                idle_sampled = True
+    except Exception as exc:
+        result.failure = repr(exc)
+    finally:
+        try:
+            result.notes.update(arm.teardown() or {})
+        except Exception as exc:
+            result.notes["teardown_error"] = repr(exc)
+    return result
+
+
+def due_now(schedule, now: float) -> bool:
+    return bool(schedule) and schedule[0].at <= now
