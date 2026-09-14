@@ -58,7 +58,10 @@ class MemoryAwareModelCache:
         
         # Auto-detect available memory if not specified
         if max_memory_gb is None:
-            if torch.cuda.is_available():
+            # Guard on the configured placement, not on host GPU presence: the
+            # else branch below is the supported CPU configuration, and
+            # mem_get_info refuses a cpu device even when a GPU exists.
+            if self.device.type == 'cuda' and torch.cuda.is_available():
                 # ✅ IMPROVEMENT: Use actual FREE GPU memory, not total memory
                 # This accounts for other processes using the GPU
                 free_memory_bytes, total_memory_bytes = torch.cuda.mem_get_info(self.device)

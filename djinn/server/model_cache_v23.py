@@ -316,9 +316,13 @@ class ModelCacheV23:
         )
         total_weight_gb = total_weight_bytes / (1024 ** 3)
 
-        # Get available GPU memory
-        if torch.cuda.is_available():
-            free_memory_bytes, total_memory_bytes = torch.cuda.mem_get_info(self.vmu.device)
+        # Get available GPU memory.  The question is whether THIS placement is
+        # on a GPU, not whether the host happens to own one: a CPU-placed VMU on
+        # a GPU machine must take the no-query branch, or mem_get_info rejects
+        # the cpu device and registration dies with an unrelated ValueError.
+        placement = torch.device(getattr(self.vmu, 'device', 'cpu'))
+        if placement.type == 'cuda' and torch.cuda.is_available():
+            free_memory_bytes, total_memory_bytes = torch.cuda.mem_get_info(placement)
             available_vram_gb = free_memory_bytes / (1024 ** 3)
         else:
             available_vram_gb = 80.0  # Assume 80GB if can't query
