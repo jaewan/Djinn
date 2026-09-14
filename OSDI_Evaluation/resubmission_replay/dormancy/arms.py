@@ -40,6 +40,14 @@ class Arm(Protocol):
 def device_bytes_for(pids) -> Optional[int]:
     """Device bytes attributed to these pids by the driver, or None if unknown.
 
+    `pids` must be the arm's WHOLE process tree, not the pid it launched. The
+    Djinn server re-execs its real worker with start_new_session=True, so the
+    process holding the device shares neither the session nor the process group
+    of the launched pid; asking about the launched pid alone reported 0 bytes
+    for an arm holding 39 GB. Each arm is responsible for naming its own
+    processes -- see DjinnArm.owned_pids -- because only the arm knows how its
+    server spawns.
+
     Deliberately not each arm's own accounting: vLLM reports its KV pool, Djinn
     its segments, a bare process nothing at all. Those measure different things
     and cannot be compared, so the comparison uses the one source that treats

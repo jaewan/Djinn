@@ -56,9 +56,11 @@ class DjinnArm:
         self._sessions = {}
         self._pids: List[int] = []
         self._resumes = {}
+        self._generated_tokens = 0
 
     # -- lifecycle ---------------------------------------------------------
     def setup(self, work: Workload) -> None:
+        self._generated_tokens = work.generated_tokens
         if self._endpoint is None:
             self._endpoint = _LiveDjinn(idle_detector=not self.declare)
         self._model, self._pids = self._endpoint.start(work)
@@ -75,7 +77,8 @@ class DjinnArm:
         resume = self._resumes.pop(handle, None)
         reused = reduce_djinn_resume(resume) if turn > 0 else None
         began = time.perf_counter()
-        generated = self._endpoint.execute(self._model, handle, prompt_ids)
+        generated = self._endpoint.execute(self._model, handle, prompt_ids,
+                                           self._generated_tokens)
         state["turns"] += 1
         state["prior_prefix"] = len(prompt_ids)
         return TurnOutcome(generated_ids=generated, reused_state=reused,
@@ -93,7 +96,12 @@ class DjinnArm:
             self._resumes[handle] = self._endpoint.signal(handle, "COMPUTE", None)
 
     def idle_gpu_bytes(self) -> Optional[int]:
-        return device_bytes_for(self._pids)
+        # The launched pid holds no CUDA context -- the worker child does, and it
+        # is neither in our process group nor our session. Asking about the
+        # launched pid alone reported 0 bytes for an arm holding 39 GB.
+        owner = getattr(self._endpoint, "owned_pids", None)
+        pids = owner() if callable(owner) else []
+        return device_bytes_for(pids or self._pids)
 
     def teardown(self) -> dict:
         closed = 0
@@ -107,6 +115,60 @@ class DjinnArm:
         return dict(sessions_closed=closed, **notes)
 
 
+def _generated_ids(result, metrics, expected: int) -> List[int]:
+    """Read the generated token ids from the generation metrics.
+
+    `result` is the last-step LOGITS, not tokens -- the campaign asserts exactly
+    that ("public generation must return last-step logits"). Casting it to ints
+    yields values that are not token ids at all; they flatten without complaint
+    on the first turn and only bite on the second, when the next prompt embeds
+    them and the device-side bounds check fires, poisoning the CUDA context and
+    losing every session on the worker.
+    """
+    generation = (metrics or {}).get("generation")
+    if not isinstance(generation, dict) or "generated_ids" not in generation:
+        raise ArmFailure(
+            "server returned no generation metrics; the turn produced logits but "
+            "no token ids, so the next prompt cannot be built")
+    ids = [int(v) for v in generation["generated_ids"]]
+    if len(ids) != expected:
+        raise ArmFailure(
+            f"server generated {len(ids)} tokens, contract requires {expected}")
+    return ids
+
+
+def _free_port() -> int:
+    """An ephemeral port the OS says is free right now."""
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _listening(port: int) -> bool:
+    import socket
+    with socket.socket() as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _listener_pid(port: int):
+    """Pid listening on `port`, or None when it cannot be determined.
+
+    None means UNKNOWN. The caller records it as unverified rather than
+    treating it as proof either way.
+    """
+    import re
+    import subprocess
+    try:
+        out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (subprocess.SubprocessError, OSError):
+        return None
+    found = re.search(r"pid=(\d+)", out)
+    return int(found.group(1)) if found else None
+
+
 class _LiveDjinn:
     """The real client, plus the worker it needs.
 
@@ -115,7 +177,13 @@ class _LiveDjinn:
     to nothing, which is what the first smoke run discovered.
     """
 
-    PORT = 16191
+    # No fixed port. A constant port is how a LEAKED server from an earlier run
+    # silently becomes this run's server: the readiness probe is a TCP connect,
+    # it succeeds against whatever is listening, and the arm then measures a
+    # process it did not start, with a model it did not register. Observed --
+    # a supervisor from a previous smoke sat on 16191 for 68 minutes respawning
+    # workers, and the next run probed the same port.
+    PORT = None
 
     def __init__(self, idle_detector: bool = False, *, host_swap_pool_gb: float = 96.0,
                  idle_threshold_seconds: float = 1.0):
@@ -127,6 +195,7 @@ class _LiveDjinn:
         self._manager = None
         self._model = None
         self._log = None
+        self._listener_verified = None     # None = not yet checked
 
     def start(self, work: Workload):
         import os
@@ -135,17 +204,32 @@ class _LiveDjinn:
         import sys
         import tempfile
         import time
+        import uuid
         from pathlib import Path
 
         repo = Path(__file__).resolve().parents[3]
         self._log = Path(tempfile.mkdtemp()) / "worker.log"
+        # A token every process in this server tree inherits through fork, exec
+        # and setsid, and which survives reparenting to init. It is how teardown
+        # names what it created: the supervisor re-execs the real worker with
+        # start_new_session=True, so the process holding the device shares
+        # neither the session nor the process group of the pid we launched, and
+        # once the supervisor exits the child's ppid is 1. Nothing about the
+        # parentage identifies it any more -- the environment still does.
+        self._run_token = "djinn-dormancy-" + uuid.uuid4().hex
         env = dict(os.environ, PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE="1",
-                   HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+                   HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                   DJINN_DORMANCY_RUN=self._run_token)
         # The shipped server entry point, not a private reimplementation. It
         # already exposes the knobs this experiment needs -- the semantic
         # scheduler and its idle threshold are the inferred-dormancy control, and
         # the host swap pool is the budget the design requires be DECLARED,
         # because Djinn's ceiling here is host-bound rather than device-bound.
+        self.PORT = _free_port()
+        if _listening(self.PORT):
+            raise ArmFailure(
+                f"port {self.PORT} is already accepting connections before we "
+                f"started anything; refusing to probe a server we did not create")
         command = [sys.executable, "-B", "-m", "djinn.server.server_main",
                    "--host", "127.0.0.1", "--port", str(self.PORT), "--gpu", "0",
                    "--ring-buffer", "--host-swap-pool-gb", str(self.host_swap_pool_gb),
@@ -155,12 +239,14 @@ class _LiveDjinn:
         if self.idle_detector:
             command += ["--enable-semantic-scheduler",
                         "--idle-threshold-seconds", str(self.idle_threshold_seconds)]
-        def die_with_parent():
-            # The worker is a grandchild of the orchestrator. Killing a cell
-            # leaves it alive holding the whole device, which then makes the NEXT
-            # arm refuse for a foreign process -- an orphan from run N poisoning
-            # run N+1. PR_SET_PDEATHSIG makes the kernel reap it when this
-            # process dies, however this process dies.
+        def isolate():
+            # server_main re-execs ITSELF as a --worker-child, so the process
+            # holding the device is a grandchild. Terminating only the direct
+            # child orphans it -- observed with ppid=1, still holding 22 GB --
+            # and the next arm then refuses for a foreign process it never
+            # created. Its own session lets the whole tree be signalled at once;
+            # PR_SET_PDEATHSIG is the backstop for a cell that dies abruptly.
+            os.setsid()
             try:
                 import ctypes
                 ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
@@ -170,7 +256,7 @@ class _LiveDjinn:
         with self._log.open("w") as sink:
             self._worker = subprocess.Popen(command, cwd=str(repo), env=env,
                                             stdout=sink, stderr=subprocess.STDOUT,
-                                            preexec_fn=die_with_parent)
+                                            preexec_fn=isolate)
 
         import socket
         deadline = time.monotonic() + 600
@@ -186,6 +272,21 @@ class _LiveDjinn:
             time.sleep(0.5)
         else:
             raise ArmFailure("worker did not accept connections within 600s")
+
+        # A successful connect proves SOMETHING is listening, not that it is
+        # ours. Bind the socket to a process carrying this run's token before
+        # sending it a single request.
+        owner_pid = _listener_pid(self.PORT)
+        mine = set(self.owned_pids())
+        if owner_pid is None:
+            self._listener_verified = False   # recorded, never assumed
+        elif owner_pid not in mine:
+            raise ArmFailure(
+                f"port {self.PORT} is held by pid {owner_pid}, which does not "
+                f"carry this run's token (ours: {sorted(mine)}); refusing to "
+                f"measure a server this arm did not start")
+        else:
+            self._listener_verified = True
 
         import asyncio
         import torch
@@ -218,37 +319,128 @@ class _LiveDjinn:
         # Device bytes belong to the WORKER, not this GPU-free client.
         return self._model, [self._worker.pid]
 
-    def execute(self, model, handle, prompt_ids):
+    def execute(self, model, handle, prompt_ids, generated_tokens):
         import torch
 
+        # The full hint set the campaign established. A bare session_id is not
+        # enough: without use_generate the server runs a plain forward and
+        # returns logits rather than tokens, and it answers under a session of
+        # its own rather than the one asked for. stop_on_eos is the counterpart
+        # of vLLM's ignore_eos -- without it a turn can return fewer tokens than
+        # the contract requires and the cell is refused for the wrong reason.
+        hints = {"use_generate": True, "max_new_tokens": generated_tokens,
+                 "do_sample": False, "stop_on_eos": False, "generation_response": True,
+                 "session_id": handle, "execution_phase": "llm_prefill"}
         result, metrics = self._loop.run_until_complete(
             self._manager.execute_model(model, {"input_ids": torch.tensor([prompt_ids])},
-                                        hints={"session_id": handle}, return_metrics=True))
+                                        hints=hints, return_metrics=True))
+        if not torch.is_tensor(result):
+            raise ArmFailure("public generation must return last-step logits")
         returned = metrics.get("session_id")
         if isinstance(returned, str) and returned and returned != handle:
+            # Identity matters beyond bookkeeping: go_idle and wake signal by
+            # handle, so a session the server does not use would be parked and
+            # resumed while the real one never goes dormant at all.
             raise ArmFailure(f"server answered for session {returned!r}, asked for {handle!r}")
-        return result
+        return _generated_ids(result, metrics, generated_tokens)
 
     def signal(self, handle, phase, estimated_resume_ms):
+        """Signal a phase and keep the worker's full answer.
+
+        NOT signal_phase(): it returns bool, so `kv_action` -- the field that
+        says whether this session's KV survived dormancy -- never reaches the
+        arm. Reducing a bool gave reused_state=None on every turn, leaving
+        state_survival, the experiment's primary metric, unmeasured while the
+        cell looked healthy.
+        """
         import djinn
-        return djinn.signal_phase(phase, session_id=handle,
-                                  estimated_resume_ms=estimated_resume_ms)
+        if not hasattr(djinn, "signal_phase_detail"):
+            raise ArmFailure(
+                "this djinn build has no signal_phase_detail; the arm cannot "
+                "observe kv_action and state_survival would be unmeasurable")
+        return djinn.signal_phase_detail(phase, session_id=handle,
+                                         estimated_resume_ms=estimated_resume_ms)
 
     def close(self, handle):
         import djinn
         return djinn.close_session(handle)
 
+    def owned_pids(self) -> list:
+        """Every live process carrying this run's token.
+
+        Recorded identity, not inference: we only ever signal a process that
+        proves it belongs to this run by carrying a token we generated. A
+        process of another user is unreadable here and so can never match.
+        """
+        import os
+        token = (getattr(self, "_run_token", None) or "").encode()
+        if not token:
+            return []
+        found = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/environ", "rb") as handle:
+                    if token in handle.read():
+                        found.append(int(entry))
+            except (OSError, ValueError):
+                continue        # gone, or not ours to read
+        return found
+
     def stop(self) -> dict:
+        import os
+        import signal as _signal
+        import time as _time
+
         notes = {"idle_detector": self.idle_detector,
                  "host_swap_pool_gb": self.host_swap_pool_gb,
-                 "idle_threshold_seconds": self.idle_threshold_seconds}
+                 "idle_threshold_seconds": self.idle_threshold_seconds,
+                 "port": self.PORT,
+                 "listener_verified": self._listener_verified}
+
+        def reap(sig, seconds):
+            """Signal everything still carrying our token; return what survived."""
+            for pid in self.owned_pids():
+                try:
+                    os.kill(pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            deadline = _time.monotonic() + seconds
+            while _time.monotonic() < deadline:
+                if not self.owned_pids():
+                    return []
+                _time.sleep(0.5)
+            return self.owned_pids()
+
+        # The supervisor gets a clean shutdown first: it closes its listener and
+        # reaps its own worker generation. But its exit is NOT evidence the
+        # worker died -- teardown used to stop here, gated on the supervisor
+        # still running, and a supervisor that had already exited meant no
+        # signal was sent at all. A 22 GB worker was left holding the card with
+        # ppid=1, and the next arm refused the device as foreign.
         if self._worker is not None and self._worker.poll() is None:
-            self._worker.terminate()
+            try:
+                os.killpg(os.getpgid(self._worker.pid), _signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                self._worker.terminate()
             try:
                 self._worker.wait(timeout=60)
             except Exception:
-                self._worker.kill()
+                pass
             notes["worker_rc"] = self._worker.returncode
+
+        survivors = reap(_signal.SIGTERM, 90)
+        if survivors:
+            # Observed: the worker child outlived 90 s of SIGTERM and needed
+            # SIGKILL. Recorded rather than silently escalated, because a worker
+            # that will not exit on request is a fact about the server.
+            notes["sigterm_survivors"] = list(survivors)
+            survivors = reap(_signal.SIGKILL, 60)
+        if survivors:
+            notes["undead"] = list(survivors)
+        notes["reaped_clean"] = not survivors
+
         if self._loop is not None:
             self._loop.close()
         return notes
