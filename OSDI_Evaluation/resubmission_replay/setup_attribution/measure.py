@@ -95,12 +95,12 @@ def cell(out: Path, key: str, arm: str):
     else:
         # What the public arm does: content-addressed registration, which
         # verifies every registered byte before it may be shared.
-        from djinn.backend.runtime.unified_vmu import UnifiedVMU
+        from djinn.backend.runtime.unified_vmu import get_vmu
         from djinn.server.model_cache_v23 import ModelCacheV23
         from djinn.server import registration_phase_trace as trace
         sink = out / f"{key}_{arm}.phases.jsonl"
         os.environ[trace.TRACE_ENV] = str(sink)
-        vmu = UnifiedVMU(device_id=0)
+        vmu = get_vmu(0)
         cache = ModelCacheV23(vmu=vmu)
         began = time.monotonic_ns()
         ok = cache.register_model(f"e1-{key}", model, model_id=key)
@@ -151,7 +151,12 @@ def sequence(out: Path):
     the sequence so the phase trace can say what that third registration pays.
     """
     import torch
-    from djinn.backend.runtime.unified_vmu import UnifiedVMU
+    # Use the process VMU singleton, not a private instance: the ring
+    # attachment path fetches the singleton, so a second VMU would be sized
+    # against whatever the first already reserved and its Text segment comes
+    # out roughly half as large -- which is why an explicit ring request could
+    # not be satisfied.
+    from djinn.backend.runtime.unified_vmu import get_vmu
     from djinn.server.model_cache_v23 import ModelCacheV23
     from djinn.server import registration_phase_trace as trace
 
@@ -164,7 +169,7 @@ def sequence(out: Path):
                   text_cap_gb=os.environ.get("GENIE_VMU_TEXT_CAP_GB"),
                   digest_mode=os.environ.get("DJINN_TEXT_SEGMENT_DIGEST", "full"),
                   mapped_pageout=os.environ.get("DJINN_HASH_MAPPED_PAGEOUT", "0"), steps=[])
-    vmu = UnifiedVMU(device_id=0)
+    vmu = get_vmu(0)
     cache = ModelCacheV23(vmu=vmu)
     for key, (model_id, revision) in MODELS.items():
         model, load_ns = _load(model_id, revision, torch)
