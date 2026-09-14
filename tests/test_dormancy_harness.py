@@ -1,4 +1,5 @@
 """The harness must not be able to report a capacity it did not demonstrate."""
+from pathlib import Path
 import pytest
 
 from OSDI_Evaluation.resubmission_replay.dormancy.search import (
@@ -224,3 +225,42 @@ def test_full_coverage_reports_one():
                                        completed_at=1.0, reused_state=reused))
     assert result.state_survival() == 0.5
     assert result.state_survival_coverage() == 1.0
+
+
+def test_a_fixture_is_refused_for_a_model_the_continuation_path_rejects():
+    """Mistral built a fixture fine and then measured nothing for hours.
+
+    The adapter accepts {gpt2, llama, opt}; anything else never resumes onto
+    prior state, so every reuse reading is unknown while the run looks healthy.
+    """
+    import pytest
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    from OSDI_Evaluation.resubmission_replay.dormancy import make_fixture
+
+    class FakeTransformers:
+        class AutoConfig:
+            @staticmethod
+            def from_pretrained(*a, **k):
+                return SimpleNamespace(architectures=["MistralForCausalLM"],
+                                       sliding_window=4096, vocab_size=32000)
+    with patch.dict("sys.modules", {"transformers": FakeTransformers}):
+        with pytest.raises(SystemExit, match="continuation adapter accepts only"):
+            make_fixture.build(Path("/tmp/unused.json"), "mistralai/Mistral-7B-v0.1", "rev")
+
+
+def test_a_fixture_is_refused_for_sliding_window_attention():
+    import pytest
+    from unittest.mock import patch
+    from types import SimpleNamespace
+    from OSDI_Evaluation.resubmission_replay.dormancy import make_fixture
+
+    class FakeTransformers:
+        class AutoConfig:
+            @staticmethod
+            def from_pretrained(*a, **k):
+                return SimpleNamespace(architectures=["LlamaForCausalLM"],
+                                       sliding_window=4096, vocab_size=32000)
+    with patch.dict("sys.modules", {"transformers": FakeTransformers}):
+        with pytest.raises(SystemExit, match="sliding-window attention"):
+            make_fixture.build(Path("/tmp/unused.json"), "some/llama-sw", "rev")
