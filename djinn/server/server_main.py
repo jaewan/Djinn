@@ -27,6 +27,15 @@ async def main():
     parser.add_argument('--host', type=str, default='0.0.0.0', help='Server host')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID')
     parser.add_argument('--log-level', default='warning', help='Server logging level')
+    parser.add_argument('--registration-dtype', default=None,
+                        help='dtype the worker materialises registered models in, e.g. float16. '
+                             'Under HuggingFace interception the client sends a weightless ghost '
+                             'and cannot pass torch_dtype, so the worker decides; leaving this '
+                             'unset means the checkpoint dtype is used, which can differ from what '
+                             'a comparison arm was configured with.')
+    parser.add_argument('--registration-attention', default=None,
+                        help="attention implementation for registered models, e.g. 'eager'. Same "
+                             'reason: the intercepted client cannot pass attn_implementation.')
     parser.add_argument('--max-concurrent', type=int, default=64, 
                         help='Max concurrent requests (default: 64 for high-concurrency experiments)')
     parser.add_argument('--max-vram-gb', type=float, default=80.0,
@@ -212,7 +221,9 @@ async def main():
         node_id='djinn-server',
         control_port=args.port + 1,
         data_port=args.port,
-        gpu_indices=[args.gpu]
+        gpu_indices=[args.gpu],
+        registration_dtype=args.registration_dtype,
+        registration_attention_implementation=args.registration_attention,
     )
     
     server = DjinnServer(config)

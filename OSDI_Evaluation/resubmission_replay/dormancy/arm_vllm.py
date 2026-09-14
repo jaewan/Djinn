@@ -123,19 +123,54 @@ class _LiveVllm:
         self.gpu_memory_utilization = gpu_memory_utilization
         self._llm = None
         self._params = None
+        self._resolved = None
 
     def start(self, work: Workload) -> List[int]:
         from vllm import LLM, SamplingParams
 
-        kwargs = dict(model=work.model, revision=work.revision, dtype=work.dtype,
-                      enable_prefix_caching=True,
-                      gpu_memory_utilization=self.gpu_memory_utilization)
+        # Engine and sampling settings follow the campaign's existing incumbent
+        # configuration (resubmission_fleet/r9s_incumbent.py) rather than being
+        # invented here. Two of them decide whether cells even complete:
+        #
+        #   ignore_eos=True  -- without it generation stops at EOS and the arm
+        #     returns fewer tokens than the contract requires, which this adapter
+        #     correctly refuses. Every cell would have failed on synthetic text.
+        #   max_model_len    -- the prompt grows each turn, so the engine must be
+        #     told the largest context a session will reach or it rejects the
+        #     later turns rather than the first.
+        longest = work.prompt_tokens + work.turns * (work.generated_tokens + work.suffix_tokens)
+        kwargs = dict(model=work.model, revision=work.revision, tokenizer_revision=work.revision,
+                      dtype=work.dtype, max_model_len=longest,
+                      gpu_memory_utilization=self.gpu_memory_utilization,
+                      block_size=16, enforce_eager=False, enable_prefix_caching=True,
+                      disable_log_stats=False, cpu_offload_gb=0)
         if self.connector:
-            # B': the external KV tier. Recorded verbatim in the cell notes so a
-            # reader knows which incumbent was actually measured.
             kwargs["kv_transfer_config"] = self.connector
         self._llm = LLM(**kwargs)
-        self._params = SamplingParams(max_tokens=work.generated_tokens, temperature=0.0)
+
+        # Verify what the engine RESOLVED, not what was asked for. A silently
+        # downgraded dtype or a prefix cache that did not turn on would make the
+        # comparison meaningless while every number still looked plausible.
+        resolved = self._llm.llm_engine.vllm_config
+        dtype = str(self._llm.llm_engine.model_config.dtype).removeprefix("torch.")
+        if dtype != work.dtype:
+            raise ArmFailure(f"engine resolved dtype {dtype}, plan requires {work.dtype}")
+        if not resolved.cache_config.enable_prefix_caching:
+            raise ArmFailure("engine did not enable prefix caching; there is no dormant-session "
+                             "equivalent to measure")
+        wanted = "LMCacheMPConnector" if self.connector == "lmcache" else None
+        got = (resolved.kv_transfer_config.kv_connector
+               if resolved.kv_transfer_config else None)
+        if got != wanted:
+            raise ArmFailure(f"engine resolved kv connector {got!r}, expected {wanted!r}")
+        self._resolved = dict(dtype=dtype, kv_connector=got,
+                              max_model_len=resolved.model_config.max_model_len,
+                              max_num_seqs=resolved.scheduler_config.max_num_seqs,
+                              kv_cache_dtype=resolved.cache_config.cache_dtype)
+
+        self._params = SamplingParams(temperature=0, max_tokens=work.generated_tokens,
+                                      ignore_eos=True, repetition_penalty=1, top_p=1,
+                                      detokenize=False)
         return [os.getpid()]
 
     def generate(self, prompt_ids, generated_tokens):
@@ -154,6 +189,7 @@ class _LiveVllm:
 
     def stop(self) -> dict:
         notes = {"connector": self.connector,
-                 "gpu_memory_utilization": self.gpu_memory_utilization}
+                 "gpu_memory_utilization": self.gpu_memory_utilization,
+                 "resolved": getattr(self, "_resolved", None)}
         self._llm = None
         return notes

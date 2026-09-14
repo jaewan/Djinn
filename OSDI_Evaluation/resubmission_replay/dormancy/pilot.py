@@ -4,7 +4,9 @@ vLLM and Djinn live in different virtualenvs, so each cell is a subprocess run
 with that arm's own python. This module is venv-agnostic: it launches cells,
 reads their JSON back, and drives the N_max search over them.
 
-  python pilot.py <plan.json> <out_dir>
+  python -m OSDI_Evaluation.resubmission_replay.dormancy.pilot <plan.json> <out_dir>
+
+Run as a MODULE, not a script: the package uses relative imports.
 
 The plan names, per arm, the python to use. It also supplies the prompt token
 ids once, for every arm, because two venvs tokenizing independently is how two
@@ -82,12 +84,37 @@ class SubprocessArm:
                                 failure=f"cell produced no result (rc={proc.returncode}): "
                                         f"{proc.stderr.strip()[-400:]}")
             return result
+        wait_for_device_drain()
         result = load_cell(result_path)
         if result.workload_identity and result.workload_identity != work.identity():
             raise SearchRefused(
                 f"{self.arm} ran workload {result.workload_identity}, plan says "
                 f"{work.identity()}; the arms are not comparable")
         return result
+
+
+def wait_for_device_drain(timeout: float = 180.0, poll: float = 2.0) -> bool:
+    """Block until no compute process holds the GPU.
+
+    A cell's subprocess can exit before the driver has released its device
+    memory, so the next arm starts against a card that is still occupied. That
+    is how the first smoke run failed: vLLM reported "Engine core initialization
+    failed" because Djinn's worker had not finished letting go. Checking
+    exclusivity only at plan start is not enough -- it has to hold between cells.
+    """
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=30).stdout
+        except (subprocess.SubprocessError, OSError):
+            return False
+        if not out.strip():
+            return True
+        time.sleep(poll)
+    return False
 
 
 def run_pilot(plan_path: Path, out: Path) -> dict:
