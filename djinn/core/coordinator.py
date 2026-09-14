@@ -3403,15 +3403,14 @@ class DjinnCoordinator:
         except Exception as e:
             logger.error(f"Resume from checkpoint failed: {e}")
             raise
-
-    async def send_signal_phase(
+    async def send_signal_phase_detail(
         self,
         session_id: str,
         phase: str,
         estimated_resume_ms: Optional[int] = None,
         epoch: Optional[int] = None,
         worker_id: Optional[str] = None,
-    ) -> bool:
+    ) -> Dict[str, Any]:
         """
         Send a semantic phase signal and wait for the worker response.
         
@@ -3426,7 +3425,16 @@ class DjinnCoordinator:
             estimated_resume_ms: Optional hint for IO_WAIT - ms until COMPUTE signal (enables proactive pre-fetch)
         
         Returns:
-            True if the worker completed phase handling successfully
+            The worker's response dict. `status == 'ok'` means the transition
+            completed; `kv_action` names WHERE the session's KV actually was
+            (restored / already_resident / no_kv_state / swapped_not_restored).
+
+            That field is the whole point of returning a dict. The bool wrapper
+            below cannot express it, and a caller measuring whether dormant
+            state survived non-residency has no other way to ask: 'the signal
+            succeeded' and 'the state was still there' are different facts, and
+            a successful COMPUTE on a session whose KV was dropped looks
+            identical to one that restored.
         """
         from ..errors import (
             RemoteExecutionError,
@@ -3494,7 +3502,8 @@ class DjinnCoordinator:
                             worker_id=worker_id,
                         )
                     logger.warning(f"Signal {phase} error: {error.get('message', 'Unknown')}")
-                    return False
+                    return {"status": "error", "reason": "worker_error",
+                            "message": error.get("message"), "code": error.get("code")}
                 
                 # Any non-error response indicates success
                 response = SecureSerializer.deserialize_response(response_data)
@@ -3521,10 +3530,10 @@ class DjinnCoordinator:
                 if response.get('status') == 'ok':
                     logger.info(f"✅ Signal {phase} sent for session {session_id[:12]}, "
                                f"estimated_resume_ms={estimated_resume_ms}")
-                    return True
+                    return response
                 else:
                     logger.warning(f"Signal {phase} failed: {response}")
-                    return False
+                    return response
             except (
                 ResourceExhaustedError,
                 StaleEpochError,
@@ -3538,13 +3547,27 @@ class DjinnCoordinator:
                 ) from exc
             except Exception as e:
                 logger.debug(f"Signal {phase} send error: {e}")
-                return False
+                return {"status": "error", "reason": "send_failed", "message": str(e)}
 
         except (ResourceExhaustedError, StaleEpochError, RemoteExecutionError):
             raise
         except Exception as e:
             logger.debug(f"send_signal_phase error: {e}")
-            return False
+            return {"status": "error", "reason": "signal_failed", "message": str(e)}
+
+    async def send_signal_phase(
+        self,
+        session_id: str,
+        phase: str,
+        estimated_resume_ms: Optional[int] = None,
+        epoch: Optional[int] = None,
+        worker_id: Optional[str] = None,
+    ) -> bool:
+        """Did the worker complete the phase transition? See send_signal_phase_detail."""
+        response = await self.send_signal_phase_detail(
+            session_id, phase, estimated_resume_ms, epoch, worker_id=worker_id,
+        )
+        return response.get("status") == "ok"
 
     async def close_remote_session(
         self,

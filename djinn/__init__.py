@@ -323,6 +323,65 @@ async def signal_phase_async(
         session_id, phase_name, estimated_resume_ms, epoch, worker_id=worker_id,
     ))
 
+def signal_phase_detail(
+    phase_name: str,
+    session_id: Optional[str] = None,
+    estimated_resume_ms: Optional[int] = None,
+    epoch: Optional[int] = None,
+) -> dict:
+    """Signal a phase and return the worker's full answer, not just success.
+
+    `signal_phase` answers "did the transition complete". That is not the same
+    question as "was this session's KV still there", and a caller measuring
+    whether dormant state survives non-residency needs the second one: a COMPUTE
+    that succeeds on a session whose KV was dropped returns True exactly like
+    one that restored 1 GB from host.
+
+    The response carries `kv_action`, which distinguishes them:
+      restored             -- came back from host
+      already_resident     -- never left the device
+      no_kv_state          -- the session had no KV to resume onto
+      swapped_not_restored -- parked, and the restore did not happen
+      kv_state_unknown     -- the manager could not say
+    """
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError(
+            "djinn.signal_phase_detail() cannot provide a completion acknowledgement "
+            "inside a running event loop; use 'await djinn.signal_phase_detail_async(...)'"
+        )
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+    return run_coroutine_blocking(signal_phase_detail_async(
+        phase_name, session_id=session_id,
+        estimated_resume_ms=estimated_resume_ms, epoch=epoch,
+    ))
+
+
+async def signal_phase_detail_async(
+    phase_name: str,
+    session_id: Optional[str] = None,
+    estimated_resume_ms: Optional[int] = None,
+    epoch: Optional[int] = None,
+    worker_id: Optional[str] = None,
+) -> dict:
+    """Signal a phase and return the worker's response dict. See signal_phase_detail."""
+    hints = get_current_hints()
+    if hints and getattr(hints, 'session_id', None):
+        session_id = hints.session_id
+        if epoch is None:
+            epoch = getattr(hints, 'epoch', None)
+    if not session_id:
+        from .core.persistent_state import current_session_id
+        session_id = current_session_id()
+    return await get_coordinator().send_signal_phase_detail(
+        session_id, phase_name, estimated_resume_ms, epoch, worker_id=worker_id,
+    )
+
+
 # Convenience wrapper for synchronous code
 def init(
     server_address=None,
@@ -798,7 +857,9 @@ __all__ = [
     'SemanticHints',                 # ✅ Semantic hints dataclass
     'Priority',                      # ✅ Priority enum
     'get_current_hints',             # ✅ Get current semantic hints from context
-    'signal_phase',                  # ✅ Signal agent phase transitions (IO_WAIT, COMPUTE)
+    'signal_phase',
+    'signal_phase_detail_async',
+    'signal_phase_detail',                  # ✅ Signal agent phase transitions (IO_WAIT, COMPUTE)
     'signal_phase_async',            # ✅ Await completed phase transitions in async apps
 
     # Phase 3
