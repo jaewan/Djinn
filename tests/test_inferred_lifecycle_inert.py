@@ -79,13 +79,21 @@ def test_audit_catches_each_planted_defect(tmp_path, plant):
         text = target.read_text()
         anchor = "self.phase_executor.lifetime_evictor.analyze_graph_lifetimes(srg_nodes, srg_edges)"
         assert anchor in text, "plant anchor moved; re-derive the audited call site"
-        target.write_text(
-            text.replace(
-                anchor,
-                anchor
-                + "\n                            _v = self.phase_executor.lifetime_evictor.get_tensors_to_evict_after_node('n0')",
-            )
-        )
+        # Indentation comes FROM the anchor line, never hard-coded. When the
+        # file was reindented (28 -> 32 spaces) a fixed-indent plant landed in
+        # the enclosing block instead of beside the call it was meant to shadow,
+        # so the audit was never challenged and the test reported the audit
+        # clean. A mutation test whose mutation misses is worse than no test.
+        line = next(l for l in text.splitlines() if anchor in l)
+        indent = line[:len(line) - len(line.lstrip())]
+        planted = (indent + "_v = self.phase_executor.lifetime_evictor"
+                            ".get_tensors_to_evict_after_node('n0')")
+        target.write_text(text.replace(anchor, anchor + "\n" + planted))
+        # The plant must parse, and must sit at the same depth as the call it
+        # shadows -- otherwise "not detected" means "not planted".
+        import ast as _ast
+        _ast.parse(target.read_text())
+        assert planted in target.read_text()
     else:
         # The path the first audit missed: make the operation-request handler --
         # the sole caller of OptimizationExecutor.execute, and hence of

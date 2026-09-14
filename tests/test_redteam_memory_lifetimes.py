@@ -35,6 +35,12 @@ def test_ring_cache_retirement_refused_before_metadata_loss(clear):
     cache.models = {"m": model, "plain": object()}
     cache._digests = {"m": "digest"}
     cache._text_keys = {}
+    # The placement ledger the retirement path consults. Empty here on purpose:
+    # with no lease outstanding, retirement must still refuse for the RING
+    # reason, which is what this test pins -- the refusal has to come before any
+    # metadata is mutated, not after.
+    cache._placements = {}
+    cache._placement_borrows = {}
     with pytest.raises(RuntimeError, match="RING_RETIREMENT_UNSUPPORTED"):
         cache.clear() if clear else cache.unregister_model("m")
     assert cache.models["m"] is model
