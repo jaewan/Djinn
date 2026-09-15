@@ -1039,6 +1039,8 @@
     "think_seconds": 5.0,
     "generated_tokens": 8,
     "dtype": "float16",
+    "think_jitter": 0.25,
+    "session_marker_tokens": 32,
     "prompt_tokens": 1024,
     "suffix_tokens": 8,
     "model": "NousResearch/Meta-Llama-3-8B",
@@ -1047,6 +1049,7 @@
   "context": {
     "limit": 8192,
     "longest_turn_tokens": 1056,
+    "margin_tokens": 16,
     "headroom_tokens": 7136
   },
   "budget": {
@@ -1057,12 +1060,20 @@
   "arms": [
     {
       "arm": "djinn_declared",
-      "python": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-py311/bin/python"
+      "python": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-py311/bin/python",
+      "host_swap_pool_gb": 96.0
     },
     {
       "arm": "vllm_apc",
       "python": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-r7-incumbent-complete-py311/bin/python",
       "gpu_memory_utilization": 0.9
+    },
+    {
+      "arm": "vllm_kv_lmcache",
+      "python": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-r7-incumbent-complete-py311/bin/python",
+      "connector": "lmcache",
+      "gpu_memory_utilization": 0.9,
+      "host_tier_gb": 96.0
     }
   ]
 }

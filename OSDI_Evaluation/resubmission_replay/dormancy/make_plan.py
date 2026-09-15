@@ -28,11 +28,13 @@ PROFILES = {
     # whether an 8k eager-attention prefill fits in 44 GB are different
     # questions, and answering them in one run answers neither.
     "diagnostic": dict(workload=dict(sessions=1, turns=2, think_seconds=5.0,
-                                     generated_tokens=8, dtype="float16"),
+                                     generated_tokens=8, dtype="float16",
+                                     think_jitter=0.25, session_marker_tokens=32),
                        budget=dict(max_cells=2, max_sessions=2, max_wall_seconds=1200)),
     # A single short session: does the machinery run end to end at all.
     "smoke": dict(workload=dict(sessions=1, turns=2, think_seconds=5.0,
-                                generated_tokens=8, dtype="float16"),
+                                generated_tokens=8, dtype="float16",
+                                     think_jitter=0.25, session_marker_tokens=32),
                   budget=dict(max_cells=4, max_sessions=4, max_wall_seconds=1800)),
     # The real operating point: a think time long enough that a dormant session
     # is genuinely dormant rather than briefly paused.
@@ -45,11 +47,13 @@ PROFILES = {
     # attention never materialises it, which is a real asymmetry between the
     # systems and is reported rather than designed around silently.
     "pilot_4k": dict(workload=dict(sessions=1, turns=3, think_seconds=60.0,
-                                   generated_tokens=32, dtype="float16"),
+                                   generated_tokens=32, dtype="float16",
+                                   think_jitter=0.25, session_marker_tokens=32),
                      budget=dict(max_cells=10, max_sessions=96,
                                  max_wall_seconds=14400)),
     "pilot": dict(workload=dict(sessions=1, turns=3, think_seconds=60.0,
-                                generated_tokens=32, dtype="float16"),
+                                generated_tokens=32, dtype="float16",
+                                   think_jitter=0.25, session_marker_tokens=32),
                   budget=dict(max_cells=10, max_sessions=96, max_wall_seconds=14400)),
 }
 
