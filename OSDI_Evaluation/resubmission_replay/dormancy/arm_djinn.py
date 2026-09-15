@@ -49,7 +49,8 @@ class DjinnArm:
     """Arm C when `declare=True`, arm C' when False."""
 
     def __init__(self, *, declare: bool = True, endpoint=None,
-                 host_swap_pool_gb: Optional[float] = None):
+                 host_swap_pool_gb: Optional[float] = None,
+                 ring_buffer_gb: Optional[float] = None):
         self.name = "djinn_declared" if declare else "djinn_inferred"
         self.declare = declare
         # The plan declares this; it used to be dropped on the floor here, so
@@ -57,6 +58,11 @@ class DjinnArm:
         # whatever it liked. The design requires the host pool be DECLARED, and
         # a declaration nothing reads is not one.
         self.host_swap_pool_gb = host_swap_pool_gb
+        # Declared like the host pool. Left unset, server_main asks for 48 GB
+        # and model_cache clamps that to the whole Text budget, so the ring
+        # window takes every byte the segment will give it and the device
+        # footprint is decided by the card rather than by the model.
+        self.ring_buffer_gb = ring_buffer_gb
         self._endpoint = endpoint          # injected for tests; real client otherwise
         self._model = None
         self._sessions = {}
@@ -72,6 +78,8 @@ class DjinnArm:
             kwargs = {"idle_detector": not self.declare}
             if self.host_swap_pool_gb is not None:
                 kwargs["host_swap_pool_gb"] = self.host_swap_pool_gb
+            if self.ring_buffer_gb is not None:
+                kwargs["ring_buffer_gb"] = self.ring_buffer_gb
             self._endpoint = _LiveDjinn(**kwargs)
         self._model, self._pids = self._endpoint.start(work)
 
@@ -209,10 +217,17 @@ class _LiveDjinn:
     PORT = None
 
     def __init__(self, idle_detector: bool = False, *, host_swap_pool_gb: float = 32.0,
-                 idle_threshold_seconds: float = 1.0):
+                 idle_threshold_seconds: float = 1.0,
+                 ring_buffer_gb: Optional[float] = None):
         self.idle_detector = idle_detector
         self.host_swap_pool_gb = host_swap_pool_gb
+        # Declared like the host pool. Left unset, server_main asks for 48 GB
+        # and model_cache clamps that to the whole Text budget, so the ring
+        # window takes every byte the segment will give it and the device
+        # footprint is decided by the card rather than by the model.
+        self.ring_buffer_gb = ring_buffer_gb
         self.idle_threshold_seconds = idle_threshold_seconds
+        self.ring_buffer_gb = ring_buffer_gb
         self._worker = None
         self._loop = None
         self._manager = None
@@ -257,6 +272,8 @@ class _LiveDjinn:
         command = [sys.executable, "-B", "-m", "djinn.server.server_main",
                    "--host", "127.0.0.1", "--port", str(self.PORT), "--gpu", "0",
                    "--ring-buffer", "--host-swap-pool-gb", str(self.host_swap_pool_gb),
+                   *(["--ring-buffer-gb", str(self.ring_buffer_gb)]
+                     if self.ring_buffer_gb is not None else []),
                    "--registration-dtype", work.dtype,
                    "--registration-attention", "eager",
                    "--log-level", "warning"]
@@ -420,6 +437,7 @@ class _LiveDjinn:
 
         notes = {"idle_detector": self.idle_detector,
                  "host_swap_pool_gb": self.host_swap_pool_gb,
+                 "ring_buffer_gb": self.ring_buffer_gb,
                  "idle_threshold_seconds": self.idle_threshold_seconds,
                  "port": self.PORT,
                  "listener_verified": self._listener_verified}

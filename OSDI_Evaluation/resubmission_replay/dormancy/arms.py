@@ -140,6 +140,15 @@ def check_host_tier(gb, *, what: str, max_fraction: float = 0.35,
     Refuses rather than clamping. Silently shrinking the tier would give two
     arms different host budgets depending on what else was running, which is
     exactly the difference B' exists to remove.
+
+    The limit is a share of RAM, not an estimate of how long the allocation
+    takes. Four soft lockups were recorded, every one of them inside a B' cell
+    and none in any other arm; the mechanism was exhaustion, not page-locking.
+    96 GB left the host at 1 GB free and the kernel in direct reclaim for 22-26
+    seconds at a time. Measured directly through /proc/pressure, a 32 GB tier
+    on the same host stalls for 39 ms total and never takes available memory
+    below 85 GB -- so the size of the allocation is not itself the hazard, the
+    share of the machine it leaves behind is.
     """
     if not gb:
         return

@@ -30,7 +30,8 @@ def build_arm(spec: dict):
     if kind in ("djinn_declared", "djinn_inferred"):
         from .arm_djinn import DjinnArm
         return DjinnArm(declare=kind == "djinn_declared",
-                        host_swap_pool_gb=spec.get("host_swap_pool_gb"))
+                        host_swap_pool_gb=spec.get("host_swap_pool_gb"),
+                        ring_buffer_gb=spec.get("ring_buffer_gb"))
     if kind.startswith("vllm"):
         # "vllm_kv_<name>" selects a connector when the spec does not name one.
         if kind.startswith("vllm_kv_") and not spec.get("connector"):
