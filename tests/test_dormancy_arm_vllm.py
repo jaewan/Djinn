@@ -49,10 +49,26 @@ def test_a_full_prefix_hit_is_a_reuse():
 
 
 def test_a_partial_prefix_hit_is_not_a_reuse():
-    """The turn still paid prefill for whatever was evicted."""
+    """The turn still paid prefill for whatever was evicted.
+
+    The hit is expressed in whole blocks, because that is the only thing vLLM
+    can report: its prefix cache is block-granular. This test used to assert
+    that 99 cached of a 100-token prior prefix was a miss, which is an engine
+    report that cannot occur, and holding the engine to a token count no engine
+    can reach scored a 99.8% hit as total state loss on every turn whose prefix
+    was not block-aligned -- which, since the prompt grows by the tokens
+    generated, is every turn after the first.
+    """
     prompts = [list(range(100)), list(range(120))]
-    fake = FakeVllm(cached_sequence=[0, 99])
+    fake = FakeVllm(cached_sequence=[0, 48])        # 3 of 6 reusable blocks
     assert drive(VllmArm(engine=fake), prompts)[1].reused_state is False
+
+
+def test_reusing_every_block_the_engine_could_is_a_reuse():
+    """The counterpart: the sub-block remainder is nobody's to cache."""
+    prompts = [list(range(100)), list(range(120))]
+    fake = FakeVllm(cached_sequence=[0, 96])        # all 6 reusable blocks
+    assert drive(VllmArm(engine=fake), prompts)[1].reused_state is True
 
 
 def test_an_engine_that_reports_nothing_is_unknown_not_a_miss():

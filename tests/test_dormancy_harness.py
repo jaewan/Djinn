@@ -288,3 +288,47 @@ def test_device_bytes_follow_a_child_that_owns_the_device():
 def test_descendants_of_an_unknown_pid_are_just_that_pid():
     from OSDI_Evaluation.resubmission_replay.dormancy.arms import with_descendants
     assert with_descendants([10**7 + 12345]) == [10**7 + 12345]
+
+
+# --- the reduction must not manufacture the difference it measures ---------
+
+def test_a_block_aligned_prefix_hit_is_a_reuse():
+    """The exact case that put vLLM's survival at 0.5 for no real reason.
+
+    Prompt grows by the tokens generated, so every prior prefix after the first
+    is off a block boundary. vLLM caches 4128 of 4136 -- 99.8% -- and the
+    8-token remainder is not cacheable by any engine.
+    """
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import reduce_vllm_cached_tokens
+
+    assert reduce_vllm_cached_tokens(4128, 4136, 16) is True
+    assert reduce_vllm_cached_tokens(4096, 4096, 16) is True
+
+
+def test_a_genuine_partial_hit_is_still_a_miss():
+    """Forgiving the sub-block remainder must not forgive real recomputation."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import reduce_vllm_cached_tokens
+
+    assert reduce_vllm_cached_tokens(2048, 4136, 16) is False     # half the prefix
+    assert reduce_vllm_cached_tokens(0, 4136, 16) is False         # nothing
+    assert reduce_vllm_cached_tokens(4112, 4136, 16) is False      # one block short
+
+
+def test_an_unknown_cached_count_stays_unknown():
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import reduce_vllm_cached_tokens
+
+    assert reduce_vllm_cached_tokens(None, 4136, 16) is None
+    assert reduce_vllm_cached_tokens(4128, 0, 16) is None          # turn 0
+
+
+def test_both_arms_evidence_survives_into_the_result():
+    """An arm whose evidence is dropped cannot be audited, and the two arms
+    have to be equally auditable to be compared."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.driver import _resume_detail
+
+    vllm = _resume_detail({"cached_tokens": 4128, "prior_prefix": 4136,
+                           "block_size": 16, "seconds": 1.0})
+    assert vllm == {"cached_tokens": 4128, "prior_prefix": 4136, "block_size": 16}
+    djinn = _resume_detail({"resume": {"status": "ok", "kv_action": "restored"},
+                            "seconds": 1.0})
+    assert djinn == {"status": "ok", "kv_action": "restored"}

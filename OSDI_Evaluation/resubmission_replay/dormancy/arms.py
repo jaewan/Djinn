@@ -126,19 +126,35 @@ def assert_device_clean(exclude=()) -> None:
         raise ArmFailure(f"device is not exclusive; foreign compute pids {foreign}")
 
 
-def reduce_vllm_cached_tokens(cached_tokens: Optional[int], prior_prefix_len: int):
+def reduce_vllm_cached_tokens(cached_tokens: Optional[int], prior_prefix_len: int,
+                              block_size: int = 1):
     """vLLM's reuse, reduced to the shared definition.
 
     A PARTIAL prefix hit is not a reuse. If any token of the prior prefix had to
     be recomputed, the turn paid prefill for it, which is exactly the cost this
     experiment is about. Counting partial hits as reuse would let an arm claim
     the benefit while paying the price.
+
+    But the comparison is against what the engine COULD have cached, not against
+    an exact token count it has no way to reach. vLLM's prefix cache is
+    block-granular: a prefix of 4136 tokens at block_size 16 caches 4128, and
+    the 8-token remainder is not cacheable by anyone. Requiring >= 4136 scored a
+    99.8% hit as a miss, and did it only on turns whose prior prefix happened
+    not to be block-aligned -- which is every turn after the first, because the
+    prompt grows by the tokens generated. That put vLLM's state_survival at 0.5
+    for a reason that was an artefact of this function and of nothing else, on
+    the one axis where the arms were being compared most directly.
+
+    So the bar is every block the engine could have reused. A genuine partial
+    hit still fails: half a prefix is far below the block-aligned bar.
     """
     if cached_tokens is None:
         return None
     if prior_prefix_len <= 0:
         return None                      # turn 0 has nothing to resume
-    return cached_tokens >= prior_prefix_len
+    block = max(1, int(block_size))
+    reusable = (prior_prefix_len // block) * block
+    return cached_tokens >= reusable
 
 
 def reconcile(engine_says: Optional[bool], connector_says: Optional[bool]) -> Optional[bool]:

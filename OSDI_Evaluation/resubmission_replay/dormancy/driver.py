@@ -48,15 +48,25 @@ class _Due:
 # detail dict carries whatever the server chose to send back, and a result
 # artifact is not the place to discover that a server started echoing paths.
 _RESUME_KEYS = ("status", "kv_action", "action", "reason", "code")
+# vLLM reaches its verdict from counters rather than from a server reply. They
+# are whitelisted too: an arm whose evidence is dropped cannot be audited, and
+# the two arms have to be equally auditable to be compared. A reduction bug
+# that scored a 99.8% prefix hit as a miss was invisible in the artifacts for
+# exactly this reason.
+_COUNTER_KEYS = ("cached_tokens", "prior_prefix", "block_size", "connector_hit", "batch")
 
 
 def _resume_detail(detail) -> dict:
-    resume = (detail or {}).get("resume")
-    if not isinstance(resume, dict):
+    detail = detail or {}
+    kept = {k: detail[k] for k in _COUNTER_KEYS if k in detail}
+    resume = detail.get("resume")
+    if isinstance(resume, dict):
+        kept.update({k: resume[k] for k in _RESUME_KEYS if k in resume})
+    elif resume is not None:
         # Not a dict means the arm could not observe a resume answer at all --
         # record what it was, so an unknown is diagnosable rather than silent.
-        return {"resume_type": type(resume).__name__} if resume is not None else {}
-    return {k: resume[k] for k in _RESUME_KEYS if k in resume}
+        kept["resume_type"] = type(resume).__name__
+    return kept
 
 
 def turn_batch(arm, requests: Sequence[Tuple[object, int, List[int]]]) -> List[TurnOutcome]:

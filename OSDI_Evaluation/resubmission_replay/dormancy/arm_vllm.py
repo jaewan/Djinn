@@ -47,6 +47,7 @@ class VllmArm:
         self._work: Optional[Workload] = None
         self._sessions = {}
         self._pids: List[int] = []
+        self._block_size = 16          # replaced by what the engine resolves
 
     def setup(self, work: Workload) -> None:
         self._work = work
@@ -54,6 +55,8 @@ class VllmArm:
             self._engine = _LiveVllm(self.connector, self.gpu_memory_utilization,
                                      host_tier_gb=self.host_tier_gb)
         self._pids = self._engine.start(work)
+        resolved = getattr(self._engine, "_resolved", None) or {}
+        self._block_size = int(resolved.get("block_size") or 16)
 
     def open_session(self, session: int) -> str:
         handle = f"dormancy-{session:04d}"
@@ -73,12 +76,13 @@ class VllmArm:
                 f"engine generated {len(generated)} tokens, contract requires "
                 f"{self._work.generated_tokens}")
         prior = state["prior_prefix"]
-        engine_says = reduce_vllm_cached_tokens(cached_tokens, prior)
+        engine_says = reduce_vllm_cached_tokens(cached_tokens, prior, self._block_size)
         reused = reconcile(engine_says, connector_hit) if prior else None
         state["prior_prefix"] = len(prompt_ids)
         return TurnOutcome(generated_ids=generated, reused_state=reused,
                            detail={"cached_tokens": cached_tokens,
                                    "prior_prefix": prior,
+                                   "block_size": self._block_size,
                                    "connector_hit": connector_hit,
                                    "seconds": time.perf_counter() - began})
 
@@ -108,12 +112,13 @@ class VllmArm:
                     f"engine generated {len(generated)} tokens, contract requires "
                     f"{self._work.generated_tokens}")
             prior = self._sessions[handle]["prior_prefix"]
-            engine_says = reduce_vllm_cached_tokens(cached, prior)
+            engine_says = reduce_vllm_cached_tokens(cached, prior, self._block_size)
             reused = reconcile(engine_says, connector_hit) if prior else None
             self._sessions[handle]["prior_prefix"] = len(ids)
             outcomes.append(TurnOutcome(
                 generated_ids=list(generated), reused_state=reused,
                 detail={"cached_tokens": cached, "prior_prefix": prior,
+                        "block_size": self._block_size,
                         "connector_hit": connector_hit, "batch": len(requests),
                         "seconds": elapsed}))
         return outcomes
@@ -202,6 +207,7 @@ class _LiveVllm:
             raise ArmFailure(f"engine resolved kv connector {got!r}, expected {wanted!r}")
         host_tier = self._verify_host_tier()
         self._resolved = dict(dtype=dtype, kv_connector=got,
+                              block_size=resolved.cache_config.block_size,
                               host_tier_gb=host_tier,
                               max_model_len=resolved.model_config.max_model_len,
                               max_num_seqs=resolved.scheduler_config.max_num_seqs,
