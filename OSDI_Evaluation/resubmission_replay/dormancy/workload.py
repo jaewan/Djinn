@@ -29,6 +29,17 @@ class Workload:
     revision: str = "27d67f1b5f57dc0953326b2601d68371d40ea8da"
     dtype: str = "float16"
     suffix_tokens: int = 8            # fixed continuation suffix, as in B1
+    # Fraction by which each think period varies, deterministically per
+    # (session, turn). With one shared think time every session comes back at
+    # the same instant, so N prefills batch into one step and the arms are
+    # measured on a synchronised spike no agent workload produces.
+    think_jitter: float = 0.25
+    # Tokens at the head of each prompt replaced by a session-specific pattern.
+    # Without this every session is byte-identical -- same base prompt, and
+    # greedy decoding then generates the same continuation -- so a shared prefix
+    # cache serves all N sessions from ONE session's state. vLLM reached N=94
+    # that way while Djinn, which keeps state per session, paid the real cost.
+    session_marker_tokens: int = 32
 
     def identity(self) -> str:
         """Fingerprint of everything an arm could vary. Reported with results."""
@@ -41,6 +52,20 @@ class Workload:
             return [0.0]
         step = self.think_seconds / self.sessions
         return [i * step for i in range(self.sessions)]
+
+    def think_for(self, session: int, turn: int) -> float:
+        """This session's think time for this turn.
+
+        Deterministic, so both arms face exactly the same schedule: a workload
+        that differed between arms would not be a comparison. Derived from the
+        indices rather than drawn from a stream, so it does not depend on how
+        many turns have run or in what order.
+        """
+        if not self.think_jitter:
+            return self.think_seconds
+        mixed = ((session + 1) * 1315423911 ^ (turn + 1) * 2654435761) & 0xFFFFFFFF
+        spread = (mixed / 0xFFFFFFFF) * 2.0 - 1.0          # -1 .. +1
+        return max(0.0, self.think_seconds * (1.0 + self.think_jitter * spread))
 
     def expected_wall_seconds(self) -> float:
         """Rough cell duration, so a sweep can be costed before it is scheduled."""

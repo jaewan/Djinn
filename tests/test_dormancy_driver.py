@@ -165,3 +165,69 @@ def test_a_half_successful_setup_still_tears_down():
     result = run_cell(arm, Workload(sessions=1, turns=1), base_ids=[1], clock=FakeClock())
     assert "registration failed" in result.failure
     assert result.notes.get("torn") is True, "teardown must run even when setup fails"
+
+
+# --- sessions must be distinct, or a shared prefix cache serves them all ---
+
+def test_each_session_gets_a_prompt_of_its_own():
+    """Identical sessions let one engine's prefix cache serve all of them.
+
+    Every session sent the same base prompt and, under greedy decoding,
+    generated the same continuation. vLLM reached N=94 on prompts costing it a
+    single session of KV while Djinn paid for all 94 -- prefix deduplication
+    measured as capacity.
+    """
+    from OSDI_Evaluation.resubmission_replay.dormancy.driver import session_prompt
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    work = Workload(sessions=8, session_marker_tokens=32)
+    base = list(range(1000, 5096))
+    prompts = [session_prompt(work, base, s) for s in range(8)]
+
+    assert len({tuple(p) for p in prompts}) == 8, "sessions share a prompt"
+    # They must diverge at the HEAD; a common head is still a shared prefix.
+    assert len({p[0] for p in prompts}) == 8
+    for p in prompts:
+        assert len(p) == len(base)              # same length, same work
+        assert set(p) <= set(base)              # in vocabulary by construction
+
+
+def test_session_prompts_are_deterministic_across_arms():
+    """A workload that differed between arms would not be a comparison."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.driver import session_prompt
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    work = Workload(sessions=4)
+    base = list(range(500, 4596))
+    assert session_prompt(work, base, 2) == session_prompt(work, base, 2)
+
+
+# --- think time must not put every session in lockstep --------------------
+
+def test_think_time_varies_per_session_but_is_reproducible():
+    """One shared think time makes N sessions return at the same instant, so N
+    prefills batch into one step -- a synchronised spike no agent workload
+    produces, and the spike is what exhausted Djinn's prefill budget."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    work = Workload(sessions=8, turns=3, think_seconds=60.0, think_jitter=0.25)
+    times = [work.think_for(s, t) for s in range(8) for t in range(3)]
+    assert len(set(times)) > 1, "every session still returns in lockstep"
+    assert all(45.0 <= v <= 75.0 for v in times), times
+    assert work.think_for(3, 1) == work.think_for(3, 1)          # reproducible
+
+
+def test_zero_jitter_keeps_the_declared_think_time_exactly():
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    work = Workload(sessions=4, think_seconds=60.0, think_jitter=0.0)
+    assert {work.think_for(s, t) for s in range(4) for t in range(3)} == {60.0}
+
+
+def test_jitter_and_marker_are_part_of_the_workload_identity():
+    """Two arms that disagree on either did not run the same experiment."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    base = Workload(sessions=4)
+    assert base.identity() != Workload(sessions=4, think_jitter=0.5).identity()
+    assert base.identity() != Workload(sessions=4, session_marker_tokens=64).identity()

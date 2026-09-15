@@ -77,6 +77,27 @@ def turn_batch(arm, requests: Sequence[Tuple[object, int, List[int]]]) -> List[T
     return [arm.turn(handle, turn, ids) for handle, turn, ids in requests]
 
 
+def session_prompt(work: Workload, base_ids: List[int], session: int) -> List[int]:
+    """`base_ids` with a head that belongs to this session alone.
+
+    Every session otherwise sends byte-identical prompts, and under greedy
+    decoding generates byte-identical continuations, so an engine with a shared
+    prefix cache serves all N sessions out of ONE session's state: vLLM ran to
+    N=94 on prompts that cost it a single session of KV, while Djinn, which
+    holds state per session, paid for all of them. That is a measurement of
+    prefix deduplication, not of capacity.
+
+    The marker is drawn FROM base_ids, so every token is one the tokenizer
+    already produced and is in vocabulary by construction, and the prompt keeps
+    its exact length and shape.
+    """
+    ids = list(base_ids)
+    marker = min(work.session_marker_tokens, len(ids))
+    for k in range(marker):
+        ids[k] = base_ids[((session + 1) * 7919 + k * 104729) % len(base_ids)]
+    return ids
+
+
 def next_prompt(work: Workload, base_ids: List[int], prior_generated: List[int]) -> List[int]:
     """Turn i+1 submits the previous output plus a fixed suffix, so the prefix
     genuinely grows and genuinely has to persist."""
@@ -132,7 +153,8 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
                     waker(handles[item.session])
 
             requests = [(handles[i.session], i.turn,
-                         next_prompt(work, base_ids, generated[i.session])) for i in due]
+                         next_prompt(work, session_prompt(work, base_ids, i.session),
+                                     generated[i.session])) for i in due]
             submitted = clock.now()
             outcomes = turn_batch(arm, requests)
             completed = clock.now()
@@ -148,12 +170,13 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
                     detail=_resume_detail(outcome.detail)))
                 emit("turn", dict(session=item.session, turn=item.turn,
                                   reused=outcome.reused_state))
+                think = work.think_for(item.session, item.turn)
                 if item.turn + 1 < work.turns:
                     idler = getattr(arm, "go_idle", None)
                     if idler is not None:
-                        idler(handles[item.session], work.think_seconds)
+                        idler(handles[item.session], think)
                     heapq.heappush(schedule,
-                                   _Due(completed + work.think_seconds, item.session, item.turn + 1))
+                                   _Due(completed + think, item.session, item.turn + 1))
 
             # Sample idle bytes once, while every session is inside a think period.
             if not idle_sampled and not due_now(schedule, clock.now()):
