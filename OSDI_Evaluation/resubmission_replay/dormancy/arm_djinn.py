@@ -62,6 +62,7 @@ class DjinnArm:
         self._sessions = {}
         self._pids: List[int] = []
         self._resumes = {}
+        self._parks = {}
         self._generated_tokens = 0
 
     # -- lifecycle ---------------------------------------------------------
@@ -84,6 +85,7 @@ class DjinnArm:
         if state is None:
             raise ArmFailure(f"turn on an unopened session {handle!r}")
         resume = self._resumes.pop(handle, None)
+        park = self._parks.pop(handle, None)
         reused = reduce_djinn_resume(resume) if turn > 0 else None
         began = time.perf_counter()
         generated = self._endpoint.execute(self._model, handle, prompt_ids,
@@ -91,13 +93,25 @@ class DjinnArm:
         state["turns"] += 1
         state["prior_prefix"] = len(prompt_ids)
         return TurnOutcome(generated_ids=generated, reused_state=reused,
-                           detail={"resume": resume, "seconds": time.perf_counter() - began})
+                           detail={"resume": resume, "park": park,
+                                   "seconds": time.perf_counter() - began})
 
     def go_idle(self, handle: str, expected_seconds: float) -> None:
-        """Declare dormancy (C), or say nothing and let the detector fire (C')."""
+        """Declare dormancy (C), or say nothing and let the detector fire (C').
+
+        The park's answer is KEPT. It used to be discarded, and a discarded
+        park answer is why 39% of resumable turns came back reporting
+        no_kv_state with nothing to say about how the state went missing: the
+        server tells us whether it evicted anything ("evicted"), had nothing
+        resident to evict ("no_resident_kv"), or could not park at all
+        ("park_failed"), and all three were being thrown away. A session that
+        was never parked and a session whose park failed are different facts,
+        and neither is visible from the resume alone.
+        """
         if not self.declare:
             return
-        self._endpoint.signal(handle, "IO_WAIT", int(expected_seconds * 1000))
+        self._parks[handle] = self._endpoint.signal(
+            handle, "IO_WAIT", int(expected_seconds * 1000))
 
     def wake(self, handle: str) -> None:
         """Resume. C signals COMPUTE; C' relies on the next request to fault it back."""

@@ -324,3 +324,52 @@ def _smoke_workload():
     from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
     return Workload(sessions=1, turns=2, think_seconds=1.0, prompt_tokens=8,
                     generated_tokens=2, model="m", revision="r", dtype="float16")
+
+
+def test_the_park_answer_is_kept_not_discarded():
+    """39% of resumable turns reported no_kv_state with no way to ask why.
+
+    The server says whether it evicted anything, had nothing resident to
+    evict, or could not park at all -- and go_idle threw all three away, so a
+    session that was never parked looked identical to one whose park failed.
+    """
+    from OSDI_Evaluation.resubmission_replay.dormancy.arm_djinn import DjinnArm
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    class FakeEndpoint:
+        def __init__(self): self.signals = []
+        def start(self, work): return ("model", [4242])
+        def execute(self, model, handle, ids, n): return list(range(n))
+        def signal(self, handle, phase, ms):
+            self.signals.append((handle, phase))
+            if phase == "IO_WAIT":
+                return {"status": "ok", "phase": "IO_WAIT", "action": "no_resident_kv",
+                        "kv_action": "no_resident_kv"}
+            return {"status": "ok", "kv_action": "no_kv_state", "action": "no_kv_state"}
+        def close(self, handle): return {}
+        def stop(self): return {}
+
+    arm = DjinnArm(endpoint=FakeEndpoint())
+    arm.setup(Workload(sessions=1, turns=2, generated_tokens=2))
+    handle = arm.open_session(0)
+    arm.turn(handle, 0, [1, 2, 3])
+    arm.go_idle(handle, 5.0)
+    arm.wake(handle)
+    outcome = arm.turn(handle, 1, [1, 2, 3, 4])
+
+    assert outcome.reused_state is False
+    assert outcome.detail["park"]["kv_action"] == "no_resident_kv", \
+        "the park answer that explains the loss was discarded"
+    assert outcome.detail["resume"]["kv_action"] == "no_kv_state"
+
+
+def test_park_evidence_reaches_the_result_file():
+    from OSDI_Evaluation.resubmission_replay.dormancy.driver import _resume_detail
+
+    kept = _resume_detail({
+        "park": {"status": "ok", "kv_action": "no_resident_kv", "action": "no_resident_kv"},
+        "resume": {"status": "ok", "kv_action": "no_kv_state"},
+        "seconds": 1.0})
+    assert kept["park_kv_action"] == "no_resident_kv"
+    assert kept["kv_action"] == "no_kv_state"
+    assert "seconds" not in kept

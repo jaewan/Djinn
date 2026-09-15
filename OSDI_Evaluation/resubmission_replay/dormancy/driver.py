@@ -59,6 +59,14 @@ _COUNTER_KEYS = ("cached_tokens", "prior_prefix", "block_size", "connector_hit",
 def _resume_detail(detail) -> dict:
     detail = detail or {}
     kept = {k: detail[k] for k in _COUNTER_KEYS if k in detail}
+    # How the state left is as much evidence as how it came back. A turn that
+    # reports no_kv_state after a park that said "no_resident_kv" is a
+    # different finding from one after a park that said "evicted".
+    park = detail.get("park")
+    if isinstance(park, dict):
+        kept.update({"park_" + k: park[k] for k in _RESUME_KEYS if k in park})
+    elif park is not None:
+        kept["park_type"] = type(park).__name__
     resume = detail.get("resume")
     if isinstance(resume, dict):
         kept.update({k: resume[k] for k in _RESUME_KEYS if k in resume})
