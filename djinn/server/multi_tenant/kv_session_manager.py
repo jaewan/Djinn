@@ -14,6 +14,7 @@ by keeping KV cache resident on GPU rather than transferring it every step.
 import asyncio
 import logging
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Dict, Optional, Any, List
 
@@ -37,9 +38,19 @@ class KVSession:
     # that missing KV represents lost history. This fact is monotone within
     # one session incarnation and survives park/release of the resident copy.
     had_authoritative_kv: bool = False
+    # Guarded semantic requests may not adopt an unbound/older incarnation's KV.
+    # This metadata identity is not a resource borrow or an expiry deferral.
+    _publication_lease: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         self.had_authoritative_kv = bool(self.had_authoritative_kv or self.kv_cache is not None)
+
+
+def _validate_publication_owner(sess, publication_guard):
+    owner = getattr(publication_guard, 'lease', None)
+    if owner is not None and sess._publication_lease is not owner:
+        from djinn.server.session_manager import SessionLeaseInvalid
+        raise SessionLeaseInvalid(sess.session_id, 'kv_session_lease_mismatch')
 
 
 class KVSessionManager:
@@ -84,7 +95,8 @@ class KVSessionManager:
         self, 
         session_id: str, 
         gpu_id: int,
-        initial_kv: Optional[Any] = None
+        initial_kv: Optional[Any] = None,
+        *, publication_guard=None,
     ) -> KVSession:
         """
         Get existing session or create new one.
@@ -98,17 +110,19 @@ class KVSessionManager:
             KVSession object
         """
         async with self._lock:
-            # Return existing session, update access time
-            if session_id in self._sessions:
-                sess = self._sessions[session_id]
-                sess.last_access = time.time()
-                sess.step_count += 1
-                logger.debug(
-                    "KV session retrieved: session_id=%s, gpu_id=%d, step=%d",
-                    session_id, gpu_id, sess.step_count
-                )
-                return sess
-            
+            with publication_guard() if publication_guard is not None else nullcontext():
+                # Return existing session, update access time
+                if session_id in self._sessions:
+                    sess = self._sessions[session_id]
+                    _validate_publication_owner(sess, publication_guard)
+                    sess.last_access = time.time()
+                    sess.step_count += 1
+                    logger.debug(
+                        "KV session retrieved: session_id=%s, gpu_id=%d, step=%d",
+                        session_id, gpu_id, sess.step_count
+                    )
+                    return sess
+
             # Create new session
             kv_gpu = None
             bytes_used = 0
@@ -128,22 +142,27 @@ class KVSessionManager:
                     kv_gpu, cancellation = await run_owned_thread(move_and_fence)
                 bytes_used = self._estimate_size_bytes(kv_gpu)
             
-            sess = KVSession(
-                session_id=session_id,
-                gpu_id=gpu_id,
-                kv_cache=kv_gpu,
-                last_access=time.time(),
-                bytes_used=bytes_used,
-                step_count=1,
-            )
-            self._sessions[session_id] = sess
-            self.stats["sessions_created"] += 1
-            self.stats["kv_bytes_pinned"] += bytes_used
-            self.stats["max_concurrent_sessions"] = max(
-                self.stats["max_concurrent_sessions"],
-                len(self._sessions)
-            )
-            
+            if publication_guard is not None and cancellation is not None:
+                # The transfer has joined; cancellation publishes no new state.
+                raise cancellation
+            with publication_guard() if publication_guard is not None else nullcontext():
+                sess = KVSession(
+                    session_id=session_id,
+                    gpu_id=gpu_id,
+                    kv_cache=kv_gpu,
+                    last_access=time.time(),
+                    bytes_used=bytes_used,
+                    step_count=1,
+                    _publication_lease=getattr(publication_guard, 'lease', None),
+                )
+                self._sessions[session_id] = sess
+                self.stats["sessions_created"] += 1
+                self.stats["kv_bytes_pinned"] += bytes_used
+                self.stats["max_concurrent_sessions"] = max(
+                    self.stats["max_concurrent_sessions"],
+                    len(self._sessions)
+                )
+
             logger.info(
                 "KV session created: session_id=%s, gpu_id=%d, initial_kv_mb=%.1f",
                 session_id, gpu_id, bytes_used / (1024 * 1024)
@@ -155,7 +174,8 @@ class KVSessionManager:
     async def update_kv(
         self,
         session_id: str,
-        kv_cache: Any
+        kv_cache: Any,
+        *, publication_guard=None,
     ) -> KVSession:
         """
         Update KV cache for an existing session.
@@ -174,11 +194,13 @@ class KVSessionManager:
         from djinn.server.host_swap_pool_v2 import get_swap_pool
 
         async with self._lock:
-            if session_id not in self._sessions:
-                raise ValueError(f"Session {session_id} not found")
-            
-            sess = self._sessions[session_id]
-            
+            with publication_guard() if publication_guard is not None else nullcontext():
+                if session_id not in self._sessions:
+                    raise ValueError(f"Session {session_id} not found")
+
+                sess = self._sessions[session_id]
+                _validate_publication_owner(sess, publication_guard)
+
             def move_and_fence():
                 try:
                     return self._move_structure_to_device(
@@ -191,18 +213,22 @@ class KVSessionManager:
             async with gpu_execution_guard(phase="kv_update"):
                 kv_gpu, cancellation = await run_owned_thread(move_and_fence)
                 new_bytes = self._estimate_size_bytes(kv_gpu)
-                was_swapped = sess.is_swapped
-                old_resident_bytes = 0 if was_swapped else sess.bytes_used
-                sess.kv_cache = kv_gpu
-                sess.had_authoritative_kv = bool(sess.had_authoritative_kv or kv_gpu is not None)
-                sess.is_swapped = False
-                sess.bytes_used = new_bytes
-                sess.last_access = time.time()
-                sess.step_count += 1
-                self.stats["kv_bytes_pinned"] += new_bytes - old_resident_bytes
-                # Eviction may have run after the forward guard was released
-                # and before this publication. Its host image belongs to the
-                # preceding cache version and must not overwrite the new step.
+                if publication_guard is not None and cancellation is not None:
+                    raise cancellation
+                old_kv = sess.kv_cache  # Retain replaced storage until outside the lease lock.
+                with publication_guard() if publication_guard is not None else nullcontext():
+                    was_swapped = sess.is_swapped
+                    old_resident_bytes = 0 if was_swapped else sess.bytes_used
+                    sess.kv_cache = kv_gpu
+                    sess.had_authoritative_kv = bool(sess.had_authoritative_kv or kv_gpu is not None)
+                    sess.is_swapped = False
+                    sess.bytes_used = new_bytes
+                    sess.last_access = time.time()
+                    sess.step_count += 1
+                    self.stats["kv_bytes_pinned"] += new_bytes - old_resident_bytes
+                    # Eviction may have run after the forward guard was released
+                    # and before this publication. Its host image belongs to the
+                    # preceding cache version and must not overwrite the new step.
                 if was_swapped:
                     get_swap_pool().release_session(session_id)
                 if cancellation is not None:
@@ -283,12 +309,29 @@ class KVSessionManager:
             raise
     
     async def _cleanup_idle_sessions(self) -> None:
-        """Evict sessions idle > idle_timeout_seconds."""
+        """Evict ABANDONED sessions idle > idle_timeout_seconds.
+
+        A parked session is not abandoned. Declaring IO_WAIT is a statement that
+        the session will be back, and parking its KV to host is the mechanism
+        that makes the wait cheap; eviction does not refresh last_access, so a
+        session that declared dormancy kept counting toward this timeout and was
+        destroyed by the very sweep meant to reclaim sessions nobody is coming
+        back for. With a 60 s timeout and a 60 s think time, roughly half of all
+        dormant sessions were reaped mid-dormancy and returned to find
+        no_kv_state -- the state this feature exists to preserve, deleted by its
+        own housekeeping.
+
+        The lifetime of a PARKED session is governed by its lease, which COMPUTE
+        renews, and by the host pool's capacity policy. Neither is this timer,
+        whose job is to notice a session that stopped talking without saying so.
+        """
         now = time.time()
         to_close = []
         
         async with self._lock:
             for session_id, sess in self._sessions.items():
+                if sess.is_swapped:
+                    continue          # declared dormant, not abandoned
                 idle_time = now - sess.last_access
                 if idle_time > self.idle_timeout_seconds:
                     to_close.append((session_id, idle_time))
@@ -570,7 +613,20 @@ class KVSessionManager:
                     raise cancellation
                 return actual_bytes
 
-    async def restore_kv_from_host(self, session_id: str) -> int:
+    def session_residency(self, session_id: str) -> str:
+        """Where this session's KV is: 'resident', 'swapped', or 'absent'.
+
+        restore_kv_from_host returns 0 for two opposite reasons -- the session is
+        still resident and needs no restore, or there is no session state at all.
+        Callers that report what happened cannot tell those apart from the return
+        value, and they are opposite answers to "did this turn reuse its state".
+        """
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            return "absent"
+        return "swapped" if getattr(sess, "is_swapped", False) else "resident"
+
+    async def restore_kv_from_host(self, session_id: str, *, publication_guard=None) -> int:
         """Restore KV with one authoritative image throughout cancellation.
 
         The pool keeps its host mapping until the copy's completion fence and
@@ -584,9 +640,12 @@ class KVSessionManager:
         from djinn.server.owned_thread import run_owned_thread
 
         async with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is None or not sess.is_swapped:
-                return 0
+            with publication_guard() if publication_guard is not None else nullcontext():
+                sess = self._sessions.get(session_id)
+                if sess is not None:
+                    _validate_publication_owner(sess, publication_guard)
+                if sess is None or not sess.is_swapped:
+                    return 0
             pool = get_swap_pool()
             async with gpu_execution_guard(phase="kv_restore"):
                 restore_bytes = pool.get_swapped_size_bytes(session_id)
@@ -623,10 +682,14 @@ class KVSessionManager:
                             raise RuntimeError("KV reconstruction did not return a DynamicCache")
                     # No await between ownership publication and host retirement.
                     size_bytes = self._estimate_size_bytes(restored)
-                    sess.kv_cache = restored
-                    sess.had_authoritative_kv = True
-                    sess.is_swapped = False
-                    self.stats["kv_bytes_pinned"] += size_bytes
+                    if publication_guard is not None and cancellation is not None:
+                        raise cancellation
+                    old_kv = sess.kv_cache  # Do not destroy an old owner under the lease lock.
+                    with publication_guard() if publication_guard is not None else nullcontext():
+                        sess.kv_cache = restored
+                        sess.had_authoritative_kv = True
+                        sess.is_swapped = False
+                        self.stats["kv_bytes_pinned"] += size_bytes
                     pool.release_session(session_id)
                     if cancellation is not None:
                         raise cancellation

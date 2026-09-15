@@ -52,6 +52,7 @@ class SubprocessArm:
                  host_tier_gb: Optional[float] = None,
                  host_swap_pool_gb: Optional[float] = None,
                  ring_buffer_gb: Optional[float] = None,
+                 prefetch: bool = True,
                  gpu_memory_utilization: float = 0.90):
         self.arm, self.python, self.out = arm, python, out
         self.base_ids, self.repo = base_ids, repo
@@ -59,6 +60,7 @@ class SubprocessArm:
         self.host_tier_gb = host_tier_gb
         self.host_swap_pool_gb = host_swap_pool_gb
         self.ring_buffer_gb = ring_buffer_gb
+        self.prefetch = prefetch
         self.gpu_memory_utilization = gpu_memory_utilization
 
     def __call__(self, work: Workload) -> CellResult:
@@ -72,6 +74,7 @@ class SubprocessArm:
             "host_tier_gb": self.host_tier_gb,
             "host_swap_pool_gb": self.host_swap_pool_gb,
             "ring_buffer_gb": self.ring_buffer_gb,
+            "prefetch": self.prefetch,
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "workload": work.__dict__, "workload_identity": work.identity(),
             "base_ids": self.base_ids}, indent=2))
@@ -291,6 +294,7 @@ def run_pilot(plan_path: Path, out: Path, *,
                                host_tier_gb=entry.get("host_tier_gb"),
                                host_swap_pool_gb=entry.get("host_swap_pool_gb"),
                                ring_buffer_gb=entry.get("ring_buffer_gb"),
+                               prefetch=entry.get("prefetch", True),
                                gpu_memory_utilization=entry.get("gpu_memory_utilization", 0.90))
         record = {"python": entry["python"], "connector": entry.get("connector"),
                   "host_tier_gb": entry.get("host_tier_gb"),

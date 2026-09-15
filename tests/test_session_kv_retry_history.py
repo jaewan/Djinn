@@ -167,3 +167,32 @@ def test_actual_failed_restore_does_not_invent_or_erase_history(monkeypatch, had
         assert not torch.cuda.is_initialized()
 
     asyncio.run(run())
+
+
+def test_a_parked_session_is_not_reaped_as_idle():
+    """Declared dormancy is not abandonment.
+
+    Eviction to host does not refresh last_access, so a session that declared
+    IO_WAIT kept counting toward the idle timeout. With a 60 s timeout and a
+    60 s think time roughly half of all dormant sessions were destroyed
+    mid-dormancy and returned to no_kv_state -- the state this feature exists
+    to preserve, deleted by its own housekeeping.
+    """
+    import asyncio, time
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager, KVSession
+
+    manager = KVSessionManager(idle_timeout_seconds=1.0)
+    stale = time.time() - 3600
+
+    parked = KVSession("parked", 0, is_swapped=True)
+    parked.last_access = stale
+    abandoned = KVSession("abandoned", 0, is_swapped=False)
+    abandoned.last_access = stale
+    manager._sessions["parked"] = parked
+    manager._sessions["abandoned"] = abandoned
+
+    asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
+        manager._cleanup_idle_sessions())
+
+    assert "parked" in manager._sessions, "a dormant session was reaped mid-dormancy"
+    assert "abandoned" not in manager._sessions, "an abandoned session must still be reclaimed"

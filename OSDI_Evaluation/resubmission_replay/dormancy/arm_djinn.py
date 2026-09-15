@@ -50,7 +50,8 @@ class DjinnArm:
 
     def __init__(self, *, declare: bool = True, endpoint=None,
                  host_swap_pool_gb: Optional[float] = None,
-                 ring_buffer_gb: Optional[float] = None):
+                 ring_buffer_gb: Optional[float] = None,
+                 prefetch: bool = True):
         self.name = "djinn_declared" if declare else "djinn_inferred"
         self.declare = declare
         # The plan declares this; it used to be dropped on the floor here, so
@@ -63,6 +64,13 @@ class DjinnArm:
         # window takes every byte the segment will give it and the device
         # footprint is decided by the card rather than by the model.
         self.ring_buffer_gb = ring_buffer_gb
+        # Whether IO_WAIT carries an estimated resume time. The server only arms
+        # its proactive prefetch when one is supplied, and the prefetch is a
+        # fire-and-forget task that calls restore_kv_from_host for the same
+        # session the COMPUTE handler will also restore. Withholding the hint
+        # is the only way to run the identical workload with that second
+        # restore path absent, which is what isolates it.
+        self.prefetch = prefetch
         self._endpoint = endpoint          # injected for tests; real client otherwise
         self._model = None
         self._sessions = {}
@@ -119,7 +127,8 @@ class DjinnArm:
         if not self.declare:
             return
         self._parks[handle] = self._endpoint.signal(
-            handle, "IO_WAIT", int(expected_seconds * 1000))
+            handle, "IO_WAIT",
+            int(expected_seconds * 1000) if self.prefetch else None)
 
     def wake(self, handle: str) -> None:
         """Resume. C signals COMPUTE; C' relies on the next request to fault it back."""
@@ -143,6 +152,7 @@ class DjinnArm:
             except Exception:
                 pass
         notes = self._endpoint.stop() if self._endpoint else {}
+        notes.setdefault("prefetch", self.prefetch)
         return dict(sessions_closed=closed, **notes)
 
 
@@ -218,7 +228,8 @@ class _LiveDjinn:
 
     def __init__(self, idle_detector: bool = False, *, host_swap_pool_gb: float = 32.0,
                  idle_threshold_seconds: float = 1.0,
-                 ring_buffer_gb: Optional[float] = None):
+                 ring_buffer_gb: Optional[float] = None,
+                 prefetch: bool = True):
         self.idle_detector = idle_detector
         self.host_swap_pool_gb = host_swap_pool_gb
         # Declared like the host pool. Left unset, server_main asks for 48 GB
@@ -226,8 +237,22 @@ class _LiveDjinn:
         # window takes every byte the segment will give it and the device
         # footprint is decided by the card rather than by the model.
         self.ring_buffer_gb = ring_buffer_gb
+        # Whether IO_WAIT carries an estimated resume time. The server only arms
+        # its proactive prefetch when one is supplied, and the prefetch is a
+        # fire-and-forget task that calls restore_kv_from_host for the same
+        # session the COMPUTE handler will also restore. Withholding the hint
+        # is the only way to run the identical workload with that second
+        # restore path absent, which is what isolates it.
+        self.prefetch = prefetch
         self.idle_threshold_seconds = idle_threshold_seconds
         self.ring_buffer_gb = ring_buffer_gb
+        # Whether IO_WAIT carries an estimated resume time. The server only arms
+        # its proactive prefetch when one is supplied, and the prefetch is a
+        # fire-and-forget task that calls restore_kv_from_host for the same
+        # session the COMPUTE handler will also restore. Withholding the hint
+        # is the only way to run the identical workload with that second
+        # restore path absent, which is what isolates it.
+        self.prefetch = prefetch
         self._worker = None
         self._loop = None
         self._manager = None
@@ -438,6 +463,7 @@ class _LiveDjinn:
         notes = {"idle_detector": self.idle_detector,
                  "host_swap_pool_gb": self.host_swap_pool_gb,
                  "ring_buffer_gb": self.ring_buffer_gb,
+                 "prefetch": getattr(self, "prefetch", None),
                  "idle_threshold_seconds": self.idle_threshold_seconds,
                  "port": self.PORT,
                  "listener_verified": self._listener_verified}
