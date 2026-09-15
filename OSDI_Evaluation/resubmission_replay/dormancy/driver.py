@@ -98,13 +98,35 @@ def session_prompt(work: Workload, base_ids: List[int], session: int) -> List[in
     return ids
 
 
-def next_prompt(work: Workload, base_ids: List[int], prior_generated: List[int]) -> List[int]:
-    """Turn i+1 submits the previous output plus a fixed suffix, so the prefix
-    genuinely grows and genuinely has to persist."""
-    if not prior_generated:
-        return list(base_ids)
-    suffix = list(range(work.suffix_tokens))
-    return list(base_ids) + list(prior_generated) + suffix
+def turn_suffix(work: Workload, base_ids: List[int]) -> List[int]:
+    """The fixed continuation appended after each turn's output.
+
+    Drawn from base_ids so every token is one the tokenizer already produced.
+    The previous version used ids 0..7, which are whatever those ids happen to
+    mean in the model's vocabulary.
+    """
+    if not base_ids:
+        return []
+    return [base_ids[(k * 2654435761) % len(base_ids)] for k in range(work.suffix_tokens)]
+
+
+def next_prompt(work: Workload, base_ids: List[int], history: List[int]) -> List[int]:
+    """Turn i+1 submits everything turn i submitted, plus what it produced.
+
+    `history` ACCUMULATES: it is the whole conversation tail, not just the last
+    turn's output. It used to be overwritten each turn, so turn 2 sent
+    base + gen1 + suffix while turn 1 had sent base + gen0 + suffix -- the two
+    diverged immediately after base, and no engine could reuse a prefix that
+    was not there. Every arm scored state_survival 0.5 for that reason and for
+    no other: turn 1 matched on base and every later turn missed.
+
+    Accumulating makes turn i+1's prompt a strict extension of turn i's, which
+    is what "the session's prior state" has to mean for the reduction to be
+    measuring anything. It is also the shape make_plan already assumed when it
+    sized the context window as prompt + turns x (generated + suffix); the
+    validator was right and the driver was not.
+    """
+    return list(base_ids) + list(history)
 
 
 def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock] = None,
@@ -162,7 +184,8 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
                 raise ArmFailure(f"arm returned {len(outcomes)} outcomes for {len(due)} turns")
 
             for item, outcome in zip(due, outcomes):
-                generated[item.session] = list(outcome.generated_ids)
+                generated[item.session].extend(list(outcome.generated_ids)
+                                               + turn_suffix(work, base_ids))
                 result.turns.append(TurnResult(
                     session=item.session, turn=item.turn, submitted_at=submitted,
                     completed_at=completed, generated_ids=list(outcome.generated_ids),

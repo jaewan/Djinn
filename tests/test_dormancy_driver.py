@@ -3,7 +3,7 @@ import pytest
 
 from OSDI_Evaluation.resubmission_replay.dormancy.arms import TurnOutcome
 from OSDI_Evaluation.resubmission_replay.dormancy.driver import (
-    Clock, next_prompt, run_cell)
+    Clock, next_prompt, run_cell, turn_suffix)
 from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
 
 
@@ -99,9 +99,16 @@ def test_an_arm_without_batching_still_runs():
 
 
 def test_the_prefix_grows_and_must_persist():
+    """Growth is real, but the suffix is now the driver's to append.
+
+    next_prompt used to append the suffix itself and take only the LAST turn's
+    output, which is precisely how the conversation stopped accumulating. It
+    now takes the whole history, and the driver extends that history with
+    generated + suffix after each turn.
+    """
     work = Workload(sessions=1, turns=3, think_seconds=1.0, suffix_tokens=8)
     first = next_prompt(work, [1, 2, 3], [])
-    second = next_prompt(work, [1, 2, 3], [9, 9])
+    second = next_prompt(work, [1, 2, 3], [9, 9] + turn_suffix(work, [1, 2, 3]))
     assert first == [1, 2, 3]
     assert second[:3] == [1, 2, 3] and len(second) == 3 + 2 + 8
 
@@ -231,3 +238,56 @@ def test_jitter_and_marker_are_part_of_the_workload_identity():
     base = Workload(sessions=4)
     assert base.identity() != Workload(sessions=4, think_jitter=0.5).identity()
     assert base.identity() != Workload(sessions=4, session_marker_tokens=64).identity()
+
+
+def test_each_turn_extends_the_previous_turn_exactly():
+    """"Prior state" is only meaningful if turn i+1 contains turn i.
+
+    History used to be overwritten, so turn 2 sent base+gen1 while turn 1 sent
+    base+gen0: they diverged right after base and no engine could reuse a
+    prefix that was not there. Every arm scored survival 0.5 for that reason.
+    """
+    from OSDI_Evaluation.resubmission_replay.dormancy.driver import next_prompt, turn_suffix
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    work = Workload(sessions=1, turns=3, generated_tokens=4, suffix_tokens=2)
+    base = list(range(100, 200))
+    suffix = turn_suffix(work, base)
+
+    history = []
+    turn0 = next_prompt(work, base, history)
+    assert turn0 == base
+
+    history.extend([1, 2, 3, 4] + suffix)
+    turn1 = next_prompt(work, base, history)
+    assert turn1[:len(turn0)] == turn0, "turn 1 does not extend turn 0"
+
+    history.extend([5, 6, 7, 8] + suffix)
+    turn2 = next_prompt(work, base, history)
+    assert turn2[:len(turn1)] == turn1, "turn 2 does not extend turn 1"
+    assert len(turn2) == len(base) + 2 * (4 + 2)
+
+
+def test_the_suffix_stays_in_vocabulary():
+    """Ids 0..7 are whatever those ids happen to mean in the model's vocabulary."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.driver import turn_suffix
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    base = list(range(5000, 9096))
+    suffix = turn_suffix(Workload(sessions=1, suffix_tokens=8), base)
+    assert len(suffix) == 8
+    assert set(suffix) <= set(base)
+
+
+def test_the_longest_turn_matches_what_make_plan_sizes_for():
+    """The validator sized the window as prompt + turns x (generated + suffix)."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.driver import next_prompt, turn_suffix
+    from OSDI_Evaluation.resubmission_replay.dormancy.workload import Workload
+
+    work = Workload(sessions=1, turns=3, generated_tokens=32, suffix_tokens=8)
+    base = list(range(4096))
+    history = []
+    for _ in range(work.turns):
+        history.extend(list(range(work.generated_tokens)) + turn_suffix(work, base))
+    longest = len(next_prompt(work, base, history))
+    assert longest == len(base) + work.turns * (work.generated_tokens + work.suffix_tokens)
