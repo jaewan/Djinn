@@ -21,14 +21,28 @@ from .arms import (ArmFailure, TurnOutcome, device_bytes_for, reconcile,
 from .workload import Workload
 
 
+# Connector short name -> the class name vLLM's factory registers.
+_CONNECTORS = {"lmcache": "LMCacheConnectorV1",
+               "lmcache_mp": "LMCacheMPConnector",
+               "offloading": "OffloadingConnector"}
+
+
 class VllmArm:
     """Arm B when `connector` is None, arm B' when a KV connector is configured."""
 
     def __init__(self, *, connector: Optional[str] = None, engine=None,
-                 gpu_memory_utilization: float = 0.90):
+                 gpu_memory_utilization: float = 0.90,
+                 host_tier_gb: Optional[float] = None):
         self.name = "vllm_apc" if connector is None else f"vllm_kv_{connector}"
         self.connector = connector
         self.gpu_memory_utilization = gpu_memory_utilization
+        # B' exists to remove the difference that would otherwise explain any
+        # result: Djinn is given a declared host swap pool and vLLM, as B, has
+        # no host tier at all. Comparing them decides whether having somewhere
+        # to spill helps, not whether decoupling a session's lifetime helps.
+        # B' gives vLLM a host tier of the SAME declared size, so what remains
+        # between the arms is the policy, not the memory.
+        self.host_tier_gb = host_tier_gb
         self._engine = engine
         self._work: Optional[Workload] = None
         self._sessions = {}
@@ -37,7 +51,8 @@ class VllmArm:
     def setup(self, work: Workload) -> None:
         self._work = work
         if self._engine is None:
-            self._engine = _LiveVllm(self.connector, self.gpu_memory_utilization)
+            self._engine = _LiveVllm(self.connector, self.gpu_memory_utilization,
+                                     host_tier_gb=self.host_tier_gb)
         self._pids = self._engine.start(work)
 
     def open_session(self, session: int) -> str:
@@ -124,8 +139,10 @@ class VllmArm:
 class _LiveVllm:
     """The real engine. Separated so the arm's reductions are testable without a GPU."""
 
-    def __init__(self, connector: Optional[str], gpu_memory_utilization: float):
+    def __init__(self, connector: Optional[str], gpu_memory_utilization: float,
+                 host_tier_gb: Optional[float] = None):
         self.connector = connector
+        self.host_tier_gb = host_tier_gb
         self.gpu_memory_utilization = gpu_memory_utilization
         self._llm = None
         self._params = None
@@ -144,6 +161,7 @@ class _LiveVllm:
         # untouched -- vLLM still uses flash attention, which is what decides
         # the KV capacity this experiment measures.
         os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+        self._declare_host_tier()
 
         from vllm import LLM, SamplingParams
 
@@ -164,7 +182,7 @@ class _LiveVllm:
                       block_size=16, enforce_eager=False, enable_prefix_caching=True,
                       disable_log_stats=False, cpu_offload_gb=0)
         if self.connector:
-            kwargs["kv_transfer_config"] = self.connector
+            kwargs["kv_transfer_config"] = self._kv_transfer_config()
         self._llm = LLM(**kwargs)
 
         # Verify what the engine RESOLVED, not what was asked for. A silently
@@ -177,12 +195,14 @@ class _LiveVllm:
         if not resolved.cache_config.enable_prefix_caching:
             raise ArmFailure("engine did not enable prefix caching; there is no dormant-session "
                              "equivalent to measure")
-        wanted = "LMCacheMPConnector" if self.connector == "lmcache" else None
+        wanted = _CONNECTORS.get(self.connector) if self.connector else None
         got = (resolved.kv_transfer_config.kv_connector
                if resolved.kv_transfer_config else None)
         if got != wanted:
             raise ArmFailure(f"engine resolved kv connector {got!r}, expected {wanted!r}")
+        host_tier = self._verify_host_tier()
         self._resolved = dict(dtype=dtype, kv_connector=got,
+                              host_tier_gb=host_tier,
                               max_model_len=resolved.model_config.max_model_len,
                               max_num_seqs=resolved.scheduler_config.max_num_seqs,
                               kv_cache_dtype=resolved.cache_config.cache_dtype)
@@ -191,6 +211,57 @@ class _LiveVllm:
                                       ignore_eos=True, repetition_penalty=1, top_p=1,
                                       detokenize=False)
         return [os.getpid()]
+
+    def _kv_transfer_config(self):
+        """The connector, as a real config object rather than its name.
+
+        Passing the bare string through as kv_transfer_config was a stub: vLLM
+        wants a KVTransferConfig, so B' could never have started.
+        """
+        from vllm.config import KVTransferConfig
+
+        name = _CONNECTORS.get(self.connector)
+        if name is None:
+            raise ArmFailure(
+                f"unknown kv connector {self.connector!r}; known: {sorted(_CONNECTORS)}")
+        return KVTransferConfig(kv_connector=name, kv_role="kv_both")
+
+    def _declare_host_tier(self) -> None:
+        """Tell LMCache how much host memory it may use, before the engine starts.
+
+        Djinn declares --host-swap-pool-gb. This is the same declaration for the
+        baseline, and it has to be made before the engine comes up because
+        LMCache reads its configuration at import.
+        """
+        import os
+
+        if self.connector != "lmcache" or self.host_tier_gb is None:
+            return
+        os.environ["LMCACHE_LOCAL_CPU"] = "True"
+        os.environ["LMCACHE_MAX_LOCAL_CPU_SIZE"] = str(float(self.host_tier_gb))
+
+    def _verify_host_tier(self) -> Optional[float]:
+        """What LMCache RESOLVED, not what we asked for.
+
+        A tier that silently fell back to its 5 GB default would make B' look
+        like a fair control while giving the baseline a twentieth of the host
+        memory Djinn was given -- and every number would still look plausible.
+        """
+        if self.connector != "lmcache":
+            return None
+        try:
+            from lmcache.v1.config import LMCacheEngineConfig
+            config = LMCacheEngineConfig.from_env()
+            resolved = float(getattr(config, "max_local_cpu_size", 0.0))
+            if not getattr(config, "local_cpu", False):
+                raise ArmFailure("LMCache resolved local_cpu disabled; B' would have no host tier")
+        except ImportError as exc:
+            raise ArmFailure(f"lmcache is not importable in this venv: {exc!r}")
+        if self.host_tier_gb is not None and abs(resolved - float(self.host_tier_gb)) > 1e-6:
+            raise ArmFailure(
+                f"LMCache resolved a {resolved} GB host tier, plan declared "
+                f"{self.host_tier_gb} GB; the arms would not be comparable")
+        return resolved
 
     def generate(self, prompt_ids, generated_tokens):
         return self.generate_batch([list(prompt_ids)], generated_tokens)[0]
@@ -208,6 +279,7 @@ class _LiveVllm:
 
     def stop(self) -> dict:
         notes = {"connector": self.connector,
+                 "host_tier_gb": self.host_tier_gb,
                  "gpu_memory_utilization": self.gpu_memory_utilization,
                  "flashinfer_sampler": os.environ.get("VLLM_USE_FLASHINFER_SAMPLER"),
                  "resolved": getattr(self, "_resolved", None)}

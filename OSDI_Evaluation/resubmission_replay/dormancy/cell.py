@@ -31,9 +31,13 @@ def build_arm(spec: dict):
         from .arm_djinn import DjinnArm
         return DjinnArm(declare=kind == "djinn_declared")
     if kind.startswith("vllm"):
+        # "vllm_kv_<name>" selects a connector when the spec does not name one.
+        if kind.startswith("vllm_kv_") and not spec.get("connector"):
+            spec = dict(spec, connector=kind[len("vllm_kv_"):])
         from .arm_vllm import VllmArm
         return VllmArm(connector=spec.get("connector"),
-                       gpu_memory_utilization=spec.get("gpu_memory_utilization", 0.90))
+                       gpu_memory_utilization=spec.get("gpu_memory_utilization", 0.90),
+                       host_tier_gb=spec.get("host_tier_gb"))
     raise ArmFailure(f"unknown arm {kind!r}")
 
 

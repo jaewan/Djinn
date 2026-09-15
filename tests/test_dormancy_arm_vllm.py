@@ -94,3 +94,100 @@ def test_a_turn_on_an_unopened_session_fails_loudly():
 def test_the_arm_names_which_incumbent_was_measured():
     assert VllmArm().name == "vllm_apc"
     assert VllmArm(connector="lmcache").name == "vllm_kv_lmcache"
+
+
+# --- B': the baseline gets the same host tier Djinn declares ---------------
+
+def test_bprime_refuses_a_host_tier_that_silently_fell_back():
+    """A tier that quietly reverts to LMCache's 5 GB default is the whole risk.
+
+    B' exists to remove host memory as an explanation for the result. If it
+    resolves to a twentieth of what Djinn was declared, the arm still runs,
+    every number still looks plausible, and the comparison is back to being
+    about who had somewhere to spill.
+    """
+    import sys, types, pytest
+    from OSDI_Evaluation.resubmission_replay.dormancy.arm_vllm import _LiveVllm, ArmFailure
+
+    fake = types.ModuleType("lmcache"); v1 = types.ModuleType("lmcache.v1")
+    cfg = types.ModuleType("lmcache.v1.config")
+    class LMCacheEngineConfig:
+        max_local_cpu_size = 5.0        # the default, not what we asked for
+        local_cpu = True
+        @classmethod
+        def from_env(cls): return cls()
+    cfg.LMCacheEngineConfig = LMCacheEngineConfig
+    mods = {"lmcache": fake, "lmcache.v1": v1, "lmcache.v1.config": cfg}
+    saved = {k: sys.modules.get(k) for k in mods}
+    sys.modules.update(mods)
+    try:
+        live = _LiveVllm("lmcache", 0.9, host_tier_gb=96.0)
+        with pytest.raises(ArmFailure, match="would not be comparable"):
+            live._verify_host_tier()
+        LMCacheEngineConfig.max_local_cpu_size = 96.0
+        assert live._verify_host_tier() == 96.0
+    finally:
+        for k, v in saved.items():
+            if v is None: sys.modules.pop(k, None)
+            else: sys.modules[k] = v
+
+
+def test_bprime_refuses_a_disabled_host_tier():
+    import sys, types, pytest
+    from OSDI_Evaluation.resubmission_replay.dormancy.arm_vllm import _LiveVllm, ArmFailure
+
+    fake = types.ModuleType("lmcache"); v1 = types.ModuleType("lmcache.v1")
+    cfg = types.ModuleType("lmcache.v1.config")
+    class LMCacheEngineConfig:
+        max_local_cpu_size = 96.0
+        local_cpu = False               # tier configured but switched off
+        @classmethod
+        def from_env(cls): return cls()
+    cfg.LMCacheEngineConfig = LMCacheEngineConfig
+    mods = {"lmcache": fake, "lmcache.v1": v1, "lmcache.v1.config": cfg}
+    saved = {k: sys.modules.get(k) for k in mods}
+    sys.modules.update(mods)
+    try:
+        live = _LiveVllm("lmcache", 0.9, host_tier_gb=96.0)
+        with pytest.raises(ArmFailure, match="no host tier"):
+            live._verify_host_tier()
+    finally:
+        for k, v in saved.items():
+            if v is None: sys.modules.pop(k, None)
+            else: sys.modules[k] = v
+
+
+def test_bprime_builds_a_real_transfer_config_not_a_bare_string():
+    """kv_transfer_config took the connector NAME, so B' could never start."""
+    from OSDI_Evaluation.resubmission_replay.dormancy.arm_vllm import _LiveVllm, ArmFailure
+    import pytest
+
+    live = _LiveVllm("lmcache", 0.9, host_tier_gb=96.0)
+    try:
+        config = live._kv_transfer_config()
+    except ImportError:
+        pytest.skip("vllm not importable in this interpreter")
+    assert config.kv_connector == "LMCacheConnectorV1"
+    assert not isinstance(config, str)
+    with pytest.raises(ArmFailure, match="unknown kv connector"):
+        _LiveVllm("not-a-connector", 0.9)._kv_transfer_config()
+
+
+def test_bprime_declares_the_tier_before_the_engine_starts():
+    """LMCache reads its configuration at import, so late is the same as never."""
+    import os
+    from OSDI_Evaluation.resubmission_replay.dormancy.arm_vllm import _LiveVllm
+
+    saved = {k: os.environ.get(k) for k in ("LMCACHE_LOCAL_CPU", "LMCACHE_MAX_LOCAL_CPU_SIZE")}
+    try:
+        _LiveVllm("lmcache", 0.9, host_tier_gb=96.0)._declare_host_tier()
+        assert os.environ["LMCACHE_LOCAL_CPU"] == "True"
+        assert float(os.environ["LMCACHE_MAX_LOCAL_CPU_SIZE"]) == 96.0
+        # Arm B (no connector) must NOT get a host tier -- that is the control.
+        os.environ.pop("LMCACHE_MAX_LOCAL_CPU_SIZE")
+        _LiveVllm(None, 0.9, host_tier_gb=96.0)._declare_host_tier()
+        assert "LMCACHE_MAX_LOCAL_CPU_SIZE" not in os.environ
+    finally:
+        for k, v in saved.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v

@@ -16,6 +16,10 @@ from pathlib import Path
 import sys
 
 REPO = Path(__file__).resolve().parents[3]
+# Djinn is given this much host memory (--host-swap-pool-gb). B' is given the
+# SAME, because otherwise the comparison answers "does having somewhere to
+# spill help", not "does decoupling a session's lifetime help".
+HOST_TIER_GB = 96.0
 DJINN_PY = "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-py311/bin/python"
 VLLM_PY = "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-r7-incumbent-complete-py311/bin/python"
 
@@ -32,6 +36,18 @@ PROFILES = {
                   budget=dict(max_cells=4, max_sessions=4, max_wall_seconds=1800)),
     # The real operating point: a think time long enough that a dormant session
     # is genuinely dormant rather than briefly paused.
+    # The operating point both arms can actually reach on a 44 GiB A40.
+    # Djinn's continuation adapter requires eager attention, which materialises
+    # the attention matrix: ~15.7 GiB at 8k on top of a 27.8 GiB fixed
+    # footprint, against a 44.45 GiB card -- measured, not predicted, when an
+    # 8192-token cell died asking for exactly 16.05 GiB. At 4k the same term is
+    # ~4.1 GiB and both arms run. vLLM pays 0.84 GiB either way because flash
+    # attention never materialises it, which is a real asymmetry between the
+    # systems and is reported rather than designed around silently.
+    "pilot_4k": dict(workload=dict(sessions=1, turns=3, think_seconds=60.0,
+                                   generated_tokens=32, dtype="float16"),
+                     budget=dict(max_cells=10, max_sessions=96,
+                                 max_wall_seconds=14400)),
     "pilot": dict(workload=dict(sessions=1, turns=3, think_seconds=60.0,
                                 generated_tokens=32, dtype="float16"),
                   budget=dict(max_cells=10, max_sessions=96, max_wall_seconds=14400)),
@@ -117,8 +133,15 @@ def build(fixture_path: Path, profile: str) -> dict:
         "context": context_note,
         "budget": dict(spec["budget"]),
         "arms": [
-            {"arm": "djinn_declared", "python": DJINN_PY},
+            {"arm": "djinn_declared", "python": DJINN_PY,
+             "host_swap_pool_gb": HOST_TIER_GB},
+            # B: vLLM as it ships -- prefix caching, no host tier.
             {"arm": "vllm_apc", "python": VLLM_PY, "gpu_memory_utilization": 0.9},
+            # B': the same engine with a host KV tier of the size Djinn was
+            # given. Without this arm, any capacity difference is explained by
+            # one system having 96 GB of host memory and the other none.
+            {"arm": "vllm_kv_lmcache", "python": VLLM_PY, "connector": "lmcache",
+             "gpu_memory_utilization": 0.9, "host_tier_gb": HOST_TIER_GB},
         ],
     }
 
