@@ -32,7 +32,8 @@ def build_arm(spec: dict):
         return DjinnArm(declare=kind == "djinn_declared",
                         host_swap_pool_gb=spec.get("host_swap_pool_gb"),
                         ring_buffer_gb=spec.get("ring_buffer_gb"),
-                        prefetch=spec.get("prefetch", True))
+                        prefetch=spec.get("prefetch", True),
+                        lease_timeout_seconds=spec.get("lease_timeout_seconds"))
     if kind.startswith("vllm"):
         # "vllm_kv_<name>" selects a connector when the spec does not name one.
         if kind.startswith("vllm_kv_") and not spec.get("connector"):

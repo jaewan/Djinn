@@ -54,6 +54,14 @@ PROFILES = {
     # ~4.1 GiB and both arms run. vLLM pays 0.84 GiB either way because flash
     # attention never materialises it, which is a real asymmetry between the
     # systems and is reported rather than designed around silently.
+    # The design's own words: "at T = 600 s the restore path is idle and memory
+    # binds, which is where the claim lives". T=60 is the low end of the sweep,
+    # where the design predicts Djinn ties or loses.
+    "pilot_T600": dict(workload=dict(sessions=1, turns=3, think_seconds=600.0,
+                                     generated_tokens=32, dtype="float16",
+                                     think_jitter=0.25, session_marker_tokens=32),
+                       budget=dict(max_cells=8, max_sessions=96,
+                                   max_wall_seconds=36000)),
     "pilot_4k": dict(workload=dict(sessions=1, turns=3, think_seconds=60.0,
                                    generated_tokens=32, dtype="float16",
                                    think_jitter=0.25, session_marker_tokens=32),
@@ -145,8 +153,13 @@ def build(fixture_path: Path, profile: str) -> dict:
         "context": context_note,
         "budget": dict(spec["budget"]),
         "arms": [
+            # The lease must outlast the dormancy it is leased across. Djinn's
+            # default is 300 s, which is shorter than the T=600 and T=3600 this
+            # design sweeps, so a dormant session would outlive its own lease
+            # and COMPUTE would answer lease_expired rather than resume.
             {"arm": "djinn_declared", "python": DJINN_PY,
-             "host_swap_pool_gb": HOST_TIER_GB},
+             "host_swap_pool_gb": HOST_TIER_GB,
+             "lease_timeout_seconds": max(300.0, 4.0 * spec["workload"]["think_seconds"])},
             # B: vLLM as it ships -- prefix caching, no host tier.
             {"arm": "vllm_apc", "python": VLLM_PY, "gpu_memory_utilization": 0.9},
             # B': the same engine with a host KV tier of the size Djinn was

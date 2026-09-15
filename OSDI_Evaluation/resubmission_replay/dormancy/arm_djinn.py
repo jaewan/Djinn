@@ -51,7 +51,8 @@ class DjinnArm:
     def __init__(self, *, declare: bool = True, endpoint=None,
                  host_swap_pool_gb: Optional[float] = None,
                  ring_buffer_gb: Optional[float] = None,
-                 prefetch: bool = True):
+                 prefetch: bool = True,
+                 lease_timeout_seconds: Optional[float] = None):
         self.name = "djinn_declared" if declare else "djinn_inferred"
         self.declare = declare
         # The plan declares this; it used to be dropped on the floor here, so
@@ -71,6 +72,13 @@ class DjinnArm:
         # is the only way to run the identical workload with that second
         # restore path absent, which is what isolates it.
         self.prefetch = prefetch
+        # Djinn's session lease defaults to 300 s, and a lease that expires
+        # while a session is parked makes COMPUTE return lease_expired instead
+        # of resuming. At T=60 it never showed, because 300 > 60. At the T=600
+        # and T=3600 the design asks for, every dormant session outlives its own
+        # lease. Declared here so the value used is recorded with the result
+        # rather than inherited silently.
+        self.lease_timeout_seconds = lease_timeout_seconds
         self._endpoint = endpoint          # injected for tests; real client otherwise
         self._model = None
         self._sessions = {}
@@ -88,6 +96,8 @@ class DjinnArm:
                 kwargs["host_swap_pool_gb"] = self.host_swap_pool_gb
             if self.ring_buffer_gb is not None:
                 kwargs["ring_buffer_gb"] = self.ring_buffer_gb
+            if self.lease_timeout_seconds is not None:
+                kwargs["lease_timeout_seconds"] = self.lease_timeout_seconds
             self._endpoint = _LiveDjinn(**kwargs)
         self._model, self._pids = self._endpoint.start(work)
 
@@ -229,7 +239,8 @@ class _LiveDjinn:
     def __init__(self, idle_detector: bool = False, *, host_swap_pool_gb: float = 32.0,
                  idle_threshold_seconds: float = 1.0,
                  ring_buffer_gb: Optional[float] = None,
-                 prefetch: bool = True):
+                 prefetch: bool = True,
+                 lease_timeout_seconds: Optional[float] = None):
         self.idle_detector = idle_detector
         self.host_swap_pool_gb = host_swap_pool_gb
         # Declared like the host pool. Left unset, server_main asks for 48 GB
@@ -244,6 +255,13 @@ class _LiveDjinn:
         # is the only way to run the identical workload with that second
         # restore path absent, which is what isolates it.
         self.prefetch = prefetch
+        # Djinn's session lease defaults to 300 s, and a lease that expires
+        # while a session is parked makes COMPUTE return lease_expired instead
+        # of resuming. At T=60 it never showed, because 300 > 60. At the T=600
+        # and T=3600 the design asks for, every dormant session outlives its own
+        # lease. Declared here so the value used is recorded with the result
+        # rather than inherited silently.
+        self.lease_timeout_seconds = lease_timeout_seconds
         self.idle_threshold_seconds = idle_threshold_seconds
         self.ring_buffer_gb = ring_buffer_gb
         # Whether IO_WAIT carries an estimated resume time. The server only arms
@@ -253,6 +271,13 @@ class _LiveDjinn:
         # is the only way to run the identical workload with that second
         # restore path absent, which is what isolates it.
         self.prefetch = prefetch
+        # Djinn's session lease defaults to 300 s, and a lease that expires
+        # while a session is parked makes COMPUTE return lease_expired instead
+        # of resuming. At T=60 it never showed, because 300 > 60. At the T=600
+        # and T=3600 the design asks for, every dormant session outlives its own
+        # lease. Declared here so the value used is recorded with the result
+        # rather than inherited silently.
+        self.lease_timeout_seconds = lease_timeout_seconds
         self._worker = None
         self._loop = None
         self._manager = None
@@ -284,6 +309,8 @@ class _LiveDjinn:
         env = dict(os.environ, PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE="1",
                    HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                    DJINN_DORMANCY_RUN=self._run_token)
+        if self.lease_timeout_seconds is not None:
+            env["DJINN_SESSION_LEASE_TIMEOUT_SECONDS"] = str(float(self.lease_timeout_seconds))
         # The shipped server entry point, not a private reimplementation. It
         # already exposes the knobs this experiment needs -- the semantic
         # scheduler and its idle threshold are the inferred-dormancy control, and
@@ -464,6 +491,7 @@ class _LiveDjinn:
                  "host_swap_pool_gb": self.host_swap_pool_gb,
                  "ring_buffer_gb": self.ring_buffer_gb,
                  "prefetch": getattr(self, "prefetch", None),
+                 "lease_timeout_seconds": self.lease_timeout_seconds,
                  "idle_threshold_seconds": self.idle_threshold_seconds,
                  "port": self.PORT,
                  "listener_verified": self._listener_verified}
