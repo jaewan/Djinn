@@ -332,3 +332,38 @@ def test_both_arms_evidence_survives_into_the_result():
     djinn = _resume_detail({"resume": {"status": "ok", "kv_action": "restored"},
                             "seconds": 1.0})
     assert djinn == {"status": "ok", "kv_action": "restored"}
+
+
+# --- a fairness contract must not take the machine down --------------------
+
+def test_a_host_tier_bigger_than_the_machine_is_refused():
+    """96 GB declared on a 125 GB shared host left 1 GB free.
+
+    The arms do not allocate a declared tier the same way -- Djinn's pool fills
+    lazily, LMCache takes its up front -- so the same number cost nothing on one
+    arm and stalled a CPU past the soft-lockup watchdog on the other.
+    """
+    import pytest
+    from unittest.mock import mock_open, patch
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import check_host_tier, ArmFailure
+
+    meminfo = "MemTotal:       131072000 kB\nMemFree:  1000 kB\n"     # 125 GiB
+    with patch("builtins.open", mock_open(read_data=meminfo)):
+        with pytest.raises(ArmFailure, match="exceeds the"):
+            check_host_tier(96.0, what="test tier")
+        check_host_tier(32.0, what="test tier")          # survivable, allowed
+
+
+def test_an_unreadable_meminfo_does_not_invent_a_limit():
+    """Unknown is not a licence to refuse a plan that may be fine."""
+    from unittest.mock import patch
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import check_host_tier
+
+    with patch("builtins.open", side_effect=OSError("no /proc")):
+        check_host_tier(96.0, what="test tier")          # no exception
+
+
+def test_no_declared_tier_is_not_checked():
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import check_host_tier
+    check_host_tier(None, what="test tier")
+    check_host_tier(0, what="test tier")

@@ -4133,7 +4133,7 @@
     {
       "arm": "djinn_declared",
       "python": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-py311/bin/python",
-      "host_swap_pool_gb": 96.0
+      "host_swap_pool_gb": 32.0
     },
     {
       "arm": "vllm_apc",
@@ -4145,7 +4145,7 @@
       "python": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-r7-incumbent-complete-py311/bin/python",
       "connector": "lmcache",
       "gpu_memory_utilization": 0.9,
-      "host_tier_gb": 96.0
+      "host_tier_gb": 32.0
     }
   ]
 }

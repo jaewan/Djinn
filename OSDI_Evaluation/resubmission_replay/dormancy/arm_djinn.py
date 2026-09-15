@@ -9,7 +9,7 @@ from __future__ import annotations
 import time
 from typing import List, Optional
 
-from .arms import ArmFailure, TurnOutcome, device_bytes_for
+from .arms import ArmFailure, TurnOutcome, check_host_tier, device_bytes_for
 from .workload import Workload
 
 # What the COMPUTE handler reports, reduced to the shared definition.
@@ -48,9 +48,15 @@ def reduce_djinn_resume(compute_response: Optional[dict]) -> Optional[bool]:
 class DjinnArm:
     """Arm C when `declare=True`, arm C' when False."""
 
-    def __init__(self, *, declare: bool = True, endpoint=None):
+    def __init__(self, *, declare: bool = True, endpoint=None,
+                 host_swap_pool_gb: Optional[float] = None):
         self.name = "djinn_declared" if declare else "djinn_inferred"
         self.declare = declare
+        # The plan declares this; it used to be dropped on the floor here, so
+        # the server ran on _LiveDjinn's 96 GB default while the plan recorded
+        # whatever it liked. The design requires the host pool be DECLARED, and
+        # a declaration nothing reads is not one.
+        self.host_swap_pool_gb = host_swap_pool_gb
         self._endpoint = endpoint          # injected for tests; real client otherwise
         self._model = None
         self._sessions = {}
@@ -62,7 +68,10 @@ class DjinnArm:
     def setup(self, work: Workload) -> None:
         self._generated_tokens = work.generated_tokens
         if self._endpoint is None:
-            self._endpoint = _LiveDjinn(idle_detector=not self.declare)
+            kwargs = {"idle_detector": not self.declare}
+            if self.host_swap_pool_gb is not None:
+                kwargs["host_swap_pool_gb"] = self.host_swap_pool_gb
+            self._endpoint = _LiveDjinn(**kwargs)
         self._model, self._pids = self._endpoint.start(work)
 
     def open_session(self, session: int) -> str:
@@ -185,7 +194,7 @@ class _LiveDjinn:
     # workers, and the next run probed the same port.
     PORT = None
 
-    def __init__(self, idle_detector: bool = False, *, host_swap_pool_gb: float = 96.0,
+    def __init__(self, idle_detector: bool = False, *, host_swap_pool_gb: float = 32.0,
                  idle_threshold_seconds: float = 1.0):
         self.idle_detector = idle_detector
         self.host_swap_pool_gb = host_swap_pool_gb
@@ -216,6 +225,7 @@ class _LiveDjinn:
         # neither the session nor the process group of the pid we launched, and
         # once the supervisor exits the child's ppid is 1. Nothing about the
         # parentage identifies it any more -- the environment still does.
+        check_host_tier(self.host_swap_pool_gb, what="Djinn host swap pool")
         self._run_token = "djinn-dormancy-" + uuid.uuid4().hex
         env = dict(os.environ, PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE="1",
                    HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",

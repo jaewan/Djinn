@@ -15,7 +15,7 @@ import os
 import time
 from typing import List, Optional
 
-from .arms import (ArmFailure, TurnOutcome, device_bytes_for, reconcile,
+from .arms import (ArmFailure, TurnOutcome, check_host_tier, device_bytes_for, reconcile,
                    with_descendants,
                    reduce_vllm_cached_tokens)
 from .workload import Workload
@@ -243,6 +243,7 @@ class _LiveVllm:
 
         if self.connector != "lmcache" or self.host_tier_gb is None:
             return
+        check_host_tier(self.host_tier_gb, what="LMCache host tier")
         os.environ["LMCACHE_LOCAL_CPU"] = "True"
         os.environ["LMCACHE_MAX_LOCAL_CPU_SIZE"] = str(float(self.host_tier_gb))
 

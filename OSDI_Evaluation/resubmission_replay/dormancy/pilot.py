@@ -50,11 +50,13 @@ class SubprocessArm:
     def __init__(self, arm: str, python: str, out: Path, base_ids: List[int],
                  repo: Path, *, connector: Optional[str] = None, extra_env=None,
                  host_tier_gb: Optional[float] = None,
+                 host_swap_pool_gb: Optional[float] = None,
                  gpu_memory_utilization: float = 0.90):
         self.arm, self.python, self.out = arm, python, out
         self.base_ids, self.repo = base_ids, repo
         self.connector, self.extra_env = connector, dict(extra_env or {})
         self.host_tier_gb = host_tier_gb
+        self.host_swap_pool_gb = host_swap_pool_gb
         self.gpu_memory_utilization = gpu_memory_utilization
 
     def __call__(self, work: Workload) -> CellResult:
@@ -66,6 +68,7 @@ class SubprocessArm:
         spec_path.write_text(json.dumps({
             "arm": self.arm, "connector": self.connector,
             "host_tier_gb": self.host_tier_gb,
+            "host_swap_pool_gb": self.host_swap_pool_gb,
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "workload": work.__dict__, "workload_identity": work.identity(),
             "base_ids": self.base_ids}, indent=2))
@@ -283,9 +286,11 @@ def run_pilot(plan_path: Path, out: Path, *,
                                connector=entry.get("connector"),
                                extra_env=entry.get("env"),
                                host_tier_gb=entry.get("host_tier_gb"),
+                               host_swap_pool_gb=entry.get("host_swap_pool_gb"),
                                gpu_memory_utilization=entry.get("gpu_memory_utilization", 0.90))
         record = {"python": entry["python"], "connector": entry.get("connector"),
-                  "host_tier_gb": entry.get("host_tier_gb")}
+                  "host_tier_gb": entry.get("host_tier_gb"),
+                  "host_swap_pool_gb": entry.get("host_swap_pool_gb")}
         try:
             slo = calibrate(runner, base)
             record["slo_seconds"] = slo

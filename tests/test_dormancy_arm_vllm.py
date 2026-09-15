@@ -196,12 +196,12 @@ def test_bprime_declares_the_tier_before_the_engine_starts():
 
     saved = {k: os.environ.get(k) for k in ("LMCACHE_LOCAL_CPU", "LMCACHE_MAX_LOCAL_CPU_SIZE")}
     try:
-        _LiveVllm("lmcache", 0.9, host_tier_gb=96.0)._declare_host_tier()
+        _LiveVllm("lmcache", 0.9, host_tier_gb=32.0)._declare_host_tier()
         assert os.environ["LMCACHE_LOCAL_CPU"] == "True"
-        assert float(os.environ["LMCACHE_MAX_LOCAL_CPU_SIZE"]) == 96.0
+        assert float(os.environ["LMCACHE_MAX_LOCAL_CPU_SIZE"]) == 32.0
         # Arm B (no connector) must NOT get a host tier -- that is the control.
         os.environ.pop("LMCACHE_MAX_LOCAL_CPU_SIZE")
-        _LiveVllm(None, 0.9, host_tier_gb=96.0)._declare_host_tier()
+        _LiveVllm(None, 0.9, host_tier_gb=32.0)._declare_host_tier()
         assert "LMCACHE_MAX_LOCAL_CPU_SIZE" not in os.environ
     finally:
         for k, v in saved.items():

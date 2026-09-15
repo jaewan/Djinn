@@ -19,7 +19,15 @@ REPO = Path(__file__).resolve().parents[3]
 # Djinn is given this much host memory (--host-swap-pool-gb). B' is given the
 # SAME, because otherwise the comparison answers "does having somewhere to
 # spill help", not "does decoupling a session's lifetime help".
-HOST_TIER_GB = 96.0
+#
+# 32 GB, not 96. The arms do not allocate a declared tier the same way: Djinn's
+# pool fills lazily, LMCache takes its up front. 96 GB therefore cost nothing on
+# one arm and took a 125 GB shared host to 1 GB free on the other, stalling a
+# CPU past the soft-lockup watchdog. 32 GB holds about 61 sessions of KV at
+# 4096 tokens, which is past vLLM's measured eviction knee near N=48 -- enough
+# to show the difference without taking the machine down. check_host_tier
+# refuses anything this host cannot survive, for both arms.
+HOST_TIER_GB = 32.0
 DJINN_PY = "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-py311/bin/python"
 VLLM_PY = "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-r7-incumbent-complete-py311/bin/python"
 

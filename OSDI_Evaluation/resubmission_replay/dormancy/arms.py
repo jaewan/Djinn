@@ -126,6 +126,40 @@ def assert_device_clean(exclude=()) -> None:
         raise ArmFailure(f"device is not exclusive; foreign compute pids {foreign}")
 
 
+def check_host_tier(gb, *, what: str, max_fraction: float = 0.35,
+                     keep_free_gb: float = 24.0) -> None:
+    """Refuse a host tier this machine cannot survive.
+
+    Declaring the same tier for every arm is the fairness contract, but the
+    arms do not allocate it the same way: Djinn's pool fills lazily while
+    LMCache takes its tier up front. A 96 GB declaration on a 125 GB host
+    therefore cost nothing on one arm and took the machine to 1 GB free on the
+    other -- a shared machine, five logged-in users, and a CPU stalled past the
+    soft-lockup watchdog.
+
+    Refuses rather than clamping. Silently shrinking the tier would give two
+    arms different host budgets depending on what else was running, which is
+    exactly the difference B' exists to remove.
+    """
+    if not gb:
+        return
+    try:
+        with open("/proc/meminfo") as handle:
+            fields = {k.strip(): v for k, v in
+                      (line.split(":", 1) for line in handle)}
+        total_gb = int(fields["MemTotal"].split()[0]) / (1024 ** 2)
+    except (OSError, KeyError, ValueError, IndexError):
+        return                          # cannot tell; do not invent a limit
+    allowed = min(total_gb * max_fraction, total_gb - keep_free_gb)
+    if gb > allowed:
+        raise ArmFailure(
+            f"{what} of {gb} GB on a {total_gb:.0f} GB host exceeds the "
+            f"{allowed:.0f} GB this machine can give up (max {max_fraction:.0%} "
+            f"of RAM, keeping {keep_free_gb:.0f} GB free). This is a shared "
+            f"machine: declare a smaller tier in the plan for EVERY arm, so the "
+            f"arms stay comparable.")
+
+
 def reduce_vllm_cached_tokens(cached_tokens: Optional[int], prior_prefix_len: int,
                               block_size: int = 1):
     """vLLM's reuse, reduced to the shared definition.
