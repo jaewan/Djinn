@@ -16,6 +16,7 @@ import time
 from typing import List, Optional
 
 from .arms import (ArmFailure, TurnOutcome, device_bytes_for, reconcile,
+                   with_descendants,
                    reduce_vllm_cached_tokens)
 from .workload import Workload
 
@@ -109,7 +110,12 @@ class VllmArm:
         """Nothing to do: the next request faults the prefix back, or recomputes it."""
 
     def idle_gpu_bytes(self) -> Optional[int]:
-        return device_bytes_for(self._pids)
+        # vLLM V1 owns the device from its EngineCore CHILD, not from this
+        # process. Asking about self alone reported 0 bytes for an arm holding
+        # roughly 40 GB -- the same false zero the Djinn arm had, and just as
+        # material here, since device residency while idle is half of what this
+        # experiment compares.
+        return device_bytes_for(with_descendants(self._pids))
 
     def teardown(self) -> dict:
         return self._engine.stop() if self._engine else {}
@@ -126,6 +132,19 @@ class _LiveVllm:
         self._resolved = None
 
     def start(self, work: Workload) -> List[int]:
+        import os
+
+        # Skip flashinfer's JIT sampler. This workload is GREEDY -- temperature 0
+        # and top_p 1 -- so no top-k/top-p sampling happens at all and the
+        # flashinfer kernel is never on the path that produces a token: turning
+        # it off cannot change a single output. What it does avoid is building
+        # it. flashinfer compiles the kernel at engine start with whatever c++
+        # is on PATH, here conda's GCC 14.3, and the result then fails to load
+        # against the system libstdc++ it is newer than. The attention path is
+        # untouched -- vLLM still uses flash attention, which is what decides
+        # the KV capacity this experiment measures.
+        os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+
         from vllm import LLM, SamplingParams
 
         # Engine and sampling settings follow the campaign's existing incumbent
@@ -190,6 +209,7 @@ class _LiveVllm:
     def stop(self) -> dict:
         notes = {"connector": self.connector,
                  "gpu_memory_utilization": self.gpu_memory_utilization,
+                 "flashinfer_sampler": os.environ.get("VLLM_USE_FLASHINFER_SAMPLER"),
                  "resolved": getattr(self, "_resolved", None)}
         self._llm = None
         return notes

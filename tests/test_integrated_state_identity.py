@@ -1,5 +1,6 @@
 """Boundary regressions for the integrated state/identity audit repairs."""
 import asyncio
+import copy
 import gc
 import json
 import threading
@@ -115,16 +116,28 @@ def test_checked_registration_retry_and_immutable_descriptor(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     cache = ModelCacheV23(LocalVMU())
     model = torch.nn.Linear(2, 2)
-    assert cache.register_model('x', model)
-    assert cache.validate_cached_registration('x', state_dict=model.state_dict()) is True
     identity = {'model_id': 'org/model', 'revision': 'a' * 40}
-    assert cache.validate_cached_registration('x', registration_identity=identity) is False
+    assert cache.register_model('x', model, registration_identity=identity)
+    assert cache.validate_cached_registration('x', state_dict=model.state_dict()) is True
     cache.bind_registration_identity('x', identity)
     assert cache.validate_cached_registration('x', registration_identity=identity) is True
     with pytest.raises(ValueError):
         cache.bind_registration_identity('x', {**identity, 'revision': 'b' * 40})
     cache.unregister_model('x')
     assert cache.validate_cached_registration('x', registration_identity=identity) is None
+
+
+def test_published_unbound_registration_cannot_adopt_a_service_descriptor(monkeypatch):
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    cache = ModelCacheV23(LocalVMU())
+    model = torch.nn.Linear(2, 2)
+    identity = {'model_id': 'org/model', 'revision': 'a' * 40}
+    assert cache.register_model('x', model)
+    with pytest.raises(ValueError, match='unbound registration'):
+        cache.bind_registration_identity('x', identity)
+    assert not cache.register_model('x', copy.deepcopy(model), registration_identity=identity)
+    assert cache.get_model('x') is model
+    assert cache.validate_cached_registration('x', state_dict=model.state_dict()) is True
 
 
 def test_persist_replacement_keeps_borrow_owner_until_close():

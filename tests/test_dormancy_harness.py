@@ -264,3 +264,27 @@ def test_a_fixture_is_refused_for_sliding_window_attention():
     with patch.dict("sys.modules", {"transformers": FakeTransformers}):
         with pytest.raises(SystemExit, match="sliding-window attention"):
             make_fixture.build(Path("/tmp/unused.json"), "some/llama-sw", "rev")
+
+
+def test_device_bytes_follow_a_child_that_owns_the_device():
+    """vLLM V1 holds the device from its EngineCore CHILD, not from the arm.
+
+    Asking about the arm's own pid reported 0 bytes for an arm holding roughly
+    40 GB -- a false zero in half of what this experiment compares.
+    """
+    import os, subprocess
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import with_descendants
+
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        found = with_descendants([os.getpid()])
+        assert child.pid in found, "a direct child was not attributed to us"
+        assert os.getpid() in found
+        assert child.pid not in with_descendants([child.pid + 10**7])
+    finally:
+        child.kill(); child.wait(timeout=10)
+
+
+def test_descendants_of_an_unknown_pid_are_just_that_pid():
+    from OSDI_Evaluation.resubmission_replay.dormancy.arms import with_descendants
+    assert with_descendants([10**7 + 12345]) == [10**7 + 12345]

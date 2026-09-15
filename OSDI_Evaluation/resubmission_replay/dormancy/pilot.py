@@ -85,6 +85,10 @@ class SubprocessArm:
         includes = _cuda_include_dirs(self.python)
         if includes:
             env["CPATH"] = os.pathsep.join(includes + [os.environ.get("CPATH", "")]).rstrip(os.pathsep)
+        links = _cuda_link_dirs(self.python, self.out)
+        if links:
+            env["LIBRARY_PATH"] = os.pathsep.join(
+                links + [os.environ.get("LIBRARY_PATH", "")]).rstrip(os.pathsep)
         env.update(self.extra_env)
         try:
             proc = subprocess.run(
@@ -97,6 +101,17 @@ class SubprocessArm:
             return CellResult(arm=self.arm, workload_identity=work.identity(),
                               sessions=work.sessions, think_seconds=work.think_seconds,
                               failure=f"cannot launch {self.python!r}: {exc!r}")
+        # Keep the cell's own output whenever it says anything. A failure
+        # INSIDE the arm is recorded by the arm as an exception message, and the
+        # root cause it refers to ("See root cause above") went to this
+        # subprocess's stderr and was dropped -- which is how a vLLM engine
+        # failure read as the same opaque line three runs running.
+        keep = os.environ.get("DORMANCY_LOG_DIR")
+        if keep and (proc.stdout or proc.stderr):
+            sink = Path(keep) / f"{tag}.cell.log"
+            sink.parent.mkdir(parents=True, exist_ok=True)
+            sink.write_text((proc.stdout or "") + "\n--- stderr ---\n" + (proc.stderr or ""))
+
         if not result_path.is_file():
             # A cell that produced nothing is a failure of the cell, not a capacity.
             result = CellResult(arm=self.arm, workload_identity=work.identity(),
@@ -196,6 +211,37 @@ def _cuda_include_dirs(python: str) -> list:
     for site in root.glob("python3.*/site-packages/nvidia"):
         found.extend(str(d) for d in sorted(site.glob("*/include")) if d.is_dir())
     return found
+
+
+def _cuda_link_dirs(python: str, out: Path) -> list:
+    """Where the linker can find the CUDA libraries this JIT needs.
+
+    flashinfer builds with whatever c++ is on PATH, and here that is conda's
+    toolchain, which links with conda's own ld and its own sysroot: it passes
+    -L<conda>/lib64 and -L<conda>/lib64/stubs and does NOT search
+    /usr/lib/x86_64-linux-gnu, so `-lcuda` fails even though the driver library
+    is installed there. (System gcc finds it, which is why a shell test of the
+    same link succeeded while the cell kept failing.)
+
+    The driver library gets a directory of its OWN holding a single symlink,
+    rather than putting all of /usr/lib/x86_64-linux-gnu on the link path: that
+    would also offer conda's linker a second copy of every system library it
+    deliberately does not use.
+    """
+    dirs = []
+    root = Path(python).parent.parent / "lib"
+    for site in root.glob("python3.*/site-packages/nvidia"):
+        dirs.extend(str(d) for d in sorted(site.glob("*/lib")) if d.is_dir())
+    for candidate in ("/usr/lib/x86_64-linux-gnu/libcuda.so", "/usr/lib64/libcuda.so"):
+        if Path(candidate).exists():
+            private = out / ".cudalink"
+            private.mkdir(parents=True, exist_ok=True)
+            link = private / "libcuda.so"
+            if not link.exists():
+                link.symlink_to(candidate)
+            dirs.append(str(private))
+            break
+    return dirs
 
 
 class DeviceNotAvailable(RuntimeError):

@@ -81,6 +81,72 @@ def install_tiny_reconstructor(server, *, corrupt=False):
     return calls
 
 
+def test_service_publication_cannot_adopt_a_competing_unbound_model(registration_server, monkeypatch):
+    """A real direct caller wins between service preparation and admission."""
+    server, cache = registration_server
+    incumbent = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.ReLU()).eval()
+    offered = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.Identity()).eval()
+    with torch.no_grad():
+        incumbent[0].weight.copy_(torch.eye(2))
+        offered[0].weight.copy_(torch.eye(2))
+    identity = {'architecture': 'Linear then Identity', 'revision': 'a' * 40}
+    register = cache.register_model
+    entered, finished = threading.Event(), threading.Event()
+    other_results = []
+
+    def wait_for_direct_caller(*args, **kwargs):
+        entered.set()
+        assert finished.wait(5)
+        return register(*args, **kwargs)
+
+    def direct_caller():
+        try:
+            assert entered.wait(5)
+            other_results.append(register('race', incumbent))
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(cache, 'register_model', wait_for_direct_caller)
+    thread = threading.Thread(target=direct_caller)
+    thread.start()
+    try:
+        accepted = server._publish_verified_registration(cache, 'race', offered, None, identity)
+    finally:
+        thread.join(5)
+    assert not thread.is_alive() and other_results == [True]
+    assert accepted is False
+    assert cache.get_model('race') is incumbent
+    assert cache.validate_cached_registration('race', registration_identity=identity) is False
+    assert 'race' not in cache._registration_identities
+    assert incumbent(torch.tensor([[-1., 2.]])).tolist() == [[0., 2.]]
+    assert offered(torch.tensor([[-1., 2.]])).tolist() == [[-1., 2.]]
+
+
+def test_service_identity_publishes_atomically_and_reuses_only_bound_identity(registration_server):
+    server, cache = registration_server
+    first, second = Tiny(), Tiny()
+    identity = {'architecture': 'Tiny', 'revision': 'a' * 40}
+    assert server._publish_verified_registration(cache, 'atomic', first, None, identity)
+    assert cache.validate_cached_registration('atomic', registration_identity=identity) is True
+    assert server._publish_verified_registration(cache, 'atomic', second, None, identity)
+    assert cache.get_model('atomic') is first
+    assert not server._publish_verified_registration(
+        cache, 'atomic', Tiny(), None, {**identity, 'architecture': 'Different'})
+    # Direct concrete-state retries retain their content-only API contract.
+    assert cache.register_model('atomic', Tiny())
+
+
+@pytest.mark.parametrize('identity', [None, {}, {'bad': float('nan')}, {'bad': object()}])
+def test_invalid_service_identity_refuses_before_placement(registration_server, monkeypatch, identity):
+    server, cache = registration_server
+    def forbidden(*args, **kwargs):
+        pytest.fail('invalid identity reached placement')
+    monkeypatch.setattr(cache.vmu, 'load_model_to_text', forbidden)
+    with pytest.raises((ValueError, TypeError)):
+        server._publish_verified_registration(cache, 'invalid', Tiny(), None, identity)
+    assert not cache.models and not cache._digests and not cache._registration_identities
+
+
 @pytest.mark.asyncio
 async def test_production_binary_same_content_reuses_validated_identity(registration_server):
     server, cache = registration_server
@@ -216,7 +282,7 @@ async def test_loaded_hub_revision_must_match_requested_pin(registration_server,
 
 @pytest.mark.parametrize('kind', ['binary', 'ghost'])
 @pytest.mark.asyncio
-async def test_failed_identity_binding_removes_our_new_publication(registration_server, monkeypatch, kind):
+async def test_failed_identity_validation_precedes_publication(registration_server, monkeypatch, kind):
     server, cache = registration_server
     if kind == 'binary':
         install_tiny_reconstructor(server)
@@ -226,7 +292,7 @@ async def test_failed_identity_binding_removes_our_new_publication(registration_
         request, handler = ghost_request(), server._handle_register_model
     def refuse(*args):
         raise ValueError('injected bind failure')
-    monkeypatch.setattr(cache, 'bind_registration_identity', refuse)
+    monkeypatch.setattr(cache, '_registration_identity_digest', refuse)
     assert (await handler(request))['status'] == 'error'
     assert cache.get_model(kind) is None and not cache._text_keys
     assert server._model_handler is None

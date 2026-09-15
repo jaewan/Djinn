@@ -37,6 +37,41 @@ class Arm(Protocol):
     def teardown(self) -> dict: ...
 
 
+def with_descendants(pids) -> list:
+    """`pids` plus every process descended from them, right now.
+
+    The process that holds the device is usually not the one the arm knows
+    about: vLLM V1 runs its EngineCore in a child, and asking about the parent
+    alone reported 0 device bytes for an arm holding roughly 40 GB. Walking
+    children covers that; it does NOT cover a process that has been reparented
+    away, which is why the Djinn arm identifies its server by an inherited token
+    instead.
+    """
+    import os
+
+    children = {}
+    try:
+        entries = [e for e in os.listdir("/proc") if e.isdigit()]
+    except OSError:
+        return list(pids)
+    for entry in entries:
+        try:
+            with open(f"/proc/{entry}/stat") as handle:
+                raw = handle.read()
+            after = raw[raw.rindex(")") + 2:].split(" ")
+            children.setdefault(int(after[1]), []).append(int(entry))   # ppid
+        except (OSError, ValueError, IndexError):
+            continue
+    seen, stack = set(), list(int(p) for p in pids)
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        stack.extend(children.get(pid, ()))
+    return sorted(seen)
+
+
 def device_bytes_for(pids) -> Optional[int]:
     """Device bytes attributed to these pids by the driver, or None if unknown.
 

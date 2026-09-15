@@ -413,7 +413,10 @@ def test_bounded_retirement_restores_the_original_checkpoint_weights():
     model._djinn_ring_streaming = manager
 
     cache = ModelCacheV23(vmu=SimpleNamespace(device=torch.device("cpu")))
-    cache.models["a"] = model
+    from djinn.server.model_cache_v23 import digest_state_dict
+    cache._digests['a'] = digest_state_dict(expected.state_dict(), 'full')
+    with cache.lock:
+        cache._publish_model_locked('a', model)
     saved = dict(attachment._SHARED_RING)
     attachment._SHARED_RING[0] = (ring, streamer)
     try:
@@ -511,3 +514,121 @@ def test_noncontiguous_sources_are_reported_as_copies_not_mappings():
     assert layout['host_source_view_bytes'] == 0
     # The claim that bounded's host cost is reclaimable does not hold here.
     assert layout['host_source_copied_bytes'] == layout['host_source_bytes']
+
+
+def test_anonymous_views_do_not_become_checkpoint_or_reclaimable_bytes():
+    _, registration, _, _ = build('bounded', Blocks().eval())
+    observed = registration.streaming_layout['host_source_provenance']
+    total = registration.streamed_bytes
+    assert observed['flatten_view_bytes'] == total
+    assert observed['retained_bytes_by_backing']['anonymous'] == total
+    assert observed['retained_bytes_by_backing']['file_mapping'] == 0
+    assert observed['reclaimable_bytes'] is None
+    assert observed['physical_resident_bytes'] is None
+    assert observed['checkpoint_identity_verified'] is False
+
+
+def test_real_file_mapping_offsets_aliases_and_storage_owners(tmp_path):
+    from djinn.backend.runtime.host_source_provenance import describe_host_sources
+    path = tmp_path / 'weights.bin'
+    torch.arange(1024, dtype=torch.float32).numpy().tofile(path)
+    mapped = torch.from_file(str(path), shared=False, size=1024, dtype=torch.float32)
+    sources = dict(a=mapped[16:272], alias=mapped[16:272], b=mapped[272:528])
+    observed = describe_host_sources(sources, {})
+    assert observed['retained_bytes_by_backing']['file_mapping'] == 3072
+    assert observed['unique_storage_extent_bytes'] == 4096
+    assert observed['unique_tensor_span_bytes'] == 2048
+    assert observed['aliased_logical_bytes'] == 1024
+    assert observed['sources']['a']['mapping']['tensor_file_offset'] == 64
+    assert observed['sources']['b']['mapping']['tensor_file_offset'] == 1088
+    assert observed['sources']['a']['mapping']['path'] == str(path)
+    # Private mapped writes may create anonymous COW pages. File VMA identity
+    # survives that write, so neither mapping nor view counts imply reclaimability.
+    mapped[16] = -1
+    assert describe_host_sources(sources, {})['reclaimable_bytes'] is None
+
+    model = Blocks().eval()
+    state = {k: mapped[:256].view(16, 16) for k in model.state_dict()}
+    ring = WeightRingBuffer(RING_BYTES, 'cpu', streaming_slots=2,
+                            slot_sizing='exact', host_backing='bounded')
+    registration = ring.register_model('mapped', state)
+    del mapped, state, sources
+    # The retained tensors, including their storage owners, outlive the loader.
+    streamer = WeightStreamer(ring, torch.device('cpu'))
+    streamer.prepare_staging(registration)
+    block = next(b for b in registration.blocks if not b.is_resident)
+    _, staged = streamer._stage_block(block, registration.streaming_slots[0].capacity_bytes)
+    assert staged.view(torch.float32)[16].item() == -1
+    assert registration.streaming_layout['host_source_provenance']['retained_bytes_by_backing']['file_mapping'] == registration.streamed_bytes
+
+
+def test_noncontiguous_file_sources_become_anonymous(tmp_path):
+    path = tmp_path / 'weights.bin'
+    torch.ones(256).numpy().tofile(path)
+    mapped = torch.from_file(str(path), size=256).view(16, 16).t()
+    state = {k: mapped for k in Blocks().state_dict()}
+    ring = WeightRingBuffer(RING_BYTES, 'cpu', streaming_slots=2,
+                            slot_sizing='exact', host_backing='bounded')
+    registration = ring.register_model('copy', state)
+    observed = registration.streaming_layout['host_source_provenance']
+    assert observed['flatten_copy_bytes'] == registration.streamed_bytes
+    assert observed['retained_bytes_by_backing']['anonymous'] == registration.streamed_bytes
+    assert observed['retained_bytes_by_backing']['file_mapping'] == 0
+
+
+def test_missing_mapping_observation_is_unknown(monkeypatch):
+    import djinn.backend.runtime.host_source_provenance as provenance
+    monkeypatch.setattr(provenance, 'read_process_mappings', lambda: [])
+    _, registration, _, _ = build('bounded', Blocks().eval())
+    observed = registration.streaming_layout['host_source_provenance']
+    assert observed['retained_bytes_by_backing']['unknown'] == registration.streamed_bytes
+    assert observed['reclaimable_bytes'] is None
+
+
+def test_packed_policy_counts_actual_retained_copy():
+    _, registration, _, _ = build('pinned', Blocks().eval())
+    observed = registration.streaming_layout['host_source_provenance']
+    assert observed['additional_backing_copy_bytes'] == registration.streamed_bytes
+    assert observed['retained_logical_bytes'] == registration.streamed_bytes
+    assert observed['retained_bytes_by_backing']['anonymous'] == registration.streamed_bytes
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='GPU-origin provenance gate')
+def test_gpu_origin_normalization_is_separate_from_flattening():
+    model = Blocks().eval().cuda()
+    ring = WeightRingBuffer(RING_BYTES, 'cpu', streaming_slots=2,
+                            slot_sizing='exact', host_backing='bounded')
+    registration = ring.register_model('gpu-origin', model.state_dict())
+    observed = registration.streaming_layout['host_source_provenance']
+    assert observed['device_to_host_copy_bytes'] == registration.streamed_bytes
+    assert observed['flatten_view_bytes'] == registration.streamed_bytes
+    assert observed['retained_bytes_by_backing']['anonymous'] == registration.streamed_bytes
+    assert observed['retained_bytes_by_backing']['file_mapping'] == 0
+
+
+@requires_cuda
+@pytest.mark.gpu
+def test_gpu_delayed_dma_keeps_staging_source_alive_until_copy_finishes():
+    """Make the reuse hazard explicit instead of relying on host/DMA speed.
+
+    The first DMA is queued behind a short GPU delay. Cycling the two-buffer
+    pool before it runs must wait for that DMA to consume its original bytes.
+    Removing the fence yields the third block's bytes in the first destination.
+    """
+    from types import SimpleNamespace
+    ring = WeightRingBuffer(8192, 'cuda:0', host_backing='bounded')
+    streamer = WeightStreamer(ring, torch.device('cuda:0'))
+    def block(value):
+        return SimpleNamespace(total_bytes=4096, param_offsets={'p': (0, 4096)},
+                               host_sources={'p': torch.full((4096,), value, dtype=torch.uint8)})
+    _, original = streamer._stage_block(block(1), 4096)
+    destination = torch.empty(4096, dtype=torch.uint8, device='cuda:0')
+    delayed = torch.cuda.Stream()
+    with torch.cuda.stream(delayed):
+        torch.cuda._sleep(50_000_000)
+        destination.copy_(original, non_blocking=True)
+        streamer._staging_events[0].record(delayed)
+    streamer._stage_block(block(2), 4096)
+    streamer._stage_block(block(3), 4096)
+    delayed.synchronize()
+    assert torch.equal(destination.cpu(), torch.ones(4096, dtype=torch.uint8))

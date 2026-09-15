@@ -15,7 +15,7 @@ import torch
 from djinn.backend.runtime.ring_buffer import WeightRingBuffer
 from djinn.backend.runtime.weight_hooks import RingBufferHookManager
 from djinn.backend.runtime.weight_streamer import WeightStreamer, PrefetchJob
-from djinn.server.model_cache_v23 import ModelCacheV23, _RingTurnoverPermit
+from djinn.server.model_cache_v23 import ModelCacheV23, _RingTurnoverPermit, digest_state_dict
 from djinn.server import ring_buffer_model_cache as attachment
 
 
@@ -36,12 +36,15 @@ class TiedStack(torch.nn.Module):
 
 
 def attach(cache, ring, streamer, model_id, model):
-    reg = ring.register_model(model_id, model.state_dict())
+    state = model.state_dict()
+    cache._digests[model_id] = digest_state_dict(state, 'full')
+    reg = ring.register_model(model_id, state, content_digest=cache._digests[model_id])
     manager = RingBufferHookManager(model, ring, model_id, streamer=streamer,
                                     layer_names=reg.layer_names)
     manager.install_hooks()
     model._djinn_ring_streaming = manager
-    cache.models[model_id] = model
+    with cache.lock:
+        cache._publish_model_locked(model_id, model)
     return reg, manager
 
 
@@ -232,6 +235,24 @@ def test_preflight_failure_preserves_registration_and_live_hooks(rig, defect):
     assert not getattr(model, '_djinn_ring_retired', False)
 
 
+def test_restored_preflight_input_can_retire_and_reactivate_normally(rig):
+    cache, ring, _, model, expected, reg, manager = rig
+    block = next(block for block in reg.blocks if not block.is_resident)
+    host = block.host_buffer
+    block.host_buffer = None
+    with pytest.raises(RuntimeError, match='RING_RETIREMENT_HOST'):
+        retire(cache)
+    assert not manager._retirement_mutation_started
+    assert not getattr(model, '_djinn_ring_turnover_failed', False)
+    assert cache.get_model('a') is model
+    block.host_buffer = host
+    assert retire(cache)['retired']
+    assert reactivate(cache)['reactivated']
+    value = torch.ones(1, 16)
+    with torch.no_grad():
+        assert torch.equal(model(value), expected(value))
+
+
 def test_fractional_exclusivity_survives_opt_in_feature(rig):
     cache, ring, _, _, _, reg, _ = rig
     with pytest.raises(RuntimeError, match='RING_EXCLUSIVE_STREAMING'):
@@ -289,6 +310,47 @@ def test_partial_retirement_never_reclaims_and_poisoned_model_cannot_retry(rig, 
         model(torch.randn(1, 16))
     with pytest.raises(RuntimeError, match='RING_RETIREMENT_FAILED'):
         retire(cache)
+
+
+@pytest.mark.parametrize('capacity', [5440, 1 << 16], ids=['fractional', 'resident'])
+@pytest.mark.parametrize('failed_position', ['first', 'middle', 'last'])
+def test_retirement_guard_failure_is_tracked_contained_and_never_retryable(
+        monkeypatch, capacity, failed_position):
+    model = TiedStack().eval()
+    original_state = copy.deepcopy(model.state_dict())
+    ring = WeightRingBuffer(capacity, 'cpu', streaming_slots=2, slot_sizing='exact')
+    streamer = WeightStreamer(ring, torch.device('cpu'))
+    cache = ModelCacheV23(vmu=SimpleNamespace(device=torch.device('cpu')))
+    reg, manager = attach(cache, ring, streamer, 'a', model)
+    monkeypatch.setitem(attachment._SHARED_RING, 0, (ring, streamer))
+    modules = list(model.modules())
+    index = {'first': 0, 'middle': len(modules) // 2, 'last': len(modules) - 1}[failed_position]
+    target = modules[index]
+    real_register = target.register_forward_pre_hook
+    failure = RuntimeError('injected retirement guard failure')
+    def fail(*args, **kwargs):
+        raise failure
+    monkeypatch.setattr(target, 'register_forward_pre_hook', fail)
+    with pytest.raises(RuntimeError, match='injected retirement guard failure') as caught:
+        retire(cache)
+    assert caught.value is failure
+    assert ring.registrations['a'] is reg and cache.models['a'] is model
+    assert model._djinn_ring_turnover_failed
+    assert len(model._djinn_ring_retired_guards) == index
+    assert cache.get_model('a') is None
+    assert cache.validate_cached_registration('a', state_dict=original_state) is False
+    assert not cache.register_model('a', TiedStack().eval())
+    for module in modules:
+        with pytest.raises(RuntimeError, match='RING_MODEL_RETIRED'):
+            module(torch.ones(1, 16))
+    monkeypatch.setattr(target, 'register_forward_pre_hook', real_register)
+    counts = [len(module._forward_pre_hooks) for module in modules]
+    manager._poison_retained_retirement()
+    assert [len(module._forward_pre_hooks) for module in modules] == counts
+    for operation in (retire, reactivate):
+        with pytest.raises(RuntimeError, match='RING_RETIREMENT_FAILED'):
+            operation(cache)
+    assert ring.registrations['a'] is reg
 
 
 def test_unexpected_reactivation_failure_remains_guarded_and_unservable(rig, monkeypatch):
