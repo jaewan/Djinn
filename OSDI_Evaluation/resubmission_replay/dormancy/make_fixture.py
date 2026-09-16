@@ -74,19 +74,58 @@ def build(out: Path, model: str = MODEL, revision: str = REVISION,
         model, revision=revision, local_files_only=True)
     architectures = set(getattr(config, "architectures", None) or ())
     if not architectures & SUPPORTED_ARCHITECTURES:
+        # NOT a refusal. SuffixAdapter's whitelist governs the hook-based
+        # continuation route (`persistent_state_store`), and the dormancy arms
+        # cannot reach it: that route is entered only for a request carrying
+        # `_continuation`, and it refuses outright when the phase is
+        # prefill/decode or `use_generate` is set -- which is every request
+        # these arms send. Their state lives in the ordinary KV-session path,
+        # which stores whatever `past_key_values` the model returns and is
+        # model-agnostic.
+        #
+        # The refusal recorded here was evidence-based but misattributed. The
+        # symptom ("Mistral was refused, every turn re-prefilled the whole
+        # prompt, the second turn died allocating 16 GiB of eager attention")
+        # is the continuation defect fixed on 2026-09-16: the client restated
+        # the whole conversation, the server appended it behind the cached
+        # copy, and every turn re-prefilled a doubled context. That defect hit
+        # Llama-3 too -- which IS on this list -- so adapter support was never
+        # what caused it. Measured after the fix: Mistral-7B reuses state at
+        # every context tried (3.44->1.45s, 5.20->1.93s, 9.94->3.15s) with
+        # restores logged and no state loss.
+        print(f"note: {model} is {sorted(architectures) or 'of unknown architecture'}, "
+              f"outside SuffixAdapter's set {sorted(SUPPORTED_ARCHITECTURES)}. That "
+              f"adapter is unreachable for these arms, so KV survival is unaffected.")
+
+    # A DECLARED window is not an ACTIVE one. Qwen2.5 ships sliding_window in
+    # its config with use_sliding_window=False, and rejecting it on the
+    # declaration alone would rule out the only cached model that can serve
+    # this experiment's long-context regime.
+    window = getattr(config, "sliding_window", None)
+    if window and getattr(config, "use_sliding_window", True) is not False:
         raise SystemExit(
-            f"{model} is {sorted(architectures) or 'of unknown architecture'}; the KV "
-            f"continuation adapter accepts only {sorted(SUPPORTED_ARCHITECTURES)}. "
-            f"A fixture for it would measure no state survival at all.")
-    if getattr(config, "sliding_window", None):
-        raise SystemExit(
-            f"{model} uses sliding-window attention (window "
-            f"{config.sliding_window}); KV reuse across a longer prompt does not "
-            f"mean what this experiment needs it to mean.")
+            f"{model} uses sliding-window attention (window {window}); KV reuse "
+            f"across a longer prompt does not mean what this experiment needs it "
+            f"to mean. Measured on Mistral-7B, whose window is 4096: the cache "
+            f"is stored in FULL regardless (515.9/1027.9/2051.9 MB at "
+            f"4096/8192/16384 tokens), so the arm would park and restore up to "
+            f"4x more KV than the model can attend to, and 'state survived' "
+            f"would not mean the context survived.")
 
     tok = transformers.AutoTokenizer.from_pretrained(
         model, revision=revision, local_files_only=True)
-    ids = tok(source_text(), add_special_tokens=False)["input_ids"]
+    # Grow the corpus until it can actually cover the requested prompt. A fixed
+    # paragraph count silently caps the experiment's context: 400 paragraphs
+    # tokenises to ~15 k for Qwen2.5, so a 16384-token fixture failed on the
+    # source rather than on anything about the model. Doubling is bounded so a
+    # tokenizer that emits nothing cannot spin forever.
+    paragraphs = 400
+    text = source_text(paragraphs)
+    ids = tok(text, add_special_tokens=False)["input_ids"]
+    while len(ids) < prompt_tokens + SUFFIX_TOKENS and paragraphs < 25_000:
+        paragraphs *= 2
+        text = source_text(paragraphs)
+        ids = tok(text, add_special_tokens=False)["input_ids"]
     if len(ids) < prompt_tokens + SUFFIX_TOKENS:
         raise SystemExit(f"source text produced only {len(ids)} tokens; lengthen it")
     prompt_ids = ids[:prompt_tokens]
@@ -99,9 +138,13 @@ def build(out: Path, model: str = MODEL, revision: str = REVISION,
         schema="dormancy-fixture/1", model=model, revision=revision,
         prompt_tokens=len(prompt_ids), suffix_tokens=len(suffix_ids),
         prompt_ids=prompt_ids, suffix_ids=suffix_ids,
-        construction="tokenised from make_fixture.source_text(400) with "
+        paragraphs=paragraphs,
+        construction=f"tokenised from make_fixture.source_text({paragraphs}) with "
                      "add_special_tokens=False; deterministic on any machine",
-        text_sha256=hashlib.sha256(source_text().encode()).hexdigest(),
+        # Hash the text that ACTUALLY produced these ids. Hashing
+        # source_text() with its default while the ids came from a grown corpus
+        # records a provenance that does not describe the fixture.
+        text_sha256=hashlib.sha256(text.encode()).hexdigest(),
         ids_sha256=hashlib.sha256(
             json.dumps(prompt_ids, separators=(",", ":")).encode()).hexdigest())
     out.parent.mkdir(parents=True, exist_ok=True)
