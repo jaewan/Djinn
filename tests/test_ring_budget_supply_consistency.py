@@ -118,3 +118,44 @@ def test_residency_decision_uses_text_headroom_not_free_vram(monkeypatch, live_v
     # to a Text Segment with 1 GiB free. Deciding from Text headroom streams it.
     assert routed.get("streaming") is True, (
         "model was routed to the resident path despite 1 GiB of Text headroom")
+
+
+def test_an_unreadable_device_total_does_not_erase_a_known_text_budget(live_vmu, monkeypatch):
+    """The two facts are independent, and conflating them hid three failures.
+
+    `_device_and_text_budget_gb` read the device total first and returned
+    (0.0, 0.0) if that raised -- before asking the live Text Segment, which is
+    the source its own docstring says it prefers. On any host without a visible
+    CUDA device the budget therefore read as zero even when a segment could
+    answer, and the three tests above failed rather than skipped, which is a
+    failure that trains a reader to ignore failures.
+
+    The caller uses the device total only for a log line; the budget is what
+    decides placement.
+    """
+    import torch
+
+    live_vmu(usable=20 * GIB, offset=6 * GIB)
+
+    def no_device(_gpu_id):
+        raise RuntimeError("no CUDA device visible")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", no_device)
+    total_gb, text_gb = handler._device_and_text_budget_gb(0)
+
+    assert total_gb == 0.0, "an unreadable device total should report as unknown"
+    assert text_gb == pytest.approx(14.0), (
+        "the live segment could answer and was not asked")
+
+
+def test_no_device_and_no_segment_still_reports_nothing(no_vmu, monkeypatch):
+    """The ratio fallback derives its budget from the total, so without either
+    there is genuinely nothing to report -- and inventing a budget there is how
+    a ring gets sized to memory that does not exist."""
+    import torch
+
+    def no_device(_gpu_id):
+        raise RuntimeError("no CUDA device visible")
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", no_device)
+    assert handler._device_and_text_budget_gb(0) == (0.0, 0.0)

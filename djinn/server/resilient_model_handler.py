@@ -71,14 +71,24 @@ def _device_and_text_budget_gb(gpu_id: int) -> tuple:
     import torch
     from ..config import get_config, bounded_text_capacity
 
+    # Two independent facts. A device total that cannot be read says nothing
+    # about a Text Segment that can answer for itself, and conflating them
+    # made this function contradict its own docstring: it claims to prefer the
+    # live segment, then returned (0, 0) before ever asking. The caller uses
+    # the total only for a log line; the budget is what decides placement.
     try:
         total_gb = torch.cuda.get_device_properties(gpu_id).total_memory / (1024 ** 3)
     except Exception:
-        return (0.0, 0.0)
+        total_gb = 0.0
 
     live = live_text_available_bytes(gpu_id)
     if live is not None:
         return (total_gb, live / 1024**3)
+
+    if total_gb <= 0.0:
+        # No device AND no live segment: the ratio fallback below derives its
+        # budget from the total, so there is genuinely nothing to report.
+        return (0.0, 0.0)
 
     cfg = get_config()
     vmu = getattr(cfg, "vmu", None)
