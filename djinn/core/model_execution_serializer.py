@@ -201,6 +201,7 @@ class ModelExecutionSerializer:
             'execution_id': metadata.get('execution_id'),
             'async_mode': metadata.get('async_mode'),
             'epoch': metadata.get('epoch'),
+            'request_timeout_ms': metadata.get('request_timeout_ms'),
             # djinn.capture_activation / djinn.patch_activation directives. This
             # dict is an allowlist, so a key missing from it is dropped even though
             # the client serialized it -- which is how the first activation-patching
@@ -212,6 +213,13 @@ class ModelExecutionSerializer:
             # hazard as above: absent here, the client's request is dropped and the
             # worker silently returns the full sequence.
             'logits_reduction': metadata.get('logits_reduction'),
+            # What the client claims its prompt contains on a continuation
+            # ("delta" or "full"). Same allowlist hazard as the two above, and
+            # it bit for the third time: the arm declared "full", the key was
+            # dropped here, and the server reconciled in delta mode -- so the
+            # explicit mismatch refusal and the history-recovery path were both
+            # unreachable in the live system while passing every unit test.
+            'session_prompt': metadata.get('session_prompt'),
             # Phase 3: Extract semantic hints from metadata
             'execution_phase': metadata.get('execution_phase'),
             'priority': metadata.get('priority'),

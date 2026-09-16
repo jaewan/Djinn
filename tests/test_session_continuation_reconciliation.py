@@ -761,3 +761,27 @@ def test_the_recovery_path_marks_what_it_recorded_as_trusted():
     source = inspect.getsource(server_module.DjinnServer._execute_model_impl)
     assert "history_trusted=bool(" in source, (
         "the trust flag no longer reaches update_kv")
+
+
+# --- restore must cover the same continuations the bind does -----------------
+
+def test_a_swapped_session_schedules_its_restore_for_any_continuation():
+    """Found by arm C' (inferred dormancy), which could not complete a turn.
+
+    `_bind_session_kv` was generalized to prefill-phase continuations because a
+    tool result is several tokens yet still a continuation. The restore that
+    must precede it stayed on decode only. While a client always signals
+    COMPUTE before resuming, that explicit path restores and the gap is
+    invisible; with dormancy INFERRED there is no signal, so the idle detector
+    parks the state and nothing ever brings it back. The next turn is refused
+    with "no authoritative KV cache for a continuation" -- parked, then
+    unreachable.
+    """
+    import inspect
+
+    source = inspect.getsource(server_module.DjinnServer._execute_model_impl)
+    branch = source[source.index("scheduling async restore") - 900:
+                    source.index("scheduling async restore")]
+    assert "decode_phases.union(prefill_phases)" in branch, (
+        "the restore is gated more narrowly than the bind it feeds; an evicted "
+        "session that resumes with a multi-token turn can never be restored")

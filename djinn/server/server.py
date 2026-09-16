@@ -5079,10 +5079,25 @@ class DjinnServer:
                 kv_manager = get_kv_session_manager()
                 kv_session = await kv_manager.get_or_create(
                     session_id, gpu_index, publication_guard=session_publication_guard)
-                if phase_alias in decode_phases:
+                # Any continuation, not only a single-token decode. The KV
+                # BIND below was deliberately generalized to prefill-phase
+                # continuations -- "a tool result commonly contains several
+                # tokens and is therefore classified as prefill, but it is
+                # still a continuation" -- and the restore that has to precede
+                # it was left on decode only. The asymmetry is unreachable
+                # while a client always signals COMPUTE before resuming, because
+                # that path restores explicitly; it bites the moment dormancy is
+                # INFERRED rather than declared, which is precisely the arm that
+                # exists to answer "Djinn is told when sessions go idle".
+                # Symptom: the session is evicted by the idle detector, nothing
+                # ever restores it, and the next multi-token turn is refused
+                # with "no authoritative KV cache for a continuation" -- state
+                # parked and then unreachable.
+                if phase_alias in decode_phases.union(prefill_phases):
                     if kv_session.is_swapped:
                         logger.debug(
-                            "Decode phase: session %s KV cache swapped out; scheduling async restore",
+                            "Continuation (%s): session %s KV cache swapped out; "
+                            "scheduling async restore", phase_alias or "unknown",
                             session_id[:12] if session_id else "unknown",
                         )
                         # ✅ TIER 3: Start restore immediately (async), will wait later

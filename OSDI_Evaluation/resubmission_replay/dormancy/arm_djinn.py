@@ -345,7 +345,7 @@ class _LiveDjinn:
                      if self.ring_buffer_gb is not None else []),
                    "--registration-dtype", work.dtype,
                    "--registration-attention", self.attention,
-                   "--log-level", "warning"]
+                   "--log-level", os.environ.get("DJINN_ARM_LOG_LEVEL", "warning")]
         if self.idle_detector:
             command += ["--enable-semantic-scheduler",
                         "--idle-threshold-seconds", str(self.idle_threshold_seconds)]
