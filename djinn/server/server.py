@@ -11,6 +11,7 @@ Manages:
 import asyncio
 import logging
 import os
+import sys
 import struct
 import json
 import math
@@ -20,6 +21,7 @@ import time
 import uuid
 import concurrent.futures
 from dataclasses import dataclass
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Any
 
 import torch
@@ -37,7 +39,7 @@ from djinn.wire.response_framing import (
 )
 from ..backend.runtime.unified_vmu import get_vmu
 from .qos import BasicQosScheduler, QoSClass
-from .session_manager import get_session_manager
+from .session_manager import get_session_manager, SessionLeaseInvalid
 from .multi_tenant.kv_session_manager import get_kv_session_manager
 from .memory_metrics import get_metrics
 from .diagnostics_server import DiagnosticsServer
@@ -51,12 +53,277 @@ from .kv_cache_estimator import (
 logger = logging.getLogger(__name__)
 
 
-def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool):
-    """Attach authoritative KV to every continuation, independent of token count.
+def request_lifetime_v1_enabled() -> bool:
+    return os.environ.get("DJINN_REQUEST_LIFETIME_V1", "0") == "1"
+
+
+from .completion_safe_launch import (  # noqa: E402  single implementation
+    await_uninterruptibly as _await_uninterruptibly,
+)
+
+
+class V1OutputAdmissionRefused(RuntimeError):
+    """Retained output did not fit its device or host budget.
+
+    Raised before the copy is made, so the request refuses cleanly instead of
+    allocating first and discovering the overage afterwards.
+    """
+
+
+def _v1_session_arena_span(vmu) -> Optional[tuple]:
+    """Byte span of the VMU Data slab, or None when it has none yet.
+
+    Every per-session arena is a byte range of this one slab. Reads ``buffer``
+    rather than the ``slab`` property on purpose: the property lazily allocates
+    the whole segment, and asking a question about a response must never reserve
+    HBM as a side effect.
+
+    A span rather than a base pointer because identity is not enough. A tensor
+    that shares the slab's ``StorageImpl`` is caught by either test, and that is
+    what ``DataSegment.get_session_view`` produces today. But slab memory can
+    also be re-wrapped in a *separate* storage -- ``torch.frombuffer``,
+    ``from_numpy``, ``set_()`` onto an externally wrapped storage -- which
+    aliases the arena while comparing unequal. Such a response reads back as
+    whatever the arena's next owner wrote. Overlap is the property that actually
+    matters, and it costs the same to test.
+    """
+    segment = getattr(vmu, 'data_segment', None)
+    buffer = getattr(segment, 'buffer', None)
+    if buffer is None:
+        return None
+    try:
+        storage = buffer.untyped_storage()
+        base = int(storage.data_ptr())
+        return base, base + int(storage.nbytes())
+    except Exception:  # pragma: no cover - defensive against exotic storages
+        return None
+
+
+def _v1_view_signature(tensor):
+    """Identity of one exact view: same signature means one shared copy."""
+    return (int(tensor.data_ptr()), tuple(tensor.size()), tuple(tensor.stride()),
+            tensor.dtype, str(tensor.device))
+
+
+class _V1DetachPlan:
+    """What a response must copy to survive its session's arena release.
+
+    Built before any allocation so the retained-output charge can be admitted
+    or refused against the real figure, rather than against a storage-level
+    estimate that disagreed with what the copy actually allocated.
+    """
+
+    def __init__(self, arena_span: Optional[tuple], conservative: bool):
+        self.arena_span = arena_span
+        self.conservative = conservative
+        self.views: Dict[tuple, None] = {}
+        self.cuda_bytes = 0
+        self.host_bytes = 0
+        # CUDA events recorded after the copies, one per device, to be
+        # synchronized OFF the event loop by _fence_detached_outputs.
+        self.fence_events: List[Any] = []
+        # Filled in by _detach_v1_output: the tensors it actually allocated.
+        # The charge is admitted against these and must be committed against
+        # exactly these -- not against every tensor in the response, most of
+        # which the reservation never covered.
+        self.copied_tensors: List[Any] = []
+
+    def needs_copy(self, tensor) -> bool:
+        if self.conservative:
+            # Origin cannot be established without a VMU, so fail towards
+            # independence: an aliased response presented as detached is the
+            # failure this whole package exists to prevent.
+            return True
+        if self.arena_span is None:
+            return False
+        arena_lo, arena_hi = self.arena_span
+        try:
+            storage = tensor.untyped_storage()
+            low = int(storage.data_ptr())
+            high = low + int(storage.nbytes())
+        except Exception:  # pragma: no cover
+            return True
+        return high > arena_lo and low < arena_hi
+
+    def add(self, tensor) -> None:
+        signature = _v1_view_signature(tensor)
+        if signature in self.views:
+            # The same view reached twice (a tuple and a dict both holding it)
+            # gets one copy and keeps its alias identity, instead of silently
+            # becoming two independent tensors charged as one.
+            return
+        self.views[signature] = None
+        nbytes = tensor.numel() * tensor.element_size()
+        if tensor.device.type == 'cuda':
+            self.cuda_bytes += nbytes
+        else:
+            self.host_bytes += nbytes
+
+    def __bool__(self) -> bool:
+        return bool(self.views)
+
+
+def _walk_v1_tensors(value, visit):
+    """Apply ``visit`` to every tensor in a response, rebuilding containers."""
+    if torch.is_tensor(value):
+        return visit(value)
+    if isinstance(value, dict):
+        return {key: _walk_v1_tensors(item, visit) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_walk_v1_tensors(item, visit) for item in value)
+    if isinstance(value, list):
+        return [_walk_v1_tensors(item, visit) for item in value]
+    return value
+
+
+def _plan_v1_detach(value, vmu) -> _V1DetachPlan:
+    """Decide which parts of a response actually alias session storage."""
+    conservative = vmu is None
+    plan = _V1DetachPlan(
+        None if conservative else _v1_session_arena_span(vmu), conservative)
+
+    def visit(tensor):
+        if plan.needs_copy(tensor):
+            plan.add(tensor)
+        return tensor
+
+    _walk_v1_tensors(value, visit)
+    return plan
+
+
+def _detach_v1_output(value, plan: Optional[_V1DetachPlan] = None):
+    """Make a response independent of session storage, copying only what must be.
+
+    The previous implementation cloned every tensor unconditionally and
+    synchronized once per CUDA tensor. That copied the largest object in a
+    forward -- the logits, which the caching allocator already owns and which no
+    arena release can invalidate -- and duplicated aliased views into separate
+    tensors while charging for one. Here:
+
+    * only tensors aliasing the VMU Data slab are copied;
+    * identical views share one copy, so aliasing survives detachment; and
+    * a single synchronize per device fences all of them together.
+
+    ``plan`` is the pre-admitted plan from ``_plan_v1_detach``; passing None
+    rebuilds it, which is the conservative copy-everything path used when no
+    VMU can vouch for a tensor's origin.
+    """
+    caller_fences = plan is not None
+    if plan is None:
+        plan = _plan_v1_detach(value, None)
+    if not plan:
+        return value
+    plan.copied_tensors = []
+    plan.fence_events = []
+    copies: Dict[tuple, Any] = {}
+    devices = set()
+
+    def visit(tensor):
+        signature = _v1_view_signature(tensor)
+        if signature not in plan.views:
+            return tensor
+        existing = copies.get(signature)
+        if existing is not None:
+            return existing
+        # clone() allocates this view's own elements, not the slab storage it
+        # happens to sit inside, so the copy is the size of the response rather
+        # than the size of the arena.
+        detached = tensor.detach().clone()
+        copies[signature] = detached
+        plan.copied_tensors.append(detached)
+        if detached.device.type == 'cuda':
+            devices.add(detached.device)
+        return detached
+
+    result = _walk_v1_tensors(value, visit)
+    for device in devices:
+        # One fence per device for every copy issued on it. Fencing per tensor
+        # serialized the host against each copy in turn for no added safety.
+        #
+        # An event on the current stream, not ``torch.cuda.synchronize(device)``:
+        # a device-wide synchronize waits on every stream on the card, including
+        # other tenants' work, so collapsing N per-tensor stream fences into one
+        # device fence trades a smaller count for a much wider scope -- a bad
+        # trade on a shared GPU, which is the deployment. The copies above were
+        # issued on this stream, so an event recorded here fences exactly them.
+        event = torch.cuda.Event()
+        with torch.cuda.device(device):
+            event.record(torch.cuda.current_stream(device))
+        if caller_fences:
+            # The caller awaits _fence_detached_outputs, which synchronizes on
+            # an executor thread. Waiting here would block the event loop --
+            # the exact cost this package exists to reduce.
+            plan.fence_events.append(event)
+        else:
+            event.synchronize()
+    return result
+
+
+async def _fence_detached_outputs(events) -> None:
+    """Wait for detachment copies to land without blocking the event loop.
+
+    Callers must await this through ``_await_uninterruptibly``: a cancel that
+    lands here otherwise abandons the wait with the copy still in flight, and a
+    close then frees the arena underneath it -- the hazard the restore join
+    guards against, in the D2D direction. The watchdog makes a stuck fence
+    visible rather than a silently occupied executor thread.
+    """
+    if not events:
+        return
+    from .completion_safe_launch import _fence_watchdog
+    loop = asyncio.get_running_loop()
+
+    def synchronize(event):
+        with _fence_watchdog(f"detach:{id(event):x}"):
+            event.synchronize()
+
+    for event in events:
+        await loop.run_in_executor(None, synchronize, event)
+
+
+@dataclass
+class _V1RequestRecord:
+    key: tuple
+    hold: Any
+    owner: Optional[asyncio.Task] = None
+    terminal: Optional[asyncio.Future] = None
+    self_finalizing: bool = False
+    # Set by the total-deadline timer so the resulting cancellation is reported
+    # as a deadline, not as an anonymous revocation.
+    deadline_expired: bool = False
+    deadline_handle: Optional[Any] = None
+
+    def cancel_deadline(self) -> None:
+        handle, self.deadline_handle = self.deadline_handle, None
+        if handle is not None:
+            handle.cancel()
+
+
+def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
+                     prompt_mode: str = "delta"):
+    """Attach authoritative KV to a continuation, reconciled against its history.
 
     A tool result commonly contains several tokens and is therefore classified
     as prefill, but it is still a continuation of the named session. Restricting
     KV attachment to one-token decode silently reset context at every tool turn.
+
+    Attaching the cache is only half the contract, though, and the missing half
+    was silent and expensive. ``past_key_values`` means "these tokens come
+    AFTER the cached ones", so a client that restates the whole conversation --
+    the natural shape, and what every OpenAI-style client sends -- had its
+    prompt appended behind the copy already in the cache. The model then
+    answered a doubled context, and each turn re-prefilled everything, so
+    reusing state cost MORE than recomputing it.
+
+    The session knows exactly which tokens its cache covers, so this is settled
+    by comparison, not by heuristics: if the request's prompt begins with the
+    session's recorded history, the cached prefix is trimmed off and only the
+    genuinely new tokens are fed. ``prompt_mode`` says what the client claims
+    to be sending -- "delta" (new tokens only, the historical default) or
+    "full" (the whole conversation every turn). It changes only what a
+    divergence means: under "full" a prompt that does not extend the history is
+    a mismatch and is refused, because computing on the wrong context is worse
+    than failing; under "delta" it is simply a delta and passes through.
     """
     cache_obj = kv_session.kv_cache
     # A failed first admission increments the manager's lookup counter but
@@ -85,6 +352,173 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool):
         return inputs, None
     bound = dict(inputs)
     bound["past_key_values"] = cache_obj
+    return _reconcile_continuation_prompt(bound, kv_session, cache_obj, prompt_mode)
+
+
+#: Below this many tokens, an exact prefix match is a plausible coincidence
+#: rather than evidence that the client restated its history, so delta mode
+#: does not act on it. Declaring session_prompt="full" bypasses the inference.
+_INFERRED_RESTATEMENT_MIN_PREFIX = 16
+
+
+def _continuation_error(kv_session, code: str, reason: str, message: str):
+    return None, {
+        "status": "error",
+        "code": code,
+        "reason": reason,
+        "message": f"session {kv_session.session_id[:12]} {message}",
+    }
+
+
+def _reconcile_continuation_prompt(bound: Dict, kv_session, cache_obj,
+                                   prompt_mode: str):
+    """Trim the tokens this session's cache already covers, or refuse.
+
+    Returns the same ``(inputs, error)`` pair as its caller. Every path that
+    cannot establish the relationship between prompt and cache leaves the
+    request exactly as it was: an unknown history must degrade to the old
+    behaviour, never guess, because trimming against a wrong length silently
+    deletes real tokens from the conversation.
+    """
+    ids = bound.get("input_ids")
+    history = getattr(kv_session, "token_ids", None)
+
+    if not torch.is_tensor(ids) or ids.dim() != 2 or ids.shape[0] != 1:
+        # Batch > 1 (or a non-tensor prompt): the generation contract is
+        # batch-1 and a batch gives one history no way to describe N prompts.
+        return bound, None
+
+    from .multi_tenant.kv_session_manager import kv_seq_length
+
+    if history is None:
+        # A history is recorded on every turn, but one update that could not
+        # compose it clears it -- and without recovery that single miss would
+        # disable reconciliation for the rest of the session's life, silently
+        # returning every later turn to the doubled-context defect behind
+        # nothing but a warning.
+        #
+        # Under `session_prompt="full"` the client has ASSERTED that its prompt
+        # is the whole conversation. That assertion plus the cache's own length
+        # is enough: the first `recovered` tokens of the prompt are the cached
+        # ones. This is the single place the reconciliation trusts a claim
+        # rather than verifying it, so it is confined to the mode where the
+        # claim was made explicitly, it is logged, and it is never worse than
+        # the alternative -- if the claim is false, the cached prefix belonged
+        # to a different conversation either way and appending behind it is
+        # also wrong. The recovered history is recorded afterwards, so the
+        # session is verified again from the next turn on.
+        recovered = kv_seq_length(cache_obj)
+        if prompt_mode == "full" and recovered is not None and 0 < recovered < int(ids.shape[1]):
+            logger.warning(
+                "Session %s lost its token history; trusting the client's "
+                "declared full prompt and the cache's own length (%d) to "
+                "resume reconciliation.",
+                kv_session.session_id[:12], recovered)
+            bound["_djinn_recovered_prompt"] = ids
+            bound["input_ids"] = ids[:, recovered:]
+            bound["_djinn_trimmed_prefix"] = recovered
+            return _strip_stale_positions(bound, kv_session,
+                                          int(ids.shape[1]), recovered)
+        logger.warning(
+            "Session %s has KV but no recorded token history; a restated prompt "
+            "cannot be detected and would be appended behind the cache. "
+            "Proceeding unreconciled.",
+            kv_session.session_id[:12])
+        return bound, None
+
+    prefix_len = int(history.numel())
+
+    cache_len = kv_seq_length(cache_obj)
+    if cache_len is not None and cache_len != prefix_len:
+        return _continuation_error(
+            kv_session, "SESSION_STATE_INCONSISTENT", "history_cache_length_mismatch",
+            f"records a {prefix_len}-token history but its KV cache covers "
+            f"{cache_len}; refusing to reconcile a continuation against state "
+            "that does not describe itself")
+
+    total = int(ids.shape[1])
+    declared_full = prompt_mode == "full"
+    # In delta mode a restatement is INFERRED, and a short prefix makes that
+    # inference unsafe: a client legitimately resending one token that happens
+    # to equal its one-token history is indistinguishable from a restatement,
+    # and trimming it would drop a real token. Over a long prefix an exact
+    # match is not a coincidence. A client that wants the short case handled
+    # says so with session_prompt="full", which is a claim, not a guess.
+    long_enough = declared_full or prefix_len >= _INFERRED_RESTATEMENT_MIN_PREFIX
+    restates = (
+        total >= prefix_len
+        and prefix_len > 0
+        and long_enough
+        and bool(torch.equal(ids[0, :prefix_len].detach().cpu().to(history.dtype),
+                             history))
+    )
+
+    if not restates:
+        if declared_full:
+            return _continuation_error(
+                kv_session, "SESSION_STATE_MISMATCH", "prompt_does_not_extend_history",
+                f"was sent a full prompt of {total} tokens that does not begin "
+                f"with its own {prefix_len}-token history; the cached context "
+                "belongs to a different conversation")
+        return bound, None
+
+    if total == prefix_len:
+        if not declared_full:
+            # Inferred, not declared: these may genuinely be new tokens that
+            # repeat the history. Run them rather than refuse the request.
+            return bound, None
+        return _continuation_error(
+            kv_session, "CONTINUATION_EMPTY", "no_tokens_beyond_history",
+            "was sent exactly the tokens it has already absorbed and nothing "
+            "new; resend the pending suffix ahead of the new tokens")
+
+    if not declared_full:
+        # An exact match over a whole history is not a coincidence, so trim --
+        # but say so, because a client in this mode believes it is sending a
+        # delta and something upstream of it is not.
+        logger.warning(
+            "Session %s restates its %d-token history in delta mode; trimming to "
+            "the %d new tokens. Send session_prompt='full' to make this explicit.",
+            kv_session.session_id[:12], prefix_len, total - prefix_len)
+
+    bound["input_ids"] = ids[:, prefix_len:]
+    bound["_djinn_trimmed_prefix"] = prefix_len
+    return _strip_stale_positions(bound, kv_session, total, prefix_len)
+
+
+def _strip_stale_positions(bound: Dict, kv_session, total: int, prefix_len: int):
+    """Reconcile the request's position metadata with the trimmed prompt.
+
+    `attention_mask` is deliberately NOT trimmed. HuggingFace's convention is
+    # that it covers `past + new`, i.e. the whole KV length -- so a mask the
+    # client built for the untrimmed prompt is already exactly the right shape
+    # once the prefix lives in the cache instead of in `input_ids`. Trimming it
+    # to the new tokens raises a shape error in the attention itself
+    # (`size of tensor a (43) must match tensor b (3)`), under both sdpa and
+    eager. An earlier version of this function did exactly that, having written
+    the convention down backwards.
+
+    `position_ids` and `cache_position` are the opposite case: they describe the
+    tokens being fed, so ones built for the untrimmed prompt are now the wrong
+    length AND the wrong values. They are dropped rather than recomputed,
+    because the model derives both correctly from the cache's length when they
+    are absent -- the only source that cannot disagree with the cache.
+    """
+    for key in ("position_ids", "cache_position"):
+        value = bound.get(key)
+        if torch.is_tensor(value) and value.shape[-1] == total:
+            bound.pop(key)
+    for key in ("attention_mask", "token_type_ids"):
+        value = bound.get(key)
+        if torch.is_tensor(value) and value.dim() == 2 and value.shape[1] != prefix_len + (total - prefix_len):
+            # Only a mask that describes neither the full prompt nor the KV
+            # length is unusable; leave the well-formed case untouched.
+            logger.warning(
+                "Session %s: %s has length %d, which describes neither the "
+                "prompt (%d) nor the cache plus new tokens; dropping it rather "
+                "than applying it to a different span.",
+                kv_session.session_id[:12], key, int(value.shape[1]), total)
+            bound.pop(key)
     return bound, None
 
 
@@ -161,6 +595,9 @@ class DjinnServer:
         # this process-local, but its retention is an explicit contract.
         self._pending_tasks: Dict[tuple, asyncio.Task] = {}  # (session_id, execution_id)
         self._task_results: Dict[tuple, Any] = {}  # (session_id, execution_id)
+        self._execution_tombstones: Dict[tuple, float] = {}
+        self._v1_requests: Dict[tuple, _V1RequestRecord] = {}
+        self._v1_output_charges: Dict[tuple, tuple] = {}
         self._task_lock = asyncio.Lock()
         retention_raw = os.getenv("DJINN_EXECUTION_RESULT_RETENTION_SECONDS", "60")
         try:
@@ -179,7 +616,7 @@ class DjinnServer:
         self._kv_overhead_ratio = 0.2
         self._kv_per_token_cache: Dict[str, int] = {}
         self._diagnostics_server: Optional[DiagnosticsServer] = None
-        self._lease_cleanup_queue: "queue.SimpleQueue[str]" = queue.SimpleQueue()
+        self._lease_cleanup_queue: "queue.SimpleQueue[Any]" = queue.SimpleQueue()
         self._lease_cleanup_callback = self._lease_cleanup_queue.put
         self._lease_cleanup_task: Optional[asyncio.Task] = None
         
@@ -947,7 +1384,12 @@ class DjinnServer:
             # callback therefore only enqueues; this loop performs the same
             # authoritative idempotent close used by explicit finalization.
             session_manager = get_session_manager()
-            session_manager.register_cleanup_callback(self._lease_cleanup_callback)
+            if request_lifetime_v1_enabled():
+                session_manager.register_acknowledged_cleanup_callback(
+                    self._lease_cleanup_callback
+                )
+            else:
+                session_manager.register_cleanup_callback(self._lease_cleanup_callback)
             self._lease_cleanup_task = asyncio.create_task(
                 self._lease_cleanup_loop(),
                 name="djinn-lease-resource-cleanup",
@@ -984,9 +1426,93 @@ class DjinnServer:
         """Stop the Djinn server."""
         logger.info(f"Stopping Djinn server: {self.node_id}")
 
-        self.is_running = False
+        manager = get_session_manager()
+        self._v1_stopping = True
+        if request_lifetime_v1_enabled():
+            with manager.lock:
+                protected = [(sid, lease.epoch, lease) for sid, lease in manager.sessions.items()
+                             if lease.protected_v1 and lease.state.value != 'cleaned']
+            try:
+                shutdown_timeout = float(os.environ.get(
+                    "DJINN_REQUEST_SHUTDOWN_TIMEOUT_SECONDS", "120"))
+                if not math.isfinite(shutdown_timeout) or shutdown_timeout <= 0:
+                    raise ValueError(
+                        "DJINN_REQUEST_SHUTDOWN_TIMEOUT_SECONDS must be positive and finite")
+                shutdown_deadline = time.monotonic() + shutdown_timeout
+                for sid, epoch, lease in protected:
+                    remaining = shutdown_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("V1 shutdown drain timed out")
+                    await asyncio.wait_for(
+                        self._close_v1_session(sid, epoch, expected_lease=lease),
+                        timeout=remaining,
+                    )
+                # Bounded, not uninterruptible: shutdown has a deadline, and a
+                # stuck release must not hold the process open past it. A cancel
+                # landing mid-loop strands the charges after it -- acceptable at
+                # shutdown, where the process is ending, but it is logged below
+                # rather than silently lost.
+                await self._drain_v1_output_charges()
+            except asyncio.CancelledError:
+                # stop() itself was cancelled. That is not an incomplete drain
+                # and must not be reported as one: stop admission, then let the
+                # cancellation propagate to whoever delivered it.
+                # The release in flight was already popped from the dict
+                # before it awaited, so it is invisible there; the drain
+                # records it separately. Tenant VRAM accounting is an
+                # in-process dict and dies with the process; only a
+                # stop-then-start in one process would carry a leak forward.
+                stranded = list(getattr(self, '_v1_output_charges', {}))
+                in_flight = getattr(self, '_v1_draining_key', None)
+                self._v1_draining_key = None
+                if in_flight is not None:
+                    stranded.insert(0, in_flight)
+                if stranded:
+                    logger.warning(
+                        "Shutdown cancelled with %d retained-output charge(s) "
+                        "still held: %s", len(stranded), stranded)
+                self.is_running = False
+                await self._close_ingress_listener()
+                raise
+            except Exception:
+                # Reset and report the in-flight key here too. The drain clears
+                # it on every non-cancellation exit, so it is normally None --
+                # but anything else in this try can raise while it is set, and
+                # a key left behind is what a later shutdown's cancel handler
+                # would report as a stranded charge belonging to this one.
+                in_flight = getattr(self, '_v1_draining_key', None)
+                self._v1_draining_key = None
+                logger.exception(
+                    "V1 shutdown incomplete; cleanup service and owners remain "
+                    "registered (in-flight charge: %s, still held: %s)",
+                    in_flight, list(getattr(self, '_v1_output_charges', {})))
+                # Owners could not be drained, so they are retained and their
+                # cleanup service stays registered (D7). Admission must still
+                # stop: an early return used to leave the listener open, so a
+                # worker that failed its drain kept accepting connections.
+                self.is_running = False
+                await self._close_ingress_listener()
+                return False
+            except BaseException:
+                # Neither an incomplete drain to report nor ours to swallow: a
+                # KeyboardInterrupt or SystemExit out of a tenant policy must
+                # propagate. But it escaped the handler above entirely, so the
+                # listener stayed open and `is_running` stayed True -- a worker
+                # interrupted mid-shutdown went on accepting connections -- and
+                # the in-flight key survived to be reported by the NEXT
+                # shutdown as a charge stranded by that one.
+                in_flight = getattr(self, '_v1_draining_key', None)
+                self._v1_draining_key = None
+                logger.exception(
+                    "V1 shutdown aborted (in-flight charge: %s, still held: %s)",
+                    in_flight, list(getattr(self, '_v1_output_charges', {})))
+                self.is_running = False
+                await self._close_ingress_listener()
+                raise
 
-        get_session_manager().unregister_cleanup_callback(self._lease_cleanup_callback)
+        self.is_running = False
+        manager.unregister_cleanup_callback(self._lease_cleanup_callback)
+        manager.unregister_acknowledged_cleanup_callback(self._lease_cleanup_callback)
         if self._lease_cleanup_task is not None:
             self._lease_cleanup_task.cancel()
             await asyncio.gather(self._lease_cleanup_task, return_exceptions=True)
@@ -1002,9 +1528,7 @@ class DjinnServer:
         # if self.coordinator:
         #     await self.coordinator.stop()
 
-        if hasattr(self, 'tcp_server') and self.tcp_server:
-            self.tcp_server.close()
-            await self.tcp_server.wait_closed()
+        await self._close_ingress_listener()
 
         if hasattr(self, 'transport') and self.transport:
             if hasattr(self.transport, 'stop'):
@@ -1020,8 +1544,56 @@ class DjinnServer:
             await self._health_reporter.stop()
         
         await self._stop_diagnostics_server()
-
         logger.info("✓ Server stopped")
+        return True
+
+    async def _drain_v1_output_charges(self):
+        """Release every retained-output charge, naming the one in flight.
+
+        ``_release_v1_output_charge`` pops its key before awaiting the tenant
+        release, so a cancel landing there leaves a charge that no longer
+        appears in the dict. ``_v1_draining_key`` is what the cancel handler
+        reads to report it.
+        """
+        charges = getattr(self, '_v1_output_charges', {})
+        failed = []
+        for key in list(charges):
+            # Deliberately no try/finally around the assignment: a finally
+            # would clear this during the cancellation unwind, before stop()'s
+            # handler reads it. The handler resets it after reporting.
+            self._v1_draining_key = key
+            try:
+                await self._release_v1_output_charge(key)
+            except asyncio.CancelledError:
+                # Leave the key set: this is exactly the in-flight charge the
+                # cancel handler exists to name.
+                raise
+            except Exception as exc:
+                # One tenant policy raising must not strand every charge behind
+                # it -- they are independent releases, and the process is going
+                # away either way. Report at the end so stop() still returns
+                # False for an incomplete drain.
+                logger.warning(
+                    "Retained-output charge %s failed to release: %r", key, exc)
+                failed.append(key)
+            self._v1_draining_key = None
+        residual = list(charges)
+        if residual:
+            # Reserved after the snapshot above; not an error at shutdown,
+            # but never silent.
+            logger.warning("Retained-output charge(s) reserved during shutdown "
+                           "drain were not released: %s", residual)
+        if failed:
+            raise RuntimeError(
+                f"{len(failed)} retained-output charge(s) failed to release: {failed}")
+
+    async def _close_ingress_listener(self):
+        """Stop accepting connections. Idempotent; safe on a half-built server."""
+        listener = getattr(self, 'tcp_server', None)
+        if listener:
+            listener.close()
+            await listener.wait_closed()
+            self.tcp_server = None
 
     async def _write_ingress_response(self, writer, message_type, body):
         """Keep small-frame behavior while bounding every response drain."""
@@ -1131,6 +1703,9 @@ class DjinnServer:
         from .transport.protocol import MessageType
         response_started = False
         request_charge = 0
+        # Bound before the first read so the cleanup below is safe on paths
+        # that are cancelled or fail before a request is ever deserialized.
+        request = None
         from .request_admission import RequestBudget
         if not hasattr(self, "_request_budget"):
             self._request_budget = RequestBudget()
@@ -1503,6 +2078,11 @@ class DjinnServer:
                         logger.info(f"   ⚠️  Routing to _handle_register_model() - non-binary path (no weights_binary in request)")
                         response = await self._handle_register_model(request)
                 elif msg_type == MessageType.EXECUTE_MODEL:
+                    # Tell the V1 path that this request has a transport owner,
+                    # so a blocking response keeps its retained-output charge
+                    # until the bytes are actually written rather than dropping
+                    # it at handler return while serialization still reads them.
+                    request['_v1_transport_owned'] = True
                     response = await self._handle_execute_model(request)
                 elif msg_type == MessageType.EXECUTE_WITH_BREAKPOINT:
                     response = await self._handle_execute_with_breakpoint(request)
@@ -1744,6 +2324,13 @@ class DjinnServer:
                 logger.error(f"Failed to send error response: {send_error}")
                 # Connection might be closed, but we tried
         finally:
+            deferred = (request.get('_v1_transport_release_key')
+                        if isinstance(request, dict) else None)
+            if deferred is not None:
+                # Scheduled rather than awaited: this block also runs under
+                # cancellation, where a second cancel landing on an await would
+                # strand the charge permanently.
+                asyncio.create_task(self._release_v1_output_charge(deferred))
             self._request_budget.release(request_charge)
 
     
@@ -1929,7 +2516,11 @@ class DjinnServer:
             fingerprint=fingerprint, architecture_data=architecture_data, state_dict=state)
         # assign=True preserves offered dtypes/storage. Capture identity before
         # load hooks can mutate those shared input buffers.
-        offered_digest = digest_state_dict(state, 'full')
+        # Every path must agree on the mode, or two correct digests of the
+        # same bytes compare unequal and a valid registration is refused as a
+        # content conflict.
+        from .model_cache_v23 import full_content_mode
+        offered_digest = digest_state_dict(state, full_content_mode())
         registry = get_architecture_registry()
         # Do not let an old architecture cached under a reused fingerprint
         # replace the architecture offered by this transaction.
@@ -1939,7 +2530,7 @@ class DjinnServer:
                 model = registry.load_architecture(staging_key, architecture_data, descriptor)
                 model.load_state_dict(state, strict=True, assign=True)
                 model.eval()
-            if offered_digest != digest_state_dict(model.state_dict(), 'full'):
+            if offered_digest != digest_state_dict(model.state_dict(), full_content_mode()):
                 raise ValueError('reconstructed state differs from offered binary weights')
             return model
         finally:
@@ -1948,37 +2539,17 @@ class DjinnServer:
 
     @staticmethod
     def _publish_verified_registration(cache, fingerprint, model, model_id, identity):
-        """Publish only verified state; remove our new entry if binding fails."""
-        prior = cache.get_model(fingerprint)
-        if (prior is not None and cache.validate_cached_registration(
-                fingerprint, registration_identity=identity) is not True):
-            return False
-        if not cache.register_model(fingerprint, model, model_id):
-            return False
+        """Admit content and service identity in the cache's one publication."""
+        if identity is None:
+            raise ValueError('service registration requires a verified identity')
+        from .host_load_admission import finish_host_load
+        published = False
         try:
-            cache.bind_registration_identity(fingerprint, identity)
-        except BaseException:
-            if prior is None and cache.get_model(fingerprint) is model:
-                try:
-                    cache.unregister_model(fingerprint)
-                except Exception:
-                    # Ordinary retirement is not a generic rollback: a
-                    # ring-backed entry refuses it, because its shared
-                    # registration and outstanding module/slot views outlive
-                    # this cache entry. Removing the entry would strand them.
-                    # Keep the entry -- its CONTENT was fully verified before
-                    # publication -- and leave the descriptor unbound, so any
-                    # later registration offering a descriptor refuses instead
-                    # of reusing it. Report the binding failure that actually
-                    # happened rather than this refusal.
-                    logger.exception(
-                        "Registration identity binding failed for %s and the "
-                        "entry cannot be retired here; it stays published with "
-                        "verified content and an UNBOUND descriptor.",
-                        fingerprint[:16],
-                    )
-            raise
-        return True
+            published = cache.register_model(
+                fingerprint, model, model_id, registration_identity=identity)
+            return published
+        finally:
+            finish_host_load(model, published=published)
     
     def _load_huggingface_model_sync(self, model_id: str):
         """PHASE 2: Synchronous HuggingFace model loading (runs in thread pool)."""
@@ -2154,8 +2725,12 @@ class DjinnServer:
                     return {'status': 'success', 'fingerprint': fingerprint, 'message': 'already_registered'}
 
                 logger.info(f"📝 Registering model {fingerprint[:8]} (v2.3, non-binary); loading {model_id} off the event loop")
+                from .host_load_admission import load_with_host_admission
                 model = await self._run_registration_cpu(
-                    self._load_registration_model_sync, model_id, revision, hf_access_token)
+                    load_with_host_admission, self._load_registration_model_sync,
+                    model_id, revision, hf_access_token,
+                    floating_dtype_bytes=(2 if getattr(getattr(self, 'config', None), 'registration_dtype', None) == 'float16'
+                                          else None))
                 if not local:
                     observed_revision = getattr(getattr(model, 'config', None), '_commit_hash', None)
                     if observed_revision != revision:
@@ -2204,9 +2779,15 @@ class DjinnServer:
         """Expire a recorded outcome after the configured retention window."""
         await asyncio.sleep(self.execution_result_retention_seconds)
         async with self._task_lock:
-            self._pending_tasks.pop(execution_key, None)
-            self._task_results.pop(execution_key, None)
+            # Never delete pending work. Triple keys are V1 identities and keep
+            # a compact replay marker after payload retention expires.
+            if len(execution_key) == 3 and execution_key in self._task_results:
+                self._task_results.pop(execution_key, None)
+                self._execution_tombstones[execution_key] = time.monotonic()
+            elif len(execution_key) != 3:
+                self._task_results.pop(execution_key, None)
             logger.debug("Expired execution result %s", execution_key)
+        await self._release_v1_output_charge(execution_key)
 
     @staticmethod
     def _execution_not_found(execution_id: str) -> Dict:
@@ -2229,10 +2810,19 @@ class DjinnServer:
                 'message': 'execution_id must be a non-empty string',
             }
         session_id = request.get('session_id')
-        epoch_error = self._accept_request_epoch(request, session_id)
-        if epoch_error is not None:
-            return epoch_error
-        execution_key = (session_id, execution_id)
+        if request_lifetime_v1_enabled():
+            epoch = request.get('epoch')
+            if (not isinstance(session_id, str) or not session_id
+                    or isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0):
+                return self._v1_error(
+                    'QUERY_IDENTITY_REQUIRED',
+                    'V1 query requires session_id and non-negative integer epoch')
+            execution_key = (session_id, epoch, execution_id)
+        else:
+            epoch_error = self._accept_request_epoch(request, session_id)
+            if epoch_error is not None:
+                return epoch_error
+            execution_key = (session_id, execution_id)
 
         logger.debug("Querying result for execution %s", execution_id)
         
@@ -2252,6 +2842,12 @@ class DjinnServer:
                         'execution_id': execution_id,
                         'message': 'Still executing, try again later'
                     }
+            if execution_key in getattr(self, '_execution_tombstones', {}):
+                return {
+                    'status': 'error', 'code': 'EXECUTION_RESULT_EXPIRED',
+                    'reason': 'result_expired', 'execution_id': execution_id,
+                    'message': 'Execution completed but its retained payload expired',
+                }
             
             # Task not found
             return self._execution_not_found(execution_id)
@@ -2308,6 +2904,10 @@ class DjinnServer:
     async def _handle_fence(self, request: Dict) -> Dict:
         """Monotonically fence a logical session at a caller-supplied epoch."""
         session_id = request.get('session_id')
+        from .completion_safe_launch import offloop_enabled, offloop_session_busy
+        if offloop_enabled() and offloop_session_busy(self, session_id):
+            return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
+                    'message': 'fence requires this session request/close to finish'}
         if not session_id:
             return {
                 'status': 'error',
@@ -2323,6 +2923,19 @@ class DjinnServer:
                 'session_id': session_id,
                 'message': 'FENCE requires epoch',
             }
+        if request_lifetime_v1_enabled():
+            epoch = request.get('epoch')
+            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+                return self._v1_error('INVALID_EPOCH', 'FENCE requires a non-negative integer epoch')
+            manager = get_session_manager()
+            with manager.lock:
+                lease = manager.sessions.get(session_id)
+                if (lease is None or lease.state.value != 'active'
+                        or lease.resource_borrows or any(
+                            record.hold.lease is lease for record in self._v1_requests.values())):
+                    return self._v1_error(
+                        'REQUEST_LIFETIME_SESSION_BUSY',
+                        'V1 FENCE requires a live quiescent session')
         error = self._accept_request_epoch(request, session_id)
         if error is not None:
             return error
@@ -2337,6 +2950,14 @@ class DjinnServer:
         """Handle semantic phase signal from client for proactive KV management."""
         try:
             session_id = request.get('session_id')
+            if request_lifetime_v1_enabled():
+                return self._v1_error(
+                    'REQUEST_LIFETIME_UNSUPPORTED',
+                    'standalone phase protocols are outside the V1 profile')
+            from .completion_safe_launch import offloop_enabled, offloop_session_busy
+            if offloop_enabled() and offloop_session_busy(self, session_id):
+                return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
+                        'message': 'phase changes require this session request/close to finish'}
             phase = request.get('phase', '').upper()
             estimated_resume_ms = request.get('estimated_resume_ms')
             
@@ -2407,6 +3028,15 @@ class DjinnServer:
     
     async def _handle_execute_batch(self, request: Dict) -> Dict:
         """Handle batch execution request - execute multiple models/inputs in one pass."""
+        if request_lifetime_v1_enabled():
+            # Refused before any epoch or state mutation. This handler can
+            # reach _accept_request_epoch, which creates, advances and
+            # revives sessions, so refusing later would already have
+            # destroyed an in-flight V1 request or resurrected a retired
+            # identifier at its retired epoch (D2, D7).
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'batch execution is outside the V1 request-lifetime profile')
         try:
             # Extract batch requests
             batch_requests = request.get('batch', [])
@@ -2633,6 +3263,10 @@ class DjinnServer:
 
     async def _handle_export_state(self, request: Dict) -> Dict:
         """Export explicit state without changing source ownership."""
+        if request_lifetime_v1_enabled():
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'state export is outside the V1 request-lifetime profile')
         session_id = request.get('session_id')
         if not session_id or 'epoch' not in request:
             return {
@@ -2671,6 +3305,10 @@ class DjinnServer:
 
     async def _handle_import_state(self, request: Dict) -> Dict:
         """Validate and atomically publish an exported explicit-state bundle."""
+        if request_lifetime_v1_enabled():
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'state import is outside the V1 request-lifetime profile')
         session_id = request.get('session_id')
         if not session_id or 'epoch' not in request:
             return {
@@ -2704,6 +3342,11 @@ class DjinnServer:
         There is deliberately no park/unpark message. Parking is a runtime
         decision and must not be reachable from a client request.
         """
+        if request_lifetime_v1_enabled():
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'persistent-state RPC is outside the V1 request-lifetime profile')
+
         from .persistent_state_store import (
             StateNotFound,
             StateOwnershipViolation,
@@ -2774,6 +3417,15 @@ class DjinnServer:
 
     async def _handle_compare_and_swap_state(self, request: Dict) -> Dict:
         """Atomically publish a versioned set of explicit-state tensors."""
+        if request_lifetime_v1_enabled():
+            # Refused before any epoch or state mutation. This handler can
+            # reach _accept_request_epoch, which creates, advances and
+            # revives sessions, so refusing later would already have
+            # destroyed an in-flight V1 request or resurrected a retired
+            # identifier at its retired epoch (D2, D7).
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'versioned state transitions is outside the V1 request-lifetime profile')
         from .persistent_state_store import (
             StateNotFound,
             StateOwnershipViolation,
@@ -2891,6 +3543,15 @@ class DjinnServer:
 
     async def _handle_execute_state_program(self, request: Dict) -> Dict:
         """Execute a bounded declarative DAG and atomically publish its outputs."""
+        if request_lifetime_v1_enabled():
+            # Refused before any epoch or state mutation. This handler can
+            # reach _accept_request_epoch, which creates, advances and
+            # revives sessions, so refusing later would already have
+            # destroyed an in-flight V1 request or resurrected a retired
+            # identifier at its retired epoch (D2, D7).
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'state-program execution is outside the V1 request-lifetime profile')
         from .persistent_state_store import (
             StateNotFound,
             StateOwnershipViolation,
@@ -3007,6 +3668,10 @@ class DjinnServer:
         return runtime
 
     async def _handle_tensor_process_adopt(self, request: Dict) -> Dict:
+        if request_lifetime_v1_enabled():
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'tensor-process adoption is outside the V1 request-lifetime profile')
         session_id = request.get("session_id")
         epoch_request = dict(request)
         if "epoch" not in epoch_request and request.get("session_epoch") is not None:
@@ -3023,6 +3688,10 @@ class DjinnServer:
         return await self._run_tensor_process("adopt", request)
 
     async def _handle_tensor_process_execute(self, request: Dict) -> Dict:
+        if request_lifetime_v1_enabled():
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'tensor-process execution is outside the V1 request-lifetime profile')
         session_id = request.get("session_id")
         epoch_request = dict(request)
         if "epoch" not in epoch_request and request.get("session_epoch") is not None:
@@ -3122,6 +3791,22 @@ class DjinnServer:
             logger.info(
                 f"📥 Handling EXECUTE_SUBGRAPH ({length} bytes) from {addr}"
             )
+
+            if request_lifetime_v1_enabled():
+                # This route bypasses the typed dispatch chain and borrows
+                # persistent state by a client-supplied session id, so a guard
+                # on the typed handlers never sees it. Refuse after the frame
+                # is consumed (so the peer is not left mid-write) and before
+                # deserialization or any borrow (D7: refuse bypass routes
+                # before they touch a protected session).
+                from djinn.wire.transport.protocol import SubgraphReplyType
+                refusal = (b"REQUEST_LIFETIME_UNSUPPORTED: subgraph execution is "
+                           b"outside the V1 request-lifetime profile")
+                writer.write(bytes([SubgraphReplyType.ERROR]))
+                writer.write(len(refusal).to_bytes(4, 'big'))
+                writer.write(refusal)
+                await writer.drain()
+                return
 
             from djinn.wire.fast_serialization import FastSerializer
             from djinn.wire.serialization import serialize_tensor
@@ -3354,6 +4039,11 @@ class DjinnServer:
                 request['_deadline_ms'] = int(deadline)
             except (TypeError, ValueError):
                 pass
+        request_timeout = extras.get('request_timeout_ms')
+        if request_timeout is None:
+            request_timeout = request.get('request_timeout_ms')
+        if request_timeout is not None:
+            request['_request_timeout_ms'] = request_timeout
         
         # Phase 3: Extract semantic hints from extras or request
         execution_phase = extras.get('execution_phase') or request.get('execution_phase')
@@ -3420,6 +4110,19 @@ class DjinnServer:
             gen_response = request.get('generation_response')
         if gen_response is not None:
             request['_generation_response'] = bool(gen_response)
+
+        # What the client claims its prompt contains on a continuation:
+        # "delta" (new tokens only -- the historical default) or "full" (the
+        # whole conversation every turn). The server reconciles either way;
+        # this only decides whether a prompt that does NOT extend the session's
+        # history is a mismatch to refuse or just a delta to pass through.
+        prompt_mode = extras.get('session_prompt') or request.get('session_prompt')
+        if prompt_mode is not None:
+            normalized = str(prompt_mode).strip().lower()
+            if normalized not in ('delta', 'full'):
+                raise ValueError(
+                    f"session_prompt must be 'delta' or 'full', got {prompt_mode!r}")
+            request['_session_prompt'] = normalized
 
     def _attach_stage_metadata(self, request: Dict, extras: Optional[Dict[str, Any]]) -> None:
         """Attach stage-execution metadata derived from serializer extras."""
@@ -3531,6 +4234,174 @@ class DjinnServer:
         logger.warning(f"⚠️ Could not extract past_key_values from result type={type(execution_result)}")
         return None
 
+    @staticmethod
+    def _absorbed_token_ids(kv_session, inputs, execution_result, kv_cache,
+                            *, reconciliation=None):
+        """The full token history the newly stored cache covers, or None.
+
+        Composed from what was actually FED to the model (post-trim, so the
+        prefix the session already held is not counted twice) plus what the
+        model generated -- minus its last token, which by the generation
+        contract is deliberately left out of the returned KV and handed to the
+        client as ``pending_suffix``.
+
+        Returns None whenever the result cannot be established exactly.
+        Recording a wrong history is far worse than recording none: the next
+        continuation trims against it, so an overcount silently deletes real
+        tokens from the conversation. The length is cross-checked against the
+        cache itself, and a disagreement means None.
+        """
+        from .multi_tenant.kv_session_manager import kv_seq_length
+
+        fed = inputs.get('input_ids') if isinstance(inputs, dict) else None
+        if not torch.is_tensor(fed) or fed.dim() != 2 or fed.shape[0] != 1:
+            return None
+
+        pieces = []
+        if inputs.get('past_key_values') is not None:
+            prior = getattr(kv_session, 'token_ids', None)
+            if prior is None:
+                # A continuation whose history was recovered from the client's
+                # declared full prompt: that prompt IS the history, so the
+                # session can be recorded and verified again from here on.
+                recovered = (reconciliation or {}).get('_djinn_recovered_prompt')
+                if not torch.is_tensor(recovered):
+                    # Otherwise any composition would be missing its own prefix.
+                    return None
+                pieces.append(recovered.detach().cpu().reshape(-1))
+            else:
+                pieces.append(prior.detach().cpu().reshape(-1))
+                pieces.append(fed.detach().cpu().reshape(-1))
+        else:
+            pieces.append(fed.detach().cpu().reshape(-1))
+
+        if isinstance(execution_result, dict):
+            generated = execution_result.get('generated_ids')
+            if torch.is_tensor(generated):
+                if generated.dim() == 2 and generated.shape[0] != 1:
+                    return None
+                flat = generated.detach().cpu().reshape(-1)
+                if flat.numel():
+                    # The final generated token is the client-owned pending
+                    # suffix; it was never fed back, so its KV does not exist.
+                    pieces.append(flat[:-1])
+            elif generated is not None:
+                return None
+
+        try:
+            absorbed = torch.cat([piece.to(torch.long) for piece in pieces])
+        except Exception:  # pragma: no cover - defensive; mismatched pieces
+            logger.debug("Could not compose absorbed history", exc_info=True)
+            return None
+
+        covered = kv_seq_length(kv_cache)
+        if covered is not None and covered != int(absorbed.numel()):
+            logger.error(
+                "Session %s: composed a %d-token history for a cache covering "
+                "%d; recording the history as unknown rather than trimming a "
+                "later continuation against a wrong length.",
+                getattr(kv_session, 'session_id', '?')[:12],
+                int(absorbed.numel()), covered)
+            return None
+        return absorbed
+
+    def _v1_detach_vmu(self):
+        """The VMU whose Data arena this response might be aliasing."""
+        try:
+            return get_session_manager().vmu
+        except Exception:  # pragma: no cover - defensive
+            return None
+
+    async def _reserve_v1_output_charge(self, request, plan, tenant_id):
+        """Charge the retained output exactly what detachment will allocate.
+
+        Both charges are taken before the copy runs, so an owner at its limit is
+        refused rather than discovering the overage after allocating. Device and
+        host bytes go to the policies that actually govern them: CUDA copies to
+        the tenant VRAM policy, host copies to the worker-wide host payload
+        budget, which is the ledger that already admits and reports
+        participating host owners. Billing host bytes against a VRAM quota
+        would be a plain mis-charge in the other direction.
+        """
+        key = request.get('_v1_record_key')
+        amount_gb = plan.cuda_bytes / float(1024**3)
+        request['_v1_output_host_bytes'] = plan.host_bytes
+        if key is None or (amount_gb == 0 and plan.host_bytes == 0):
+            return
+        if not hasattr(self, '_v1_output_charges'):
+            self._v1_output_charges = {}
+
+        host_lease = None
+        if plan.host_bytes:
+            from djinn.backend.runtime.host_memory import (
+                HostMemoryRejected, get_host_memory_budget)
+            try:
+                host_lease = get_host_memory_budget().reserve(
+                    'request_lifetime_v1', 'v1_retained_output', int(plan.host_bytes))
+            except HostMemoryRejected as exc:
+                raise V1OutputAdmissionRefused(
+                    f'V1_OUTPUT_ADMISSION_REFUSED: {exc}') from exc
+
+        if amount_gb:
+            admitted, reason = await self.tenant_resource_policy.admit_and_reserve(
+                tenant_id, amount_gb)
+            if not admitted:
+                if host_lease is not None:
+                    host_lease.release()
+                raise V1OutputAdmissionRefused(
+                    f'V1_OUTPUT_ADMISSION_REFUSED: {reason}')
+
+        self._v1_output_charges[key] = (
+            self.tenant_resource_policy, tenant_id, amount_gb, host_lease)
+
+    async def _commit_v1_output_charge(self, request, plan):
+        """Bind the host reservation to the storages detachment actually made.
+
+        Commits exactly the tensors the copy allocated. Walking the response and
+        committing every CPU tensor instead handed the budget tensors the
+        reservation never covered: an ordinary response of one arena-backed view
+        plus allocator-owned logits then exceeded its own reservation, and
+        `HostMemoryRejected` -- a `MemoryError` -- escaped the handler.
+
+        The budget deduplicates storages worker-wide, so committing the real
+        tensors is what keeps a response that shares backing with another owner
+        from being counted twice.
+        """
+        key = request.get('_v1_record_key')
+        charge = getattr(self, '_v1_output_charges', {}).get(key)
+        if charge is None or charge[3] is None:
+            return
+        host_lease = charge[3]
+        tensors = [tensor for tensor in plan.copied_tensors
+                   if tensor.device.type == 'cpu']
+        try:
+            host_lease.commit(tensors)
+        except BaseException as exc:
+            # Release BOTH charges. Popping the entry while releasing only the
+            # host lease stranded the tenant VRAM reservation permanently,
+            # because _release_v1_output_charge could no longer find it.
+            policy, tenant_id, amount_gb, _ = charge
+            self._v1_output_charges.pop(key, None)
+            host_lease.release()
+            if amount_gb:
+                await policy.release_resources(tenant_id, amount_gb)
+            raise V1OutputAdmissionRefused(
+                f'V1_OUTPUT_ADMISSION_REFUSED: retained output could not be '
+                f'committed within its reservation: {exc}') from exc
+
+    async def _release_v1_output_charge(self, key):
+        charge = getattr(self, '_v1_output_charges', {}).pop(key, None)
+        if charge is None:
+            return
+        policy, tenant_id, amount_gb, host_lease = charge
+        if host_lease is not None:
+            # The lease covers CPU copies only (commit filters to device 'cpu'),
+            # so no CUDA event is recorded against it; device copies are fenced
+            # before the charge is committed. Release is therefore immediate.
+            host_lease.release()
+        if amount_gb:
+            await policy.release_resources(tenant_id, amount_gb)
+
     async def _run_with_qos(self, request: Dict) -> Dict:
         """Execute request via QoS scheduler if enabled, with tenant resource checks."""
         # Extract tenant_id from request (default to 'default' for backward compatibility)
@@ -3599,17 +4470,71 @@ class DjinnServer:
                 'message': reason,
             }
         
+        in_flight = None
         try:
             # Classify QoS
             qos_class = self._classify_qos(request) or self._default_qos_class
             request['_resolved_qos_class'] = qos_class.value
             
-            if not self.qos_scheduler:
+            hold = request.get('_v1_hold')
+
+            def v1_revocation_check():
+                """Per-decode-step stop signal for the owning request.
+
+                Pure host state -- a monotonic clock and two flags -- so it adds
+                no device synchronisation to the decode loop. Returns the
+                terminal reason to record, or None to keep generating.
+                """
+                if time.monotonic() >= hold.deadline_monotonic:
+                    return 'deadline'
+                if hold.state == 'revoked' or hold.lease.hard_revoked:
+                    return 'revoked'
+                return None
+
+            def install_v1_revocation():
+                """Give the generation loop a way to stop between tokens.
+
+                A deadline the runtime can only enforce after the work finishes
+                is not an enforceable deadline. This is the one place in the
+                request where control returns to Python often enough to act on
+                it; a single non-generation forward has no equivalent point and
+                remains bounded by its own duration.
+                """
+                if hold is None:
+                    return
+                params = request.get('inputs', {}).get('_generation_params')
+                if isinstance(params, dict):
+                    params['_revocation_check'] = v1_revocation_check
+
+            async def execute_with_timing():
+                # This callback is the scheduler STARTED boundary. It also
+                # serves the inline route so both profiles have one transition.
+                if hold is not None:
+                    hold.grant_started()
+                install_v1_revocation()
+                from .completion_safe_launch import offloop_enabled, offloop_execution_scope
+                if offloop_enabled():
+                    session_id = request.get('_session_id') or request.get('session_id')
+                    with offloop_execution_scope(self, session_id, request_owner):
+                        return await self._execute_model_impl(request)
                 return await self._execute_model_impl(request)
-            
+
+            request_owner = asyncio.current_task()
+            if not self.qos_scheduler:
+                result = await execute_with_timing()
+                if hold is not None:
+                    plan = _plan_v1_detach(result, self._v1_detach_vmu())
+                    await self._reserve_v1_output_charge(request, plan, tenant_id)
+                    result = _detach_v1_output(result, plan)
+                    await _await_uninterruptibly(
+                        _fence_detached_outputs(plan.fence_events))
+                    await self._commit_v1_output_charge(request, plan)
+                    request['_v1_output_detached'] = True
+                return result
+
             # INSTRUMENTATION: Record queue entry time
             queue_entry_time = time.time()
-            
+
             metadata = {
                 'request_id': request.get('_request_id'),
                 'fingerprint': fingerprint,
@@ -3624,32 +4549,205 @@ class DjinnServer:
             
             # PHASE 1.5 FIX: Store request reference in metadata so scheduler can update it
             metadata['_request_ref'] = request
-            
-            async def execute_with_timing():
-                # Queue latency will be set in request by scheduler before this is called
-                return await self._execute_model_impl(request)
-            
+            from .completion_safe_launch import offloop_enabled
+            completion_safe = offloop_enabled() or hold is not None
+
+            scheduler_options = {'completion_safe': True} if completion_safe else {}
             result = await self.qos_scheduler.run(
                 qos_class,
                 execute_with_timing,
-                metadata=metadata
+                metadata=metadata,
+                **scheduler_options,
             )
-            
+            if hold is not None:
+                plan = _plan_v1_detach(result, self._v1_detach_vmu())
+                await self._reserve_v1_output_charge(request, plan, tenant_id)
+                result = _detach_v1_output(result, plan)
+                await _await_uninterruptibly(
+                    _fence_detached_outputs(plan.fence_events))
+                await self._commit_v1_output_charge(request, plan)
+                request['_v1_output_detached'] = True
             return result
+        except asyncio.CancelledError as exc:
+            from .completion_safe_launch import (
+                offloop_enabled, assert_gpu_completion_known, GpuCompletionUnknown)
+            if offloop_enabled():
+                # The scheduler has joined its real work before returning
+                # cancellation. Unknown CUDA completion still takes precedence.
+                if isinstance(exc.__cause__, GpuCompletionUnknown):
+                    # Preserve the original launch and fence failures together.
+                    in_flight = exc.__cause__
+                    raise exc.__cause__
+                # If this raises, in_flight stays None; that is safe only
+                # because the same fault makes quarantine_if_completion_unknown
+                # skip the release below entirely. The coupling is deliberate.
+                assert_gpu_completion_known()
+            raise
+        except BaseException as exc:
+            # Captured explicitly rather than read back through sys.exc_info()
+            # in the finally: that reports the innermost exception being
+            # *handled* anywhere up the frame chain, which is not the same as
+            # "an exception is propagating out of this try".
+            in_flight = exc
+            raise
         finally:
-            # Always release resources
-            await self.tenant_resource_policy.release_resources(tenant_id, vram_estimate)
-            
-            # Update VRAM usage after release
-            try:
-                from ..core.observability import record_vram_usage
-                usage = await self.tenant_resource_policy.get_current_usage(tenant_id)
-                usage_bytes = int(usage['vram_used_gb'] * 1024 * 1024 * 1024)
-                record_vram_usage(tenant_id, 'current', usage_bytes)
-            except Exception as e:
-                logger.debug(f"Failed to record VRAM usage after release: {e}")
+            from .completion_safe_launch import quarantine_if_completion_unknown
+            unknown_completion = quarantine_if_completion_unknown(
+                (self.tenant_resource_policy, tenant_id, vram_estimate))
+            async def release_tenant_charge():
+                await self.tenant_resource_policy.release_resources(tenant_id, vram_estimate)
+                # Keep observability inside the joined finalizer as well.
+                try:
+                    from ..core.observability import record_vram_usage
+                    usage = await self.tenant_resource_policy.get_current_usage(tenant_id)
+                    usage_bytes = int(usage['vram_used_gb'] * 1024 * 1024 * 1024)
+                    record_vram_usage(tenant_id, 'current', usage_bytes)
+                except Exception as e:
+                    logger.debug(f"Failed to record VRAM usage after release: {e}")
+            if not unknown_completion:
+                # Uninterruptible: this runs while the task may already be
+                # unwinding from a cancellation, and a second cancellation
+                # landing on the release strands the tenant reservation.
+                #
+                # Raising inside a ``finally`` replaces whatever is already
+                # propagating. If a genuine execution error is in flight, it
+                # must win: a cancel that happens to coincide with the tenant
+                # release turned a real model failure into REQUEST_CANCELLED
+                # and dropped it. Only when nothing (or a cancellation) is in
+                # flight does the deferred cancellation get re-raised.
+                # A deadline or close that lands during this cleanup does not
+                # rewrite an outcome that already happened: the in-flight error
+                # is the request's real disposition, and it is reported as such.
+                keep_original = (in_flight is not None
+                                 and not isinstance(in_flight, asyncio.CancelledError))
+                await _await_uninterruptibly(
+                    release_tenant_charge(), reraise_deferred=not keep_original)
 
-    async def _close_session_resources(self, session_id: str) -> Dict[str, int]:
+    async def _close_session_resources(
+        self, session_id: str, *, expected_epoch=None, expected_lease=None,
+    ) -> Dict[str, int]:
+        if request_lifetime_v1_enabled() and expected_epoch is not None:
+            return await self._close_v1_session(
+                session_id, expected_epoch, expected_lease=expected_lease)
+        from .completion_safe_launch import offloop_enabled, close_offloop_session
+        if offloop_enabled():
+            return await close_offloop_session(
+                self, session_id,
+                lambda caller: self._close_session_resources_impl(
+                    session_id, closing_task=caller))
+        return await self._close_session_resources_impl(session_id)
+
+    async def _close_v1_session(self, session_id, epoch, *, expected_lease=None,
+                                wait_terminal=True):
+        """Drive or join the one close for this exact incarnation.
+
+        All four causes -- soft expiry, explicit CLOSE, self-finalization and
+        shutdown -- converge on a single ``SessionCloseCoordinator``. Whoever
+        arrives first owns phase 1; later arrivals contribute their authority
+        and then join. That is what makes a hard CLOSE meeting a running expiry
+        drain an *upgrade*: it revokes the incarnation and cancels the owners
+        the graceful drain was politely waiting for, instead of queueing behind
+        work only CLOSE was allowed to take away.
+
+        ``wait_terminal`` is False for exactly one caller, the elected
+        self-finalizer: it is itself the outstanding terminal obligation, so
+        waiting for phase 2 here would be waiting for itself. Every external
+        caller waits for the complete close, which is what lets a successful
+        CLOSE mean the identifier is genuinely retired.
+        """
+        from .session_manager import PHASE_CLEANED, PHASE_STATE_DRAINED
+
+        manager = get_session_manager()
+        with manager.lock:
+            lease = manager.sessions.get(session_id)
+            if lease is None:
+                raise RuntimeError('SESSION_NOT_FOUND')
+            if expected_lease is not None and lease is not expected_lease:
+                raise RuntimeError('SESSION_INCARNATION_CHANGED')
+            if lease.epoch != epoch:
+                from djinn.errors import StaleEpochError
+                raise StaleEpochError(
+                    f'session {session_id} epoch {epoch} does not match {lease.epoch}')
+        caller = asyncio.current_task()
+        matching = [record for record in self._v1_requests.values()
+                    if record.hold.lease is lease]
+        elected = next((record for record in matching if record.self_finalizing), None)
+        self_close = elected is not None and elected.owner is caller
+        empty = {"kv_bytes": 0, "persistent_states": 0, "pending_refs": 0,
+                 "pending_executions_cancelled": 0}
+
+        # Repeated CLOSE of an exact identity that already finished is an
+        # acknowledgement, not a second teardown.
+        finished = manager.close_coordinator_for(lease)
+        if finished is not None and finished.phase2_done.is_set():
+            if finished.phase2_error is not None:
+                raise finished.phase2_error
+            return empty
+
+        # Declare the cause before cancelling anything: an executing request
+        # must not be able to commit between the decision to close and the
+        # cancellation that enforces it.
+        running = manager.begin_close(lease, expected_epoch=epoch, hard=not self_close)
+
+        if not self_close:
+            # The elected self-finalizer is deliberately exempt. D5: "Later
+            # external CLOSE callers join phase 2 and cannot cancel/reclassify
+            # the elected finalizer." It has already chosen a terminal outcome
+            # and is parked in its own phase 1; cancelling it there erased a
+            # committed result, left the finalizing client with no response at
+            # all, and -- through the join below -- killed this closer too.
+            records = [record for record in self._v1_requests.values()
+                       if record.hold.lease is lease
+                       and record.owner is not caller
+                       and record is not elected]
+            for record in records:
+                if record.owner is not None:
+                    record.owner.cancel()
+            if records:
+                await asyncio.gather(
+                    *(record.owner for record in records if record.owner is not None),
+                    return_exceptions=True)
+
+        if running is not None:
+            # Another cause already owns phase 1. Our contribution was the
+            # revocation above, which is precisely what unblocks its drain.
+            await running.waiter(PHASE_STATE_DRAINED)
+            result = empty
+        else:
+            tasks = getattr(self, '_v1_close_tasks', None)
+            if tasks is None:
+                tasks = self._v1_close_tasks = {}
+            close_key = (id(lease), epoch)
+            close_task = tasks.get(close_key)
+            if close_task is None:
+                async def finish():
+                    try:
+                        return await self._close_session_resources_impl(
+                            session_id, closing_task=caller, protected_v1=True,
+                            expected_epoch=epoch, graceful=self_close)
+                    finally:
+                        tasks.pop(close_key, None)
+                close_task = tasks[close_key] = asyncio.create_task(finish())
+            result = await asyncio.shield(close_task)
+
+        if wait_terminal:
+            coordinator = manager.close_coordinator_for(lease)
+            if coordinator is not None:
+                await coordinator.waiter(PHASE_CLEANED)
+            if (elected is not None and elected.owner is not caller
+                    and elected.owner is not None):
+                # Join without inheriting its outcome. The finalizer owns its own
+                # terminal disposition, including a failure or a cancellation
+                # delivered by some other authority; surfacing that here would
+                # turn an unrelated request's fate into this CLOSE's fate.
+                await asyncio.gather(
+                    asyncio.shield(elected.owner), return_exceptions=True)
+        return result
+
+    async def _close_session_resources_impl(
+        self, session_id: str, *, closing_task=None, protected_v1=False,
+        expected_epoch=None, cleanup_ticket=False, graceful=False,
+    ) -> Dict[str, int]:
         """Idempotently close every runtime-owned resource for one session.
 
         This is the authoritative explicit-close path. It completes before the
@@ -3667,18 +4765,19 @@ class DjinnServer:
         # A finalizing request may itself be the async task for this session;
         # retain that one so it can publish its terminal response. Every other
         # still-pending execution is no longer valid once the session closes.
-        current_task = asyncio.current_task()
+        current_task = closing_task or asyncio.current_task()
         tasks_to_cancel = []
-        async with self._task_lock:
-            for execution_key, task in list(self._pending_tasks.items()):
-                if execution_key[0] == session_id and task is not current_task:
-                    self._pending_tasks.pop(execution_key, None)
-                    tasks_to_cancel.append(task)
-        for task in tasks_to_cancel:
-            task.cancel()
-        if tasks_to_cancel:
-            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
-        closed["pending_executions_cancelled"] = len(tasks_to_cancel)
+        if not cleanup_ticket:
+            async with self._task_lock:
+                for execution_key, task in list(self._pending_tasks.items()):
+                    if execution_key[0] == session_id and task is not current_task:
+                        self._pending_tasks.pop(execution_key, None)
+                        tasks_to_cancel.append(task)
+            for task in tasks_to_cancel:
+                task.cancel()
+            if tasks_to_cancel:
+                await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
+            closed["pending_executions_cancelled"] = len(tasks_to_cancel)
 
         try:
             from .multi_tenant.kv_session_manager import get_kv_session_manager
@@ -3714,8 +4813,30 @@ class DjinnServer:
         except Exception as exc:
             failures.append(f"activity: {exc}")
 
+        if failures and protected_v1 and not cleanup_ticket:
+            # A resource this close owned did not release. Freeing the arena now
+            # would hand storage back while something still references it, and
+            # marking the incarnation CLEANED would let a replacement take the
+            # identifier on the strength of a close that failed. Retain both.
+            error = RuntimeError(
+                f"session close incomplete for {session_id}: " + "; ".join(failures))
+            get_session_manager().quarantine_close(
+                session_id, expected_epoch=expected_epoch, error=error)
+            raise error
+
         try:
-            closed["pending_refs"] = int(get_session_manager().kill_session(session_id))
+            manager = get_session_manager()
+            if cleanup_ticket:
+                closed["pending_refs"] = 0
+            elif protected_v1:
+                closed["pending_refs"] = int(await asyncio.to_thread(
+                    manager.kill_session, session_id,
+                    expected_epoch=expected_epoch,
+                    skip_acknowledged_callbacks=True,
+                    graceful=graceful,
+                ))
+            else:
+                closed["pending_refs"] = int(manager.kill_session(session_id))
         except Exception as exc:
             failures.append(f"session_manager: {exc}")
 
@@ -3735,10 +4856,22 @@ class DjinnServer:
                 "reason": "invalid_session_id",
                 "message": "session_id must be a non-empty string",
             }
-        epoch_error = self._accept_request_epoch(request, session_id)
-        if epoch_error is not None:
-            return epoch_error
-        closed = await self._close_session_resources(session_id)
+        if request_lifetime_v1_enabled():
+            epoch = request.get('epoch')
+            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+                return self._v1_error(
+                    'INVALID_EPOCH', 'V1 CLOSE requires a non-negative integer epoch')
+            try:
+                closed = await self._close_session_resources(
+                    session_id, expected_epoch=epoch)
+            except Exception as exc:
+                code = 'STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError' else 'SESSION_CLOSE_FAILED'
+                return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
+        else:
+            epoch_error = self._accept_request_epoch(request, session_id)
+            if epoch_error is not None:
+                return epoch_error
+            closed = await self._close_session_resources(session_id)
         return {
             "status": "success",
             "session_id": session_id,
@@ -3753,18 +4886,40 @@ class DjinnServer:
                 drained = False
                 while True:
                     try:
-                        session_id = self._lease_cleanup_queue.get_nowait()
+                        cleanup_item = self._lease_cleanup_queue.get_nowait()
                     except queue.Empty:
                         break
                     drained = True
                     try:
-                        await self._close_session_resources(session_id)
+                        if hasattr(cleanup_item, 'lease') and hasattr(cleanup_item, 'acknowledge'):
+                            ticket = cleanup_item
+                            session_id = ticket.session_id
+                            manager = get_session_manager()
+                            with manager.lock:
+                                if manager.sessions.get(session_id) is not ticket.lease:
+                                    raise RuntimeError('stale cleanup ticket')
+                            try:
+                                await self._close_session_resources_impl(
+                                    session_id, cleanup_ticket=True)
+                            except BaseException as exc:
+                                ticket.acknowledge(exc)
+                                raise
+                            else:
+                                ticket.acknowledge()
+                        else:
+                            session_id = cleanup_item
+                            await self._close_session_resources(session_id)
                     except Exception:
+                        if (hasattr(cleanup_item, 'acknowledge')
+                                and not cleanup_item.callback_completed.is_set()):
+                            cleanup_item.acknowledge(
+                                RuntimeError('lease cleanup callback failed'))
                         # SessionManager leaves failed cleanup in DEAD state and
                         # retries it on its next monitor pass. Do not falsely
                         # mark this lifecycle barrier complete.
                         logger.exception(
-                            "Lease resource cleanup incomplete for %s", session_id
+                            "Lease resource cleanup incomplete for %s",
+                            getattr(cleanup_item, 'session_id', cleanup_item)
                         )
                 if time.monotonic() >= next_reconciliation:
                     next_reconciliation = time.monotonic() + 5.0
@@ -3830,13 +4985,18 @@ class DjinnServer:
             
             # Get or reuse session
             session_mgr = get_session_manager()
+            v1_hold = request.get('_v1_hold')
             # For semantic phases, reuse client-provided session_id to persist state
             phase_alias = (execution_phase or "").lower()
             decode_phases = {'decode', 'llm_decode'}
             prefill_phases = {'prefill', 'llm_prefill'}
             
             continuation = request.get('_continuation')
-            if continuation is not None:
+            if v1_hold is not None:
+                # V1 admission already established and borrowed this exact
+                # arena, including for an ordinary non-semantic forward.
+                session_id = v1_hold.lease.session_id
+            elif continuation is not None:
                 from .continuation_contract import ContinuationError, validate_request
                 continuation = validate_request(continuation)
                 if (not isinstance(session_id_from_client, str) or not session_id_from_client
@@ -3848,7 +5008,16 @@ class DjinnServer:
                 inputs['_continuation'] = continuation
                 inputs['_continuation_fingerprint'] = fingerprint
 
-            if continuation is not None:
+            if v1_hold is not None:
+                # V1 admission already created, protected and borrowed this
+                # exact incarnation, so none of the selection below applies.
+                # Falling through to it overwrote `session_id` for every
+                # ordinary forward -- the case this profile is scoped to -- with
+                # a freshly created anonymous session, reserving a second
+                # unprotected arena per request and pointing all downstream KV,
+                # publication and response identity at a session nobody owned.
+                pass
+            elif continuation is not None:
                 # Refresh active leases or explicitly start a cleaned identity's
                 # new incarnation. Merely finding a tombstone is not a live lease.
                 session_id = session_mgr.create_session(session_id=session_id_from_client)
@@ -3864,14 +5033,27 @@ class DjinnServer:
             else:
                 session_id = session_mgr.create_session()
             
+            # Semantic KV requests carry the exact lease observed at admission.
+            # This refuses stale publication; it does not pin an active lease.
+            session_publication_guard = nullcontext
+            if v1_hold is not None:
+                session_publication_guard = lambda: session_mgr.request_publication_guard(v1_hold)
+            elif phase_alias in prefill_phases.union(decode_phases):
+                session_publication_guard = session_mgr.capture_request_publication_guard(
+                    session_id)
+
             kv_manager = None
             kv_session = None
             restore_task = None  # ✅ TIER 3: Start restore task early
+            # Metadata the KV reconciliation produces for the code after
+            # execution; never part of what the model is called with.
+            reconciliation = {}
             gpu_index = self.capabilities.gpu_indices[0] if (self.capabilities and self.capabilities.gpu_indices) else 0
 
             if phase_alias in prefill_phases.union(decode_phases) and session_id:
                 kv_manager = get_kv_session_manager()
-                kv_session = await kv_manager.get_or_create(session_id, gpu_index)
+                kv_session = await kv_manager.get_or_create(
+                    session_id, gpu_index, publication_guard=session_publication_guard)
                 if phase_alias in decode_phases:
                     if kv_session.is_swapped:
                         logger.debug(
@@ -3880,13 +5062,28 @@ class DjinnServer:
                         )
                         # ✅ TIER 3: Start restore immediately (async), will wait later
                         restore_task = asyncio.create_task(
-                            kv_manager.restore_kv_from_host(session_id)
+                            kv_manager.restore_kv_from_host(
+                                session_id, publication_guard=session_publication_guard)
                         )
                         logger.debug(f"Restore task scheduled (async) for {session_id[:12]}")
 
             # Get model from cache (this happens in parallel with restore)
-            model_cache = get_model_cache_v23()
-            model = model_cache.get_model(fingerprint)
+            try:
+                model_cache = get_model_cache_v23()
+                model = model_cache.get_model(fingerprint)
+            except BaseException:
+                # The restore was scheduled above and is awaited below; a raise
+                # in between used to abandon it -- never awaited, never
+                # cancelled -- while the request unwound and released its arena
+                # borrow, leaving an H2D copy in flight into reclaimable memory.
+                if restore_task is not None and not restore_task.done():
+                    restore_task.cancel()
+                    # Suppress mode: the lookup's error is the disposition; a
+                    # cancel landing on this join must not downgrade it.
+                    await _await_uninterruptibly(
+                        asyncio.gather(restore_task, return_exceptions=True),
+                        reraise_deferred=False)
+                raise
             
             # ✅ TIER 3: Wait for restore to complete (if scheduled)
             # SAFETY (added 2026-08-08, same incident as the HBM-safety-margin
@@ -3913,6 +5110,8 @@ class DjinnServer:
                             session_id[:12] if session_id else "unknown",
                         )
                         restore_failed = True
+                except SessionLeaseInvalid:
+                    raise
                 except Exception as restore_exc:
                     from .gpu_reservation import GpuReservationRejected
 
@@ -3966,7 +5165,16 @@ class DjinnServer:
                     inputs,
                     kv_session,
                     restore_attempted=restore_task is not None,
+                    prompt_mode=request.get('_session_prompt', 'delta'),
                 )
+                if inputs is not None:
+                    # The reconciliation's own metadata must never reach the
+                    # model: the forward path splats these straight into
+                    # `gpu_model(**gpu_inputs)`, so an extra key is an
+                    # unexpected keyword argument and a hard failure. Kept
+                    # aside here, where the code that needs it still can.
+                    reconciliation = {key: inputs.pop(key) for key in list(inputs)
+                                      if key.startswith('_djinn_')}
                 if state_error is not None:
                     logger.error(
                         "[CRITICAL] Session %s has no KV cache for continuation (swapped=%s)",
@@ -4071,6 +5279,8 @@ class DjinnServer:
                         request['_queue_latency_ms'] = (
                             time.perf_counter() - wait_start
                         ) * 1000.0
+                        with session_publication_guard():
+                            pass  # Refuse an owner invalidated while awaiting admission.
                         required_workspace = controller.workspace_bytes(execution_phase)
                         if inputs.get('_generation_params'):
                             from .generation_workspace import generation_workspace_floor
@@ -4081,7 +5291,7 @@ class DjinnServer:
                                 # full-logit underestimates, but cannot prove the
                                 # total forward fits. Never lower old high-water.
                                 required_workspace = max(required_workspace, known_logits)
-                        with controller.reservation(
+                        with model_cache.placement_lease(fingerprint, expected_model=model), controller.reservation(
                             phase=execution_phase or "unknown",
                             required_bytes=required_workspace,
                             device=gpu_index,
@@ -4109,12 +5319,22 @@ class DjinnServer:
             except _HbmSafetyRejection as _rej:
                 return _rej.response
 
+            with session_publication_guard():
+                pass  # Also covers outputs without an extracted KV cache.
+
             if kv_manager and execution_phase in ('prefill', 'llm_prefill', 'decode', 'llm_decode'):
                 kv_cache = self._extract_past_key_values(execution_result)
                 if kv_cache is not None:
                     try:
-                        await kv_manager.update_kv(session_id, kv_cache)
+                        await kv_manager.update_kv(
+                            session_id, kv_cache,
+                            publication_guard=session_publication_guard,
+                            absorbed_token_ids=self._absorbed_token_ids(
+                                kv_session, inputs, execution_result, kv_cache,
+                                reconciliation=reconciliation))
                         logger.debug(f"✅ KV cache stored for session {session_id[:12]}")
+                    except SessionLeaseInvalid:
+                        raise
                     except Exception as e:
                         logger.warning(f"⚠️ Failed to store KV cache: {e}")
                 else:
@@ -4127,8 +5347,11 @@ class DjinnServer:
                 try:
                     # record_operation auto-registers first-seen sessions (inline,
                     # under its own lock), so an explicit register_session is redundant.
-                    activity_tracker_temp.record_operation(session_id_from_client)
+                    activity_tracker_temp.record_operation(
+                        session_id_from_client, publication_guard=session_publication_guard)
                     logger.info(f"✅ Session {session_id_from_client[:12]} registered for idle tracking (phase={execution_phase})")
+                except SessionLeaseInvalid:
+                    raise
                 except Exception as e:
                     logger.debug(f"Activity tracker registration error: {e}")
             
@@ -4210,8 +5433,15 @@ class DjinnServer:
                 # and existing generation callers are unaffected.
                 response_metrics['generation'] = generation_contract
                 response['generation'] = generation_contract
-            return response
-            
+            with session_publication_guard():
+                return response
+
+        except SessionLeaseInvalid as exc:
+            # Identifier-only finalization could destroy a replacement lease.
+            # Expiry cleanup already owns the stale lease; do not adopt/retry it.
+            session_finalize = False
+            return exc.response()
+
         except Exception as e:
             logger.error(f"Model execution failed: {e}")
             import traceback
@@ -4221,8 +5451,15 @@ class DjinnServer:
                 'message': str(e)
             }
         finally:
-            if session_finalize and session_id:
+            if session_finalize and session_id and request.get('_v1_hold') is None:
                 try:
+                    # uninterruptible-exempt: the close path identifies "the
+                    # finalizing request's own task" by asyncio.current_task() and
+                    # excludes it from what it cancels and joins. The uninterruptible
+                    # helper runs its argument in a NEW task, so wrapping this made
+                    # the close cancel and join itself under a shield that absorbed
+                    # the cancel -- an uncancellable hang on the normal self-finalize
+                    # path. Its cancellation contract is owned by close_offloop_session.
                     await self._close_session_resources(session_id)
                     logger.debug(f"Session {session_id[:12]} finalized per client request")
                 except Exception as cleanup_exc:
@@ -4473,9 +5710,287 @@ class DjinnServer:
                         return tensor_items
         
         return result
+
+    @staticmethod
+    def _v1_error(code: str, message: str, **fields) -> Dict:
+        return {'status': 'error', 'code': code,
+                'reason': code.lower(), 'message': message, **fields}
+
+    def _validate_v1_request(self, request: Dict):
+        """Normalize the selected profile before legacy epoch mutation."""
+        supplied = request.get('session_id')
+        internal = request.get('_session_id')
+        if supplied is not None and internal is not None and supplied != internal:
+            return None, None, self._v1_error(
+                'SESSION_ID_CONFLICT', 'session_id and _session_id disagree')
+        session_id = internal if internal is not None else supplied
+        if not isinstance(session_id, str) or not session_id:
+            return None, None, self._v1_error(
+                'SESSION_ID_REQUIRED', 'V1 execution requires an explicit session_id')
+        epoch = request.get('epoch')
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            return None, None, self._v1_error(
+                'INVALID_EPOCH', 'V1 execution requires a non-negative integer epoch')
+        unsupported = (
+            request.get('_stage') is not None
+            or request.get('_continuation') is not None
+            or request.get('_activation_directives') is not None
+            or request.get('breakpoint_layer_index') is not None
+        )
+        if unsupported:
+            return None, None, self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'V1 supports ordinary forward/generation and semantic prefill/decode')
+        request['session_id'] = request['_session_id'] = session_id
+        return session_id, epoch, None
+
+    def _v1_deadline(self, request: Dict) -> float:
+        default_ms = int(os.environ.get(
+            'DJINN_REQUEST_TIMEOUT_DEFAULT_MS', '1800000'))
+        maximum_ms = int(os.environ.get(
+            'DJINN_REQUEST_TIMEOUT_MAX_MS', '3600000'))
+        if default_ms <= 0 or maximum_ms <= 0 or default_ms > maximum_ms:
+            raise ValueError('invalid V1 server request-timeout configuration')
+        value = request.get('_request_timeout_ms', request.get('request_timeout_ms'))
+        if value is None:
+            value = default_ms
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError('request_timeout_ms must be a positive integer')
+        if value > maximum_ms:
+            raise ValueError('request_timeout_ms exceeds the server maximum')
+        return time.monotonic() + value / 1000.0
+
+    def _on_v1_deadline(self, record: _V1RequestRecord) -> None:
+        """Total-deadline timer: revoke this request, not its session.
+
+        The deadline is per-request authority. It withdraws permission to
+        commit and cancels the offending work, but a healthy incarnation must
+        survive it -- letting one slow request destroy a session's KV would be
+        a worse failure than the overrun itself.
+
+        The timer only accelerates enforcement. An inline model can block the
+        loop past its own deadline, so ``grant_request_started`` and
+        ``check_request_authority`` remain the authoritative checks and
+        re-evaluate the monotonic deadline whenever the timer was delayed.
+        """
+        record.deadline_handle = None
+        if record.hold.released:
+            return
+        record.deadline_expired = True
+        try:
+            get_session_manager().revoke_request_hold(
+                record.hold, reason='request_deadline_exceeded')
+        except Exception:
+            logger.exception("V1 deadline revocation failed for %s", record.key)
+        owner = record.owner
+        if owner is not None and not owner.done():
+            owner.cancel()
+
+    async def _run_v1_owned(self, request: Dict, record: _V1RequestRecord) -> Dict:
+        """Logical parent: owns QoS completion, outcome choice and resource hold."""
+        request['_v1_hold'] = record.hold
+        if record.owner is None:
+            record.owner = asyncio.current_task()
+        try:
+            from .completion_safe_launch import offloop_enabled, offloop_request_scope
+            if offloop_enabled():
+                with offloop_request_scope(self, record.hold.lease.session_id):
+                    result = await self._run_with_qos(request)
+            else:
+                result = await self._run_with_qos(request)
+            # Final success authority is checked after QoS child/slot/tenant
+            # cleanup. A pre-start admission refusal remains its original typed
+            # refusal and has no session mutation to publish.
+            if not isinstance(result, dict) or result.get('status') == 'success':
+                record.hold.check()
+        except V1OutputAdmissionRefused as exc:
+            # The work itself succeeded; only its retained output was refused.
+            # That is a typed refusal, not an unhandled server fault.
+            result = self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(exc))
+        except SessionLeaseInvalid as exc:
+            result = (
+                self._v1_error('REQUEST_DEADLINE_EXCEEDED',
+                               'request exceeded its total deadline')
+                if record.deadline_expired else exc.response()
+            )
+        except asyncio.CancelledError:
+            if not record.deadline_expired:
+                result = self._v1_error(
+                    'REQUEST_CANCELLED', 'request was revoked before terminal commit')
+            else:
+                result = self._v1_error(
+                    'REQUEST_DEADLINE_EXCEEDED',
+                    'request exceeded its total deadline')
+        finally:
+            record.cancel_deadline()
+            if request.get('_session_finalize'):
+                record.self_finalizing = True
+            record.hold.release()
+
+        if request.get('_session_finalize'):
+            try:
+                # Phase 1 only. This request is the terminal obligation phase 2
+                # waits for, so awaiting the full close here would deadlock on
+                # itself -- the cycle D5 exists to prevent.
+                await self._close_v1_session(
+                    record.hold.lease.session_id,
+                    record.hold.epoch,
+                    expected_lease=record.hold.lease,
+                    wait_terminal=False,
+                )
+                if time.monotonic() >= record.hold.deadline_monotonic:
+                    result = self._v1_error(
+                        'REQUEST_DEADLINE_EXCEEDED',
+                        'request deadline expired before terminal commit')
+            except Exception as exc:
+                result = self._v1_error(
+                    'SESSION_CLEANUP_FAILED', f'session finalization failed: {exc}')
+        return result
     
     async def _handle_execute_model(self, request: Dict) -> Dict:
         """Handle model execution request - uses HybridExecutor (v2.3) with async execution."""
+        if request_lifetime_v1_enabled():
+            return await self._handle_execute_model_v1(request)
+        from .completion_safe_launch import offloop_enabled, offloop_request_scope
+        if offloop_enabled():
+            with offloop_request_scope(self, request.get('_session_id') or request.get('session_id')):
+                return await self._handle_execute_model_body(request)
+        return await self._handle_execute_model_body(request)
+
+    async def _handle_execute_model_v1(self, request: Dict) -> Dict:
+        if getattr(self, '_v1_stopping', False):
+            return self._v1_error('SERVER_DRAINING', 'server is draining V1 requests')
+        session_id, epoch, error = self._validate_v1_request(request)
+        if error is not None:
+            return error
+        async_mode = bool(request.get('_async_mode', False))
+        execution_id = request.get('execution_id') if async_mode else None
+        if async_mode and (not isinstance(execution_id, str) or not execution_id):
+            return self._v1_error(
+                'INVALID_EXECUTION_ID',
+                'async execution requires a non-empty caller-supplied execution_id')
+        logical_id = execution_id or request.get('_request_id') or uuid.uuid4().hex
+        key = (session_id, epoch, logical_id)
+        if not hasattr(self, '_v1_requests'):
+            self._v1_requests = {}
+        if not hasattr(self, '_execution_tombstones'):
+            self._execution_tombstones = {}
+
+        # Deduplication is historical and therefore precedes lease admission.
+        async with self._task_lock:
+            if async_mode and key in self._task_results:
+                return self._task_results[key]
+            existing = self._v1_requests.get(key)
+            if async_mode and existing is not None:
+                return {'status': 'queued', 'execution_id': execution_id,
+                        'metrics': {'execution_id': execution_id}}
+            if async_mode and key in self._execution_tombstones:
+                return self._v1_error(
+                    'EXECUTION_RESULT_EXPIRED',
+                    'execution already completed and its retained payload expired',
+                    execution_id=execution_id)
+            replay_limit = int(os.environ.get(
+                'DJINN_EXECUTION_REPLAY_MAX_ENTRIES', '4096'))
+            reclaimable_tombstones = sum(
+                1 for marker in self._execution_tombstones
+                if len(marker) == 3 and marker[0] == session_id
+                and marker[1] < epoch
+            )
+            if async_mode and replay_limit >= 0 and (
+                len(self._execution_tombstones) + len(self._task_results)
+                + len(self._pending_tasks) - reclaimable_tombstones >= replay_limit
+            ):
+                return self._v1_error(
+                    'EXECUTION_REPLAY_CAPACITY',
+                    'execution replay metadata capacity is exhausted')
+
+        try:
+            deadline = self._v1_deadline(request)
+            hold = get_session_manager().admit_request(
+                session_id, epoch, logical_id, deadline)
+        except Exception as exc:
+            code = 'STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError' else 'REQUEST_ADMISSION_REFUSED'
+            return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
+        record = _V1RequestRecord(key=key, hold=hold)
+        request['_v1_record_key'] = key
+        # Admission creates two obligations with different lifetimes: a session
+        # storage borrow (released when execution stops touching the arena) and
+        # a terminal outcome record (discharged when the result or tombstone is
+        # durably stored). Only the second gates identifier reuse.
+        manager = get_session_manager()
+        manager.register_terminal_obligation(hold)
+        record.deadline_handle = asyncio.get_running_loop().call_later(
+            max(0.0, deadline - time.monotonic()), self._on_v1_deadline, record)
+        try:
+            async with self._task_lock:
+                # A strictly newer admitted epoch makes older compact replay
+                # markers permanently inadmissible. Retained payloads keep their
+                # independent result-retention lifetime.
+                obsolete = [marker for marker in self._execution_tombstones
+                            if len(marker) == 3 and marker[0] == session_id
+                            and marker[1] < epoch]
+                for marker in obsolete:
+                    self._execution_tombstones.pop(marker, None)
+                self._v1_requests[key] = record
+        except BaseException:
+            record.cancel_deadline()
+            hold.release()
+            manager.discharge_terminal_obligation(hold)
+            raise
+
+        if not async_mode:
+            # The owner is a child task, never the caller. In blocking mode the
+            # caller is the connection handler, and making *it* the owner meant
+            # a CLOSE or deadline cancelled a whole connection, joined it, and
+            # then waited on that client's response write before returning --
+            # transport completion is separate from resource release (D6).
+            # Scoping the owner to a child keeps revocation request-sized. If
+            # the connection itself goes away, the child is cancelled and joined
+            # rather than orphaned.
+            owner = asyncio.create_task(self._run_v1_owned(request, record))
+            record.owner = owner
+            try:
+                try:
+                    return await owner
+                except asyncio.CancelledError:
+                    if not owner.done():
+                        owner.cancel()
+                        await _await_uninterruptibly(
+                            asyncio.gather(owner, return_exceptions=True))
+                    raise
+            finally:
+                # Nothing in here may await: a second cancellation arriving in
+                # this block would otherwise leave the obligation undischarged
+                # and phase 2 waiting forever on a request that is already gone.
+                record.cancel_deadline()
+                self._v1_requests.pop(key, None)
+                # The outcome has been chosen and handed to the caller, so this
+                # request owes nothing further and must stop holding the
+                # identifier's close open.
+                manager.discharge_terminal_obligation(hold)
+                if key in getattr(self, '_v1_output_charges', {}):
+                    # A blocking request retains no result, so its output charge
+                    # ends with the request rather than on the retained-result
+                    # timer, which used to hold tenant quota for the whole
+                    # retention window against nothing at all. When a transport
+                    # owns the response, the charge outlives this frame by
+                    # exactly the serialization and write, because those still
+                    # read the detached tensors.
+                    if request.get('_v1_transport_owned'):
+                        request['_v1_transport_release_key'] = key
+                    else:
+                        asyncio.create_task(self._release_v1_output_charge(key))
+
+        task = asyncio.create_task(
+            self._run_and_record_execution(key, execution_id, request, v1_record=record))
+        record.owner = task
+        async with self._task_lock:
+            self._pending_tasks[key] = task
+        return {'status': 'queued', 'execution_id': execution_id,
+                'metrics': {'execution_id': execution_id},
+                'message': 'Execution queued, poll with QUERY_RESULT for status'}
+
+    async def _handle_execute_model_body(self, request: Dict) -> Dict:
         from .model_turnover import execution_refusal
         refusal = execution_refusal(request)
         if refusal is not None:
@@ -4528,26 +6043,80 @@ class DjinnServer:
         }
 
     async def _run_and_record_execution(
-        self, execution_key: tuple, execution_id: str, request: Dict
+        self, execution_key: tuple, execution_id: str, request: Dict,
+        *, v1_record: Optional[_V1RequestRecord] = None,
     ) -> Dict:
         """Execute once, atomically publish its outcome, then start retention."""
         try:
-            result = await self._run_with_qos(request)
-        except asyncio.CancelledError:
-            raise
+            if v1_record is not None:
+                result = await self._run_v1_owned(request, v1_record)
+            else:
+                result = await self._run_with_qos(request)
+        except asyncio.CancelledError as exc:
+            if v1_record is None:
+                raise
+            result = self._v1_error(
+                'REQUEST_CANCELLED', f'execution {execution_id} was cancelled')
         except Exception as exc:
             logger.error("Execution %s failed: %s", execution_id, exc)
             result = {'status': 'error', 'message': str(exc)}
 
-        async with self._task_lock:
-            self._pending_tasks.pop(execution_key, None)
-            self._task_results[execution_key] = result
-            logger.info("✅ Result stored for execution %s", execution_id)
+        if v1_record is None:
+            async with self._task_lock:
+                self._pending_tasks.pop(execution_key, None)
+                self._task_results[execution_key] = result
+                logger.info("✅ Result stored for execution %s", execution_id)
+            asyncio.create_task(self._cleanup_task(execution_key))
+            return result
+
+        # Recording a V1 outcome is not interruptible. A cancel delivered while
+        # this is parked on _task_lock used to destroy the task here, which lost
+        # the tombstone D6 requires for "cancellation during result insertion"
+        # and, worse, skipped the discharge below -- leaving an obligation that
+        # phase 2 waits on forever, an identifier that can never be reused, and
+        # an external CLOSE blocked on a phase 2 that will never complete.
+        # `_close_v1_session` cancels owners before it touches _task_lock, so it
+        # delivers the cancel into exactly this window.
+        #
+        # Shielding alone would be wrong: it lets the cancel propagate while the
+        # insertion is still in flight, so the discharge in `finally` could
+        # release the identifier before the outcome exists. The wait is
+        # therefore retried until the insertion is genuinely done.
+        insertion = asyncio.ensure_future(
+            self._store_v1_outcome(execution_key, execution_id, result))
+        try:
+            while not insertion.done():
+                try:
+                    await asyncio.shield(insertion)
+                except asyncio.CancelledError:
+                    if insertion.done():
+                        break
+        finally:
+            # Strictly after insertion: this discharge is what permits phase 2
+            # to mark the incarnation CLEANED, and CLEANED is what lets a newer
+            # incarnation take the public identifier. Discharging any earlier
+            # would let a replacement occupy the id while this outcome did not
+            # yet exist to be queried. No awaits here, so a second cancellation
+            # cannot strand it.
+            v1_record.cancel_deadline()
+            get_session_manager().discharge_terminal_obligation(v1_record.hold)
         asyncio.create_task(self._cleanup_task(execution_key))
         return result
 
+    async def _store_v1_outcome(self, execution_key, execution_id, result) -> None:
+        """Publish one V1 outcome atomically against the task registry."""
+        async with self._task_lock:
+            self._pending_tasks.pop(execution_key, None)
+            self._task_results[execution_key] = result
+            self._v1_requests.pop(execution_key, None)
+            logger.info("✅ Result stored for execution %s", execution_id)
+
     async def _handle_execute_with_breakpoint(self, request: Dict) -> Dict:
         """Handle breakpoint execution request - uses BreakpointExecutor."""
+        if request_lifetime_v1_enabled():
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'breakpoint execution is outside the V1 request-lifetime profile')
         try:
             from .breakpoint_executor import get_breakpoint_executor
             from .model_cache_v23 import get_model_cache_v23
@@ -4656,6 +6225,15 @@ class DjinnServer:
 
     async def _handle_resume_from_checkpoint(self, request: Dict) -> Dict:
         """Handle resume-from-checkpoint requests for activation steering."""
+        if request_lifetime_v1_enabled():
+            # Refused before any epoch or state mutation. This handler can
+            # reach _accept_request_epoch, which creates, advances and
+            # revives sessions, so refusing later would already have
+            # destroyed an in-flight V1 request or resurrected a retired
+            # identifier at its retired epoch (D2, D7).
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'resume-from-checkpoint is outside the V1 request-lifetime profile')
         try:
             from .breakpoint_executor import get_breakpoint_executor
             from .model_cache_v23 import get_model_cache_v23
@@ -4733,6 +6311,15 @@ class DjinnServer:
 
     async def _handle_execute_stage(self, request: Dict) -> Dict:
         """Execute a semantic stage (encoder/decoder) request."""
+        if request_lifetime_v1_enabled():
+            # Refused before any epoch or state mutation. This handler can
+            # reach _accept_request_epoch, which creates, advances and
+            # revives sessions, so refusing later would already have
+            # destroyed an in-flight V1 request or resurrected a retired
+            # identifier at its retired epoch (D2, D7).
+            return self._v1_error(
+                'REQUEST_LIFETIME_UNSUPPORTED',
+                'stage execution is outside the V1 request-lifetime profile')
         try:
             from .hybrid_executor import get_hybrid_executor, StageType
             from .model_cache_v23 import get_model_cache_v23

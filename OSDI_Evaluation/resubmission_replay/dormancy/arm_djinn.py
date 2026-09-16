@@ -52,7 +52,8 @@ class DjinnArm:
                  host_swap_pool_gb: Optional[float] = None,
                  ring_buffer_gb: Optional[float] = None,
                  prefetch: bool = True,
-                 lease_timeout_seconds: Optional[float] = None):
+                 lease_timeout_seconds: Optional[float] = None,
+                 attention: str = "sdpa"):
         self.name = "djinn_declared" if declare else "djinn_inferred"
         self.declare = declare
         # The plan declares this; it used to be dropped on the floor here, so
@@ -79,6 +80,15 @@ class DjinnArm:
         # lease. Declared here so the value used is recorded with the result
         # rather than inherited silently.
         self.lease_timeout_seconds = lease_timeout_seconds
+        # The intercepted client cannot pass attn_implementation, so the worker
+        # decides and the arm must say which. It used to be hard-coded to
+        # "eager", which is a real cost at these context lengths -- eager
+        # materialises the whole [heads, q, k] score matrix per layer, so a 4k
+        # prefill spends hundreds of ms and several GB of transient buffers
+        # that a fused kernel never allocates. The only code in the worker that
+        # REQUIRES eager is the hook-based continuation executor, which this
+        # arm never routes through. Recorded in the run's spec either way.
+        self.attention = attention
         self._endpoint = endpoint          # injected for tests; real client otherwise
         self._model = None
         self._sessions = {}
@@ -98,6 +108,7 @@ class DjinnArm:
                 kwargs["ring_buffer_gb"] = self.ring_buffer_gb
             if self.lease_timeout_seconds is not None:
                 kwargs["lease_timeout_seconds"] = self.lease_timeout_seconds
+            kwargs["attention"] = self.attention
             self._endpoint = _LiveDjinn(**kwargs)
         self._model, self._pids = self._endpoint.start(work)
 
@@ -240,7 +251,13 @@ class _LiveDjinn:
                  idle_threshold_seconds: float = 1.0,
                  ring_buffer_gb: Optional[float] = None,
                  prefetch: bool = True,
-                 lease_timeout_seconds: Optional[float] = None):
+                 lease_timeout_seconds: Optional[float] = None,
+                 attention: str = "sdpa"):
+        if attention not in {"eager", "sdpa"}:
+            raise ArmFailure(
+                f"unsupported attention implementation {attention!r}; the worker "
+                "accepts 'eager' or 'sdpa'")
+        self.attention = attention
         self.idle_detector = idle_detector
         self.host_swap_pool_gb = host_swap_pool_gb
         # Declared like the host pool. Left unset, server_main asks for 48 GB
@@ -327,7 +344,7 @@ class _LiveDjinn:
                    *(["--ring-buffer-gb", str(self.ring_buffer_gb)]
                      if self.ring_buffer_gb is not None else []),
                    "--registration-dtype", work.dtype,
-                   "--registration-attention", "eager",
+                   "--registration-attention", self.attention,
                    "--log-level", "warning"]
         if self.idle_detector:
             command += ["--enable-semantic-scheduler",
@@ -421,9 +438,19 @@ class _LiveDjinn:
         # its own rather than the one asked for. stop_on_eos is the counterpart
         # of vLLM's ignore_eos -- without it a turn can return fewer tokens than
         # the contract requires and the cell is refused for the wrong reason.
+        # session_prompt="full" declares what this arm actually sends: the whole
+        # conversation every turn, the same prompt the vLLM arms receive, so the
+        # comparison stays like-for-like. The server holds the session's token
+        # history, so it -- and only it -- can say which of those tokens are
+        # already in the cache; declaring "full" also makes a prompt that does
+        # NOT extend the history a refused request rather than a silently
+        # doubled context. The delta protocol is the other valid choice, but it
+        # would require this arm to track the cache/pending boundary out of
+        # every response, which is the server's job and not the workload's.
         hints = {"use_generate": True, "max_new_tokens": generated_tokens,
                  "do_sample": False, "stop_on_eos": False, "generation_response": True,
-                 "session_id": handle, "execution_phase": "llm_prefill"}
+                 "session_id": handle, "execution_phase": "llm_prefill",
+                 "session_prompt": "full"}
         result, metrics = self._loop.run_until_complete(
             self._manager.execute_model(model, {"input_ids": torch.tensor([prompt_ids])},
                                         hints=hints, return_metrics=True))

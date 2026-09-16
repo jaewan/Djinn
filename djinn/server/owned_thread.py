@@ -30,8 +30,11 @@ async def run_owned_thread(function: Callable[..., _T], /, *args, **kwargs):
             await asyncio.shield(future)
         except asyncio.CancelledError as exc:
             cancellation = exc
-        except BaseException:
+        except Exception:
             # Retrieve the terminal error below, after joining the worker.
+            # Not BaseException: GeneratorExit must propagate, or close() on a
+            # parked coroutine re-enters the await and then reads an
+            # unfinished future ("Result is not set").
             break
     try:
         result = future.result()

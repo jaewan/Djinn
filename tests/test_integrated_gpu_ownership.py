@@ -169,7 +169,7 @@ def test_cancelled_kv_evict_waits_for_fence_before_publication(monkeypatch):
     manager.stats["kv_bytes_pinned"] = 4
     entered, release = threading.Event(), threading.Event()
     mappings = {}
-    def swap(sid, value, device):
+    def swap(sid, value, device, ttl_seconds=None, deadline_probe=None):
         mappings[sid] = value.clone()
         entered.set()
         assert release.wait(5)  # Models the copy+fence completion boundary.

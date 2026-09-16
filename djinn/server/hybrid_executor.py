@@ -196,9 +196,30 @@ def run_generation_loop(model, gpu_inputs: Dict[str, Any],
     unfinished = torch.ones(input_ids.shape[0], dtype=torch.bool,
                             device=input_ids.device)
 
+    # Cooperative revocation. Without it a request's total deadline means
+    # nothing for the case that motivated it: a 70B generation blocks its thread
+    # for the whole run (the H1 incident measured 648.5 s), so no timer fires and
+    # no cancellation is delivered until it finishes on its own. Checking here
+    # makes the enforcement granularity one decode step instead of one request.
+    #
+    # The docstring above rejects per-token Python branches on CUDA tensors
+    # because they synchronise every step. That objection does not apply to this
+    # one: the callable inspects a monotonic clock and a flag, never device
+    # state, so it costs no sync. `stop_on_eos` already establishes that a
+    # conditional break is acceptable when it must decide to stop.
+    revocation_check = generation_params.get('_revocation_check')
+
     generated_ids = []
     model_output = None
     for _step in range(max_new_tokens):
+        if revocation_check is not None:
+            revoked = revocation_check()
+            if revoked:
+                # Stop issuing new work. Already-issued work is not abandoned:
+                # the caller still joins its terminal fence, because no CUDA
+                # kernel can be cancelled once launched.
+                stop_reason = str(revoked)
+                break
         model_output = model(input_ids=input_ids, past_key_values=past_key_values,
                              use_cache=True, return_dict=True)
         logits = model_output.logits[:, -1:, :]
@@ -396,6 +417,10 @@ class HybridExecutor:
         Returns:
             RemoteRefs (or skeletonized structure) if return_lazy=True, else concrete tensors
         """
+        from .completion_safe_launch import (
+            GpuCompletionUnknown, offloop_launch_requested, run_completion_safe)
+        offloop_launch = offloop_launch_requested(model, inputs, return_lazy=return_lazy)
+        completion_joined = False
         start_time = time.perf_counter()
         timing_breakdown = {}
         # The server serializes this region with its process-wide GPU guard.
@@ -491,77 +516,99 @@ class HybridExecutor:
             # on every exit path: a leaked hook would silently alter every later
             # request that reuses this cached model.
             activation_session = ActivationSession(gpu_model, activation_directives)
-            with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
-                exec_start = time.perf_counter()
-                with activation_session, torch.no_grad():
-                    # OSDI FIX: Support token-by-token generation with KV cache tracking
-                    # For semantic scheduler, we need KV caches to be extracted and stored
-                    generation_params = gpu_inputs.pop('_generation_params', None)
-                    if continuation_request is not None:
-                        if generation_params or activation_directives:
-                            from .continuation_contract import ContinuationError
-                            raise ContinuationError('mixed generation/activation directives')
-                        execution_output, continuation_result = continuation_executor.execute(
-                            gpu_model, gpu_inputs, owner=session_id,
-                            fingerprint=continuation_fingerprint, request=continuation_request)
-                    elif generation_params and hasattr(gpu_model, 'generate'):
-                        # ✅ FIXED: Use forward loop instead of generate() to capture KV cache
-                        logger.info(f"🎯 Using token-by-token forward loop with params: {generation_params}")
-                        
-                        from .generation_projection import run_generation_with_projection
-                        execution_output = run_generation_with_projection(
-                            gpu_model, gpu_inputs, generation_params)
+            def launch():
+                nonlocal execution_output, continuation_result, prepared_output, event_recorded
+                with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
+                    exec_start = time.perf_counter()
+                    with activation_session, torch.no_grad():
+                        # OSDI FIX: Support token-by-token generation with KV cache tracking
+                        # For semantic scheduler, we need KV caches to be extracted and stored
+                        generation_params = gpu_inputs.pop('_generation_params', None)
+                        if continuation_request is not None:
+                            if generation_params or activation_directives:
+                                from .continuation_contract import ContinuationError
+                                raise ContinuationError('mixed generation/activation directives')
+                            execution_output, continuation_result = continuation_executor.execute(
+                                gpu_model, gpu_inputs, owner=session_id,
+                                fingerprint=continuation_fingerprint, request=continuation_request)
+                        elif generation_params and hasattr(gpu_model, 'generate'):
+                            # ✅ FIXED: Use forward loop instead of generate() to capture KV cache
+                            logger.info(f"🎯 Using token-by-token forward loop with params: {generation_params}")
+
+                            from .generation_projection import run_generation_with_projection
+                            execution_output = run_generation_with_projection(
+                                gpu_model, gpu_inputs, generation_params)
+                        else:
+                            # Standard forward pass
+                            execution_output = gpu_model(**gpu_inputs)
+                    timing_breakdown['execution'] = (time.perf_counter() - exec_start) * 1000
+
+                    # TIER 3 OPTIMIZATION: Skip SRG analysis for decode phase (expensive and unnecessary)
+                    # Decode is a simple single-token operation with predictable memory pattern
+                    from djinn.core.types import ExecutionPhase
+                    if phase_enum == ExecutionPhase.LLM_DECODE:
+                        timing_breakdown['srg_analysis'] = 0.0
+                        logger.debug("Skipped SRG analysis for decode phase (optimization)")
                     else:
-                        # Standard forward pass
-                        execution_output = gpu_model(**gpu_inputs)
-                timing_breakdown['execution'] = (time.perf_counter() - exec_start) * 1000
+                        # ✅ Phase 3: Extract and analyze SRG for lifetime-based eviction (prefill only)
+                        try:
+                            from djinn.frontend.core.srg_view import build_srg_view
+                            srg_start = time.perf_counter()
+                            srg_nodes = build_srg_view(execution_output, max_nodes=1000)
 
-                # TIER 3 OPTIMIZATION: Skip SRG analysis for decode phase (expensive and unnecessary)
-                # Decode is a simple single-token operation with predictable memory pattern
-                from djinn.core.types import ExecutionPhase
-                if phase_enum == ExecutionPhase.LLM_DECODE:
-                    timing_breakdown['srg_analysis'] = 0.0
-                    logger.debug("Skipped SRG analysis for decode phase (optimization)")
-                else:
-                    # ✅ Phase 3: Extract and analyze SRG for lifetime-based eviction (prefill only)
-                    try:
-                        from djinn.frontend.core.srg_view import build_srg_view
-                        srg_start = time.perf_counter()
-                        srg_nodes = build_srg_view(execution_output, max_nodes=1000)
-                        
-                        # Analyze tensor lifetimes for eviction priority
-                        if self.phase_executor and self.phase_executor.lifetime_evictor and srg_nodes:
-                            # Build edges from DAG
-                            srg_edges = []
-                            for node in srg_nodes:
-                                node_id = node.get('id')
-                                for inp_id in node.get('input_ids', []):
-                                    srg_edges.append({
-                                        'source_id': inp_id,
-                                        'target_id': node_id,
-                                        'tensor_id': f"{inp_id}_{node_id}"
-                                    })
-                            
-                            self.phase_executor.lifetime_evictor.analyze_graph_lifetimes(srg_nodes, srg_edges)
-                            logger.debug(f"SRG lifetime analysis complete for {len(srg_nodes)} nodes")
-                        
-                        timing_breakdown['srg_analysis'] = (time.perf_counter() - srg_start) * 1000
-                    except Exception as e:
-                        logger.debug(f"SRG analysis error (non-critical): {e}")
+                            # Analyze tensor lifetimes for eviction priority
+                            if self.phase_executor and self.phase_executor.lifetime_evictor and srg_nodes:
+                                # Build edges from DAG
+                                srg_edges = []
+                                for node in srg_nodes:
+                                    node_id = node.get('id')
+                                    for inp_id in node.get('input_ids', []):
+                                        srg_edges.append({
+                                            'source_id': inp_id,
+                                            'target_id': node_id,
+                                            'tensor_id': f"{inp_id}_{node_id}"
+                                        })
 
-                skel_start = time.perf_counter()
-                if return_lazy:
-                    prepared_output = self._skeletonize(execution_output, session_id)
-                else:
-                    prepared_output = self._materialize_to_cpu(execution_output)
-                timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
+                                self.phase_executor.lifetime_evictor.analyze_graph_lifetimes(srg_nodes, srg_edges)
+                                logger.debug(f"SRG lifetime analysis complete for {len(srg_nodes)} nodes")
 
+                            timing_breakdown['srg_analysis'] = (time.perf_counter() - srg_start) * 1000
+                        except Exception as e:
+                            logger.debug(f"SRG analysis error (non-critical): {e}")
+
+                    skel_start = time.perf_counter()
+                    if return_lazy:
+                        prepared_output = self._skeletonize(execution_output, session_id)
+                    else:
+                        prepared_output = self._materialize_to_cpu(execution_output)
+                    timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
+
+                    if event:
+                        event.record(exec_stream)
+                        event_recorded = True
+
+            prepared_output = None
+            if offloop_launch:
+                # CUDA device/current stream are thread-local. The worker enters
+                # the captured device; launch enters this long-lived stream.
+                cuda_device = (exec_stream.device if exec_stream is not None
+                               else torch.cuda.current_device()) if torch.cuda.is_available() else None
+
+                def complete():
+                    nonlocal completion_joined
+                    if cuda_device is not None:
+                        # Ring hooks issue H2D on auxiliary streams. Join the
+                        # whole selected device after success OR partial launch,
+                        # so abandoned lookahead copies are also terminal.
+                        torch.cuda.synchronize(cuda_device)
+                    completion_joined = True
+
+                await run_completion_safe(launch, complete, cuda_device=cuda_device)
+            else:
+                launch()
                 if event:
-                    event.record(exec_stream)
-                    event_recorded = True
-
+                    await loop.run_in_executor(None, event.synchronize)
             if event:
-                await loop.run_in_executor(None, event.synchronize)
                 torch.cuda.current_stream().wait_event(event)
 
             cleanup_start = time.perf_counter()
@@ -612,16 +659,23 @@ class HybridExecutor:
             return prepared_output, metrics
         
         except BaseException as e:
+            if isinstance(e, GpuCompletionUnknown):
+                # The helper quarantines all launch owners; outer reservation
+                # and placement exits retain their charges. Do not reset VMU or
+                # abort captured state while issued GPU work is unjoined.
+                logger.critical("GPU completion unknown; worker restart required", exc_info=True)
+                raise
             # Ordinary forward/generation can fail after enqueuing reads but
             # before a block post-hook records slot completion. Finish issued
             # work before the caller releases the GPU guard: next-request
             # prefetch uses a different stream and may overwrite that slot.
             # This covers the selected execution stream, not failures during
             # earlier placement or recovery from a CUDA synchronization error.
-            if event_recorded:
-                event.synchronize()
-            elif exec_stream is not None:
-                exec_stream.synchronize()
+            if not completion_joined:
+                if event_recorded:
+                    event.synchronize()
+                elif exec_stream is not None:
+                    exec_stream.synchronize()
             if continuation_executor is not None:
                 if continuation_result and continuation_result.get('op') in {'capture', 'capture_heads'}:
                     continuation_executor.abort_capture(session_id, continuation_result['handle'])

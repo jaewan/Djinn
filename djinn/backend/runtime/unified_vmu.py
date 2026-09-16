@@ -528,9 +528,17 @@ class DataSegment(MemorySegment):
         corruption (a racecheck/synccheck hazard). We therefore issue a GPU
         synchronization *before* the arena becomes reusable, while still holding
         ``self.lock`` so no concurrent ``reserve_arena`` can grab the region
-        during the drain. If a per-session CUDA stream is supplied we drain just
-        that stream; otherwise we fall back to a device-wide barrier.
+        during the drain.
+
+        ``stream`` is refused rather than honoured: session work spans several
+        streams (compute, transfer, per-request exec, ring-hook auxiliary), so
+        draining any single one would let the others run into an arena that is
+        about to be reusable. See ``UnifiedVMU.free_session_data``.
         """
+        if stream is not None:
+            raise ValueError(
+                "free_session only supports a device-wide barrier; session work "
+                "is not confined to one stream")
         with self.lock:
             if session_id not in self.sessions:
                 return False
@@ -541,10 +549,7 @@ class DataSegment(MemorySegment):
             # on a machine where torch.cuda.is_available() is True for OTHER
             # devices; torch.cuda.synchronize(cpu_device) raises ValueError.
             if self.device.type == "cuda":
-                if stream is not None:
-                    stream.synchronize()
-                else:
-                    torch.cuda.synchronize(self.device)
+                torch.cuda.synchronize(self.device)
 
             arena = self.sessions.pop(session_id, None)
             if arena is None:
@@ -921,11 +926,11 @@ class UnifiedVMU:
     # Host (pinned) tier
     # ------------------------------------------------------------------
     def register_host_pool(self, name: str, nbytes: int) -> None:
-        """Declare a pinned-host allocation against the VMU's host tier.
+        """Declare a configured host-pool capacity, not allocated memory.
 
         Registration is declarative: the VMU does not own or allocate host
-        memory, it accounts for it so that device and host budgets are visible
-        in one place. Re-registering the same name replaces its size.
+        memory. Actual participating payload reservations are reported by the
+        shared host_memory ledger. Re-registering replaces the declared capacity.
         """
         if nbytes < 0:
             raise ValueError("host pool size must be non-negative")
@@ -943,6 +948,7 @@ class UnifiedVMU:
 
     @property
     def host_reserved_bytes(self) -> int:
+        """Compatibility sum of declared pool capacities; not live backing."""
         with self._host_lock:
             return sum(self._host_pools.values())
 
@@ -992,17 +998,60 @@ class UnifiedVMU:
         """Get a view of session data from the Data Segment."""
         return self.data_segment.get_session_view(session_id, offset, size, dtype)
 
-    def free_session_data(self, session_id: str, stream: Optional["torch.cuda.Stream"] = None) -> bool:
+    def protect_session_data(self, session_id: str, authority: object) -> None:
+        """Require the exact lifetime authority for a protected arena release."""
+        protected = getattr(self, "_protected_session_data", None)
+        if protected is None:
+            protected = self._protected_session_data = {}
+        current = protected.get(session_id)
+        if current is not None and current is not authority:
+            raise RuntimeError("session arena already has a different lifetime authority")
+        protected[session_id] = authority
+
+    def free_session_data(
+        self, session_id: str, stream: Optional["torch.cuda.Stream"] = None,
+        *, authority: object = None,
+    ) -> bool:
         """Free all data for a session.
 
-        WS-1c/M9: forwards an optional per-session CUDA stream to
-        ``DataSegment.free_session`` so in-flight kernels are drained before the
-        arena is reclaimed. With ``stream=None`` a device-wide synchronize is
-        used as the conservative barrier. Callers on the lease-expiry/recovery
-        path (SessionManager.kill_session) rely on this barrier to prevent
-        cross-session arena reuse corruption.
+        A device-wide synchronize is the barrier, and ``stream`` is refused.
+
+        WS-1c/M9 originally offered a per-session stream so only that stream
+        need drain. That is unsound in this runtime: work touching a session
+        arena is issued on several streams -- ``stream_compute`` and
+        ``stream_transfer``, a per-request ``exec_stream``, and ring weight
+        hooks that issue H2D on auxiliary streams -- and no session owns a
+        single one of them. Draining one stream would leave the others running
+        into an arena about to be handed to its next owner, which is the H1
+        hazard. ``hybrid_executor`` reached the same conclusion independently
+        and joins the whole device in its own terminal fence.
+
+        No caller has ever passed ``stream``. The parameter is kept so that
+        passing it fails loudly rather than being silently ignored, because the
+        failure it invites -- someone "optimizing" the device barrier into a
+        stream barrier -- reintroduces cross-session corruption that testing is
+        unlikely to catch.
+
+        The barrier is also not by itself sufficient. It fences work already
+        issued; nothing stops a still-live request from issuing more after it
+        returns. Preventing that is the lifetime authority's job: this call is
+        reached only once every exact resource borrow has been released, and
+        ``authority`` proves the caller is the coordinator that established it.
         """
-        return self.data_segment.free_session(session_id, stream=stream)
+        if stream is not None:
+            raise ValueError(
+                "free_session_data does not accept a per-session stream: session "
+                "work spans compute, transfer, per-request and ring-hook streams, "
+                "so only a device-wide barrier is sound here")
+        protected = getattr(self, "_protected_session_data", {})
+        expected = protected.get(session_id)
+        if expected is not None and authority is not expected:
+            raise RuntimeError(
+                "REQUEST_LIFETIME_ARENA_PROTECTED: exact cleanup authority required")
+        freed = self.data_segment.free_session(session_id)
+        if expected is not None:
+            protected.pop(session_id, None)
+        return freed
 
     # Stack Slab API
     def allocate_volatile(self, size_bytes: int, name: str = "") -> Tuple[int, torch.Tensor]:

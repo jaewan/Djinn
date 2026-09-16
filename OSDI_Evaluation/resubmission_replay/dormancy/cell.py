@@ -33,7 +33,8 @@ def build_arm(spec: dict):
                         host_swap_pool_gb=spec.get("host_swap_pool_gb"),
                         ring_buffer_gb=spec.get("ring_buffer_gb"),
                         prefetch=spec.get("prefetch", True),
-                        lease_timeout_seconds=spec.get("lease_timeout_seconds"))
+                        lease_timeout_seconds=spec.get("lease_timeout_seconds"),
+                        attention=spec.get("attention", "sdpa"))
     if kind.startswith("vllm"):
         # "vllm_kv_<name>" selects a connector when the spec does not name one.
         if kind.startswith("vllm_kv_") and not spec.get("connector"):

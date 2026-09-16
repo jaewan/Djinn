@@ -38,12 +38,115 @@ class KVSession:
     # that missing KV represents lost history. This fact is monotone within
     # one session incarnation and survives park/release of the resident copy.
     had_authoritative_kv: bool = False
+    # The tokens whose keys and values are IN kv_cache, as a 1-D CPU int64
+    # tensor -- the session's own record of what its cache covers.
+    #
+    # It exists because a continuation is only meaningful relative to a
+    # history. A client that restates the whole conversation (the natural
+    # thing to send, and what every OpenAI-shaped client does) is
+    # indistinguishable from one sending only new tokens unless the session
+    # can say what it already absorbed; without this the server appended the
+    # restated prompt BEHIND the cached one and the model answered on a
+    # doubled context. Cheap next to the cache it describes: 8 bytes per
+    # token against ~135 KB per token of fp16 KV for an 8B model.
+    #
+    # ``None`` means "history unknown" -- never "empty". Reconciliation must
+    # degrade rather than guess when it is None. It survives swap-out (host
+    # state either way) and dies with the session.
+    token_ids: Optional[Any] = field(default=None, repr=False, compare=False)
     # Guarded semantic requests may not adopt an unbound/older incarnation's KV.
     # This metadata identity is not a resource borrow or an expiry deferral.
     _publication_lease: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         self.had_authoritative_kv = bool(self.had_authoritative_kv or self.kv_cache is not None)
+
+
+#: Grace added to a lease's timeout when parking its state, so a resume that
+#: arrives at the very edge of the entitlement still finds its KV.
+_SWAP_TTL_SLACK_SECONDS = 60.0
+
+
+def _swap_ttl_for(session_id: str) -> Optional[float]:
+    """How long this session's parked KV may live, from its lease.
+
+    The lease is what promises the session it can come back; an age limit
+    shorter than that promise deletes exactly the state the promise covers.
+    ``None`` means "no age limit" -- correct when there is no lease to consult,
+    because the close path releases the host copy explicitly and a heuristic
+    would only ever be wrong in the direction that loses data.
+    """
+    try:
+        from djinn.server.session_manager import get_session_manager
+        lease = get_session_manager().sessions.get(session_id)
+    except Exception:  # pragma: no cover - defensive; no manager, no limit
+        logger.debug("Could not consult the lease for %s", session_id, exc_info=True)
+        return None
+    timeout = getattr(lease, "timeout_secs", None)
+    if timeout is None:
+        return None
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        return None
+    if not (timeout > 0) or timeout != timeout or timeout == float("inf"):
+        return None
+    return timeout + _SWAP_TTL_SLACK_SECONDS
+
+
+def _swap_deadline_probe_for(session_id: str):
+    """A callable giving this session's CURRENT parked-state deadline.
+
+    Read at reap time, not at park time, because a lease is renewable: a
+    dormant client that keeps heartbeating remains entitled to its state, and
+    a deadline frozen when the copy was parked would delete it out from under a
+    live session. The read is deliberately lock-free -- it runs on the swap
+    pool's thread while that pool holds its own lock, and taking the session
+    manager's lock from there would invert an existing lock order. A plain dict
+    lookup is atomic enough for a hint whose only effect is to postpone.
+    """
+    def probe() -> Optional[float]:
+        try:
+            from djinn.server.session_manager import get_session_manager
+            lease = get_session_manager().sessions.get(session_id)
+            if lease is None:
+                return None
+            timeout = float(getattr(lease, "timeout_secs", 0.0) or 0.0)
+            last = float(getattr(lease, "last_heartbeat", 0.0) or 0.0)
+            if timeout <= 0 or last <= 0 or timeout == float("inf"):
+                return None
+            return last + timeout + _SWAP_TTL_SLACK_SECONDS
+        except Exception:
+            return None
+
+    return probe
+
+
+def kv_seq_length(kv_cache) -> Optional[int]:
+    """Sequence length a materialized KV cache covers, or None if unknowable.
+
+    Used to cross-check a session's recorded history against the cache it
+    claims to describe. Returning None (rather than guessing 0) keeps the
+    caller honest: an unrecognized cache shape must degrade, not reconcile
+    against a fabricated length.
+    """
+    if kv_cache is None:
+        return None
+    try:
+        get_len = getattr(kv_cache, "get_seq_length", None)
+        if callable(get_len):
+            return int(get_len())
+        # Legacy format: tuple/list of per-layer (key, value); key is
+        # [batch, heads, seq, head_dim].
+        if isinstance(kv_cache, (tuple, list)) and kv_cache:
+            layer = kv_cache[0]
+            if isinstance(layer, (tuple, list)) and layer:
+                key = layer[0]
+                if torch.is_tensor(key) and key.dim() >= 3:
+                    return int(key.shape[-2])
+    except Exception:  # pragma: no cover - defensive; an odd cache is "unknown"
+        logger.debug("Could not determine KV sequence length", exc_info=True)
+    return None
 
 
 def _validate_publication_owner(sess, publication_guard):
@@ -176,6 +279,7 @@ class KVSessionManager:
         session_id: str,
         kv_cache: Any,
         *, publication_guard=None,
+        absorbed_token_ids: Any = None,
     ) -> KVSession:
         """
         Update KV cache for an existing session.
@@ -185,6 +289,13 @@ class KVSessionManager:
         Args:
             session_id: Session to update
             kv_cache: New KV cache tensor (may be on CPU or different GPU)
+            absorbed_token_ids: the FULL token history the new cache covers, as
+                a 1-D CPU int64 tensor -- not a delta. This mirrors what the
+                method does with the cache itself: replace, never append, so
+                the two cannot drift apart. ``None`` records the history as
+                unknown, which is the honest answer when the caller could not
+                compose it; a later continuation then declines to reconcile
+                rather than trimming against a guess.
             
         Returns:
             Updated KVSession
@@ -220,6 +331,9 @@ class KVSessionManager:
                     was_swapped = sess.is_swapped
                     old_resident_bytes = 0 if was_swapped else sess.bytes_used
                     sess.kv_cache = kv_gpu
+                    sess.token_ids = (
+                        absorbed_token_ids.detach().to("cpu").reshape(-1)
+                        if torch.is_tensor(absorbed_token_ids) else None)
                     sess.had_authoritative_kv = bool(sess.had_authoritative_kv or kv_gpu is not None)
                     sess.is_swapped = False
                     sess.bytes_used = new_bytes
@@ -593,10 +707,18 @@ class KVSessionManager:
                 return 0
             pool = get_swap_pool()
             source = sess.kv_cache
+            # Resolved HERE, not inside the fence thread: consulting the session
+            # manager takes its lock, and taking an unrelated lock from a thread
+            # that holds the GPU execution guard is how a bounded interleaving
+            # stops progressing.
+            swap_ttl = _swap_ttl_for(session_id)
+            swap_deadline_probe = _swap_deadline_probe_for(session_id)
 
             def swap_and_fence():
                 try:
-                    return pool.allocate_and_swap(session_id, source, sess.gpu_id)
+                    return pool.allocate_and_swap(
+                        session_id, source, sess.gpu_id, ttl_seconds=swap_ttl,
+                        deadline_probe=swap_deadline_probe)
                 finally:
                     # Even a failed enqueue can have issued earlier copies.
                     # Do not release the GPU guard over unfinished VMU reads.

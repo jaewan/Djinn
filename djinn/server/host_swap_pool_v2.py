@@ -17,6 +17,7 @@ Architecture:
 """
 
 import logging
+import math
 import os
 import threading
 import torch
@@ -42,7 +43,20 @@ MAX_SWAPPED_SESSIONS = 100  # floor; see DJINN_MAX_SWAPPED_SESSIONS
 # The default is therefore derived from the pool size, and never below the
 # historical floor.
 MIN_SWAPPED_SESSION_MB = 16.0
-MAX_SWAP_AGE_SECONDS = 600  # Force-expire swaps older than 10 minutes
+# FALLBACK expiry for a parked KV copy that arrives without a TTL of its own.
+#
+# It used to be an unconditional 600 s, and that number decided the outcome of
+# every dormancy experiment run against it: a session declaring a 600 s think
+# time had its parked state deleted at exactly the moment it was supposed to
+# come back, so "state survival" measured this constant rather than the
+# mechanism. A lease already says how long the session is entitled to exist;
+# that is the authority, and `allocate_and_swap(ttl_seconds=...)` is how the
+# caller passes it. ``None`` here means "no age-based expiry" -- the host copy
+# then lives until its session releases it, which the close path already does.
+#
+# Callers that genuinely have no lease (standalone harnesses) can still set
+# this, or DJINN_KV_SWAP_MAX_AGE_SECONDS, to get an age limit back.
+MAX_SWAP_AGE_SECONDS: Optional[float] = None
 DEFAULT_KV_HOST_POOL_GB = 32.0  # default; see DJINN_KV_HOST_POOL_GB
 
 
@@ -56,6 +70,35 @@ class SwapMapping:
     timestamp: float          # When swapped
     data_type: str = "tensor" # Type of data: "tensor", "tuple", or "dynamic_cache"
     completion_event: Optional[Any] = None  # CUDA event for async completion tracking
+    host_lease: Optional[Any] = None
+    # APPENDED, never inserted: callers construct this positionally, so a new
+    # field in the middle silently shifts every argument after it. Inserting
+    # this one ahead of `data_type` made `SwapMapping(..., "dynamic_cache")`
+    # land its type in `expires_at` and fall back to `data_type="tensor"`,
+    # which sends `restore_and_copy` down the wrong reconstruction branch --
+    # a corrupted restore, not a failed one, and only one of three positional
+    # call sites failed loudly enough to notice.
+    #
+    # Wall-clock deadline after which this copy may be reaped, or None for
+    # "not age-limited" (the session's lease governs it instead). This is a
+    # SNAPSHOT taken when the copy was parked; `deadline_probe` supersedes it
+    # whenever it can answer.
+    expires_at: Optional[float] = None
+    # Optional callable returning the session's CURRENT deadline, or None when
+    # it can no longer be determined. A lease is renewable: a dormant client
+    # that keeps heartbeating stays entitled to its state, and a deadline fixed
+    # at park time would delete that state out from under a live session --
+    # the same failure the fixed 600 s constant caused, with a different
+    # number. Evaluated at reap time, and never allowed to raise.
+    deadline_probe: Optional[Any] = None
+
+
+def _host_tensors(data):
+    if isinstance(data, torch.Tensor):
+        yield data
+    elif isinstance(data, (list, tuple)):
+        for item in data:
+            yield from _host_tensors(item)
 
 
 def _record_source_stream(data, stream) -> None:
@@ -170,7 +213,7 @@ class HostSwapPool:
     - Graceful degradation on errors
     """
     
-    def __init__(self, pool_size_gb: float = 32.0):
+    def __init__(self, pool_size_gb: float = 32.0, *, host_budget=None):
         """
         Initialize host swap pool (manages policy, not allocation).
         
@@ -194,6 +237,8 @@ class HostSwapPool:
         except (TypeError, ValueError):
             self.max_swapped_sessions = derived_cap
         self._lock = threading.Lock()
+        from djinn.backend.runtime.host_memory import get_host_memory_budget
+        self._host_budget = host_budget or get_host_memory_budget()
 
         # Declare this pinned pool against the VMU host tier so device and host
         # budgets are visible in one place. Best-effort: the pool is fully
@@ -240,9 +285,75 @@ class HostSwapPool:
             f"limit={pool_size_gb:.1f}GB, max_sessions={self.max_swapped_sessions}"
         )
     
+    @staticmethod
+    def _deadline_passed(mapping, now: float) -> bool:
+        """Has this park outlived its entitlement, as of right now?
+
+        The probe wins when it can answer, because the lease it reads may have
+        been renewed since the park. A probe that raises or cannot answer falls
+        back to the park-time snapshot rather than making the copy immortal.
+        """
+        deadline = mapping.expires_at
+        probe = getattr(mapping, "deadline_probe", None)
+        if probe is not None:
+            try:
+                current = probe()
+            except Exception:  # pragma: no cover - defensive; a probe is a hint
+                logger.debug("Swap deadline probe failed for %s",
+                             mapping.session_id[:12], exc_info=True)
+                current = None
+            if current is not None:
+                deadline = float(current)
+        return deadline is not None and deadline <= now
+
+    @staticmethod
+    def _expiry_for(ttl_seconds: Optional[float]) -> Optional[float]:
+        """Resolve a park's deadline: caller's TTL, else env, else fallback.
+
+        Order matters. The caller's TTL is derived from the session's own
+        lease and is the only one of the three that knows what this particular
+        session was promised, so it wins outright.
+        """
+        if ttl_seconds is not None:
+            try:
+                ttl = float(ttl_seconds)
+            except (TypeError, ValueError):
+                ttl = None
+            if ttl is not None and math.isfinite(ttl) and ttl > 0:
+                return time.time() + ttl
+            logger.warning(
+                "Ignoring unusable swap TTL %r; falling back to the pool default",
+                ttl_seconds)
+        raw = os.environ.get("DJINN_KV_SWAP_MAX_AGE_SECONDS")
+        if raw is not None:
+            try:
+                value = float(raw)
+                if math.isfinite(value) and value > 0:
+                    return time.time() + value
+            except ValueError:
+                pass
+            logger.warning(
+                "DJINN_KV_SWAP_MAX_AGE_SECONDS=%r is not a positive number; ignoring",
+                raw)
+        fallback = MAX_SWAP_AGE_SECONDS
+        if fallback is None:
+            return None
+        try:
+            fallback = float(fallback)
+        except (TypeError, ValueError):
+            return None
+        if math.isfinite(fallback) and fallback > 0:
+            return time.time() + fallback
+        return None
+
     def _cleanup_stale_swaps(self) -> int:
         """
-        Remove swaps older than MAX_SWAP_AGE_SECONDS.
+        Remove swaps whose own expiry has passed.
+
+        A mapping with ``expires_at is None`` is never reaped here: its session
+        holds a lease that outlives any age heuristic, and deleting the state
+        that lease exists to protect is precisely the defect this replaced.
+
         MUST be called with lock held.
         
         Returns:
@@ -251,13 +362,15 @@ class HostSwapPool:
         now = time.time()
         stale_sessions = [
             sid for sid, mapping in self.swapped_sessions.items()
-            if (now - mapping.timestamp) > MAX_SWAP_AGE_SECONDS
+            if self._deadline_passed(mapping, now)
         ]
         
         for sid in stale_sessions:
-            del self.swapped_sessions[sid]
+            mapping = self.swapped_sessions.pop(sid)
             self.stats["stale_cleanups"] += 1
-            logger.warning(f"Cleaned up stale swap: {sid[:12]} (age > {MAX_SWAP_AGE_SECONDS}s)")
+            logger.warning(
+                "Cleaned up expired swap: %s (parked %.0f s ago, TTL reached)",
+                sid[:12], now - mapping.timestamp)
         
         if stale_sessions:
             self.stats["current_swapped_mb"] = sum(
@@ -300,8 +413,10 @@ class HostSwapPool:
         # For anything else, raise error to caller
         return data, "unknown"
     
-    def allocate_and_swap(self, session_id: str, kv_cache_gpu, 
-                         gpu_device: int = 0) -> int:
+    def allocate_and_swap(self, session_id: str, kv_cache_gpu,
+                         gpu_device: int = 0,
+                         ttl_seconds: Optional[float] = None,
+                         deadline_probe: Optional[Any] = None) -> int:
         """
         Swap KV cache from GPU to pinned host memory.
         
@@ -372,6 +487,11 @@ class HostSwapPool:
                 logger.debug(f"Swapping {session_id[:12]}: size={size_mb:.1f}MB, type={data_type}")
                 
                 # ✅ Move structure to pinned CPU WITHOUT flattening
+                host_lease = self._host_budget.reserve(
+                    f'kv-swap:{session_id}', 'kv_swap', size_bytes)
+                for stream in (self.swap_stream, self.restore_stream):
+                    if stream is not None:
+                        host_lease.record_event(stream)
                 def move_to_cpu(data):
                     if isinstance(data, torch.Tensor):
                         # Make contiguous (no clone - contiguous() returns same tensor if already contiguous)
@@ -408,14 +528,18 @@ class HostSwapPool:
                     cpu_data = move_to_cpu(data_to_swap)
                 
                 # Step 5: Track the swap
+                host_lease.commit(_host_tensors(cpu_data))
                 mapping = SwapMapping(
                     session_id=session_id,
                     cpu_data=cpu_data,
                     size_bytes=size_bytes,
                     gpu_device=gpu_device,
                     timestamp=time.time(),
+                    expires_at=self._expiry_for(ttl_seconds),
+                    deadline_probe=deadline_probe,
                     data_type=data_type,
                     completion_event=swap_event,
+                    host_lease=host_lease,
                 )
                 self.swapped_sessions[session_id] = mapping
                 
