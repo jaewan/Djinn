@@ -76,7 +76,8 @@ class Workload:
 class TurnResult:
     session: int
     turn: int
-    submitted_at: float
+    submitted_at: float                   # when the turn became DUE (arrival)
+    dispatched_at: Optional[float] = None  # when the arm was actually called
     first_token_at: Optional[float] = None
     completed_at: Optional[float] = None
     generated_ids: List[int] = field(default_factory=list)
@@ -158,6 +159,26 @@ class CellResult:
             return None
         return sum(1 for t in resumable if t.reused_state is not None) / len(resumable)
 
+    def output_digest(self) -> Optional[str]:
+        """One digest over every turn's tokens, in a fixed order.
+
+        Two arms running the same workload must produce the same tokens. A
+        digest makes that comparable in one field without shipping every id
+        into a summary, and it is order-fixed so a difference means a different
+        output rather than a different traversal.
+        """
+        import hashlib
+
+        material = []
+        for turn in sorted(self.turns, key=lambda t: (t.session, t.turn)):
+            if turn.error:
+                return None          # an incomplete cell has nothing to compare
+            material.append(f"{turn.session}:{turn.turn}:"
+                            + ",".join(str(int(i)) for i in turn.generated_ids))
+        if not material:
+            return None
+        return hashlib.sha256("|".join(material).encode()).hexdigest()
+
     def to_json(self) -> dict:
         return dict(arm=self.arm, workload=self.workload_identity, sessions=self.sessions,
                     think_seconds=self.think_seconds, failure=self.failure,
@@ -167,9 +188,20 @@ class CellResult:
                     state_survival_coverage=self.state_survival_coverage(),
                     gpu_bytes_idle=self.gpu_bytes_idle,
                     notes=self.notes,
+                    # generated_ids are SAVED, and the digest alongside them is
+                    # what makes an output-equivalence gate possible at all.
+                    # Without them a cell records that a turn was fast and
+                    # reused state, and says nothing about whether it produced
+                    # the right tokens -- which is exactly how a continuation
+                    # defect that returned plausible-length wrong output
+                    # survived a whole campaign.
                     turns=[dict(session=t.session, turn=t.turn, latency=t.latency,
+                                queued_for=(None if t.dispatched_at is None
+                                            else t.dispatched_at - t.submitted_at),
                                 reused_state=t.reused_state, error=t.error,
-                                detail=t.detail) for t in self.turns])
+                                generated_ids=list(t.generated_ids),
+                                detail=t.detail) for t in self.turns],
+                    output_digest=self.output_digest())
 
 
 def write_cell(out: Path, result: CellResult) -> Path:

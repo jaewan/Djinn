@@ -177,6 +177,13 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
             while schedule and schedule[0].at <= now + BATCH_WINDOW_SECONDS:
                 due.append(heapq.heappop(schedule))
 
+            # The clock starts BEFORE the wake. `wake` is where the declared
+            # Djinn arm signals COMPUTE and restores its parked KV -- real work
+            # the client waits through. Starting it afterwards excluded Djinn's
+            # restore from every latency this campaign has reported, which is
+            # precisely the cost the experiment exists to weigh against vLLM's
+            # recompute.
+            dispatched = clock.now()
             for item in due:
                 waker = getattr(arm, "wake", None)
                 if waker is not None and item.turn > 0:
@@ -185,7 +192,6 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
             requests = [(handles[i.session], i.turn,
                          next_prompt(work, session_prompt(work, base_ids, i.session),
                                      generated[i.session])) for i in due]
-            submitted = clock.now()
             outcomes = turn_batch(arm, requests)
             completed = clock.now()
             if len(outcomes) != len(due):
@@ -195,7 +201,13 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
                 generated[item.session].extend(list(outcome.generated_ids)
                                                + turn_suffix(work, base_ids))
                 result.turns.append(TurnResult(
-                    session=item.session, turn=item.turn, submitted_at=submitted,
+                    # Response time, from when the turn became DUE. A turn held
+                    # behind an overrunning batch waited, and a client cannot
+                    # tell queueing from service; measuring from dispatch hid
+                    # exactly the delay a capacity experiment must surface as
+                    # load rises.
+                    session=item.session, turn=item.turn, submitted_at=item.at,
+                    dispatched_at=dispatched,
                     completed_at=completed, generated_ids=list(outcome.generated_ids),
                     reused_state=outcome.reused_state,
                     detail=_resume_detail(outcome.detail)))
