@@ -35,6 +35,11 @@ def build_arm(spec: dict):
                         prefetch=spec.get("prefetch", True),
                         lease_timeout_seconds=spec.get("lease_timeout_seconds"),
                         attention=spec.get("attention", "sdpa"))
+    if kind in ("process_per_session", "process_per_session_mps"):
+        # Arm A / A'. No options: the whole point is that it has none -- a
+        # private process per session, nothing shared, nothing tunable.
+        from .arm_process import ProcessArm
+        return ProcessArm(mps=kind.endswith("_mps"))
     if kind.startswith("vllm"):
         # "vllm_kv_<name>" selects a connector when the spec does not name one.
         if kind.startswith("vllm_kv_") and not spec.get("connector"):
