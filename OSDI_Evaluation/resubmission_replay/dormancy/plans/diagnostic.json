@@ -1075,5 +1075,7 @@
       "gpu_memory_utilization": 0.9,
       "host_tier_gb": 32.0
     }
-  ]
+  ],
+  "absolute_slo_seconds": 5.0,
+  "absolute_slo_rationale": "One bound for every arm, chosen before any arm ran and independent of all of them: 5.0 s p99 for a 32-token interactive turn. The per-arm SLO (3x the arm's own N=1 p99) is reported alongside, not instead -- it isolates capacity from constant factors, but it hands a slower arm a larger budget, so N_max under it is not comparable across arms."
 }

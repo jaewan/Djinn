@@ -127,6 +127,14 @@ class DjinnArm:
         began = time.perf_counter()
         generated = self._endpoint.execute(self._model, handle, prompt_ids,
                                            self._generated_tokens)
+        if turn > 0 and reused is None:
+            # No resume answer to reduce -- arm C' by construction, since it
+            # never signals. Fall back to what the server itself reported for
+            # this execution. Same vocabulary, same reduction, so C and C'
+            # remain comparable rather than one of them being unmeasurable.
+            reused = reduce_djinn_resume(
+                {"status": "ok",
+                 "kv_action": getattr(self._endpoint, "_last_kv_action", None)})
         state["turns"] += 1
         state["prior_prefix"] = len(prompt_ids)
         return TurnOutcome(generated_ids=generated, reused_state=reused,
@@ -456,6 +464,11 @@ class _LiveDjinn:
                                         hints=hints, return_metrics=True))
         if not torch.is_tensor(result):
             raise ArmFailure("public generation must return last-step logits")
+        # The server reports what it did with this session's state on every
+        # execution. Arm C learns it from its COMPUTE answer, but arm C' never
+        # signals, so this is the only source it has -- without it C' cannot
+        # report state survival at all and the metric silently reads None.
+        self._last_kv_action = (metrics or {}).get("kv_state_action")
         returned = metrics.get("session_id")
         if isinstance(returned, str) and returned and returned != handle:
             # Identity matters beyond bookkeeping: go_idle and wake signal by

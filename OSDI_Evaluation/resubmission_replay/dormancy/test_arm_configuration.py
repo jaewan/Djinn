@@ -22,6 +22,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dormancy.arm_djinn import DjinnArm, _LiveDjinn, ArmFailure
 from dormancy.cell import build_arm
+from dormancy.workload import Workload
+
+WORK_FOR_SURVIVAL = Workload(sessions=1, turns=3, think_seconds=0.0,
+                             prompt_tokens=4, generated_tokens=1,
+                             suffix_tokens=1, model="stub", revision="0" * 40)
 
 
 def test_the_arm_defaults_to_the_fused_kernel():
@@ -90,3 +95,60 @@ def test_the_arm_declares_that_it_restates_the_whole_conversation():
     assert '"session_prompt": "full"' in hints, (
         "the arm no longer tells the server that its prompt restates the "
         "session's history")
+
+
+# --- C' must be able to report state survival at all -------------------------
+
+def test_the_arm_falls_back_to_the_servers_own_kv_report(monkeypatch):
+    """Arm C' never signals, so it has no resume answer to reduce.
+
+    Before this, state_survival for C' was always None -- the harness was right
+    to refuse to guess, but the consequence was that the arm built to answer
+    "Djinn is told when sessions go idle" could not report the one metric the
+    comparison turns on. The server always knew what it did with the session's
+    state; it simply never said so on an ordinary execution.
+    """
+    from dormancy.arm_djinn import DjinnArm
+
+    class _Endpoint:
+        def __init__(self):
+            self._last_kv_action = None
+            # One per execute() call, and turn 0 consumes the first.
+            self._answers = ["already_resident", "restored", "no_kv_state"]
+
+        def start(self, work):
+            return object(), [1]
+
+        def execute(self, model, handle, prompt_ids, generated_tokens):
+            self._last_kv_action = self._answers.pop(0)
+            return [7]
+
+    arm = DjinnArm(declare=False, endpoint=_Endpoint())      # arm C'
+    arm.setup(WORK_FOR_SURVIVAL)
+    handle = arm.open_session(0)
+
+    arm.turn(handle, 0, [1, 2, 3])                            # turn 0: nothing to reuse
+    kept = arm.turn(handle, 1, [1, 2, 3, 7])
+    assert kept.reused_state is True, (
+        "C' reported no survival answer even though the server said 'restored'")
+    lost = arm.turn(handle, 2, [1, 2, 3, 7, 8])
+    assert lost.reused_state is False, "a lost session must read as lost, not unknown"
+
+
+def test_turn_zero_still_has_no_survival_answer(monkeypatch):
+    """Turn 0 has nothing to resume; claiming otherwise flatters every arm."""
+    from dormancy.arm_djinn import DjinnArm
+
+    class _Endpoint:
+        _last_kv_action = "already_resident"
+
+        def start(self, work):
+            return object(), [1]
+
+        def execute(self, *a, **k):
+            return [7]
+
+    arm = DjinnArm(declare=False, endpoint=_Endpoint())
+    arm.setup(WORK_FOR_SURVIVAL)
+    handle = arm.open_session(0)
+    assert arm.turn(handle, 0, [1, 2]).reused_state is None

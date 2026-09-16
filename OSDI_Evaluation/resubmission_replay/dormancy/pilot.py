@@ -272,6 +272,21 @@ def run_pilot(plan_path: Path, out: Path, *,
     repo = Path(plan.get("repo", Path(__file__).resolve().parents[3])).resolve()
     base_ids = plan["base_ids"]
     base = Workload(**plan["workload"])
+    if plan.get("absolute_slo_seconds") is None:
+        # search.py's own contract: the per-arm SLO "isolates capacity from raw
+        # speed, and it has a cost -- arms are then held to different absolute
+        # latencies -- so an absolute SLO is reported alongside it rather than
+        # instead of it." The T600 pilot omitted it, and the result was an arm
+        # comparison in which Djinn was judged against 18.68 s and vLLM against
+        # 4.64 s purely because Djinn was slower at N=1. A reader cannot tell
+        # capacity from slowness in that table. The safeguard is therefore
+        # required rather than documented: choose the number before the arms
+        # run, and record it in the plan.
+        raise SystemExit(
+            "plan must set absolute_slo_seconds: the per-arm SLO holds each arm "
+            "to its own N=1 latency, so without a fixed SLO alongside it a "
+            "slower arm is handed a larger budget and its N_max is not "
+            "comparable. Pick one absolute bound for every arm and record it.")
     budget = Budget(**plan.get("budget", {}))
     summary = {"workload_identity": base.identity(), "think_seconds": base.think_seconds,
                "arms": {}}

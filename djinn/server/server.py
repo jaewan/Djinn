@@ -5201,6 +5201,17 @@ class DjinnServer:
                 # failure (DIRECTION_MEMO item 11) -- confirmed live: a
                 # djinn N=80 trial got stuck with has_kv==1 for its entire
                 # duration while every other session hit this rejection.
+                # What the server did with this session's state, reported back
+                # on every execution. Until now the only way a client could
+                # learn this was the answer to an explicit COMPUTE signal --
+                # which meant an arm that does NOT signal (inferred dormancy)
+                # could never measure state survival at all, and the harness
+                # correctly reported None rather than guess. The server always
+                # knew; it simply never said.
+                request['_kv_state_action'] = (
+                    'restored' if restore_task is not None
+                    else 'already_resident' if kv_session.kv_cache is not None
+                    else 'no_kv_state')
                 inputs, state_error = _bind_session_kv(
                     inputs,
                     kv_session,
@@ -5441,6 +5452,9 @@ class DjinnServer:
                 'vmu_total_mb': vmu_stats.get('vmu_total_allocated_mb', 0.0),
                 'plan_summary': getattr(execution_metrics, 'plan_summary', None),
                 'qos_class': request.get('_resolved_qos_class', self._default_qos_class.value),
+                # restored / already_resident / no_kv_state, or None when this
+                # execution was not a session continuation at all.
+                'kv_state_action': request.get('_kv_state_action'),
             }
             timing_breakdown = getattr(execution_metrics, 'timing_breakdown', None)
             if timing_breakdown:
