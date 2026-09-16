@@ -54,6 +54,14 @@ class KVSession:
     # degrade rather than guess when it is None. It survives swap-out (host
     # state either way) and dies with the session.
     token_ids: Optional[Any] = field(default=None, repr=False, compare=False)
+    # True when `token_ids` was RECOVERED from a client's declared full prompt
+    # rather than composed from tokens this server actually fed. It is then a
+    # trusted claim, not a verified fact, and it stays trusted for the rest of
+    # the session because nothing can ever confirm the prefix after the fact.
+    # A trusted history may be used to TRIM (helpful, and right whenever the
+    # client told the truth) but never to REFUSE, since refusing on unverified
+    # grounds rejects a legitimate request.
+    token_ids_trusted: bool = False
     # Guarded semantic requests may not adopt an unbound/older incarnation's KV.
     # This metadata identity is not a resource borrow or an expiry deferral.
     _publication_lease: Any = field(default=None, repr=False, compare=False)
@@ -100,10 +108,18 @@ def _swap_deadline_probe_for(session_id: str):
     Read at reap time, not at park time, because a lease is renewable: a
     dormant client that keeps heartbeating remains entitled to its state, and
     a deadline frozen when the copy was parked would delete it out from under a
-    live session. The read is deliberately lock-free -- it runs on the swap
-    pool's thread while that pool holds its own lock, and taking the session
-    manager's lock from there would invert an existing lock order. A plain dict
-    lookup is atomic enough for a hint whose only effect is to postpone.
+    live session. The read is deliberately lock-free. It runs under the swap
+    pool's own lock, on whatever thread called `allocate_and_swap`, and taking
+    another subsystem's lock from there would create a new ordering edge
+    between the pool and the session manager where none exists today -- the
+    only order in place is kv_manager -> pool, via `release_session`. A plain
+    dict lookup is atomic enough for a hint whose sole effect is to postpone a
+    reap; the worst a racing write can do is cost one extra dormancy.
+
+    (An earlier version of this comment claimed the lock would "invert an
+    existing lock order". That was an overclaim: no session_manager -> pool
+    order is demonstrable. The reason to stay lock-free is to avoid creating
+    one, which is sufficient on its own.)
     """
     def probe() -> Optional[float]:
         try:
@@ -280,6 +296,7 @@ class KVSessionManager:
         kv_cache: Any,
         *, publication_guard=None,
         absorbed_token_ids: Any = None,
+        history_trusted: bool = False,
     ) -> KVSession:
         """
         Update KV cache for an existing session.
@@ -334,6 +351,11 @@ class KVSessionManager:
                     sess.token_ids = (
                         absorbed_token_ids.detach().to("cpu").reshape(-1)
                         if torch.is_tensor(absorbed_token_ids) else None)
+                    # Trust is inherited: a history composed on top of an
+                    # unverified prefix is itself unverified.
+                    sess.token_ids_trusted = bool(
+                        sess.token_ids is not None
+                        and (history_trusted or sess.token_ids_trusted))
                     sess.had_authoritative_kv = bool(sess.had_authoritative_kv or kv_gpu is not None)
                     sess.is_swapped = False
                     sess.bytes_used = new_bytes

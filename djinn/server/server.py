@@ -415,6 +415,7 @@ def _reconcile_continuation_prompt(bound: Dict, kv_session, cache_obj,
                 "resume reconciliation.",
                 kv_session.session_id[:12], recovered)
             bound["_djinn_recovered_prompt"] = ids
+            bound["_djinn_history_trusted"] = True
             bound["input_ids"] = ids[:, recovered:]
             bound["_djinn_trimmed_prefix"] = recovered
             return _strip_stale_positions(bound, kv_session,
@@ -455,6 +456,19 @@ def _reconcile_continuation_prompt(bound: Dict, kv_session, cache_obj,
 
     if not restates:
         if declared_full:
+            if getattr(kv_session, "token_ids_trusted", False):
+                # The history was recovered from a client claim, never verified
+                # against tokens this server fed. A prompt that does not extend
+                # it is evidence the claim was wrong -- not grounds to reject
+                # the request. Drop the discredited history and continue
+                # unreconciled; the next turn can recover again from scratch.
+                logger.warning(
+                    "Session %s: its recovered (unverified) %d-token history "
+                    "does not match this prompt; discarding the history and "
+                    "continuing unreconciled rather than refusing on a claim.",
+                    kv_session.session_id[:12], prefix_len)
+                bound["_djinn_discredited_history"] = True
+                return bound, None
             return _continuation_error(
                 kv_session, "SESSION_STATE_MISMATCH", "prompt_does_not_extend_history",
                 f"was sent a full prompt of {total} tokens that does not begin "
@@ -507,12 +521,23 @@ def _strip_stale_positions(bound: Dict, kv_session, total: int, prefix_len: int)
     for key in ("position_ids", "cache_position"):
         value = bound.get(key)
         if torch.is_tensor(value) and value.shape[-1] == total:
+            # Removing something the client sent, so say so: a caller using a
+            # non-standard position scheme needs to know the server replaced it
+            # with the cache-derived one rather than honouring it.
+            logger.warning(
+                "Session %s: %s was built for the untrimmed prompt (%d) and is "
+                "now both the wrong length and the wrong values; dropping it so "
+                "the model derives positions from the cache.",
+                kv_session.session_id[:12], key, total)
             bound.pop(key)
     for key in ("attention_mask", "token_type_ids"):
         value = bound.get(key)
-        if torch.is_tensor(value) and value.dim() == 2 and value.shape[1] != prefix_len + (total - prefix_len):
-            # Only a mask that describes neither the full prompt nor the KV
-            # length is unusable; leave the well-formed case untouched.
+        # After trimming, KV length == prefix + new == the original prompt
+        # length, so a well-formed mask is exactly `total` long. (An earlier
+        # version wrote this as `prefix_len + (total - prefix_len)` to show the
+        # derivation, which reads as though it accepts two different lengths.)
+        if torch.is_tensor(value) and value.dim() == 2 and value.shape[1] != total:
+            # A mask of any other length describes a different span.
             logger.warning(
                 "Session %s: %s has length %d, which describes neither the "
                 "prompt (%d) nor the cache plus new tokens; dropping it rather "
@@ -5331,7 +5356,9 @@ class DjinnServer:
                             publication_guard=session_publication_guard,
                             absorbed_token_ids=self._absorbed_token_ids(
                                 kv_session, inputs, execution_result, kv_cache,
-                                reconciliation=reconciliation))
+                                reconciliation=reconciliation),
+                            history_trusted=bool(
+                                reconciliation.get('_djinn_history_trusted')))
                         logger.debug(f"✅ KV cache stored for session {session_id[:12]}")
                     except SessionLeaseInvalid:
                         raise

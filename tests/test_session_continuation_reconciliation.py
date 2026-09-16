@@ -682,3 +682,82 @@ async def test_reconciliation_metadata_never_reaches_the_model(monkeypatch):
     assert not leaked, (
         f"reconciliation metadata was handed to the model as kwargs: {leaked}")
     assert "past_key_values" in seen_keys[1], "the second turn was not a continuation"
+
+
+# --- a recovered history is trusted, not verified ------------------------------
+
+def test_a_recovered_history_may_trim_but_may_never_refuse(caplog):
+    """Recovery must not launder an unverified claim into a verified fact.
+
+    Found by reviewing the recovery path rather than by a failing test. A
+    history recovered from a client's declared full prompt is a *claim*: the
+    server never fed those prefix tokens and cannot confirm them. The first
+    version recorded it exactly like a composed history, so the session then
+    issued hard `SESSION_STATE_MISMATCH` refusals on the strength of it — and
+    the earlier claim that recovery is "never worse than degrading" was wrong
+    in precisely that respect, because degrading stays loudly unverified
+    forever while this wears a verified badge.
+
+    A trusted history may still TRIM, which is right whenever the client told
+    the truth. It may not REFUSE.
+    """
+    session = _session(HISTORY)
+    session.token_ids_trusted = True
+    divergent = list(range(900, 960))
+
+    with caplog.at_level(logging.WARNING, logger="djinn.server.server"):
+        bound, error = _bind({"input_ids": torch.tensor([divergent])},
+                             session, prompt_mode="full")
+
+    assert error is None, (
+        "a request was rejected on the strength of a history nobody verified")
+    assert bound["input_ids"].tolist() == [divergent], "nothing may be trimmed"
+    assert bound.get("_djinn_discredited_history") is True
+    assert any("unverified" in r.getMessage() for r in caplog.records), caplog.text
+
+    # A *verified* history still refuses, which is the whole point of recording one.
+    session.token_ids_trusted = False
+    bound, error = _bind({"input_ids": torch.tensor([divergent])},
+                         session, prompt_mode="full")
+    assert bound is None and error["code"] == "SESSION_STATE_MISMATCH"
+
+
+@pytest.mark.asyncio
+async def test_trust_is_inherited_by_every_history_built_on_it():
+    """A history composed on top of an unverified prefix is itself unverified."""
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+
+    manager = KVSessionManager()
+    manager._move_structure_to_device = lambda data, device: data
+    session = await manager.get_or_create("t", 0)
+
+    await manager.update_kv("t", _cache(4), absorbed_token_ids=torch.tensor([1, 2, 3, 4]))
+    assert session.token_ids_trusted is False, "a composed history is verified"
+
+    await manager.update_kv("t", _cache(4), absorbed_token_ids=torch.tensor([1, 2, 3, 4]),
+                            history_trusted=True)
+    assert session.token_ids_trusted is True
+
+    # Inherited: the next turn composes on top of the trusted prefix.
+    await manager.update_kv("t", _cache(6), absorbed_token_ids=torch.tensor([1, 2, 3, 4, 5, 6]))
+    assert session.token_ids_trusted is True, (
+        "trust must propagate; nothing can retroactively verify the prefix")
+
+    # Cleared with the history itself.
+    await manager.update_kv("t", _cache(6))
+    assert session.token_ids is None and session.token_ids_trusted is False
+
+
+def test_the_recovery_path_marks_what_it_recorded_as_trusted():
+    """Pin the wiring: recovery must flag the history it hands downstream."""
+    session = _session(None, cache_len=len(HISTORY))
+    bound, error = _bind({"input_ids": torch.tensor([HISTORY + NEW])},
+                         session, prompt_mode="full")
+    assert error is None
+    assert bound.get("_djinn_history_trusted") is True, (
+        "a recovered history would be recorded as if it had been verified")
+
+    import inspect
+    source = inspect.getsource(server_module.DjinnServer._execute_model_impl)
+    assert "history_trusted=bool(" in source, (
+        "the trust flag no longer reaches update_kv")
