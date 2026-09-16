@@ -1863,3 +1863,169 @@ def test_restore_join_is_awaited_in_suppress_mode():
                        for k in node.keywords)
         found.append(suppress)
     assert found == [True], f"restore join wraps: {found}"
+
+
+# --- R27: independent review of 228b9fc ---------------------------------------
+@pytest.mark.asyncio
+async def test_cancelling_close_does_not_strand_the_session(harness):
+    """Close ownership must begin with the transition, not after the drain.
+
+    `_close_v1_session` calls `begin_close` -- which moves the lease into
+    CLOSE_DRAINING -- then cancels the request owners and AWAITS them, and only
+    afterwards creates the independently owned cleanup task. A cancellation
+    landing in that await leaves the session draining with its arena allocated
+    and nobody responsible for finishing: the owners are gone, no close task
+    exists, and the lease monitor deliberately skips CLOSE_DRAINING candidates,
+    so nothing ever reclaims it.
+
+    Reported by an independent review of 228b9fc and reproduced here.
+    """
+    entered, release = asyncio.Event(), asyncio.Event()
+    owner_parked = asyncio.Event()
+
+    async def body(request):
+        request["_v1_hold"].grant_started()
+        harness.vmu.touch("s", who="model_entry")
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            owner_parked.set()
+            # Slow to die, so the closer is still inside its owner gather when
+            # the cancellation arrives.
+            await asyncio.sleep(0.3)
+            raise
+        return {"status": "success", "result": "ok"}
+
+    harness.server._execute_model_impl = body
+    await harness.start_cleanup_loop()
+    try:
+        queued = await harness.server._handle_execute_model(
+            {"session_id": "s", "epoch": 1, "fingerprint": "fp", "inputs": {},
+             "_async_mode": True, "execution_id": "e1"})
+        assert queued["status"] == "queued"
+        await asyncio.wait_for(entered.wait(), 2)
+
+        lease = harness.manager.sessions["s"]
+        closer = asyncio.create_task(
+            harness.server._close_v1_session("s", 1, expected_lease=lease))
+        await asyncio.wait_for(owner_parked.wait(), 2)   # inside the owner gather
+        closer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closer
+
+        # Whoever owns the close must still finish it.
+        for _ in range(400):
+            if "s" not in harness.vmu.live_generations():
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        release.set()
+        await harness.stop_cleanup_loop()
+
+    assert "s" not in harness.vmu.live_generations(), (
+        "the arena is still allocated after a cancelled CLOSE; the session is "
+        f"stranded in {harness.manager.sessions['s'].state} and the monitor "
+        "excludes that state, so nothing will ever reclaim it")
+
+
+def test_a_retained_output_needing_no_copy_is_still_charged():
+    """Accounting must cover the payload, not only detachment's copies.
+
+    `_reserve_v1_output_charge` sized the copy plan and returned early when the
+    plan copied nothing. An ordinary forward's largest tensor is its logits,
+    which the caching allocator already owns and which no arena release can
+    invalidate -- so it needs no copy, was charged nothing, and was then held
+    for the whole retention window. Avoiding the copy is right; excluding the
+    payload from the budget is not.
+    """
+    import torch
+
+    class _Vmu:
+        """A VMU whose arena covers nothing, so nothing needs copying."""
+        def get_session_data_span(self):
+            return None
+
+    plan = server_module._plan_v1_detach({"logits": torch.zeros(4096)}, None)
+    plan.conservative = False          # allocator-owned: detachment copies nothing
+    plan.views.clear()
+    plan.cuda_bytes = plan.host_bytes = 0
+
+    value = {"logits": torch.zeros(4096, dtype=torch.float32)}      # 16 KiB
+    cuda, host = server_module._v1_retained_footprint(value, plan)
+    assert plan.cuda_bytes == 0 and plan.host_bytes == 0, "premise: nothing to copy"
+    assert host == 4096 * 4, (
+        f"a retained 16 KiB payload was accounted as {host} bytes; an output "
+        "that needs no copy still occupies memory while it is retained")
+
+
+def test_two_views_of_one_allocation_are_charged_once():
+    """Unique storage only -- charging each view would refuse owners that fit."""
+    import torch
+
+    plan = server_module._plan_v1_detach({}, None)
+    plan.conservative = False
+    plan.views.clear()
+
+    base = torch.zeros(4096, dtype=torch.float32)
+    value = {"a": base[:100], "b": base[100:200], "whole": base}
+    _, host = server_module._v1_retained_footprint(value, plan)
+    assert host == base.untyped_storage().nbytes(), (
+        f"three views of one 16 KiB allocation were charged {host} bytes")
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_check_reaches_a_normal_generation_request(harness, monkeypatch):
+    """Through the real path, not by injecting the hook into the inputs.
+
+    `install_v1_revocation` wrote into `request['inputs']['_generation_params']`
+    and ran BEFORE `_execute_model_impl` builds that dict from top-level hints
+    -- which is the shape every real generation client sends. So the per-token
+    check was absent from exactly the requests it exists for, and ordinary
+    generation could run past its deadline to completion. Every control for it
+    injected the hook directly and so could not see the gap.
+    """
+    import contextlib
+    from types import SimpleNamespace
+
+    import djinn.server.model_cache_v23 as model_cache_module
+    import djinn.server.hybrid_executor as executor_module
+
+    seen = {}
+
+    class _Cache:
+        def get_model(self, fingerprint):
+            return object()
+
+        @contextlib.contextmanager
+        def placement_lease(self, fingerprint, expected_model=None):
+            yield
+
+    class _Executor:
+        async def execute_with_lazy_outputs(self, *, model, inputs, session_id,
+                                            return_lazy, execution_phase):
+            params = inputs.get('_generation_params') or {}
+            seen['revocation'] = params.get('_revocation_check')
+            return ({"generated_ids": None},
+                    SimpleNamespace(memory_peak_mb=0.0, duration_ms=0.0))
+
+    for module in (model_cache_module, server_module):
+        monkeypatch.setattr(module, "get_model_cache_v23", lambda: _Cache(), raising=False)
+    for module in (executor_module, server_module):
+        monkeypatch.setattr(module, "get_hybrid_executor", lambda: _Executor(), raising=False)
+    monkeypatch.setattr(server_module, "get_vmu",
+                        lambda: SimpleNamespace(get_stats=lambda: {}), raising=False)
+    harness.server.capabilities = None
+
+    # A normal generation request through the real V1 entry point, so a hold
+    # exists: top-level hints, no pre-built _generation_params dict.
+    await harness.server._handle_execute_model({
+        "session_id": "s", "_session_id": "s", "epoch": 1, "fingerprint": "fp",
+        "inputs": {}, "execution_id": "e1",
+        "use_generate": True, "max_new_tokens": 8,
+    })
+
+    assert callable(seen.get('revocation')), (
+        "the generation loop was handed no revocation check, so a deadline "
+        "cannot stop this request between tokens -- it can only be noticed "
+        "after the work is already done")

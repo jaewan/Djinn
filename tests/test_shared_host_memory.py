@@ -152,7 +152,8 @@ def test_immutable_weights_keep_original_storage_after_parameter_rebinding():
     expected = model.weight.detach().clone()
     state = model.state_dict()
     budget = HostMemoryBudget(16)
-    source = ImmutableHostWeights(digest_state_dict(state, 'full'), state, budget=budget)
+    source = ImmutableHostWeights(digest_state_dict(state, 'full'), state,
+                                 digest_mode='full', budget=budget)
     model.weight.data = torch.zeros_like(model.weight)
     source.validate(verify_bytes=True)
     assert torch.equal(source.tensors['weight'], expected)
@@ -164,7 +165,8 @@ def test_immutable_weights_detect_raw_data_mutation():
     from djinn.backend.runtime.host_weights import ImmutableHostWeights
     from djinn.server.model_cache_v23 import digest_state_dict
     state = {'w': torch.ones(4)}
-    source = ImmutableHostWeights(digest_state_dict(state, 'full'), state, budget=HostMemoryBudget(16))
+    source = ImmutableHostWeights(digest_state_dict(state, 'full'), state,
+                                 digest_mode='full', budget=HostMemoryBudget(16))
     source.tensors['w'].data[0] = 9
     with pytest.raises(RuntimeError, match='content changed'):
         source.validate(verify_bytes=True)

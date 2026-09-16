@@ -105,6 +105,11 @@ def _v1_view_signature(tensor):
             tensor.dtype, str(tensor.device))
 
 
+#: Distinguishes "no retained value supplied" from a value that is legitimately
+#: None, so the charge falls back to the plan only when it truly has nothing.
+_V1_NO_VALUE = object()
+
+
 class _V1DetachPlan:
     """What a response must copy to survive its session's arena release.
 
@@ -174,6 +179,52 @@ def _walk_v1_tensors(value, visit):
     if isinstance(value, list):
         return [_walk_v1_tensors(item, visit) for item in value]
     return value
+
+
+def _v1_retained_footprint(value, plan: "_V1DetachPlan") -> tuple:
+    """Bytes a retained response actually occupies, as (cuda, host).
+
+    The charge used to cover only what detachment would COPY, and returned
+    early when the plan copied nothing. That misses the common case: an
+    ordinary forward's largest tensor is its logits, which the caching
+    allocator already owns, so no copy is needed -- and it is then held for the
+    whole retention window, unaccounted. Avoiding an unnecessary copy is right;
+    excluding the payload from the budget is not, because the design requires
+    continuous ownership and accounting of every retained payload.
+
+    Unique storage only. Two views of one allocation cost one allocation, and
+    charging each would refuse owners that fit. A tensor the plan will copy is
+    counted at its own size, because the copy is a fresh compact allocation
+    rather than a share of the arena it came from.
+    """
+    cuda = host = 0
+    seen = set()
+
+    def visit(tensor):
+        nonlocal cuda, host
+        try:
+            if plan.needs_copy(tensor):
+                # Becomes its own allocation; the arena storage it aliases now
+                # is not what will be retained.
+                nbytes = int(tensor.numel()) * int(tensor.element_size())
+                key = ("copy", id(tensor))
+            else:
+                storage = tensor.untyped_storage()
+                key = (tensor.device.type, tensor.device.index, storage.data_ptr())
+                nbytes = int(storage.nbytes())
+            if key in seen:
+                return tensor
+            seen.add(key)
+            if tensor.device.type == "cuda":
+                cuda += nbytes
+            else:
+                host += nbytes
+        except Exception:  # pragma: no cover - an exotic tensor is not chargeable
+            logger.debug("Could not size a retained tensor", exc_info=True)
+        return tensor
+
+    _walk_v1_tensors(value, visit)
+    return cuda, host
 
 
 def _plan_v1_detach(value, vmu) -> _V1DetachPlan:
@@ -4349,20 +4400,29 @@ class DjinnServer:
         would be a plain mis-charge in the other direction.
         """
         key = request.get('_v1_record_key')
-        amount_gb = plan.cuda_bytes / float(1024**3)
-        request['_v1_output_host_bytes'] = plan.host_bytes
-        if key is None or (amount_gb == 0 and plan.host_bytes == 0):
+        # The retained payload, not merely the copies detachment will make. A
+        # response whose tensors the allocator already owns needs no copy and
+        # was therefore charged nothing, while occupying memory for the whole
+        # retention window -- see _v1_retained_footprint.
+        value = request.get('_v1_retained_value', _V1_NO_VALUE)
+        if value is not _V1_NO_VALUE:
+            cuda_bytes, host_bytes = _v1_retained_footprint(value, plan)
+        else:
+            cuda_bytes, host_bytes = plan.cuda_bytes, plan.host_bytes
+        amount_gb = cuda_bytes / float(1024**3)
+        request['_v1_output_host_bytes'] = host_bytes
+        if key is None or (amount_gb == 0 and host_bytes == 0):
             return
         if not hasattr(self, '_v1_output_charges'):
             self._v1_output_charges = {}
 
         host_lease = None
-        if plan.host_bytes:
+        if host_bytes:
             from djinn.backend.runtime.host_memory import (
                 HostMemoryRejected, get_host_memory_budget)
             try:
                 host_lease = get_host_memory_budget().reserve(
-                    'request_lifetime_v1', 'v1_retained_output', int(plan.host_bytes))
+                    'request_lifetime_v1', 'v1_retained_output', int(host_bytes))
             except HostMemoryRejected as exc:
                 raise V1OutputAdmissionRefused(
                     f'V1_OUTPUT_ADMISSION_REFUSED: {exc}') from exc
@@ -4527,6 +4587,14 @@ class DjinnServer:
                 """
                 if hold is None:
                     return
+                # Travels WITH the request. Installing it into
+                # inputs['_generation_params'] here reached only requests that
+                # already carried that dict; the ordinary path builds it later,
+                # inside _execute_model_impl, from top-level hints -- which is
+                # the shape every real generation client sends. The hook was
+                # therefore absent from exactly the requests it exists for, and
+                # the controls that inject it directly could not see that.
+                request['_v1_revocation_check'] = v1_revocation_check
                 params = request.get('inputs', {}).get('_generation_params')
                 if isinstance(params, dict):
                     params['_revocation_check'] = v1_revocation_check
@@ -4549,6 +4617,9 @@ class DjinnServer:
                 result = await execute_with_timing()
                 if hold is not None:
                     plan = _plan_v1_detach(result, self._v1_detach_vmu())
+                    # The charge is against what will be RETAINED, so the
+                    # payload has to be visible to it, not just the copy plan.
+                    request['_v1_retained_value'] = result
                     await self._reserve_v1_output_charge(request, plan, tenant_id)
                     result = _detach_v1_output(result, plan)
                     await _await_uninterruptibly(
@@ -4714,6 +4785,31 @@ class DjinnServer:
         # cancellation that enforces it.
         running = manager.begin_close(lease, expected_epoch=epoch, hard=not self_close)
 
+        # Ownership of the close starts HERE, with the transition that made the
+        # session unreclaimable by anything else. `begin_close` has already put
+        # the lease into CLOSE_DRAINING, which the lease monitor deliberately
+        # skips; if this coroutine is cancelled before an independently owned
+        # cleanup task exists, the session is stranded with its arena allocated
+        # and nobody responsible for it. The task used to be created only after
+        # the owner revocation below had been awaited, so a cancel landing in
+        # that await lost the session permanently.
+        close_task = None
+        if running is None:
+            tasks = getattr(self, '_v1_close_tasks', None)
+            if tasks is None:
+                tasks = self._v1_close_tasks = {}
+            close_key = (id(lease), epoch)
+            close_task = tasks.get(close_key)
+            if close_task is None:
+                async def finish():
+                    try:
+                        return await self._close_session_resources_impl(
+                            session_id, closing_task=caller, protected_v1=True,
+                            expected_epoch=epoch, graceful=self_close)
+                    finally:
+                        tasks.pop(close_key, None)
+                close_task = tasks[close_key] = asyncio.create_task(finish())
+
         if not self_close:
             # The elected self-finalizer is deliberately exempt. D5: "Later
             # external CLOSE callers join phase 2 and cannot cancel/reclassify
@@ -4729,9 +4825,13 @@ class DjinnServer:
                 if record.owner is not None:
                     record.owner.cancel()
             if records:
-                await asyncio.gather(
+                # Shielded: the cleanup task above already owns the session, and
+                # a cancel delivered here must not abandon the revocation
+                # half-done. The caller's cancellation is still honoured -- it
+                # propagates out of this await.
+                await asyncio.shield(asyncio.gather(
                     *(record.owner for record in records if record.owner is not None),
-                    return_exceptions=True)
+                    return_exceptions=True))
 
         if running is not None:
             # Another cause already owns phase 1. Our contribution was the
@@ -4739,20 +4839,7 @@ class DjinnServer:
             await running.waiter(PHASE_STATE_DRAINED)
             result = empty
         else:
-            tasks = getattr(self, '_v1_close_tasks', None)
-            if tasks is None:
-                tasks = self._v1_close_tasks = {}
-            close_key = (id(lease), epoch)
-            close_task = tasks.get(close_key)
-            if close_task is None:
-                async def finish():
-                    try:
-                        return await self._close_session_resources_impl(
-                            session_id, closing_task=caller, protected_v1=True,
-                            expected_epoch=epoch, graceful=self_close)
-                    finally:
-                        tasks.pop(close_key, None)
-                close_task = tasks[close_key] = asyncio.create_task(finish())
+            # Created above, before any await a cancellation could land on.
             result = await asyncio.shield(close_task)
 
         if wait_terminal:
@@ -5283,6 +5370,13 @@ class DjinnServer:
                     inputs['_generation_params'] = generation_params
                 elif request.get('_generation_params'):
                     inputs['_generation_params'] = request.get('_generation_params')
+                # The per-token deadline/revocation check, installed on the dict
+                # that the generation loop will actually read. Built here rather
+                # than upstream, so upstream can only leave it on the request.
+                revocation = request.get('_v1_revocation_check')
+                if revocation is not None and isinstance(
+                        inputs.get('_generation_params'), dict):
+                    inputs['_generation_params']['_revocation_check'] = revocation
 
             # Ride the same channel as _generation_params: an instruction about
             # the forward pass, carried in the input dict and popped by the
