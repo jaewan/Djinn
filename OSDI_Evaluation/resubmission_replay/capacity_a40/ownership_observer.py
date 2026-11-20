@@ -18,6 +18,7 @@ import uuid
 def install():
     import torch
     import psutil
+    from torch.multiprocessing.reductions import StorageWeakRef
     from djinn.backend.runtime.unified_vmu import DataSegment
     from djinn.server import completion_safe_launch as completion, hybrid_executor as hybrid
     from djinn.server.gpu_serialization import gpu_guard_owned_by_current_task
@@ -29,7 +30,7 @@ def install():
     generation = uuid.uuid4().hex
     serial = itertools.count(1)
     lock = threading.RLock()
-    arenas, identities, event_owners = {}, {}, {}
+    arenas, identities, event_owners, final_storage = {}, {}, {}, {}
     current = ContextVar("observed_model_owner", default=None)
     controls = os.environ.get("DJINN_OWNERSHIP_CONTROLS")
 
@@ -156,9 +157,26 @@ def install():
             logits = output.logits
             cache = output.past_key_values
             first_key = cache[0][0]
+            # Native weak storage identities add no storage owner or synchronization.
+            storage = dict(logits=StorageWeakRef(logits.untyped_storage()),
+                           first_key=StorageWeakRef(first_key.untyped_storage()))
+            observation = next(serial)
+            final_storage[sid] = (observation, storage)
             emit("model_forward", sid, step=count, device=str(logits.device),
+                 storage_observation=observation, logits_storage_ref=storage["logits"].cdata,
+                 key_storage_ref=storage["first_key"].cdata,
                  first_key_address=first_key.data_ptr(), first_key_device=str(first_key.device),
                  logits_address=logits.data_ptr(), logits_bytes=logits.numel()*logits.element_size())
+            if count == 1 and controls and (Path(controls) / f"{sid}.canary").is_file():
+                # Separate physical-reuse control only. On the normal model
+                # route Data may have a logical range and no physical slab.
+                segment = executor.vmu.data_segment
+                offset = segment.allocate_session_data(sid, 1, "ownership canary")
+                view = segment.get_session_view(sid, offset, 1, torch.uint8)
+                value = identities[sid]["epoch"] + 40
+                prior = int(view.item())
+                view.fill_(value)
+                emit("canary_write", sid, physical_address=view.data_ptr(), prior=prior, value=value)
             if count == 1:
                 barrier("during_forward", sid)
 
@@ -196,7 +214,10 @@ def install():
             raise RuntimeError("qualification terminal event unconfirmed")
         result = sync_event(event)
         if sid:
-            emit("cuda_complete", sid, event_id=id(event), query=event.query())
+            observation, storage = final_storage.pop(sid)
+            emit("cuda_complete", sid, event_id=id(event), query=event.query(),
+                 storage_observation=observation,
+                 live_storage={key: not ref.expired() for key, ref in storage.items()})
         return result
 
     torch.cuda.Event.record = observed_record
@@ -301,7 +322,10 @@ def install_client(manager):
     async def execute(*args, **kwargs):
         token = session.set(kwargs["hints"]["session_id"])
         try:
-            return await original_execute(*args, **kwargs)
+            result = await original_execute(*args, **kwargs)
+            stream.write(json.dumps(dict(event="client_delivery", session=session.get(),
+                                         pid=os.getpid(), time_ns=time.monotonic_ns())) + "\n")
+            return result
         finally:
             session.reset(token)
 
