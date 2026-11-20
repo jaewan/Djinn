@@ -121,6 +121,11 @@ def adapted_sources(arm, physical_capture=None):
         '                print("WORKER_DTYPE="'))
     compile(client, '<qualified-client>', 'exec')
     if os.environ.get('DJINN_OWNERSHIP_TRACE'):
+        client = replace_once(client, 'observe_registration(mgr, registration_samples)',
+            'observe_registration(mgr, registration_samples)\n'
+            'from OSDI_Evaluation.resubmission_replay.capacity_a40.ownership_observer import install_client\n'
+            'install_client(mgr)')
+        compile(client, '<observed-client>', 'exec')
         server = ('from OSDI_Evaluation.resubmission_replay.capacity_a40.ownership_observer '
                   'import install\ninstall()\n' + server)
     compile(server, '<qualified-server>', 'exec')
