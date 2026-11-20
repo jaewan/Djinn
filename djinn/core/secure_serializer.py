@@ -27,6 +27,32 @@ MAX_METADATA_SIZE = 10 * 1024 * 1024  # 10MB
 
 class SecureSerializer:
     """Secure serializer for request/response messages."""
+
+    @staticmethod
+    def peek_metadata(data, *, offset=0):
+        """Decode only the bounded JSON prefix from an admitted wire frame.
+
+        Routing and health checks need a few control fields, never reconstructed
+        tensors. The complete frame remains owned by the caller; only its small
+        JSON prefix is copied and decoded.
+        """
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return None
+        if type(offset) is not int or offset < 0 or len(data) - offset < 5:
+            return None
+        view = memoryview(data)
+        if view[offset] != PROTOCOL_VERSION:
+            return None
+        metadata_len = struct.unpack('>I', view[offset + 1:offset + 5])[0]
+        start = offset + 5
+        end = start + metadata_len
+        if not 0 < metadata_len <= MAX_METADATA_SIZE or end > len(view):
+            return None
+        try:
+            metadata = json.loads(bytes(view[start:end]).decode('utf-8'))
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            return None
+        return metadata if type(metadata) is dict else None
     
     @staticmethod
     def serialize_request(request: Dict[str, Any]) -> bytes:
@@ -296,7 +322,7 @@ class SecureSerializer:
         return bytes(msg)
 
     @staticmethod
-    def deserialize_request(data: bytes) -> Dict[str, Any]:
+    def deserialize_request(data: bytes, *, _owned_binary=False) -> Dict[str, Any]:
         """
         Deserialize request from secure binary format (Phase 3 simplified).
 
@@ -310,6 +336,8 @@ class SecureSerializer:
         Returns:
             Deserialized request dictionary
         """
+        if _owned_binary and type(data) is not bytearray:
+            raise TypeError("owned binary decoding requires an exclusive bytearray frame")
         if len(data) < 5:
             raise ValueError(f"Invalid request data: too short ({len(data)} bytes)")
 
@@ -411,10 +439,22 @@ class SecureSerializer:
 
                 if len(data) < offset + data_len:
                     raise ValueError(f"Invalid tensor payload: missing data for tensor {i}")
-                tensor_bytes = data[offset:offset+data_len]
+                if _owned_binary and key in tensor_data:
+                    raise ValueError("duplicate binary response field")
+                entry = metadata.get(key)
+                if (_owned_binary and key == 'data' and isinstance(entry, dict)
+                        and entry.get('_is_binary')):
+                    if type(entry.get('size')) is not int or entry['size'] != data_len:
+                        raise ValueError("binary response size mismatch")
+                    tensor_bytes = memoryview(data)[offset:offset+data_len]
+                else:
+                    tensor_bytes = data[offset:offset+data_len]
                 offset += data_len
 
                 tensor_data[key] = tensor_bytes
+
+        if _owned_binary and (is_binary_protocol or offset != len(data)):
+            raise ValueError("invalid owned response framing or trailing data")
 
         if is_binary_protocol:
             # Binary protocol: read architecture_data size, then architecture_data, then binary data
@@ -507,6 +547,8 @@ class SecureSerializer:
                         sorted(missing_wire_keys)
                     )
                 )
+            if _owned_binary and set(tensor_data).difference(required_wire_keys):
+                raise ValueError("undeclared binary response field")
 
             for key, entry in metadata.items():
                 if not isinstance(entry, dict):
@@ -590,8 +632,94 @@ class SecureSerializer:
     def serialize_response(response: Dict[str, Any]) -> bytes:
         """Serialize response (same format as request)."""
         return SecureSerializer.serialize_request(response)
+
+    @staticmethod
+    def serialize_response_segments(response: Dict[str, Any]):
+        """Serialize one large top-level ``data`` field without copying it.
+
+        Remote-tensor materialization returns an immutable ``bytes`` payload.
+        The legacy encoder appended that payload to a full-size ``bytearray``
+        and then copied the bytearray into ``bytes``.  The response writer can
+        already retain immutable segments, so reproduce the exact legacy wire
+        image as a small owned prefix followed by the original payload.
+
+        This deliberately recognizes only the narrow, byte-for-byte provable
+        shape used by remote-tensor responses.  Every other response falls
+        back to the canonical encoder instead of creating a second general
+        serializer whose behavior could drift.
+        """
+        payload = response.get('data') if isinstance(response, dict) else None
+        borrowed_payload = isinstance(payload, memoryview)
+        if borrowed_payload and (
+            not payload.readonly
+            or not payload.c_contiguous
+            or payload.itemsize != 1
+            or payload.ndim != 1
+        ):
+            raise TypeError('borrowed response data must be a read-only byte view')
+        if not isinstance(payload, (bytes, memoryview)) or len(payload) <= 1024:
+            return SecureSerializer.serialize_response(response)
+
+        metadata = {}
+        for key, value in response.items():
+            if key == 'data':
+                metadata[key] = {'_is_binary': True, 'size': len(payload)}
+                continue
+            # Tensor and byte values take additional binary paths in the
+            # canonical encoder.  Keep those paths centralized there.
+            if isinstance(value, (torch.Tensor, bytes, memoryview)):
+                return SecureSerializer.serialize_response(response)
+            if isinstance(value, dict) and any(
+                isinstance(item, torch.Tensor) for item in value.values()
+            ):
+                return SecureSerializer.serialize_response(response)
+            metadata[key] = value
+
+        try:
+            metadata_json = json.dumps(metadata, default=str).encode('utf-8')
+        except (TypeError, ValueError):
+            return SecureSerializer.serialize_response(response)
+        if len(metadata_json) > MAX_METADATA_SIZE:
+            raise ValueError(
+                f"Metadata too large: {len(metadata_json)} bytes "
+                f"(max: {MAX_METADATA_SIZE})"
+            )
+
+        key_bytes = b'data'
+        prefix = b''.join((
+            bytes((PROTOCOL_VERSION,)),
+            struct.pack('>I', len(metadata_json)),
+            metadata_json,
+            struct.pack('>I', 1),
+            struct.pack('>I', len(key_bytes)),
+            key_bytes,
+            struct.pack('>Q', len(payload)),
+        ))
+        from djinn.wire.result_segments import ResultSegments
+        view = payload if borrowed_payload else memoryview(payload).toreadonly()
+        return ResultSegments(
+            (prefix, view),
+            (response, payload),
+        )
     
     @staticmethod
     def deserialize_response(data: bytes) -> Dict[str, Any]:
         """Deserialize response (same format as request)."""
+        # Test/diagnostic interceptors may observe the owned representation
+        # before the transport writes it.  Production receivers still supply
+        # one complete bytes object after framing and admission.
+        from djinn.wire.result_segments import ResultSegments
+        if isinstance(data, ResultSegments):
+            data = b''.join(data.parts)
         return SecureSerializer.deserialize_request(data)
+
+    @staticmethod
+    def deserialize_response_owned(data: bytearray) -> Dict[str, Any]:
+        """Decode one completely received managed response with owned data views.
+
+        The transport relinquishes its fresh mutable frame to this response.
+        Binary ``data`` views retain that frame; consumers may keep it alive
+        until their last output is released. Other callers retain the immutable
+        deserialize_response contract. This does not accept partial frames.
+        """
+        return SecureSerializer.deserialize_request(data, _owned_binary=True)

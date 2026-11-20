@@ -8,7 +8,7 @@ holds references to store members, never a second tensor backing/placement path.
 No inference about arbitrary operator effects, captured Python frames or KV.
 """
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import threading
 import uuid
@@ -36,6 +36,9 @@ class Record:
     tree: dict
     versions: dict
     tensor_bytes: int
+    pending_publication: dict = field(default_factory=dict, repr=False)
+    publication_complete: bool = False
+    publication_lease: object = field(default=None, repr=False)
 
 
 class SuffixAdapter:
@@ -201,28 +204,47 @@ class ContinuationExecutor:
             raise ContinuationError("missing/released checkpoint")
         if record.owner != owner:
             raise ContinuationError("foreign checkpoint")
+        if not record.publication_complete:
+            raise ContinuationError('checkpoint producer completion is pending')
+        manager = self.store._session_manager
+        if manager is not None:
+            with manager.lock:
+                if manager.sessions.get(owner) is not record.publication_lease:
+                    raise ContinuationError('checkpoint belongs to an older session incarnation')
         if (record.fingerprint != fingerprint or record.model() is not adapter.model
                 or record.signature != adapter.signature or record.role != role):
             raise ContinuationError("model, adapter, context or role mismatch")
         return record
 
     @torch.no_grad()
-    def execute(self, model, inputs, *, owner, fingerprint, request):
+    def execute(self, model, inputs, *, owner, fingerprint, request,
+                defer_completion=False, request_hold=None):
+        """Execute one continuation operation inside the caller's GPU guard.
+
+        Standalone captures return ready handles. ``defer_completion`` is an
+        internal producer mode: the caller must retain that guard and finalize
+        or abort the capture before exposing a handle or permitting park/close.
+        Pending records are not store execution borrows.
+        """
         request = validate_request(request)
         if not isinstance(owner, str) or not owner or not isinstance(fingerprint, str) or not fingerprint:
             raise ContinuationError("owner session and registered model identity required")
         adapter = SuffixAdapter(model)
-        with self._lock:
+        with self.store.request_scope(request_hold), self._lock:
             if request['op'] in {'capture_heads', 'resume_heads'}:
                 from .head_continuation import capture_heads, resume_heads
                 if request['op'] == 'capture_heads':
-                    return capture_heads(self, adapter, inputs, owner, fingerprint, request)
+                    result = capture_heads(self, adapter, inputs, owner, fingerprint, request)
+                    self._prepare_capture_publication(owner, result[1]['handle'], defer_completion)
+                    return result
                 return resume_heads(self, adapter, inputs, owner, fingerprint, request)
             if request["op"] == "forward":
                 output = adapter.forward(inputs)
                 return output, {"schema": SCHEMA, "op": "forward", "execution_region": adapter.last_region}
             if request["op"] == "capture":
-                return self._capture(adapter, inputs, owner, fingerprint, request)
+                result = self._capture(adapter, inputs, owner, fingerprint, request)
+                self._prepare_capture_publication(owner, result[1]['handle'], defer_completion)
+                return result
             if inputs:
                 raise ContinuationError("resume consumes worker checkpoint, not replacement inputs")
             record = self._get(owner, request["handle"], fingerprint, adapter, "recipient")
@@ -254,6 +276,51 @@ class ContinuationExecutor:
                             "cut": record.cut, "update": request["update"], "immutable": True,
                             "execution_region": adapter.last_region,
                             "lifecycle": self.lifecycle('resume')}
+
+    def _prepare_capture_publication(self, owner, handle, defer_completion):
+        """Stage all backing first; a capture has one completion boundary."""
+        from .state_publication import StateCompletion
+        record = self._records[validate_handle(handle)]
+        try:
+            record.pending_publication = {
+                sid: self.store.prepare_completed_publication(state_id=sid, session_id=owner)
+                for sid in record.versions}
+            leases = [identity.lease for identity, _ in record.pending_publication.values()]
+            record.publication_lease = leases[0] if leases else None
+            if any(lease is not record.publication_lease for lease in leases):
+                raise ContinuationError('capture spans different session incarnations')
+            if self.store.device.type == 'cpu':
+                self.finalize_capture(owner, handle, StateCompletion.cpu())
+            elif not defer_completion:
+                # Standalone direct callers keep a ready-to-resume handle. The
+                # shipped executor defers and lends its existing joined event.
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(self.store.device))
+                event.synchronize()
+                self.finalize_capture(owner, handle,
+                    StateCompletion.from_event(event, self.store.device))
+        except BaseException:
+            self.abort_capture(owner, handle)
+            raise
+
+    def finalize_capture(self, owner, handle, completion, *, request_hold=None):
+        """Consume common completion receipts before exposing a capture handle.
+
+        The producer calls this after its existing forward/materialization join.
+        No GPU synchronization is added; no tensor owner survives in metadata.
+        """
+        with self.store.request_scope(request_hold), self._lock:
+            record = self._records.get(validate_handle(handle))
+            if record is None or record.owner != owner:
+                raise ContinuationError('missing/foreign pending checkpoint')
+            if record.publication_complete:
+                return
+            if not record.pending_publication or set(record.pending_publication) != set(record.versions):
+                raise ContinuationError('checkpoint publication was not fully staged')
+            for prepared in record.pending_publication.values():
+                self.store.complete_prepared_publication(prepared, completion)
+            record.publication_complete = True
+            record.pending_publication.clear()
 
     def _capture(self, adapter, inputs, owner, fingerprint, request):
         cut, role = request["cut"], request["role"]
@@ -315,6 +382,12 @@ class ContinuationExecutor:
             for state_id in versions:
                 self.store.release(state_id=state_id, session_id=owner)
             raise
+        finally:
+            # Recursive encode closes over itself and memo. Without clearing
+            # these temporary source owners, that cycle retains CUDA backing
+            # until cyclic GC, even after the stored checkpoint parks/closes.
+            # Hooks are removed above; the store owns independent copies.
+            memo.clear()
         return output, {"schema": SCHEMA, "op": "capture", "handle": {"schema": SCHEMA, "id": key},
                         "role": role, "cut": cut, "tensor_bytes": byte_count, "members": len(versions),
                         "use_cache": False, "immutable": True,

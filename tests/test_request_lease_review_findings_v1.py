@@ -229,14 +229,12 @@ async def test_no_unguarded_protocol_can_revive_a_cleaned_identifier(harness):
 
 # --- R3: retained-output accounting on a realistic mixed response ----------
 @pytest.mark.asyncio
-async def test_mixed_response_charges_only_what_detachment_allocated(
+async def test_mixed_response_charges_all_retained_storage(
         harness, monkeypatch):
     """The canonical prefill shape: an arena-backed view plus allocator logits.
 
-    The reservation covers only the views detachment will copy, so committing
-    every CPU tensor in the response hands the budget tensors it never reserved
-    for. That made an ordinary response exceed its own reservation and raised
-    HostMemoryRejected -- a MemoryError -- straight out of the handler.
+    Reserve and commit both copied arena views and independent allocator logits.
+    The old copy-only expectation left the retained logits unaccounted.
     """
     import torch
     from djinn.backend.runtime import host_memory
@@ -271,8 +269,8 @@ async def test_mixed_response_charges_only_what_detachment_allocated(
     assert result["result"]["logits"].data_ptr() == logits.data_ptr()
     assert result["result"]["kv"].data_ptr() != arena_view.data_ptr()
     snapshot = budget.snapshot()
-    assert snapshot["categories"]["v1_retained_output"]["owned_storage_bytes"] == 256, (
-        "the ledger must hold exactly the bytes detachment allocated")
+    assert snapshot["categories"]["v1_retained_output"]["owned_storage_bytes"] == 256 + 16384, (
+        "the ledger must hold both detached KV and retained independent logits")
     await harness.server._release_v1_output_charge(
         request["_v1_transport_release_key"])
     assert budget.snapshot()["reserved_bytes"] == 0
@@ -1557,7 +1555,7 @@ async def test_stranded_log_names_the_charge_that_was_actually_in_flight(
     entered = asyncio.Event()
 
     class ParkingPolicy:
-        async def release_resources(self, tenant_id, amount_gb):
+        async def release_memory(self, tenant_id, amount_gb):
             entered.set()
             await asyncio.Event().wait()
 
@@ -1590,7 +1588,7 @@ async def test_drain_survives_a_failing_release_and_leaves_no_stale_key(harness)
     released = []
 
     class FailingFirstPolicy:
-        async def release_resources(self, tenant_id, amount_gb):
+        async def release_memory(self, tenant_id, amount_gb):
             released.append(tenant_id)
             if tenant_id == "first":
                 raise RuntimeError("tenant release exploded")
@@ -1635,7 +1633,7 @@ async def test_a_base_exception_mid_drain_still_stops_admission(harness):
     _preset_shutdown_surfaces(harness.server, closed)
 
     class AbortingPolicy:
-        async def release_resources(self, tenant_id, amount_gb):
+        async def release_memory(self, tenant_id, amount_gb):
             raise _Abort("interrupted")
 
     harness.server._v1_output_charges = {

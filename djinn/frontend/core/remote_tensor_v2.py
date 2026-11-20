@@ -1,10 +1,11 @@
 """Small PyTorch-conformant remote-tensor research frontend.
 
 This module deliberately does not extend :mod:`lazy_tensor`.  It is a bounded
-loopback transport model used to validate the PyTorch subclass boundary before
-the same handle protocol is connected to StorageGraph RPC.  Concrete tensors
-live in :class:`LoopbackRemoteRuntime`; the wrapper carries only exact tensor
-metadata plus logical storage/view identity.
+dispatch boundary with both a loopback semantics model and the opt-in
+RemoteTensorSession worker transport. Concrete tensors live in the owning
+runtime; the wrapper carries tensor metadata plus logical storage/view identity.
+The network profile has explicit placement/materialization and narrower support
+than native PyTorch; see remote_tensor_rpc and its declared operator contract.
 
 There are no operator-specific dunders or semantic adapters.  Every operation
 arrives as an exact ``OpOverload`` through ``__torch_dispatch__``, executes once
@@ -26,7 +27,8 @@ import torch
 from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import return_and_correct_aliasing
 
-from djinn.frontend.core.operator_identity import (
+from djinn.core.operator_semantics import schema_argument_values as _schema_argument_values
+from djinn.core.operator_identity import (
     OperatorIdentity,
     UnsupportedOperatorError,
     identity_from_callable,
@@ -70,19 +72,6 @@ def _tensor_leaves(value: Any) -> list[torch.Tensor]:
     return [leaf for leaf in leaves if torch.is_tensor(leaf)]
 
 
-def _schema_argument_values(schema: Any, args: Any, kwargs: Mapping[str, Any]):
-    positional = iter(args)
-    for argument in schema.arguments:
-        if argument.name in kwargs:
-            value = kwargs[argument.name]
-        elif not argument.kwarg_only:
-            try:
-                value = next(positional)
-            except StopIteration:
-                continue
-        else:
-            continue
-        yield argument, value
 
 
 class LoopbackRemoteRuntime:
@@ -132,6 +121,12 @@ class LoopbackRemoteRuntime:
             return self._handles[handle_id]
         except KeyError as exc:
             raise RemoteTensorV2Error(f"unknown remote view {handle_id!r}") from exc
+
+    def wrapper_metadata(self, handle_id):
+        tensor = self.tensor(handle_id)
+        return dict(dtype=tensor.dtype, device=tensor.device,
+                    requires_grad=tensor.requires_grad,
+                    storage_size=tensor.untyped_storage().nbytes())
 
     def view(self, handle_id: str, storage_id: str) -> RemoteView:
         tensor = self.tensor(handle_id)
@@ -220,16 +215,17 @@ class RemoteTensorV2(torch.Tensor):
         storage_id: str,
     ):
         view = runtime.view(handle_id, storage_id)
+        metadata = runtime.wrapper_metadata(handle_id)
         return torch.Tensor._make_wrapper_subclass(
             cls,
             view.shape,
             strides=view.stride,
             storage_offset=view.storage_offset,
-            dtype=runtime.tensor(handle_id).dtype,
+            dtype=metadata['dtype'],
             layout=torch.strided,
-            device=runtime.tensor(handle_id).device,
-            requires_grad=runtime.tensor(handle_id).requires_grad,
-            storage_size=runtime.tensor(handle_id).untyped_storage().nbytes(),
+            device=metadata['device'],
+            requires_grad=metadata['requires_grad'],
+            storage_size=metadata['storage_size'],
         )
 
     def __init__(

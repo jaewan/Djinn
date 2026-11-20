@@ -355,7 +355,10 @@ async def test_mutation_public_key_expiry_deletes_pending_work(harness, monkeypa
 
     # Mutation: expiry matches on the public session id instead of the exact
     # (session, epoch, execution) identity, and does not spare pending work.
+    expiry_tasks = []
+    owner = None
     async def public_key_expiry(self, execution_key):
+        expiry_tasks.append(asyncio.current_task())
         await asyncio.sleep(self.execution_result_retention_seconds)
         async with self._task_lock:
             for key in list(self._task_results) + list(self._pending_tasks):
@@ -384,13 +387,19 @@ async def test_mutation_public_key_expiry_deletes_pending_work(harness, monkeypa
              "_async_mode": True, "execution_id": "live"})
         await asyncio.wait_for(entered.wait(), 2)
         assert ("s", 1, "live") in harness.server._pending_tasks
+        owner = harness.server._pending_tasks[("s", 1, "live")]
 
         await asyncio.sleep(0.1)  # let the mutated timer fire
         assert ("s", 1, "live") not in harness.server._pending_tasks, (
             "mutation did not take effect: pending work survived the old timer")
     finally:
-        for task in list(harness.server._pending_tasks.values()):
-            task.cancel()
+        # The mutation deliberately deletes this owner from the public map.
+        # Keep the test's own reference so teardown still cancels and joins it.
+        if owner is not None:
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+        await asyncio.sleep(0)  # allow its result-expiry task to enter
+        await asyncio.gather(*expiry_tasks, return_exceptions=True)
         await harness.stop_cleanup_loop()
 
 

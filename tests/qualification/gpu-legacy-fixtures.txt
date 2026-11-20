@@ -1,0 +1,3 @@
+# Additional model/KV phase gates reuse retained evaluator fixtures.
+# They are separate from the source-only GPU roster and run no downloads.
+tests/test_owned_phase_gpu.py

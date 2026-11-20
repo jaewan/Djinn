@@ -57,6 +57,31 @@ class RecordingArm:
         return {"torn": True}
 
 
+def test_idle_sample_waits_for_all_sessions_to_have_resident_history():
+    class Arm(RecordingArm):
+        def __init__(self):
+            super().__init__()
+            self.seen = set()
+            self.sampled = []
+        def turn(self, handle, turn, ids):
+            self.seen.add(handle)
+            return super().turn(handle, turn, ids)
+        def idle_gpu_bytes(self):
+            self.sampled.append(len(self.seen))
+            return 4096
+    arm = Arm()
+    run_cell(arm, Workload(sessions=3, turns=2, think_seconds=60, think_jitter=0),
+             base_ids=[1, 2, 3], clock=FakeClock())
+    assert arm.sampled == [3]
+
+
+def test_future_arrivals_are_not_dispatched_early():
+    result = run_cell(RecordingArm(),
+        Workload(sessions=2, turns=1, think_seconds=0.04),
+        base_ids=[1, 2], clock=FakeClock())
+    assert all(t.dispatched_at >= t.submitted_at for t in result.turns)
+
+
 def test_every_session_completes_every_turn():
     arm, work = RecordingArm(), Workload(sessions=4, turns=3, think_seconds=60.0)
     result = run_cell(arm, work, base_ids=list(range(16)), clock=FakeClock())

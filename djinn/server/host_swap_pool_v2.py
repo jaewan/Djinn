@@ -820,6 +820,11 @@ _global_swap_pool: Optional[HostSwapPool] = None
 _pool_lock = threading.Lock()
 
 
+def peek_swap_pool() -> Optional[HostSwapPool]:
+    """Return the existing pool without allocating or resolving pool defaults."""
+    return _global_swap_pool
+
+
 def get_swap_pool(pool_size_gb: Optional[float] = None) -> HostSwapPool:
     """Get or create global swap pool singleton (thread-safe).
 

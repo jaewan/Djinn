@@ -50,8 +50,13 @@ class ImmutableHostWeights:
 
     def validate(self, *, verify_bytes=False):
         self.assert_usable()
+        from .host_memory import HostMemoryRejected
         try:
             return self._validate(verify_bytes=verify_bytes)
+        except HostMemoryRejected:
+            # Refused verification is not evidence that immutable bytes changed.
+            # The caller still receives the refusal and cannot claim validation.
+            raise
         except Exception as exc:
             self.poison(str(exc))
             raise

@@ -507,7 +507,7 @@ def test_plant_14_close_reclaims_data_remaining_session_keeps_text(tp_worker):
 
 def test_plant_14_lease_expiry_reclaims_data(monkeypatch):
     sessions = SessionManager(
-        vmu=None, heartbeat_timeout_secs=0.08, monitor_interval_secs=0.015,
+        vmu=None, heartbeat_timeout_secs=30, monitor_interval_secs=0.015,
     )
     store = PersistentStateStore(device=torch.device("cpu"), session_manager=sessions)
     monkeypatch.setattr(server_module, "get_session_manager", lambda: sessions)
@@ -540,6 +540,13 @@ def test_plant_14_lease_expiry_reclaims_data(monkeypatch):
         async def body():
             client = await _ready_client(address)
             adopted = await _adopt(client, ctx, "lease-session", 1, "adopt")
+            # Establish a live graph before expiring it. An 80 ms lease could
+            # expire during adoption on a loaded CPU host, testing startup
+            # timing instead of the cleanup property named by this control.
+            assert adopted['graph_id'] in server._tensor_process_runtime.graph._graphs
+            with sessions.lock:
+                lease = sessions.sessions['lease-session']
+                lease.last_heartbeat_monotonic = time.monotonic() - lease.timeout_secs - 1
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if adopted["graph_id"] not in server._tensor_process_runtime.graph._graphs:

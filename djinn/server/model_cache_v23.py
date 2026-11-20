@@ -157,7 +157,9 @@ def _tree_leaf_plan(state_dict: Dict[str, Any]):
         # that is not already CPU-contiguous that is a second resident copy of
         # the whole tensor held for the entire digest -- on a large roster, a
         # second copy of the model, at exactly the point where host memory is
-        # tightest. Element ranges let each worker flatten only its own slice.
+        # tightest. Element ranges defer normalization to the worker. Strided
+        # CPU tensors share one admitted normalization copy across their leaves;
+        # this is not a claim of leaf-sized residency for strided sources.
         #
         # It also keeps the digest a function of CONTENT: the same values chunk
         # identically whether the tensor is contiguous or strided, so layout
@@ -216,6 +218,7 @@ def _tree_digest(state_dict: Dict[str, Any], mode: str, workers: int) -> str:
     # non-contiguous tensor pays, once, and its copy is dropped as soon as its
     # last leaf is done.
     flat_views = {}
+    flat_leases = {}
     flat_remaining = {}
     for _header, _tensor, _lo, _hi in plan:
         if _tensor is not None:
@@ -228,8 +231,21 @@ def _tree_digest(state_dict: Dict[str, Any], mode: str, workers: int) -> str:
             view = flat_views.get(key)
             if view is None:
                 detached = tensor.detach()
-                view = (detached.view(-1) if detached.is_contiguous()
-                        else detached.reshape(-1))
+                if detached.device.type == 'cpu' and not detached.is_contiguous():
+                    from djinn.backend.runtime.host_memory import get_host_memory_budget
+                    lease = get_host_memory_budget().reserve(
+                        'tree-digest', 'digest_normalization',
+                        detached.numel() * detached.element_size())
+                    try:
+                        view = detached.contiguous().view(-1)
+                        lease.commit([view])
+                    except BaseException:
+                        lease.release()
+                        raise
+                    flat_leases[key] = lease
+                else:
+                    view = (detached.view(-1) if detached.is_contiguous()
+                            else detached.reshape(-1))
                 flat_views[key] = view
             return view
 
@@ -239,6 +255,9 @@ def _tree_digest(state_dict: Dict[str, Any], mode: str, workers: int) -> str:
             flat_remaining[key] -= 1
             if flat_remaining[key] <= 0:
                 flat_views.pop(key, None)
+                lease = flat_leases.pop(key, None)
+                if lease is not None:
+                    lease.release()
 
     def leaf(entry):
         header, tensor, lo, hi = entry
@@ -253,11 +272,20 @@ def _tree_digest(state_dict: Dict[str, Any], mode: str, workers: int) -> str:
                 flat_done(tensor)
         return hasher.digest()
 
-    if workers > 1 and len(plan) > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            leaves = list(pool.map(leaf, plan))
-    else:
-        leaves = [leaf(entry) for entry in plan]
+    try:
+        if workers > 1 and len(plan) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                leaves = list(pool.map(leaf, plan))
+        else:
+            leaves = [leaf(entry) for entry in plan]
+    finally:
+        # A failed future can leave unexecuted leaves in the plan. The executor
+        # has joined all running workers before this cleanup; no hasher still
+        # borrows a normalization image here.
+        flat_views.clear()
+        for lease in flat_leases.values():
+            lease.release()
+        flat_leases.clear()
 
     root = hashlib.blake2b(digest_size=32)
     root.update(f"djinn-text-segment-v1:{mode}:leaf={_TREE_LEAF_BYTES}:n={len(leaves)}".encode("utf-8"))
@@ -509,6 +537,11 @@ class ModelCacheV23:
             refusal rather than a silent reuse.
         """
         label = model_id or f"fingerprint:{fingerprint[:12]}"
+        import os as _os
+        fit_policy = _os.environ.get("DJINN_TEXT_FIT_POLICY", "legacy")
+        if fit_policy not in {"legacy", "allocator"}:
+            logger.error("Unknown DJINN_TEXT_FIT_POLICY=%r; refusing registration", fit_policy)
+            return False
         from .ring_buffer_model_cache import assert_ring_registration_not_poisoned
         try:
             assert_ring_registration_not_poisoned(fingerprint, self.vmu.device)
@@ -558,6 +591,12 @@ class ModelCacheV23:
                 return self._matches_cached_registration_locked(
                     fingerprint, label, digest, identity_digest)
 
+        mode = _digest_mode()
+        # Resolve content reuse before placement selection: an existing image
+        # needs zero new Text capacity even when the bump tail is exhausted.
+        prospective_text_key = (f"content-{digest}" if mode in FULL_CONTENT_MODES
+                                else f"unshared-{digest}-{uuid.uuid4().hex}")
+
         _decision = _phase().phase("ring_decision")
         _decision.__enter__()
         total_weight_bytes = sum(
@@ -580,7 +619,9 @@ class ModelCacheV23:
         # instead of streaming.  Prefer the live segment's own headroom; fall
         # back to the driver only when no VMU has been constructed yet.
         placement = torch.device(getattr(self.vmu, 'device', 'cpu'))
-        if placement.type == 'cuda' and torch.cuda.is_available():
+        if fit_policy == 'allocator':
+            available_vram_gb = 0.0  # legacy-only diagnostic; exact fit below
+        elif placement.type == 'cuda' and torch.cuda.is_available():
             from .resilient_model_handler import live_text_available_bytes
             available_bytes = live_text_available_bytes(placement.index or 0)
             if available_bytes is None:
@@ -593,20 +634,31 @@ class ModelCacheV23:
         # hardcoded here and again in RingBufferConfig; it is the policy that
         # decides whether a model streams, so it belongs in config where an
         # operator (or an experiment) can set it.
-        import os as _os
         try:
             _thresh = float(_os.environ.get("GENIE_VMU_RING_THRESHOLD", "0.8"))
         except (TypeError, ValueError):
             _thresh = 0.8
-        should_use_ring_buffer = total_weight_gb > (available_vram_gb * _thresh)
+        if fit_policy == "allocator":
+            try:
+                # Query the segment that will actually receive this model, not
+                # a process-global VMU or driver memory unrelated to its slab.
+                fit = self.vmu.text_segment.model_fit(prospective_text_key, state_dict)
+            except Exception:
+                logger.exception("Cannot establish allocator Text fit for %s", label)
+                _decision.__exit__(None, None, None)
+                return False
+            should_use_ring_buffer = not fit["fits"]
+            _phase().note(text_fit=fit, text_fit_policy=fit_policy)
+        else:
+            should_use_ring_buffer = total_weight_gb > (available_vram_gb * _thresh)
         _phase().note(total_weight_bytes=total_weight_bytes, streaming=should_use_ring_buffer)
         _decision.__exit__(None, None, None)
 
         if should_use_ring_buffer:
             logger.info(
                 f"Model {label} is {total_weight_gb:.1f}GB "
-                f"(>{available_vram_gb * _thresh:.1f}GB threshold, "
-                f"fraction {_thresh:g} of {available_vram_gb:.1f}GB free). "
+                f"(Text fit policy={fit_policy}, logical size shown; "
+                f"legacy threshold fraction={_thresh:g}). "
                 f"Using ring buffer for streaming."
             )
             # Install streaming here rather than deferring to the
@@ -629,9 +681,15 @@ class ModelCacheV23:
             from .resilient_model_handler import (
                 _device_and_text_budget_gb, RING_SHARE_OF_TEXT,
             )
-            device_gb, text_budget_gb = _device_and_text_budget_gb(
-                self.vmu.device.index or 0
-            )
+            if fit_policy == "allocator":
+                segment = self.vmu.text_segment
+                with segment.lock:
+                    text_budget_gb = max(0, segment.usable_capacity - segment.current_offset) / (1024 ** 3)
+                device_gb = 0.0  # informational only; no driver sizing assumption
+            else:
+                device_gb, text_budget_gb = _device_and_text_budget_gb(
+                    self.vmu.device.index or 0
+                )
             # Honour an explicit ring capacity request. `ring_buffer_capacity_gb`
             # (GENIE_VMU_RING_BUFFER_GB) is documented as the operator knob and is
             # respected by ResilientModelHandler -- but this path, which is the
@@ -673,6 +731,16 @@ class ModelCacheV23:
                 )
                 return False
 
+            if fit_policy == "allocator":
+                # Ring attachment currently resolves a global VMU internally.
+                # Never promise capacity from a different segment or construct
+                # a new slab merely to check this identity.
+                from ..backend.runtime import unified_vmu
+                ring_vmu = getattr(unified_vmu, "_global_vmus", {}).get(
+                    self.vmu.device.index or 0)
+                if getattr(ring_vmu, "text_segment", None) is not self.vmu.text_segment:
+                    logger.error("Allocator ring placement requires the authoritative global Text segment")
+                    return False
             model.eval()
             try:
                 host_source = None
@@ -725,7 +793,6 @@ class ModelCacheV23:
                 )
             return True
 
-        mode = _digest_mode()
         if mode not in FULL_CONTENT_MODES:
             logger.warning(
                 "%s=%s: exact full-byte registration verification remains required; "
@@ -757,10 +824,8 @@ class ModelCacheV23:
         #
         # Preserve the explicit no-sharing preference of legacy sample mode;
         # its offered bytes have still received full verification above.
-        if mode in FULL_CONTENT_MODES:
-            text_key = f"content-{digest}"
-        else:
-            text_key = f"unshared-{digest}-{uuid.uuid4().hex}"
+        text_key = prospective_text_key
+        if mode not in FULL_CONTENT_MODES:
             logger.warning(
                 "%s=%s: registering %s as an UNSHARED Text Segment entry. A sampled "
                 "digest cannot prove two checkpoints are identical, so it must not "

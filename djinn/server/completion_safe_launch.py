@@ -209,6 +209,22 @@ def assert_gpu_completion_known():
         raise GpuCompletionUnknown(str(fault), completion_error=fault) from fault
 
 
+def mark_gpu_completion_unknown(error, *, owners=()):
+    """Poison admission before a failed terminal fence releases exclusion.
+
+    Call inside the GPU guard (including its joined worker). Retain explicit
+    storage owners and the exception frames, which may own partially produced
+    buffers. A later queued guard entrant must refuse before touching storage.
+    """
+    global _completion_fault
+    with _fault_lock:
+        if _completion_fault is None:
+            _completion_fault = error
+        _quarantine.append((owners, error))
+    raise GpuCompletionUnknown(
+        "terminal synchronization failed", completion_error=error) from error
+
+
 def quarantine_if_completion_unknown(owner) -> bool:
     """Retain an outstanding owner instead of releasing its accounting."""
     with _fault_lock:
@@ -236,12 +252,20 @@ def offloop_launch_requested(model, inputs, *, return_lazy) -> bool:
             "OFFLOOP_PROFILE_REQUIRED: known-roster immutable-revision turnover "
             "profile and task-owned GPU guard are required")
     assert_gpu_completion_known()
+    projection = (inputs.get("_generation_params") or {}).get("generation_projection", "full")
+    projected_profile = (projection == "qwen2_last_position_v1"
+                         and os.environ.get("DJINN_OFFLOOP_QWEN2_PROJECTION", "0") == "1")
     if (return_lazy or inputs.get("_activation_directives") is not None
             or inputs.get("_continuation") is not None
-            or (inputs.get("_generation_params") or {}).get("generation_projection", "full") != "full"):
+            or (projection != "full" and not projected_profile)):
         raise RuntimeError(
             "OFFLOOP_INPUT_UNSUPPORTED: initial profile supports concrete outputs "
             "and ordinary full-projection forward/generation only")
+    if projected_profile:
+        # Validate before placement. The parent retains the GPU guard until the
+        # worker has removed scoped hooks and joined every issued operation.
+        from .generation_projection import validate_generation_projection_request
+        validate_generation_projection_request(model, inputs['_generation_params'])
     return True
 
 
@@ -454,22 +478,17 @@ class _TorchThreadState:
     cuda_autocast: bool
     cuda_dtype: Any
     autocast_cache: bool
-    # The current CUDA stream is thread-local like the rest of this state. It is
-    # captured so the guarantee is enforced rather than remembered: today the
-    # only caller's ``launch`` enters its own long-lived executor stream, so
-    # nothing depended on inheriting the caller's -- but a future caller that
-    # expected its stream to carry over would silently run on the default
-    # stream, with no diagnostic and a cross-stream ordering bug to show for it.
+    # Capture only the selected CUDA device's stream. CPU work must not acquire
+    # a CUDA context merely because a GPU is visible, and the caller's ambient
+    # device may differ from the explicit launch device.
     cuda_stream: Any = None
 
     @classmethod
-    def capture(cls):
-        stream = None
-        if torch.cuda.is_available():
-            try:
-                stream = torch.cuda.current_stream()
-            except Exception:  # pragma: no cover - no initialized device
-                stream = None
+    def capture(cls, cuda_device=None):
+        # Failure to capture an explicit stream is a refusal before submission,
+        # never permission to launch on an unordered worker-default stream.
+        stream = (torch.cuda.current_stream(cuda_device)
+                  if cuda_device is not None else None)
         return cls(
             torch.is_grad_enabled(), torch.is_inference_mode_enabled(),
             torch.get_default_device(), torch.is_autocast_enabled("cpu"),
@@ -478,7 +497,7 @@ class _TorchThreadState:
             stream)
 
     @contextlib.contextmanager
-    def activate(self, cuda_device):
+    def activate(self, cuda_device, *, cpu_default_is_immutable=False):
         with contextlib.ExitStack() as stack:
             if cuda_device is not None:
                 stack.enter_context(torch.cuda.device(cuda_device))
@@ -486,7 +505,20 @@ class _TorchThreadState:
                 # launch() may still enter a stream of its own inside this; that
                 # is the documented arrangement and overriding here is harmless.
                 stack.enter_context(torch.cuda.stream(self.cuda_stream))
-            stack.enter_context(torch.device(self.default_device))
+            # Bounded tensor operators cannot mutate the persistent default.
+            # Avoid installing a TorchFunctionMode over every metadata access
+            # only for that explicit contract and a plain CPU worker context.
+            # General model callbacks retain the original full restoration.
+            from torch.overrides import _get_current_function_mode_stack
+            plain_cpu = (
+                cpu_default_is_immutable
+                and self.default_device.type == "cpu"
+                and self.default_device.index is None
+                and not _get_current_function_mode_stack()
+                and torch.get_default_device() == self.default_device
+            )
+            if not plain_cpu:
+                stack.enter_context(torch.device(self.default_device))
             stack.enter_context(torch.inference_mode(self.inference))
             stack.enter_context(torch.set_grad_enabled(self.grad))
             stack.enter_context(torch.autocast(
@@ -498,6 +530,72 @@ class _TorchThreadState:
             yield
 
 
+_completed_launch_proof = object()
+
+
+def completion_cleanup_allowed(error=None) -> bool:
+    """Check terminal error identity without granting a completion proof."""
+    with _fault_lock:
+        if _completion_fault is not None:
+            return False
+    pending, seen = ([error] if error is not None else []), set()
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, GpuCompletionUnknown):
+            return False
+        pending.extend(x for x in (item.__cause__, item.__context__) if x is not None)
+        if isinstance(item, BaseExceptionGroup):
+            pending.extend(item.exceptions)
+    return True
+
+
+def release_completed_error_frames(error: BaseException, *, completion_proven=False) -> bool:
+    """Release logged, terminal errors only after this helper proved completion.
+
+    The server calls this after translating the error to text, never while a
+    caller may need its traceback. Exception/traceback/outcome cycles otherwise
+    retain failed-forward GPU temporaries until cyclic GC. Unknown completion
+    deliberately retains all owners in quarantine and must not take this path.
+    A caller that just joined its terminal fence may also pass
+    ``completion_proven=True`` for subsequent metadata/publication failures,
+    but only while it still owns GPU exclusion. This is an internal custody
+    assertion, not permission to infer completion from a healthy fault gate.
+    """
+    if type(completion_proven) is not bool or not completion_cleanup_allowed(error):
+        return False
+    if completion_proven:
+        from .gpu_serialization import gpu_guard_owned_by_current_task
+        if not gpu_guard_owned_by_current_task():
+            return False
+    elif getattr(error, '_djinn_completed_launch_proof', None) is not _completed_launch_proof:
+        return False
+    import traceback
+    pending, seen = [error], set()
+    # Inspect the chain before mutating anything; unknown completion anywhere
+    # makes this conservative cleanup ineligible.
+    chain = []
+    while pending:
+        item = pending.pop()
+        if id(item) in seen:
+            continue
+        seen.add(id(item)); chain.append(item)
+        if isinstance(item, GpuCompletionUnknown):
+            return False
+        pending.extend(x for x in (item.__cause__, item.__context__) if x is not None)
+        if isinstance(item, BaseExceptionGroup):
+            pending.extend(item.exceptions)
+    error.__dict__.pop('_djinn_completed_launch_proof', None)
+    for item in chain:
+        traceback.clear_frames(item.__traceback__)
+        item.__traceback__ = None
+        item.__cause__ = None
+        item.__context__ = None
+    return True
+
+
 @dataclass
 class _Outcome:
     value: Any = None
@@ -505,8 +603,27 @@ class _Outcome:
     completion_error: BaseException | None = None
 
 
+async def join_inline_launch_error(error, synchronize, *, cuda_device=None):
+    """Join an already-failed inline launch before granting terminal cleanup.
+
+    The caller still owns the GPU guard, placement and request. The worker only
+    carries the original exception to the existing completion protocol; it does
+    not execute the model again. Failed fences retain its traceback owners in
+    quarantine. A new cancellation propagates after the fence, as usual.
+    """
+    def carry_error():
+        raise error
+
+    try:
+        await run_completion_safe(carry_error, synchronize, cuda_device=cuda_device)
+    except BaseException as outcome:
+        if outcome is not error:
+            raise
+
+
 async def run_completion_safe(
-    launch: Callable, synchronize: Callable, *, cuda_device=None
+    launch: Callable, synchronize: Callable, *, cuda_device=None,
+    cpu_default_is_immutable=False,
 ):
     """Launch and join its terminal fence despite repeated caller cancellation.
 
@@ -514,18 +631,34 @@ The caller must keep its placement lease and reservation around this await.
 Only the synchronous launch callable executes in the thread. ContextVars and
 explicit PyTorch thread state are copied; arbitrary application thread-locals
 are outside this selected profile. The CUDA compute stream belongs to launch.
+``cpu_default_is_immutable`` is a route contract, not a general speed switch:
+the callable must not change the persistent PyTorch default device. Only the
+bounded native-tensor route opts in; other callers retain full device scoping.
 """
     from .gpu_serialization import gpu_guard_owned_by_current_task
     if not gpu_guard_owned_by_current_task():
         raise RuntimeError("OFFLOOP_GPU_GUARD_REQUIRED: caller task must own GPU guard")
     assert_gpu_completion_known()
-    state = _TorchThreadState.capture()
+    try:
+        state = _TorchThreadState.capture(cuda_device)
+    except BaseException as error:
+        # No worker or user launch exists yet. This is the same explicit
+        # no-launch retirement proof as eager preparation/preflight refusal.
+        if completion_cleanup_allowed(error):
+            try:
+                error._djinn_completed_launch_proof = _completed_launch_proof
+            except Exception:
+                pass
+        raise
+    # Resolve unindexed ``cuda`` in the caller. A fresh worker thread has its
+    # own current device, including again after the launch scope restores it.
+    cuda_device = state.cuda_stream.device if state.cuda_stream is not None else None
 
     def worker():
         global _completion_fault
         outcome = _Outcome()
         try:
-            with state.activate(cuda_device):
+            with state.activate(cuda_device, cpu_default_is_immutable=cpu_default_is_immutable):
                 outcome.value = launch()
         except BaseException as exc:
             outcome.launch_error = exc
@@ -553,8 +686,39 @@ are outside this selected profile. The CUDA compute stream belongs to launch.
             completion_error=outcome.completion_error)
         error.cancellation = cancellation
         raise error from outcome.completion_error
+    # A completed Future or cancellation traceback can retain this frame and
+    # worker's captured cells. The joined caller now owns the value; duplicate
+    # launch/input captures must not outlive that custody. An inner unknown
+    # completion still retains every capture, even if this outer fence passed.
+    if (not completion_cleanup_allowed(outcome.launch_error)
+            or not completion_cleanup_allowed(cancellation)):
+        mark_gpu_completion_unknown(
+            outcome.launch_error or cancellation,
+            owners=(launch, synchronize, outcome, state),
+        )
+    launch = synchronize = state = worker = None
     if cancellation is not None:
+        # A completed concurrent Future may outlive its awaiter. Discard the
+        # unpublished value before raising; copying it to a local here would
+        # instead retain it through the cancellation traceback.
+        outcome.value = None
+        try:
+            cancellation._djinn_completed_launch_proof = _completed_launch_proof
+        except Exception:
+            pass
         raise cancellation from outcome.launch_error
     if outcome.launch_error is not None:
+        outcome.value = None
+        # Only the completed launch path grants permission for the terminal
+        # protocol boundary to discard traceback-owned storage after logging.
+        try:
+            outcome.launch_error._djinn_completed_launch_proof = _completed_launch_proof
+        except Exception:
+            # Preserve application exception identity if it rejects metadata.
+            pass
         raise outcome.launch_error
-    return outcome.value
+    # Transfer custody to the caller, rather than sharing it indefinitely with
+    # the executor's completed _Outcome. Unknown completion returns above and
+    # deliberately keeps the entire outcome in quarantine.
+    value, outcome.value = outcome.value, None
+    return value

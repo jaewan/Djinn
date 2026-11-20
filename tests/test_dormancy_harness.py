@@ -63,6 +63,23 @@ def test_exhausted_budget_refuses_rather_than_returning_a_floor():
                    slo_seconds=10.0, budget=Budget(max_cells=3))
 
 
+def test_session_ceiling_does_not_masquerade_as_measured_capacity():
+    with pytest.raises(SearchRefused, match='session ceiling'):
+        find_n_max(capped_arm(1000), Workload(sessions=1, turns=5, think_seconds=1),
+                   slo_seconds=10, budget=Budget(max_sessions=8, max_cells=20))
+
+
+def test_nearest_rank_percentile_at_integer_boundary():
+    assert percentile(list(range(1, 101)), 99) == 99
+    assert percentile([1, 2], 50) == 1
+
+
+def test_duplicate_rows_cannot_stand_in_for_missing_turns():
+    result = cell('x', 1, 2, k=2)
+    result.turns[1].turn = 0
+    assert not result.complete(2)
+
+
 def test_wall_clock_budget_refuses_before_running():
     run = capped_arm(1000)
     with pytest.raises(SearchRefused, match="wall-clock"):
@@ -227,11 +244,9 @@ def test_full_coverage_reports_one():
     assert result.state_survival_coverage() == 1.0
 
 
-def test_a_fixture_is_refused_for_a_model_the_continuation_path_rejects():
-    """Mistral built a fixture fine and then measured nothing for hours.
-
-    The adapter accepts {gpt2, llama, opt}; anything else never resumes onto
-    prior state, so every reuse reading is unknown while the run looks healthy.
+def test_sliding_window_refusal_does_not_depend_on_the_unused_suffix_adapter():
+    """The dormancy arm does not use SuffixAdapter; sliding-window semantics
+    still make this particular model ineligible for the full-context fixture.
     """
     import pytest
     from unittest.mock import patch
@@ -245,7 +260,7 @@ def test_a_fixture_is_refused_for_a_model_the_continuation_path_rejects():
                 return SimpleNamespace(architectures=["MistralForCausalLM"],
                                        sliding_window=4096, vocab_size=32000)
     with patch.dict("sys.modules", {"transformers": FakeTransformers}):
-        with pytest.raises(SystemExit, match="continuation adapter accepts only"):
+        with pytest.raises(SystemExit, match="sliding-window attention"):
             make_fixture.build(Path("/tmp/unused.json"), "mistralai/Mistral-7B-v0.1", "rev")
 
 

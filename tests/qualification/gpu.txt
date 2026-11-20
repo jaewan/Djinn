@@ -1,0 +1,19 @@
+# Real CUDA and public supervisor/worker; no model downloads or archived receipts.
+tests/test_deployment_profile_public_gpu.py::test_managed_profile_public_ownership_and_negotiation
+tests/test_model_profile_public_gpu.py::test_model_profile_public_binary_registration_execution_close
+tests/test_response_scheduling_gpu.py
+tests/test_remote_tensor_placement_repairs.py::test_cuda_placement_alias_fault_cuts
+tests/test_remote_tensor_output_repairs.py::test_cuda_owned_snapshot_dense_mixed_dtype
+tests/test_remote_tensor_shared_capability.py::test_capability_attach_uses_existing_physical_backing[cuda:0]
+tests/test_redteam_gpu_state_lifecycle.py
+tests/test_framework_lifetime_gpu.py
+
+tests/test_completion_selected_device_gpu.py
+tests/test_persistent_state_cuda_completion_gpu.py
+tests/test_remote_observation_completion_gpu.py
+
+tests/test_remote_tensor_phase_retain_gpu.py
+
+tests/test_remote_restore_capacity_gpu.py
+
+tests/test_remote_tensor_common_custody_gpu.py

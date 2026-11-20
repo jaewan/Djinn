@@ -187,3 +187,63 @@ def test_a_prime_refuses_to_run_without_mps(monkeypatch):
 def test_the_arm_is_reachable_from_the_plan_dispatcher():
     plain = build_arm({"arm": "process_per_session"})
     assert type(plain).__name__ == "ProcessArm" and plain.mps is False
+
+
+# --- the two defects found by reviewing this arm after it was written --------
+
+HANGS_FOREVER = '''
+    import json, sys, time
+    json.loads(sys.stdin.readline())
+    time.sleep(3600)          # never answers
+'''
+
+FLOODS_STDERR = '''
+    import json, sys
+    json.loads(sys.stdin.readline())
+    sys.stderr.write("x" * (512 * 1024))    # far past a 64 KiB pipe buffer
+    sys.stderr.flush()
+    sys.stdout.write(json.dumps({"ready": True, "device_bytes": 1}) + "\\n")
+    sys.stdout.flush()
+    for line in sys.stdin:
+        if json.loads(line).get("cmd") == "close":
+            break
+'''
+
+
+def test_a_worker_that_never_answers_fails_within_its_timeout(monkeypatch, stub_dir):
+    """The timeouts were decoration: `_recv` took one and called a blocking
+    readline, so a hung worker hung the whole cell with no bound."""
+    import time as _time
+
+    _stub(monkeypatch, HANGS_FOREVER, stub_dir)
+    monkeypatch.setattr(arm_process, "READY_TIMEOUT_S", 1.5)
+
+    arm = arm_process.ProcessArm()
+    arm.setup(WORK)
+    began = _time.perf_counter()
+    with pytest.raises(ArmFailure) as caught:
+        arm.open_session(0)
+    waited = _time.perf_counter() - began
+    arm.teardown()
+
+    assert waited < 20, f"the arm waited {waited:.0f}s on a hung worker"
+    assert "did not answer within" in str(caught.value)
+
+
+def test_a_worker_writing_heavily_to_stderr_is_not_deadlocked(monkeypatch, stub_dir):
+    """stderr was a pipe nobody drained until failure.
+
+    transformers writes shard-loading progress there; once 64 KiB of it is
+    buffered the worker blocks mid-write, which looks exactly like a slow model
+    load and would be recorded as this arm's own failure.
+    """
+    _stub(monkeypatch, FLOODS_STDERR, stub_dir)
+    monkeypatch.setattr(arm_process, "READY_TIMEOUT_S", 20.0)
+
+    arm = arm_process.ProcessArm()
+    arm.setup(WORK)
+    try:
+        handle = arm.open_session(0)      # would block forever on a full pipe
+        assert handle == 0
+    finally:
+        arm.teardown()

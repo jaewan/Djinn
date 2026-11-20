@@ -177,8 +177,12 @@ def test_recovery_declines_when_the_cache_cannot_say_how_long_it_is():
     session = SimpleNamespace(session_id="s", kv_cache=object(), token_ids=None,
                               is_swapped=False, had_authoritative_kv=True,
                               step_count=2)
-    bound, error = _bind({"input_ids": torch.tensor([HISTORY + NEW])},
-                         session, prompt_mode="full")
+    # Reconciliation and cache lending have separate contracts. An opaque
+    # cache may have no recoverable history, but execution must now refuse its
+    # unknown mutation semantics instead of lending it to a model.
+    bound, error = server_module._reconcile_continuation_prompt(
+        {"input_ids": torch.tensor([HISTORY + NEW])}, session, session.kv_cache,
+        "full")
 
     assert error is None
     assert bound["input_ids"].tolist() == [HISTORY + NEW]
@@ -368,6 +372,7 @@ async def test_a_second_turn_feeds_the_model_only_its_new_tokens(monkeypatch):
 
     manager = kv_module.KVSessionManager()
     manager._move_structure_to_device = lambda data, device: data
+    monkeypatch.setattr(kv_module, "_global_kv_session_manager", manager)
     monkeypatch.setattr(kv_module, "get_kv_session_manager", lambda: manager)
     monkeypatch.setattr(server_module, "get_kv_session_manager", lambda: manager,
                         raising=False)
@@ -635,6 +640,7 @@ async def test_reconciliation_metadata_never_reaches_the_model(monkeypatch):
 
     manager = kv_module.KVSessionManager()
     manager._move_structure_to_device = lambda data, device: data
+    monkeypatch.setattr(kv_module, "_global_kv_session_manager", manager)
     monkeypatch.setattr(kv_module, "get_kv_session_manager", lambda: manager)
     monkeypatch.setattr(server_module, "get_kv_session_manager", lambda: manager,
                         raising=False)

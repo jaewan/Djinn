@@ -22,9 +22,14 @@ logger = logging.getLogger(__name__)
 
 
 async def main():
+    import os
     parser = argparse.ArgumentParser(description='Djinn Server')
     parser.add_argument('--port', type=int, default=5556, help='Server port')
     parser.add_argument('--host', type=str, default='0.0.0.0', help='Server host')
+    from djinn.core.deployment_profile import PROFILE_NAMES, configure_launch_profile
+    parser.add_argument('--profile', choices=PROFILE_NAMES,
+                        default=os.environ.get('DJINN_DEPLOYMENT_PROFILE', 'compatibility'),
+                        help='Enforced route contract; compatibility preserves historical dispatch')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID')
     parser.add_argument('--log-level', default='warning', help='Server logging level')
     parser.add_argument('--registration-dtype', default=None,
@@ -67,6 +72,7 @@ async def main():
                         help='Activation checkpoint pool size in GB (default: 64)')
     
     args = parser.parse_args()
+    configure_launch_profile(args.profile)
     configure_logging(args.log_level)
 
     # The public process owns no CUDA context. It supervises a private worker
@@ -75,6 +81,10 @@ async def main():
     # only to prevent recursive supervision in the child.
     if not args.worker_child:
         from .worker_supervisor import run_supervisor
+        profile_path = os.environ.get('DJINN_RESIDENT_PROFILE_PATH')
+        if profile_path:
+            from .resident_profile import Observer
+            Observer(profile_path + '.supervisor.json').install_supervisor()
 
         await run_supervisor(
             host=args.host,
@@ -94,6 +104,13 @@ async def main():
     import os
     os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
     logger.info(f"   CUDA_VISIBLE_DEVICES: {args.gpu}")
+
+    # Explicit evaluation ceiling, installed only in the GPU child before VMU/model allocation.
+    evaluation_budget = None
+    if (os.environ.get('DJINN_EVAL_ALLOCATOR_BUDGET_GIB') is not None
+            or os.environ.get('DJINN_EVAL_ALLOCATOR_BUDGET_PATH') is not None):
+        from .allocator_budget import install_from_environment
+        evaluation_budget = install_from_environment(worker_child=True)
     
     # Ring buffer configuration
     if args.ring_buffer:
@@ -136,6 +153,8 @@ async def main():
         logger.info("Capability policy: broad mode, no manifest configured")
 
     from .server import DjinnServer, ServerConfig
+    if evaluation_budget is not None:
+        evaluation_budget.install_resource_report(DjinnServer)
     import os
     
     # Set environment variables to control server configuration
@@ -226,6 +245,12 @@ async def main():
         registration_attention_implementation=args.registration_attention,
     )
     
+    # Evaluation-only observer: no instrumentation on the ordinary request path.
+    profile_path = os.environ.get('DJINN_RESIDENT_PROFILE_PATH')
+    if profile_path:
+        from .resident_profile import Observer
+        Observer(profile_path).install()
+
     server = DjinnServer(config)
     
     # Configure tenant limits with CLI parameters

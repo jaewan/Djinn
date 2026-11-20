@@ -176,28 +176,27 @@ def test_a_probe_that_cannot_answer_falls_back_to_the_snapshot():
         assert pool.reap() == 1, "the park-time snapshot must still apply"
 
 
-def test_the_park_supplies_a_live_deadline_probe():
-    """Pin the wiring, and that the probe reads the CURRENT lease."""
-    import inspect
+def test_the_park_supplies_a_live_deadline_probe(monkeypatch):
+    """Exercise the actual park call; a local variable name is not the contract."""
+    import asyncio
+    from types import SimpleNamespace
+    import torch
 
-    source = inspect.getsource(kv_module)
-    assert "deadline_probe=swap_deadline_probe" in source, (
-        "the park no longer supplies a reap-time deadline")
-
-    from djinn.server.session_manager import get_session_manager
-
-    class _Lease:
-        timeout_secs = 300.0
-        last_heartbeat = time.time()
-
-    lease = _Lease()
-    manager = get_session_manager()
-    manager.sessions["renewing"] = lease
-    try:
-        probe = kv_module._swap_deadline_probe_for("renewing")
-        first = probe()
-        lease.last_heartbeat += 1000          # the client checked in again
-        assert probe() == first + 1000, "the probe froze its answer"
-        assert kv_module._swap_deadline_probe_for("never-seen")() is None
-    finally:
-        manager.sessions.pop("renewing", None)
+    lease = SimpleNamespace(timeout_secs=300., last_heartbeat=time.time())
+    leases = SimpleNamespace(sessions={'renewing': lease})
+    monkeypatch.setattr('djinn.server.session_manager.get_session_manager', lambda: leases)
+    monkeypatch.setattr('djinn.server.gpu_serialization._lock', None)
+    captured = {}
+    def swap(sid, source, gpu_id, **kwargs):
+        captured.update(kwargs)
+        return 4
+    monkeypatch.setattr(pool_module, 'get_swap_pool', lambda: SimpleNamespace(allocate_and_swap=swap))
+    manager = kv_module.KVSessionManager()
+    manager._sessions['renewing'] = kv_module.KVSession('renewing', -1, torch.ones(1), bytes_used=4)
+    manager.stats['kv_bytes_pinned'] = 4
+    assert asyncio.run(manager.evict_kv_to_host('renewing')) == 4
+    probe = captured['deadline_probe']
+    first = probe()
+    lease.last_heartbeat += 1000
+    assert probe() == first + 1000, 'the actual parked image received a frozen deadline'
+    assert kv_module._swap_deadline_probe_for('never-seen')() is None

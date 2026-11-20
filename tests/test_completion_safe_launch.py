@@ -28,6 +28,7 @@ def isolated_worker(monkeypatch):
     monkeypatch.setattr(launch_module, "_quarantine", [])
     monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
     monkeypatch.setenv("DJINN_OFFLOOP_MODEL_LAUNCH", "0")
+    monkeypatch.setenv("DJINN_OFFLOOP_QWEN2_PROJECTION", "0")
     monkeypatch.setenv("DJINN_ENABLE_RING_TURNOVER", "1")
     monkeypatch.setenv("DJINN_RING_TURNOVER_ALLOWED_MODELS", "cpu-control")
 
@@ -188,6 +189,8 @@ async def test_copies_contextvars_torch_state_and_explicit_device(monkeypatch):
             devices.append(("exit", self.device, threading.get_ident()))
 
     monkeypatch.setattr(torch.cuda, "device", DeviceScope)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(device=device))
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: contextlib.nullcontext())
     origin = threading.get_ident()
 
     def launch():
@@ -376,6 +379,94 @@ async def test_success_does_not_retain_output():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["returned", "cancelled", "unknown"])
+async def test_completed_outcome_hands_off_storage_without_gc(monkeypatch, terminal):
+    """A delayed Future owner must not retain a known-completed result."""
+    import djinn.server.owned_thread as owned_thread
+
+    class Output:
+        pass
+
+    retained, references = [], []
+    run_owned_thread = owned_thread.run_owned_thread
+
+    def create():
+        result = Output()
+        references.append(weakref.ref(result))
+        return result
+
+    def synchronize():
+        if terminal == "unknown":
+            raise RuntimeError("unproved final fence")
+
+    async def retain_completed_worker(worker):
+        outcome, cancellation = await run_owned_thread(worker)
+        retained.append(outcome)
+        if terminal == "cancelled":
+            cancellation = asyncio.CancelledError("deferred cancellation")
+        return outcome, cancellation
+
+    monkeypatch.setattr(owned_thread, "run_owned_thread", retain_completed_worker)
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        async with serialization.gpu_execution_guard():
+            if terminal == "returned":
+                result = await launch_module.run_completion_safe(create, synchronize)
+                assert references[0]() is result
+                del result
+            else:
+                error = (asyncio.CancelledError if terminal == "cancelled"
+                         else launch_module.GpuCompletionUnknown)
+                with pytest.raises(error):
+                    await launch_module.run_completion_safe(create, synchronize)
+        assert len(retained) == len(references) == 1
+        if terminal == "unknown":
+            assert retained[0].value is references[0]() is not None
+            assert launch_module._quarantine
+        else:
+            assert retained[0].value is None
+            assert references[0]() is None
+            assert not launch_module._quarantine
+    finally:
+        if gc_enabled:
+            gc.enable()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["outside", "guarded", "unknown_chain", "wrong_type"])
+async def test_explicit_completed_error_cleanup_requires_guard_and_known_chain(scope):
+    references = []
+
+    class Output:
+        pass
+
+    def fail():
+        temporary = Output()
+        references.append(weakref.ref(temporary))
+        raise RuntimeError("post-join publication failure")
+
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        context = (contextlib.AsyncExitStack() if scope == "outside"
+                   else serialization.gpu_execution_guard())
+        async with context:
+            try:
+                fail()
+            except RuntimeError as error:
+                if scope == "unknown_chain":
+                    error.__cause__ = launch_module.GpuCompletionUnknown("unjoined cause")
+                cleared = launch_module.release_completed_error_frames(
+                    error, completion_proven=1 if scope == "wrong_type" else True)
+                assert cleared is (scope == "guarded")
+                assert (references[0]() is None) is cleared
+    finally:
+        if gc_enabled:
+            gc.enable()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, "launch", "fence"])
 async def test_actual_executor_joins_selected_device_and_quarantines_fence_failure(monkeypatch, failure):
     # No CUDA work: explicit mocks verify the real executor/helper wiring, while
@@ -390,8 +481,8 @@ async def test_actual_executor_joins_selected_device_and_quarantines_fence_failu
     origin = threading.get_ident()
     calls = []
     stream = SimpleNamespace(device=7, wait_stream=lambda _: calls.append("input-order"))
-    current = SimpleNamespace(wait_event=lambda _: calls.append("origin-event-wait"))
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    current = SimpleNamespace(device=7, wait_event=lambda _: calls.append("origin-event-wait"))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: current)
     event = SimpleNamespace(record=lambda selected: calls.append(("record", selected.device)))
     monkeypatch.setattr(torch.cuda, "Event", lambda: event)
 
@@ -423,3 +514,32 @@ async def test_actual_executor_joins_selected_device_and_quarantines_fence_failu
     assert len(sync) == 1 and sync[0][1] == 7 and sync[0][2] != origin
     assert (("reset", origin) in calls) is (failure is None)
     assert bool(launch_module._quarantine) is (failure == "fence")
+
+@pytest.mark.asyncio
+async def test_projected_offloop_requires_exact_model_before_placement(monkeypatch):
+    monkeypatch.setenv('DJINN_OFFLOOP_MODEL_LAUNCH', '1')
+    monkeypatch.setenv('DJINN_OFFLOOP_QWEN2_PROJECTION', '1')
+    executor = executor_fixture()
+    executor._ensure_model_on_gpu = lambda _: pytest.fail('placement mutated')
+    async with serialization.gpu_execution_guard():
+        with pytest.raises(TypeError, match='exact Qwen2ForCausalLM'):
+            await executor.execute_with_lazy_outputs(CpuModel(lambda: None), {
+                '_generation_params': {'generation_projection': 'qwen2_last_position_v1'}
+            }, return_lazy=False)
+
+@pytest.mark.asyncio
+async def test_projected_offloop_accepts_pinned_eval_model_only(monkeypatch):
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    monkeypatch.setenv('DJINN_OFFLOOP_MODEL_LAUNCH', '1')
+    monkeypatch.setenv('DJINN_OFFLOOP_QWEN2_PROJECTION', '1')
+    model = Qwen2ForCausalLM(Qwen2Config(vocab_size=32, hidden_size=16,
+        intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+        num_key_value_heads=1)).eval()
+    model.config._name_or_path = 'cpu-control'
+    model.config._commit_hash = 'a' * 40
+    inputs = {'_generation_params': {'generation_projection': 'qwen2_last_position_v1'}}
+    async with serialization.gpu_execution_guard():
+        assert launch_module.offloop_launch_requested(model, inputs, return_lazy=False)
+        model.train()
+        with pytest.raises(ValueError, match='eval mode'):
+            launch_module.offloop_launch_requested(model, inputs, return_lazy=False)

@@ -28,7 +28,7 @@ def test_repeated_lookups_without_forward_remain_fresh():
 
 
 def test_initial_cache_history_survives_loss_even_at_low_step_count():
-    cache = object()
+    cache = ((torch.zeros(1, 1, 3, 2), torch.zeros(1, 1, 3, 2)),)
     state = KVSession('initial', 0, kv_cache=cache)
     assert state.had_authoritative_kv is True
     assert bind(state)[0]['past_key_values'] is cache
@@ -130,7 +130,13 @@ def test_actual_restore_sets_history_after_completion_and_reconstruction(monkeyp
         assert manager.stats['kv_bytes_pinned'] == size
         bound, error = bind(state, restore=True)
         assert error is None
-        assert bound['past_key_values'] is state.kv_cache
+        private = bound['past_key_values']
+        assert private is not state.kv_cache
+        assert private.get_seq_length() == state.kv_cache.get_seq_length()
+        assert all(left is right for left, right in zip(
+            private.key_cache, state.kv_cache.key_cache))
+        assert all(left is right for left, right in zip(
+            private.value_cache, state.kv_cache.value_cache))
         restored = host_swap_pool_v2._dynamic_cache_to_legacy(state.kv_cache)
         assert all(torch.equal(left, right) for left, right in zip(cache[0], restored[0]))
         state.kv_cache = None

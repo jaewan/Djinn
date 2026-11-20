@@ -17,6 +17,7 @@ Does NOT provide (Phase 4):
 
 import asyncio
 import logging
+import math
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -132,6 +133,8 @@ class TenantResourcePolicy:
         live_free_vram_gb: Optional[float] = None,
     ) -> Tuple[bool, str]:
         """Evaluate admission while ``self._lock`` is held by the caller."""
+        if not math.isfinite(vram_estimate_gb) or vram_estimate_gb < 0:
+            return False, "Memory estimate must be finite and nonnegative"
         limits = self.get_tenant_limits(tenant_id)
 
         if not limits.enabled:
@@ -201,6 +204,33 @@ class TenantResourcePolicy:
             )
             return True, "Admitted"
     
+    async def reserve_memory(self, tenant_id: str, vram_gb: float):
+        """Charge additional memory without admitting another request.
+
+        Temporary batch storage and retained outputs have independent lifetimes.
+        They consume the same VRAM quota, but never a concurrency slot. The
+        caller owns a successful reservation until release_memory, even after
+        its original request has finished. This is quota accounting, not a
+        physical allocator or a guarantee of live free HBM.
+        """
+        if not math.isfinite(vram_gb) or vram_gb < 0:
+            return False, "Memory estimate must be finite and nonnegative"
+        async with self._lock:
+            limits = self.get_tenant_limits(tenant_id)
+            current = self._current_vram.get(tenant_id, 0.0)
+            if not limits.enabled or current + vram_gb > limits.max_vram_gb:
+                return False, "Tenant memory quota exceeded or disabled"
+            self._current_vram[tenant_id] = current + vram_gb
+            return True, "Admitted"
+
+    async def release_memory(self, tenant_id: str, vram_gb: float):
+        """Release one memory-only reservation; leave request count unchanged."""
+        if not math.isfinite(vram_gb) or vram_gb < 0:
+            raise ValueError("Memory amount must be finite and nonnegative")
+        async with self._lock:
+            self._current_vram[tenant_id] = max(
+                0.0, self._current_vram.get(tenant_id, 0.0) - vram_gb)
+
     async def reserve_resources(self, tenant_id: str, vram_gb: float):
         """
         Reserve resources for admitted request.

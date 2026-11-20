@@ -1,0 +1,8 @@
+# Selected direct dependencies for Python 3.11 qualification, not a transitive lock.
+# Install torch from the lane's explicit CPU/cu128 index before the package.
+torch==2.8.0
+numpy==2.4.6
+PyYAML==6.0.3
+tqdm==4.70.0
+pytest==9.1.1
+pytest-asyncio==1.4.0

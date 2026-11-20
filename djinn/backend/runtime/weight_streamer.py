@@ -5,8 +5,10 @@ Implements the evaluation plan's async pipelining architecture:
 - Stream A (Prefetcher): High-priority copy stream (Host → Device)
 - Stream B (Compute): Kernel execution stream
 
-Key principle: ZERO CPU blocking in the hot path. All synchronization
-happens via GPU events (stream.wait_event()).
+GPU copy/compute dependencies use stream events. Under bounded host backing,
+the caller also assembles each block into a pinned staging buffer and may wait
+on the CPU for that buffer's previous DMA to finish. This host work runs inline
+in the block hooks; it is not asynchronous CPU staging.
 
 Architecture:
 ┌─────────────────────────────────────────────────────────────────┐
@@ -27,8 +29,9 @@ Timeline:
   T1: Prefetch Layer N+1 into ring[offset1]  (Stream A)
   T1: Compute Layer N-2 using ring[offset1-2]  (Stream B, waits for Layer N+1 ready)
   
-By the time compute needs a layer, prefetch is 3 layers ahead.
-No CPU blocking. All coordination via GPU events.
+This is a schematic for pinned backing, not a measured timeline or guaranteed
+prefetch distance. The block hooks bound lookahead by available streaming slots.
+Actual overlap depends on staging, transfer and compute costs and their fences.
 """
 
 import logging
@@ -36,6 +39,7 @@ import torch
 import threading
 from typing import Dict, Optional, List, Callable
 from dataclasses import dataclass
+from contextlib import contextmanager
 from enum import Enum
 from collections import deque
 import time
@@ -73,12 +77,39 @@ class PrefetchJob:
     error_msg: Optional[str] = None
 
 
+class _StagingLease:
+    """One inline copy's ownership of a registration and staging generation."""
+
+    def __init__(self, streamer, registration):
+        self.streamer, self.registration = streamer, registration
+        identity = getattr(registration, 'placement_identity', None)
+        self.placement_identity = None if identity is None else dict(identity)
+        self.generation = streamer._staging_generation
+        self.thread_id = threading.get_ident()
+        self.live = True
+
+    def validate(self):
+        streamer, registration = self.streamer, self.registration
+        source = getattr(registration, 'immutable_host_source', None)
+        if source is not None:
+            source.assert_usable()
+        if (not self.live or threading.get_ident() != self.thread_id
+                or streamer._staging_generation != self.generation
+                or streamer.ring_buffer.registrations.get(registration.model_id) is not registration
+                or registration.model_id in streamer.ring_buffer._poisoned_model_ids
+                or not getattr(registration, 'placement_active', True)
+                or (self.placement_identity is not None and
+                    getattr(registration, 'placement_identity', None) != self.placement_identity)):
+            raise RingPrefetchError('RING_STAGING_LEASE_STALE: placement or pool ownership changed')
+
+
 class WeightStreamer:
     """
     Async dual-stream weight pipelining engine.
     
     Manages prefetching weights for next layers while GPU computes current layers.
-    All GPU-GPU synchronization via events (zero CPU blocking).
+    GPU-GPU dependencies use stream events. Bounded host staging additionally
+    performs caller-thread copies and CPU waits for safe staging-buffer reuse.
     """
     
     def __init__(
@@ -132,6 +163,10 @@ class WeightStreamer:
         self.prefetch_thread: Optional[threading.Thread] = None
         self.should_stop = False
         self._region_slots = {}
+        self._staging_lock = threading.RLock()
+        self._staging_generation = 0
+        self._staging_leases = set()
+        self._staging_host_lease = None
         
         # Statistics
         self.stats = {
@@ -187,18 +222,91 @@ class WeightStreamer:
         capacity = max(slot.capacity_bytes for slot in slots)
         pool = self._staging_buffer(capacity)
         if pool[0].numel() < capacity:
-            # A pool sized for an earlier, smaller registration cannot stage
-            # this one. It must not be grown in place -- that would drop buffers
-            # an in-flight copy may still be reading -- and reporting streaming
-            # active with an undersized pool defers the failure to the first
-            # forward, which is exactly where a placement failure is least
-            # diagnosable. Refuse here instead.
-            raise RingPrefetchError(
-                f"RING_STAGING_TOO_SMALL: this registration needs {capacity} "
-                f"staging bytes per buffer but the pool holds {pool[0].numel()}; "
-                f"the streamer cannot be reused across a larger slot geometry"
-            )
+            self.reserve_staging(capacity, registration=registration)
+            pool = self._staging_pool
         return sum(buffer.numel() for buffer in pool)
+
+    def _allocate_staging_pool(self, capacity):
+        from .host_memory import get_host_memory_budget
+        lease = get_host_memory_budget().reserve(
+            owner=f'staging:{id(self)}:{self._staging_generation + 1}',
+            category='weight_staging', nbytes=capacity * self.STAGING_BUFFERS)
+        try:
+            cuda = self.device is not None and self.device.type == 'cuda'
+            pool = [torch.empty(capacity, dtype=torch.uint8, pin_memory=cuda)
+                    for _ in range(self.STAGING_BUFFERS)]
+            events = [torch.cuda.Event() if cuda else None for _ in pool]
+            lease.commit(pool)
+            for event in events:
+                if event is not None:
+                    lease.record_event(event)
+            if self.prefetch_stream is not None:
+                # A terminal stream fence also covers a copy whose following
+                # event record failed. Keep this obligation once per pool.
+                lease.record_event(self.prefetch_stream)
+            return pool, events, lease
+        except BaseException:
+            # No DMA can use a candidate pool before its publication.
+            lease.release()
+            raise
+
+    def reserve_staging(self, capacity, *, registration=None):
+        """Pre-size or replace a completed pool, charging old/new overlap.
+
+        Caller retains GPU admission. Replacement is admitted only before any
+        candidate binding, with no old owners, producers, borrows or DMA. It
+        never drains live work or changes a buffer in place.
+        """
+        if type(capacity) is not int or capacity <= 0:
+            raise ValueError('staging capacity must be a positive integer')
+        with self.ring_buffer.lock, self.queue_lock, self._staging_lock:
+            old_pool = getattr(self, '_staging_pool', None)
+            if old_pool is not None and old_pool[0].numel() >= capacity:
+                return sum(buffer.numel() for buffer in old_pool)
+            registrations = list(self.ring_buffer.registrations.values())
+            owners = getattr(self.ring_buffer, '_bound_ring_models', {})
+            busy = (self._staging_leases or self._region_slots or self.prefetch_queue
+                    or (self.prefetch_thread is not None and self.prefetch_thread.is_alive())
+                    or any(reg is not registration for reg in registrations)
+                    or any(list(bound) for bound in owners.values())
+                    or (self.prefetch_stream is not None and not self.prefetch_stream.query())
+                    or any(event is not None and not event.query()
+                           for event in getattr(self, '_staging_events', ())))
+            if busy:
+                raise RingPrefetchError(
+                    'RING_STAGING_TOO_SMALL: pool replacement requires completed DMA and no live owners')
+            if registration is not None and self.ring_buffer.registrations.get(registration.model_id) is not registration:
+                raise RingPrefetchError('RING_STAGING_LEASE_STALE: candidate registration changed')
+            pool, events, lease = self._allocate_staging_pool(capacity)
+            old_lease = self._staging_host_lease
+            self._staging_pool, self._staging_events = pool, events
+            self._staging_host_lease = lease
+            self._staging_generation += 1
+            self._staging_next = 0
+            if old_lease is not None:
+                old_lease.release()
+            return sum(buffer.numel() for buffer in pool)
+
+    @contextmanager
+    def staging_lease(self, model_id):
+        """Keep placement/pool stable through inline stage and DMA publication."""
+        with self.ring_buffer.lock, self._staging_lock:
+            registration = self.ring_buffer.registrations.get(model_id)
+            if registration is None:
+                raise RingPrefetchError(f'model {model_id!r} is not registered')
+            if (getattr(self.ring_buffer, 'host_backing', 'pinned') == 'bounded'
+                    and registration.streaming_slots and getattr(self, '_staging_pool', None) is None):
+                self._staging_buffer(max(slot.capacity_bytes for slot in registration.streaming_slots))
+            lease = _StagingLease(self, registration)
+            lease.validate()
+            self._staging_leases.add(lease)
+        try:
+            yield lease
+        finally:
+            with self._staging_lock:
+                lease.live = False
+                self._staging_leases.remove(lease)
+                lease.registration = None
 
     def _validate_bounded_sources(self, block, block_idx) -> None:
         """Refuse a bounded block whose slices cannot reconstruct it exactly."""
@@ -230,27 +338,18 @@ class WeightStreamer:
         of the ring's geometry, so an oversized model does not turn into an
         equally oversized pinned host allocation.
 
-        Allocated once, at the slot capacity every block is already required to
-        fit. It must never be grown afterwards: a reallocation would drop the
-        buffers an in-flight, non-blocking H2D copy is still reading.
+        Ordinary prefetch never grows the pool. Explicit quiescent reservation
+        may replace it after all old DMA and ownership have completed.
         """
-        pool = getattr(self, '_staging_pool', None)
-        if pool is None:
-            if self.device is not None and self.device.type == 'cuda':
-                # Allocated pinned, not pinned afterwards: `.pin_memory()` on
-                # an existing tensor copies it.
-                pool = [torch.empty(slot_capacity, dtype=torch.uint8,
-                                    pin_memory=True)
-                        for _ in range(self.STAGING_BUFFERS)]
-                self._staging_events = [torch.cuda.Event()
-                                        for _ in range(self.STAGING_BUFFERS)]
-            else:
-                pool = [torch.empty(slot_capacity, dtype=torch.uint8)
-                        for _ in range(self.STAGING_BUFFERS)]
-                self._staging_events = [None] * self.STAGING_BUFFERS
-            self._staging_pool = pool
-            self._staging_next = 0
-        return pool
+        with self._staging_lock:
+            pool = getattr(self, '_staging_pool', None)
+            if pool is None:
+                pool, events, lease = self._allocate_staging_pool(slot_capacity)
+                self._staging_pool, self._staging_events = pool, events
+                self._staging_host_lease = lease
+                self._staging_generation += 1
+                self._staging_next = 0
+            return pool
 
     def _stage_block(self, block, slot_capacity):
         """Fill a staging buffer from the block's checkpoint slices."""
@@ -276,6 +375,10 @@ class WeightStreamer:
         return index, staged
 
     def prefetch_block(self, model_id: str, block_idx: int) -> None:
+        with self.staging_lease(model_id) as lease:
+            self._prefetch_block(model_id, block_idx, lease)
+
+    def _prefetch_block(self, model_id: str, block_idx: int, lease) -> None:
         """
         Trigger prefetch of an entire transformer block into a streaming slot.
         
@@ -289,6 +392,7 @@ class WeightStreamer:
             model_id: Model ID
             block_idx: Block index (0-based)
         """
+        lease.validate()
         registration = self.ring_buffer.registrations.get(model_id)
         if not registration:
             raise RingPrefetchError(f"model {model_id!r} is not registered")
@@ -389,6 +493,7 @@ class WeightStreamer:
             slot_view.copy_(host)
         
         # Update slot tracking
+        lease.validate()
         slot.current_block_idx = block_idx
         registration.block_to_slot[block_idx] = slot_id
         
@@ -480,6 +585,9 @@ class WeightStreamer:
                 raise RuntimeError('RING_RETIREMENT_BUSY: model has queued prefetch jobs')
             if model_id in self._region_slots:
                 raise RuntimeError('RING_RETIREMENT_BUSY: execution region is active')
+            with self._staging_lock:
+                if any(lease.registration.model_id == model_id for lease in self._staging_leases):
+                    raise RuntimeError('RING_RETIREMENT_BUSY: staging lease remains active')
 
     def forget_retired_model(self, model_id: str) -> None:
         """Discard only metadata after admission exclusion and a CUDA fence."""

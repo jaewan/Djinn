@@ -163,6 +163,10 @@ class VmuConfig:
     # Optional preconstruction cap, in GiB despite the legacy *_GB spelling.
     # None preserves ratio sizing. Never resize backing with live parameter views.
     text_capacity_cap_gb: Optional[float] = None
+    # Reserve Text address capacity at VMU construction, but create its device
+    # backing only when a model or weight ring first uses it.  This is opt-in
+    # until the mixed model/remote worker profiles have both been qualified.
+    lazy_text_backing: bool = False
 
     workload_profile: str = "balanced"  # llm_inference / vision / balanced
     default_session_arena_mb: float = 64.0
@@ -186,6 +190,7 @@ class VmuConfig:
             stack_ratio=float(os.getenv("GENIE_VMU_STACK_RATIO", 0.15)),
             text_capacity_cap_gb=(float(os.environ["GENIE_VMU_TEXT_CAP_GB"])
                                   if "GENIE_VMU_TEXT_CAP_GB" in os.environ else None),
+            lazy_text_backing=os.getenv("GENIE_VMU_LAZY_TEXT_BACKING", "false").lower() == "true",
             workload_profile=os.getenv("GENIE_VMU_PROFILE", "balanced"),
             default_session_arena_mb=float(os.getenv("GENIE_VMU_SESSION_ARENA_MB", 64.0)),
             enable_ring_buffer=os.getenv("GENIE_VMU_RING_BUFFER", "false").lower() == "true",

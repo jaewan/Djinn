@@ -378,6 +378,11 @@ class MetaSimulator:
 _global_simulator: Optional[MetaSimulator] = None
 
 
+def peek_meta_simulator() -> Optional[MetaSimulator]:
+    """Observe the current plan cache without constructing a VMU."""
+    return _global_simulator
+
+
 def get_meta_simulator() -> MetaSimulator:
     """Get or create global meta simulator."""
     global _global_simulator

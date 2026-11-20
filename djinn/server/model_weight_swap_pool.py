@@ -48,6 +48,7 @@ class ModelSwapMapping:
     timestamp: float
     gpu_device: int
     completion_event: Optional[torch.cuda.Event] = None
+    host_lease: Optional[Any] = None
 
 
 class ModelWeightSwapPool:
@@ -65,7 +66,7 @@ class ModelWeightSwapPool:
     - Dedicated CUDA streams for async operations
     """
     
-    def __init__(self, pool_size_gb: float = 64.0):
+    def __init__(self, pool_size_gb: float = 64.0, *, host_budget=None):
         """
         Initialize model weight swap pool.
         
@@ -75,6 +76,9 @@ class ModelWeightSwapPool:
         self.pool_size_gb = pool_size_gb
         self.pool_size_bytes = int(pool_size_gb * 1024**3)
         self._lock = threading.Lock()
+        from djinn.backend.runtime.host_memory import get_host_memory_budget
+        self._host_budget = host_budget or get_host_memory_budget()
+        self._buffer_leases = {}
         
         # Dedicated CUDA streams for swap/restore operations
         # Separate streams allow overlap with compute and avoid blocking main stream
@@ -135,6 +139,7 @@ class ModelWeightSwapPool:
             if model_id not in self.swapped_models:
                 # Direct restore joined its event before removing the mapping.
                 del self._model_pinned_buffers[model_id]
+                self._buffer_leases.pop(model_id, None)
         if self._owned_backing_bytes_locked() + self._pending_backing_bytes + nbytes > self.pool_size_bytes:
             self.stats["swap_rejections_memory"] += 1
             raise MemoryError("model swap pool owned/pending backing limit exceeded")
@@ -157,8 +162,14 @@ class ModelWeightSwapPool:
                 raise ValueError("model's retained buffer size changed")
             return existing
         with self._reserve_backing_locked(size_bytes):
+            lease = self._host_budget.reserve(f'model-buffer:{model_id}', 'model_swap', size_bytes)
+            for stream in (self.swap_stream, self.restore_stream):
+                if stream is not None:
+                    lease.record_event(stream)
             result = torch.empty(size_bytes, dtype=torch.uint8, device='cpu', pin_memory=True)
+            lease.commit([result])
             self._model_pinned_buffers[model_id] = result
+            self._buffer_leases[model_id] = lease
         return result
 
     def _drop_backing_locked(self, model_id: str) -> bool:
@@ -168,6 +179,7 @@ class ModelWeightSwapPool:
         existed = mapping is not None or model_id in self._model_pinned_buffers
         self.swapped_models.pop(model_id, None)
         self._model_pinned_buffers.pop(model_id, None)
+        self._buffer_leases.pop(model_id, None)
         return existed
     
     def _cleanup_stale_swaps(self) -> int:
@@ -252,6 +264,11 @@ class ModelWeightSwapPool:
                 )
                 
                 with self._reserve_backing_locked(size_bytes):
+                    host_lease = self._host_budget.reserve(
+                        f'model-swap:{model_id}', 'model_swap', size_bytes)
+                    for stream in (self.swap_stream, self.restore_stream):
+                        if stream is not None:
+                            host_lease.record_event(stream)
                     # Move weights to pinned CPU memory
                     cpu_weights = {}
                     swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
@@ -263,8 +280,14 @@ class ModelWeightSwapPool:
                                 if not isinstance(gpu_tensor, torch.Tensor):
                                     continue
 
-                                # Ensure contiguous
-                                gpu_tensor_contiguous = gpu_tensor.contiguous()
+                                # CPU sources can be strided even on a GPU
+                                # host. Copy them straight into the admitted
+                                # destination; normalizing first allocates an
+                                # additional, uncharged host image. Preserve
+                                # the existing CUDA-source transfer discipline.
+                                gpu_tensor_contiguous = (gpu_tensor.contiguous()
+                                                         if gpu_tensor.is_cuda
+                                                         else gpu_tensor.detach())
 
                                 # Create pinned buffer and copy
                                 cpu_buf = torch.empty(
@@ -309,6 +332,7 @@ class ModelWeightSwapPool:
                             swap_event.record()
 
                     # Track the swap
+                    host_lease.commit(cpu_weights.values())
                     mapping = ModelSwapMapping(
                         model_id=model_id,
                         cpu_weights=cpu_weights,
@@ -316,6 +340,7 @@ class ModelWeightSwapPool:
                         timestamp=time.time(),
                         gpu_device=gpu_device,
                         completion_event=swap_event,
+                        host_lease=host_lease,
                     )
                     self.swapped_models[model_id] = mapping
                 
@@ -554,6 +579,7 @@ class ModelWeightSwapPool:
                     timestamp=time.time(),
                     gpu_device=gpu_device,
                     completion_event=swap_event,
+                    host_lease=self._buffer_leases[model_id],
                 )
                 self.swapped_models[model_id] = mapping
                 

@@ -15,6 +15,7 @@ arms quietly stop running the same workload.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -39,7 +40,9 @@ def load_cell(path: Path) -> CellResult:
         latency = row.get("latency")
         result.turns.append(TurnResult(
             session=row.get("session", 0), turn=row.get("turn", 0), submitted_at=0.0,
+            dispatched_at=row.get('queued_for'),
             completed_at=None if latency is None else latency,
+            generated_ids=row.get('generated_ids') or [], detail=row.get('detail') or {},
             reused_state=row.get("reused_state"), error=row.get("error")))
     return result
 
@@ -288,6 +291,11 @@ def run_pilot(plan_path: Path, out: Path, *,
             "slower arm is handed a larger budget and its N_max is not "
             "comparable. Pick one absolute bound for every arm and record it.")
     budget = Budget(**plan.get("budget", {}))
+    limit = plan['absolute_slo_seconds']
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+        raise SystemExit('absolute_slo_seconds must be finite and positive')
+    if not isinstance(plan.get('reference_cells', {}), dict):
+        raise SystemExit('reference_cells must map workload identities to frozen files')
     summary = {"workload_identity": base.identity(), "think_seconds": base.think_seconds,
                "arms": {}}
 
@@ -318,14 +326,40 @@ def run_pilot(plan_path: Path, out: Path, *,
         record = {"python": entry["python"], "connector": entry.get("connector"),
                   "host_tier_gb": entry.get("host_tier_gb"),
                   "host_swap_pool_gb": entry.get("host_swap_pool_gb")}
+        references = plan.get('reference_cells') or {}
+        record['output_validation'] = 'reference_required' if references else 'unvalidated_diagnostic'
+        record['timing_endpoint'] = 'synchronous_batch_return'
+        def checked(work):
+            reference = None
+            if references:
+                from .output_validation import validate_reference
+                import hashlib
+                descriptor = references.get(work.identity())
+                if not isinstance(descriptor, dict):
+                    raise SearchRefused(f'missing frozen output reference for {work.identity()}')
+                path = plan_path.parent / descriptor.get('path', '')
+                if (not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()
+                        != descriptor.get('sha256')):
+                    raise SearchRefused('output reference file is missing or its SHA256 changed')
+                reference = load_cell(path)
+                validate_reference(reference, work, base_ids)
+            result = runner(work)
+            if reference is not None and result.complete(work.sessions * work.turns):
+                from .output_validation import validate_outputs
+                validate_outputs(result, reference, work, base_ids)
+            return result
         try:
-            slo = calibrate(runner, base)
+            slo = calibrate(checked, base)
             record["slo_seconds"] = slo
             n_max, n_abs, cells = find_n_max(
-                runner, base, slo_seconds=slo,
+                checked, base, slo_seconds=slo,
                 absolute_slo_seconds=plan.get("absolute_slo_seconds"), budget=budget)
-            record.update(n_max=n_max, n_max_absolute=n_abs,
-                          cells=[dict(sessions=c.sessions, complete=c.complete(
+            # A latency/completion pilot with no oracle may still diagnose the
+            # engine, but must not publish an output-qualified capacity claim.
+            record.update({('n_max' if references else 'diagnostic_n_max'): n_max,
+                           ('n_max_absolute' if references else 'diagnostic_n_max_absolute'): n_abs})
+            record['output_validation'] = 'matched_reference' if references else 'unvalidated_diagnostic'
+            record.update(cells=[dict(sessions=c.sessions, complete=c.complete(
                               base.turns * c.sessions), p99=c.p99(),
                               state_survival=c.state_survival(),
                               state_survival_coverage=c.state_survival_coverage(),
@@ -334,7 +368,9 @@ def run_pilot(plan_path: Path, out: Path, *,
         except SearchRefused as exc:
             record["refused"] = str(exc)
         summary["arms"][name] = record
-        (out / "summary.json").write_text(json.dumps(summary, indent=2))
+    # Reference refusal can happen before any subprocess creates its directory.
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "summary.json").write_text(json.dumps(summary, indent=2))
     return summary
 
 

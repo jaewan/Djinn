@@ -1,3 +1,7 @@
+> Experiment scripts are retained for source-specific reproduction. Start with
+> [current status](../docs/DJINN_CURRENT_STATUS.md); this historical catalog does
+> not select a new campaign.
+
 # ASPLOS scripts — what each one is for
 
 Everything here is CPU-visible-to-git evidence for a specific ASPLOS claim.
@@ -5,9 +9,9 @@ For "which artifact directory backs which reported number," see
 `artifacts/asplos/RESULTS_INDEX.md` — this file is about the *scripts*, that
 one is about the *runs*.
 
-## The current hero harness
+## Historical fleet harness
 
-**`asplos_fleet_fanout.py`** — the one actively-used, currently-maintained
+**`asplos_fleet_fanout.py`** — the historical fleet evaluation
 harness. Runs N CPU-only ReAct-loop clients against a persistent Djinn server
 and sweeps N, measuring per-N success rate against an SLO. Three arms:
 
@@ -50,13 +54,9 @@ correctness needs re-verifying (e.g. after a frozen-file change).
 
 ## Diagnostic probes (answered a specific yes/no question, then done)
 
-- `kv_park_probe.py`, `kv_park_probe_phased.py`, `kv_park_probe_positive.py` —
-  three iterations answering "does `signal_phase(IO_WAIT)` really park a
-  real model's per-session KV off-GPU end to end?" (positive is the final,
-  passing version — see `ASPLOS_NEXT_SESSION.md` history for why there are three).
-- `asplos_prefill_spike_probe.py` — is the ~13 GB per-prefill VRAM figure
-  real or a meta-simulator planning artifact? (Answer: artifact — real spike
-  is ~2 GB; this is Run D in `ASPLOS_HERO_RESULTS.md`.)
+- `kv_park_probe_positive.py` — retained final KV parking regression. The two
+  superseded exploratory predecessors were removed; exact copies are in the
+  [cleanup backup](../docs/REPOSITORY_CLEANUP_20261003.md#removed-files).
 - `op_support_probe.py` — per-op classification (OK / refused / silently
   wrong / hang) for the client-materialize → worker-subgraph path; root-caused
   a reported "hang" as a stale finding (`docs/archive/HANG_ROOT_CAUSE.md`).

@@ -200,10 +200,29 @@ def main():
     # published comparison uses without being frozen for both arms first.
     p.add_argument('--limit-mode',choices=['raw-rss','committed'],default='raw-rss')
     p.add_argument('--committed-limit-gib',type=float,default=COMMITTED_LIMIT_BYTES/2**30)
+    p.add_argument('--contract')
+    p.add_argument('--contract-sha256')
     p.add_argument('args',nargs=argparse.REMAINDER)
     a=p.parse_args()
     args=a.args[1:] if a.args[:1]==['--'] else a.args
     log=Path(a.log_dir); log.mkdir(parents=True,exist_ok=False)
+    try:
+        from .acquisition_contract import load, guard_preflight, write_binding, verify_sources, GUARD_POLICY, public_host_environment
+    except ImportError:
+        from acquisition_contract import load, guard_preflight, write_binding, verify_sources, GUARD_POLICY, public_host_environment
+    contract = None
+    if a.contract is not None or a.contract_sha256 is not None:
+        if a.contract is None:
+            raise ValueError('CONTRACT_PATH_REQUIRED')
+        if any(arg == '--contract' or arg.startswith('--contract=')
+               or arg == '--contract-sha256' or arg.startswith('--contract-sha256=') for arg in args):
+            raise ValueError('CONTRACT_RUNNER_OVERRIDE_REFUSED')
+        contract = load(a.contract, a.contract_sha256)
+        observation_mode = guard_preflight(contract, a.runner, args, mode=a.limit_mode,
+            effective_limit_bytes=RSS_LIMIT_BYTES if a.limit_mode == 'raw-rss' else int(a.committed_limit_gib*2**30),
+            timeout_s=a.timeout_s)
+        write_binding(log, contract, a.runner, observation_mode)
+        args = [*args, '--contract', str(Path(a.contract).resolve()), '--contract-sha256', a.contract_sha256]
     source=log/'executed_source';source.mkdir()
     hashes={}
     for path in sorted(Path(__file__).parent.glob('*')):
@@ -228,7 +247,10 @@ def main():
         samples=stack.enter_context((log/'samples.jsonl').open('w'))
         env=dict(os.environ,CUDA_VISIBLE_DEVICES='0',HF_HUB_OFFLINE='1',
                  TOKENIZERS_PARALLELISM='false',OMP_NUM_THREADS='8',MKL_NUM_THREADS='8')
-        start=time.monotonic(); failure=None
+        if contract is not None and a.runner == 'public':
+            env.pop('DJINN_HOST_PAYLOAD_LIMIT_BYTES', None)
+            env.update(public_host_environment(contract))
+        start=time.monotonic(); failure=None; last_sample_elapsed=0.0
         proc=subprocess.Popen(cmd,stdout=output,stderr=subprocess.STDOUT,env=env,start_new_session=True)
         # pid -> creation time. Identity, not just a number: see process_identity.
         owned={proc.pid:process_identity(proc.pid)}
@@ -281,6 +303,9 @@ def main():
                                   committed_limit=int(a.committed_limit_gib*2**30),
                                   owned_swap=owned_swap)
                 if rss_unknown: failure=failure or f'{rss_unknown} owned processes unreadable'
+                if contract is not None and elapsed-last_sample_elapsed > contract['guard']['max_sample_gap_s']:
+                    failure=failure or 'prospective monitoring sample gap exceeded'
+                last_sample_elapsed=elapsed
                 if elapsed>a.timeout_s:failure='deadline exceeded'
                 if failure:break
                 time.sleep(1)
@@ -297,6 +322,16 @@ def main():
             try: os.killpg(pgid,signal.SIGKILL)
             except OSError: pass
 
+        execution_elapsed_s=time.monotonic()-start
+        if contract is not None:
+            if execution_elapsed_s > contract['guard']['timeout_s']:
+                failure=failure or 'prospective execution deadline exceeded'
+            if execution_elapsed_s-last_sample_elapsed > contract['guard']['max_sample_gap_s']:
+                failure=failure or 'prospective final monitoring gap exceeded'
+            try:
+                verify_sources(contract, a.runner)
+            except ValueError as exc:
+                failure=failure or str(exc)
         # Runs even when the leader returned 0: a successful leader can leave a
         # child holding a CUDA context.
         teardown=bounded_teardown(owned=owned,pgid=proc.pid,escalate=escalate)
@@ -308,6 +343,11 @@ def main():
                     command=cmd,args=args,log_dir=str(log.resolve()),
                     capture_out=_capture_out(args),
                     source_hashes=hashes,
+                    requested_timeout_s=a.timeout_s,
+                    execution_elapsed_s=execution_elapsed_s,
+                    monitoring_policy=dict(GUARD_POLICY,
+                        max_sample_gap_s=contract['guard']['max_sample_gap_s'] if contract is not None else None),
+                    contract_sha256=a.contract_sha256,
                     returncode=proc.returncode,failure=failure,
                     elapsed_s=time.monotonic()-start,teardown=teardown,
                     owned_gpu_remaining=teardown.get('final_gpu_contexts') or [],
@@ -315,6 +355,12 @@ def main():
                     status='PASS' if (not failure and proc.returncode==0
                                       and teardown.get('cleared') is True) else 'FAILED')
         (log/'guard.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
+        if contract is not None:
+            try:
+                from .acquisition_contract import seal_prospective_capture
+            except ImportError:
+                from acquisition_contract import seal_prospective_capture
+            seal_prospective_capture(log)
         return 0 if report['status']=='PASS' else 1
 
 

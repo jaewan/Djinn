@@ -29,7 +29,8 @@ from torch.utils import _pytree as pytree
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from djinn.core.continuation_bundle import build_continuation, materialize_continuation
-from djinn.frontend.core.operator_identity import identity_from_callable
+from djinn.core.operator_semantics import schema_argument_values as _schema_argument_values
+from djinn.core.operator_identity import identity_from_callable
 
 
 class GuardedCapsuleError(RuntimeError):
@@ -461,19 +462,6 @@ def _clone_output_tree(value: Any) -> Any:
     return pytree.tree_unflatten(rebuilt, spec)
 
 
-def _schema_argument_values(schema: Any, args: Any, kwargs: Mapping[str, Any]):
-    positional = iter(args)
-    for argument in schema.arguments:
-        if argument.name in kwargs:
-            value = kwargs[argument.name]
-        elif not argument.kwarg_only:
-            try:
-                value = next(positional)
-            except StopIteration:
-                continue
-        else:
-            continue
-        yield argument, value
 
 
 @functools.lru_cache(maxsize=4096)

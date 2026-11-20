@@ -2,10 +2,10 @@
 
 Two design points decide whether the numbers mean anything.
 
-**Turns are dispatched in batches, not one at a time.** Continuous batching is
+**Already-due turns are dispatched in batches, not one at a time.** Continuous batching is
 vLLM's central strength; a driver that handed it one request at a time would
 measure a crippled engine and hand Djinn a win it did not earn. Turns that come
-due within the same short window are offered together, and an arm may serve them
+already due are offered together, and an arm may serve them
 however it likes. The default implementation loops, so an arm only overrides
 `turn_batch` if batching actually helps it.
 
@@ -22,9 +22,6 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 from .arms import ArmFailure, TurnOutcome
 from .workload import CellResult, TurnResult, Workload
-
-BATCH_WINDOW_SECONDS = 0.05
-
 
 class Clock:
     """Real time. Injected so the driver is testable without waiting for it."""
@@ -143,6 +140,14 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
     clock = clock or Clock()
     result = CellResult(arm=getattr(arm, "name", "?"), workload_identity=work.identity(),
                         sessions=work.sessions, think_seconds=work.think_seconds)
+    # A synchronous arm reports one return boundary for the entire offered
+    # batch. Preserve that limitation; this is not per-request engine completion.
+    import hashlib
+    import json
+    result.notes.update(timing_endpoint='synchronous_batch_return',
+                        expected_turns=work.sessions * work.turns,
+                        base_ids_sha256=hashlib.sha256(json.dumps(
+                            base_ids, separators=(',', ':')).encode()).hexdigest())
     emit = on_event or (lambda kind, detail: None)
 
     try:
@@ -168,13 +173,14 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
             heapq.heappush(schedule, _Due(start + offset, session, 0))
 
         idle_sampled = False
+        idle_sessions = set()
         while schedule:
             head = schedule[0]
             clock.sleep(head.at - clock.now())
             # Everything already due, so an arm that batches gets the chance to.
             now = clock.now()
             due = []
-            while schedule and schedule[0].at <= now + BATCH_WINDOW_SECONDS:
+            while schedule and schedule[0].at <= now:
                 due.append(heapq.heappop(schedule))
 
             # The clock starts BEFORE the wake. `wake` is where the declared
@@ -185,6 +191,7 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
             # recompute.
             dispatched = clock.now()
             for item in due:
+                idle_sessions.discard(item.session)
                 waker = getattr(arm, "wake", None)
                 if waker is not None and item.turn > 0:
                     waker(handles[item.session])
@@ -218,11 +225,14 @@ def run_cell(arm, work: Workload, base_ids: List[int], *, clock: Optional[Clock]
                     idler = getattr(arm, "go_idle", None)
                     if idler is not None:
                         idler(handles[item.session], think)
+                    if think > 0:
+                        idle_sessions.add(item.session)
                     heapq.heappush(schedule,
                                    _Due(completed + think, item.session, item.turn + 1))
 
             # Sample idle bytes once, while every session is inside a think period.
-            if not idle_sampled and not due_now(schedule, clock.now()):
+            if (not idle_sampled and len(idle_sessions) == work.sessions
+                    and not due_now(schedule, clock.now())):
                 result.gpu_bytes_idle = arm.idle_gpu_bytes()
                 idle_sampled = True
     except Exception as exc:

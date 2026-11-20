@@ -91,7 +91,9 @@ def _host_pool(monkeypatch):
     def unavailable_vmu():
         raise RuntimeError("CPU component fixture")
     monkeypatch.setattr("djinn.backend.runtime.unified_vmu.get_vmu", unavailable_vmu)
-    return HostSwapPool(pool_size_gb=1e-6)
+    pool = HostSwapPool(pool_size_gb=1e-6)
+    monkeypatch.setattr("djinn.server.host_swap_pool_v2._global_swap_pool", pool)
+    return pool
 
 
 @pytest.mark.parametrize("close_during_restore", [False, True])

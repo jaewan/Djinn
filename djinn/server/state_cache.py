@@ -268,14 +268,6 @@ class StateCache:
         for state_id in state_ids:
             self.release_state(session_id, state_id)
 
-        if hasattr(self.vmu, "free_session_data"):
-            try:
-                self.vmu.free_session_data(session_id)
-            except Exception as exc:
-                logger.error(
-                    "Failed to free VMU data for session %s: %s", session_id, exc
-                )
-
         logger.info("Cleaned encoder states for session %s (%d states)", session_id, len(state_ids))
 
     def get_stats(self) -> Dict[str, Any]:
@@ -380,4 +372,3 @@ def get_state_cache() -> StateCache:
     if _global_state_cache is None:
         _global_state_cache = StateCache()
     return _global_state_cache
-

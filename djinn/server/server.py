@@ -27,20 +27,20 @@ from typing import Dict, List, Optional, Any
 import torch
 
 from ..core.coordinator import DjinnCoordinator, CoordinatorConfig
-from .optimizations.optimization_executor import OptimizationExecutor
 from .capability_provider import CapabilityProvider
 from ..core.metadata_types import ResultMetadata, ErrorMetadata, create_result_metadata, create_error_metadata
 from djinn.core.model_execution_serializer import ModelExecutionSerializer
+from djinn.wire.transport.protocol import MessageType
 from djinn.wire.response_framing import (
     RESPONSE_CHUNK_BYTES,
     RESPONSE_CLOSE_TIMEOUT_SECONDS,
     abort_response,
     write_bounded_response,
 )
-from ..backend.runtime.unified_vmu import get_vmu
+from ..backend.runtime.unified_vmu import get_vmu, peek_vmu
 from .qos import BasicQosScheduler, QoSClass
 from .session_manager import get_session_manager, SessionLeaseInvalid
-from .multi_tenant.kv_session_manager import get_kv_session_manager
+from .multi_tenant.kv_session_manager import get_kv_session_manager, cleanup_existing_kv_resources
 from .memory_metrics import get_metrics
 from .diagnostics_server import DiagnosticsServer
 from .architecture_registry import get_architecture_registry
@@ -337,6 +337,10 @@ class _V1RequestRecord:
     key: tuple
     hold: Any
     owner: Optional[asyncio.Task] = None
+    # The submitting handler owns rollback until the task actually enters its
+    # coroutine. Task.cancel() before that point runs no coroutine finalizer.
+    owner_started: bool = False
+    prestart_finalized: bool = False
     terminal: Optional[asyncio.Future] = None
     self_finalizing: bool = False
     # Set by the total-deadline timer so the resulting cancellation is reported
@@ -348,6 +352,65 @@ class _V1RequestRecord:
         handle, self.deadline_handle = self.deadline_handle, None
         if handle is not None:
             handle.cancel()
+
+
+def _request_private_session_kv(cache_obj):
+    """Fork supported cache metadata without copying its immutable prefix.
+
+    Transformers 4.44.2 DynamicCache.update appends by replacing each layer's
+    tensor with torch.cat's result. Its lists and seen-token counter, however,
+    are mutable. Lending the authoritative wrapper to a forward therefore
+    changes session state even if that request is cancelled before publication.
+    A fresh wrapper and fresh lists isolate those replacements while the old
+    tensors remain shared, read-only inputs. The existing publication boundary
+    alone may install the completed candidate as authoritative session state.
+
+    Immutable legacy tuple-of-tensor-pairs remains the ordinary legacy input
+    contract. This is not a generic cache clone: static/sliding/offloaded caches,
+    subclasses, patched update methods and unqualified dependency versions may
+    write shared prefix storage in place and require a separate ownership
+    adapter. Refuse them rather than copying an entire cache or shallow-copying
+    unknown mutable state. Models that directly write legacy prefix tensors are
+    outside this read-only-prefix contract as well.
+    """
+    if type(cache_obj) is tuple:
+        if all(type(pair) is tuple and len(pair) == 2
+               and all(torch.is_tensor(tensor) for tensor in pair)
+               for pair in cache_obj):
+            return cache_obj
+        raise TypeError("legacy session KV requires immutable tensor-pair tuples")
+
+    import transformers
+    from transformers.cache_utils import DynamicCache
+
+    if transformers.__version__ != "4.44.2" or type(cache_obj) is not DynamicCache:
+        raise TypeError(
+            "session KV isolation supports legacy tuples and exact "
+            "transformers==4.44.2 DynamicCache only")
+    if getattr(cache_obj.update, "__func__", None) is not DynamicCache.update:
+        raise TypeError("a modified DynamicCache update has no prefix-isolation contract")
+    keys = getattr(cache_obj, "key_cache", None)
+    values = getattr(cache_obj, "value_cache", None)
+    if type(keys) is not list or type(values) is not list or len(keys) != len(values):
+        raise ValueError("authoritative DynamicCache has malformed layer lists")
+    lengths = set()
+    for key, value in zip(keys, values):
+        if (not torch.is_tensor(key) or not torch.is_tensor(value)
+                or key.ndim != 4 or value.shape != key.shape
+                or value.device != key.device or value.dtype != key.dtype):
+            raise ValueError("authoritative DynamicCache has malformed key/value geometry")
+        lengths.add(key.shape[-2])
+    if len(lengths) > 1:
+        raise ValueError("authoritative DynamicCache contains a partial layer update")
+    seen = getattr(cache_obj, "_seen_tokens", None)
+    if type(seen) is not int or seen < 0:
+        raise ValueError("authoritative DynamicCache has an invalid seen-token counter")
+
+    private = DynamicCache()
+    private.key_cache = list(keys)
+    private.value_cache = list(values)
+    private._seen_tokens = seen
+    return private
 
 
 def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
@@ -401,8 +464,21 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
                 ),
             }
         return inputs, None
+    try:
+        request_cache = _request_private_session_kv(cache_obj)
+    except (ImportError, TypeError) as exc:
+        return _continuation_error(
+            kv_session, "SESSION_CACHE_UNSUPPORTED", "cache_isolation_unsupported",
+            f"cannot lend its KV cache to a request safely: {exc}")
+    except ValueError as exc:
+        return _continuation_error(
+            kv_session, "SESSION_STATE_INCONSISTENT", "malformed_authoritative_cache",
+            str(exc))
     bound = dict(inputs)
-    bound["past_key_values"] = cache_obj
+    bound["past_key_values"] = request_cache
+    # Reconciliation reads the authoritative version; model execution receives
+    # only the private candidate. Failure, cancellation or refused publication
+    # leaves both authoritative wrapper metadata and token history untouched.
     return _reconcile_continuation_prompt(bound, kv_session, cache_obj, prompt_mode)
 
 
@@ -638,6 +714,8 @@ class DjinnServer:
     """
 
     def __init__(self, config: ServerConfig):
+        from djinn.core.deployment_profile import configured_profile
+        self._deployment_profile = configured_profile()
         self.config = config
         # Get centralized configuration
         from ..config import get_config
@@ -716,7 +794,7 @@ class DjinnServer:
         self._registration_workers: List[asyncio.Task] = []
         self._registration_locks: Dict[str, asyncio.Lock] = {}  # fingerprint -> Lock
         self._registration_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
-        self._registration_enabled = True  # Can be disabled for testing
+        self._registration_enabled = self._deployment_profile.allows(MessageType.REGISTER_MODEL)
         self._configure_registration_backend()
         
         # GPU-work serialization is handled process-wide by djinn.server.
@@ -779,6 +857,8 @@ class DjinnServer:
     def _configure_qos_scheduler(self) -> None:
         """Initialize the QoS scheduler if enabled in config."""
         qos_cfg = getattr(self._central_config, 'server', None)
+        from .residency_dispatch import serial_residency_dispatch
+        serial_dispatch = serial_residency_dispatch(qos_cfg, getattr(self, 'capabilities', None))
         default_cls = QoSClass.from_string(
             getattr(qos_cfg, 'qos_default_class', None) if qos_cfg else None
         )
@@ -794,17 +874,19 @@ class DjinnServer:
             use_lifo = getattr(qos_cfg, 'use_lifo_on_overload', True)
             
             self.qos_scheduler = BasicQosScheduler(
-                max_concurrency=max(1, qos_cfg.qos_max_concurrency),
+                max_concurrency=1 if serial_dispatch else max(1, qos_cfg.qos_max_concurrency),
                 class_shares=qos_cfg.qos_class_shares,
                 escalation_delay_ms=qos_cfg.qos_escalation_delay_ms,
                 use_lifo_on_overload=use_lifo,
             )
             logger.info(
                 "QoS scheduler enabled (max_concurrency=%d, lifo_on_overload=%s)",
-                qos_cfg.qos_max_concurrency,
+                1 if serial_dispatch else max(1, qos_cfg.qos_max_concurrency),
                 use_lifo,
             )
         except Exception as qos_error:
+            if serial_dispatch:
+                raise RuntimeError('serial residency dispatch scheduler initialization failed') from qos_error
             logger.error(f"Failed to initialize QoS scheduler: {qos_error}")
             self.qos_scheduler = None
     
@@ -917,6 +999,37 @@ class DjinnServer:
             f"PHASE 2: Registration backend initialized "
             f"({num_workers} workers, thread pool: {self._registration_executor._max_workers} threads)"
         )
+
+    async def _start_compatibility_services(self, server_state) -> None:
+        """Start the legacy transfer path only for its deployment profile.
+
+        The public named-profile listener handles its admitted routes directly.
+        It must not construct a second, unprofiled operation ingress or a legacy
+        optimizer. The singleton and the compatibility server share one owner.
+        """
+        if self._deployment_profile.name != "compatibility":
+            return
+        from .transport.tcp_transport import TCPTransport
+        from ..core.coordinator import CoordinatorConfig
+
+        if server_state is None or server_state.optimization_executor is None:
+            raise RuntimeError("compatibility optimization executor was not initialized")
+        self.executor = server_state.optimization_executor
+        server_config = CoordinatorConfig(
+            node_id=f"{self.node_id}-server", control_port=self.control_port,
+            data_port=self.data_port, prefer_dpdk=False, tcp_fallback=True,
+            is_server=True,
+        )
+        self.transport = TCPTransport(server_config)
+        await self.transport.initialize()
+        self.transport._operation_callback = self._handle_operation_request
+        result_config = CoordinatorConfig(
+            node_id=f"{self.node_id}-result-sender",
+            control_port=self.control_port + self._central_config.network.result_port_offset,
+            data_port=self.data_port + self._central_config.network.result_port_offset,
+            prefer_dpdk=False, tcp_fallback=True, is_server=False,
+        )
+        self.result_transport = TCPTransport(result_config)
     
     async def _registration_worker(self, worker_name: str) -> None:
         """PHASE 2: Background worker for processing registration requests."""
@@ -1315,10 +1428,16 @@ class DjinnServer:
             logger.info("Discovering capabilities...")
             t1 = time.time()
             self.capabilities = CapabilityProvider.discover()
+            # Construction precedes device discovery. Revalidate the bounded
+            # dispatch profile before GPU initialization or accepting requests.
+            from .residency_dispatch import serial_residency_dispatch
+            serial_residency_dispatch(
+                getattr(self._central_config, 'server', None), self.capabilities)
             t2 = time.time()
             logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: Discovered {self.capabilities.gpu_count} GPUs ({(t2-t1)*1000:.0f}ms)")
 
             # Initialize global server state so warmup + diagnostics know which GPU to use
+            server_state = None
             try:
                 t1 = time.time()
                 from .server_state import ServerState
@@ -1326,13 +1445,15 @@ class DjinnServer:
                 # After CUDA_VISIBLE_DEVICES is set, PyTorch sees only the selected GPU as ID 0
                 # So always use gpu_id=0 for ServerState.initialize()
                 logger.info(f"Using GPU ID 0 (after CUDA_VISIBLE_DEVICES restriction)")
-                server_state.initialize(gpu_id=0)
+                server_state.initialize(gpu_id=0, profile=self._deployment_profile)
                 t2 = time.time()
                 logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: ServerState initialized with GPU 0 ({(t2-t1)*1000:.0f}ms)")
             except Exception as init_err:
                 logger.warning(f"[STARTUP] ⚠️  Failed to initialize server state GPU context: {init_err}")
                 import traceback
                 logger.warning(traceback.format_exc())
+                if self._deployment_profile.name != "compatibility":
+                    raise
 
             t1 = time.time()
             if os.getenv("GENIE_SKIP_TCP_GATEWAY", "0") == "1":
@@ -1342,31 +1463,17 @@ class DjinnServer:
                 logger.info(f"[STARTUP] T+{t1-start_time:.1f}s: Starting TCP server for operation requests...")
                 # Configure socket options for high-performance network transfer
                 async def optimize_connection(reader, writer):
-                    """Optimize incoming connection with Phase 3 TCP optimizations."""
-                    import socket
+                    """Apply the common latency policy without defeating autotuning."""
                     sock = writer.get_extra_info('socket')
                     if sock:
                         try:
-                            # 1. Disable Nagle's algorithm (reduce latency)
-                            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                            
-                            # 2. Increase send buffer to 16MB (better TCP window utilization)
-                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)
-                            
-                            # 3. Increase receive buffer to 16MB (better TCP window utilization)
-                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
-                            
-                            # 4. Enable TCP window scaling (Linux-specific)
-                            try:
-                                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, 64 * 1024 * 1024)  # 64MB window
-                            except (AttributeError, OSError):
-                                pass  # Not available on this system
-                            
-                            # Get actual buffer sizes (may be adjusted by OS)
+                            from djinn.wire.tcp_options import configure_low_latency
+                            configure_low_latency(sock)
+                            import socket
                             actual_sndbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
                             actual_rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
                             logger.debug(
-                                f"✅ Server TCP optimized: NODELAY=1, SNDBUF={actual_sndbuf/(1024*1024):.1f}MB, "
+                                f"✅ Server TCP policy: NODELAY=1, autotuned SNDBUF={actual_sndbuf/(1024*1024):.1f}MB, "
                                 f"RCVBUF={actual_rcvbuf/(1024*1024):.1f}MB"
                             )
                         except Exception as e:
@@ -1405,54 +1512,7 @@ class DjinnServer:
                 t2 = time.time()
                 logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: TCP server listening on port {actual_port} ({(t2-t1)*1000:.0f}ms)")
 
-            # Set up transport for handling operation requests and sending results
-            t1 = time.time()
-            from .transport.tcp_transport import TCPTransport
-            from ..core.coordinator import CoordinatorConfig
-
-            # Create transport config for server operations
-            server_config = CoordinatorConfig(
-                node_id=f"{self.node_id}-server",
-                control_port=self.control_port,
-                data_port=self.data_port,
-                prefer_dpdk=False,
-                tcp_fallback=True,
-                is_server=True
-            )
-
-            # Initialize transport that can handle both incoming requests and outgoing results
-            logger.debug(f"[STARTUP] T+{t1-start_time:.1f}s: Initializing TCPTransport...")
-            self.transport = TCPTransport(server_config)
-            await self.transport.initialize()
-
-            # ✅ WIRE: Connect operation callback to transport
-            self.transport._operation_callback = self._handle_operation_request
-
-            # Also set up result transport for sending responses back to clients
-            result_config = CoordinatorConfig(
-                node_id=f"{self.node_id}-result-sender",
-                control_port=self.control_port + self._central_config.network.result_port_offset,
-                data_port=self.data_port + self._central_config.network.result_port_offset,
-                prefer_dpdk=False,
-                tcp_fallback=True,
-                is_server=False
-            )
-
-            self.result_transport = TCPTransport(result_config)
-            # Don't initialize as server - this is for sending results only
-            t2 = time.time()
-            logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: Transport initialized ({(t2-t1)*1000:.0f}ms)")
-
-            # Server doesn't need control plane for basic operation
-            # Control plane is handled by the coordinator if needed
-
-            # 4. Initialize optimization executor (with tensor registry and fusion compiler)
-            t1 = time.time()
-            logger.info(f"[STARTUP] T+{t1-start_time:.1f}s: Initializing optimization executor...")
-            # Use GPU ID 0 (after CUDA_VISIBLE_DEVICES restriction)
-            self.executor = OptimizationExecutor(gpu_id=0)
-            t2 = time.time()
-            logger.info(f"[STARTUP] T+{t2-start_time:.1f}s: Optimization executor ready (GPU {self.executor.gpu_id}) ({(t2-t1)*1000:.0f}ms)")
+            await self._start_compatibility_services(server_state)
 
             self.is_running = True
             # SessionManager's lease monitor is a background thread, whereas
@@ -1481,7 +1541,8 @@ class DjinnServer:
             # Start background tasks
             logger.debug(f"[STARTUP] T+{time.time()-start_time:.1f}s: Starting background tasks...")
             asyncio.create_task(self._heartbeat_loop())
-            asyncio.create_task(self._transfer_handler_loop())
+            if self._deployment_profile.name == "compatibility":
+                asyncio.create_task(self._transfer_handler_loop())
             
             # ✅ Phase 3: Start health reporting to global coordinator
             logger.debug(f"[STARTUP] T+{time.time()-start_time:.1f}s: Starting health reporting...")
@@ -1686,6 +1747,16 @@ class DjinnServer:
             abort_response(writer)
             raise
 
+    def _route_profile(self):
+        # Production binds once at construction; lightweight handler fixtures
+        # use the same policy without constructing GPU/model services.
+        profile = getattr(self, '_deployment_profile', None)
+        if profile is None:
+            from djinn.core.deployment_profile import configured_profile
+            profile = self._deployment_profile = configured_profile()
+        profile.check_configuration()
+        return profile
+
     async def _handle_connection(self, reader, writer):
         """Handle incoming TCP connections for operation requests."""
         addr = writer.get_extra_info('peername')
@@ -1720,6 +1791,23 @@ class DjinnServer:
                 )
 
                 from .model_turnover import wire_request_scope
+                from djinn.core.deployment_profile import ProfileConfigurationChanged, refusal_frame
+                refusal = None
+                try:
+                    profile = self._route_profile()
+                except ProfileConfigurationChanged as error:
+                    # The private worker uses the same route-specific refusal
+                    # framing as its supervisor, including raw subgraph errors.
+                    refusal = refusal_frame(self._deployment_profile, msg_type,
+                                            code=error.code, message=str(error))
+                else:
+                    if not profile.allows(msg_type):
+                        refusal = refusal_frame(profile, msg_type)
+                if refusal is not None:
+                    async with asyncio.timeout(RESPONSE_CLOSE_TIMEOUT_SECONDS):
+                        writer.write(refusal)
+                        await writer.drain()
+                    break
                 with wire_request_scope(self, msg_type):
                     if msg_type == MessageType.CACHE_QUERY:
                         await self._handle_cache_query_raw(reader, writer, addr)
@@ -1778,14 +1866,27 @@ class DjinnServer:
         from djinn.core.secure_serializer import SecureSerializer
         from .transport.protocol import MessageType
         response_started = False
+        remote_output_lease = None
         request_charge = 0
+        admitted_renewal = False
         # Bound before the first read so the cleanup below is safe on paths
         # that are cancelled or fail before a request is ever deserialized.
         request = None
         from .request_admission import RequestBudget
         if not hasattr(self, "_request_budget"):
             self._request_budget = RequestBudget()
-        
+        from djinn.core.remote_tensor_contract import RENEWAL_MAX_BYTES, is_bounded_renewal
+        if not hasattr(self, "_request_control_budget"):
+            self._request_control_budget = RequestBudget(
+                capacity=int(os.environ.get("DJINN_WORKER_CONTROL_BUFFER_BYTES", 64 * 1024**2)),
+                max_body=RENEWAL_MAX_BYTES)
+        ingress_budget = self._request_budget
+        profile_ingress = (
+            msg_type == MessageType.REMOTE_TENSOR
+            and bool(os.environ.get("DJINN_REMOTE_TENSOR_PROFILE_DIR"))
+        )
+        body_started_ns = body_completed_ns = deserialize_started_ns = 0
+
         try:
             logger.info(f"📥 Handling message type 0x{msg_type:02x} from {addr}")
             
@@ -1805,7 +1906,16 @@ class DjinnServer:
                 
                 # Reserve before any body read or binary deserialization. Hold the
                 # charge through dispatch and response publication, including errors.
-                request_charge = self._request_budget.reserve(length)
+                request_bytes = None
+                if msg_type == MessageType.REMOTE_TENSOR_RENEW:
+                    ingress_budget = self._request_control_budget
+                    request_charge = ingress_budget.reserve(length)
+                    request_bytes = await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
+                    admitted_renewal = is_bounded_renewal(request_bytes)
+                    if not admitted_renewal:
+                        raise ValueError("control frame requires bounded renewal")
+                else:
+                    request_charge = ingress_budget.reserve(length)
                 from .transport.protocol import MessageType
 
                 # ✅ INFO: For registration messages, log large payloads for debugging
@@ -1824,9 +1934,14 @@ class DjinnServer:
                 # The aggregate reservation covers StreamReader assembly and
                 # decoding. Use one deadline for the complete request, not a fresh
                 # timeout for every fragment a slow sender chooses to provide.
-                request_bytes = await asyncio.wait_for(
-                    reader.readexactly(length), timeout=300.0
-                )
+                if request_bytes is None:
+                    if profile_ingress:
+                        body_started_ns = time.perf_counter_ns()
+                    request_bytes = await asyncio.wait_for(
+                        reader.readexactly(length), timeout=300.0
+                    )
+                    if profile_ingress:
+                        body_completed_ns = time.perf_counter_ns()
 
                 logger.info(f"Deserializing request (msg_type=0x{msg_type:02x})...")
                 try:
@@ -1898,7 +2013,18 @@ class DjinnServer:
                         # ✅ SECOND: Try secure JSON protocol (v2.0+)
                         from djinn.core.secure_serializer import SecureSerializer
                         logger.info(f"🔍 Attempting SecureSerializer.deserialize_request() for msg_type=0x{msg_type:02x}, length={len(request_bytes)} bytes")
+                        if profile_ingress:
+                            deserialize_started_ns = time.perf_counter_ns()
                         request = SecureSerializer.deserialize_request(request_bytes)
+                        if (profile_ingress
+                                and type(request.get("_profile_tag")) is str):
+                            completed_ns = time.perf_counter_ns()
+                            request["_profile_worker_ingress_ms"] = (
+                                body_completed_ns - body_started_ns
+                            ) / 1e6
+                            request["_profile_worker_deserialize_ms"] = (
+                                completed_ns - deserialize_started_ns
+                            ) / 1e6
                         self._normalize_qos_metadata(request)
                         self._ensure_request_id(request)
                         logger.info(f"✅ Request deserialized: type={request.get('type')}, has_weights_binary={'weights_binary' in request}, model_id={request.get('model_id', 'N/A')[:30]}, keys={list(request.keys())[:10]}")
@@ -2049,7 +2175,7 @@ class DjinnServer:
             is_chunk_transfer = request_type in ['REGISTER_MODEL_CHUNK', 'REGISTER_MODEL_CHUNKED']
             is_binary_protocol = request.get('_binary_protocol', False) or 'weights_binary' in request
             
-            if not is_chunk_transfer and not is_binary_protocol:
+            if not is_chunk_transfer and not is_binary_protocol and not admitted_renewal:
                 # ✅ Acquire flow control credits before processing (skip for chunk transfers)
                 from .flow_control import RequestTooLargeError
 
@@ -2187,6 +2313,9 @@ class DjinnServer:
                     response = await self._handle_tensor_process_adopt(request)
                 elif msg_type == MessageType.TENSOR_PROCESS_EXECUTE:
                     response = await self._handle_tensor_process_execute(request)
+                elif msg_type in (MessageType.REMOTE_TENSOR, MessageType.REMOTE_TENSOR_RENEW):
+                    response = await self._handle_remote_tensor(request)
+                    remote_output_lease = response.pop('_remote_tensor_output_lease', None)
                 elif msg_type == MessageType.FENCE:
                     response = await self._handle_fence(request)
                 elif msg_type == MessageType.RESOURCE_REPORT:
@@ -2301,7 +2430,17 @@ class DjinnServer:
                 else:
                     # Use secure JSON protocol for other message types
                     from djinn.core.secure_serializer import SecureSerializer
-                    response_bytes = SecureSerializer.serialize_response(response)
+                    if (
+                        msg_type == MessageType.REMOTE_TENSOR
+                        and os.environ.get(
+                            'DJINN_REMOTE_TENSOR_SEGMENTED_RESPONSE', '1'
+                        ) == '1'
+                    ):
+                        response_bytes = SecureSerializer.serialize_response_segments(
+                            response
+                        )
+                    else:
+                        response_bytes = SecureSerializer.serialize_response(response)
                 response_len = len(response_bytes)
                 if _traffic:
                     record_application_frame(
@@ -2407,7 +2546,15 @@ class DjinnServer:
                 # cancellation, where a second cancel landing on an await would
                 # strand the charge permanently.
                 asyncio.create_task(self._release_v1_output_charge(deferred))
-            self._request_budget.release(request_charge)
+            ingress_budget.release(request_charge)
+            if remote_output_lease is not None:
+                # Remote tensor RPCs are one-shot. drain() alone can leave a
+                # queued body: close flushes it, cancellation/error aborts it.
+                from djinn.wire.response_framing import close_bounded_writer
+                try:
+                    await close_bounded_writer(writer)
+                finally:
+                    remote_output_lease.release()
 
     
     async def _handle_register_model_binary(self, request: Dict) -> Dict:
@@ -2543,45 +2690,9 @@ class DjinnServer:
         
         logger.info(f"✅ PHASE 2: Binary deserialization complete: {deserialize_time:.1f}ms for {len(uncached_weights)} weights")
         
-        # A registration sends the entire concrete state. Partial cache hints
-        # cannot prove identity and are not accepted on this protocol.
-        names = list(weight_ids) if isinstance(weight_ids, (list, dict)) else None
-        if names is None or len(set(names)) != len(names) or set(names) != set(uncached_weights):
-            raise ValueError('binary registration requires complete unique state names')
-        from .model_cache_v23 import get_model_cache_v23, digest_state_dict
-        cache_v23 = get_model_cache_v23()
-        content_match = await self._run_registration_cpu(
-            cache_v23.validate_cached_registration, fingerprint, state_dict=uncached_weights)
-        if content_match is not None:
-            descriptor_match = cache_v23.validate_cached_registration(
-                fingerprint, registration_identity=identity)
-            if not content_match or descriptor_match is not True:
-                return self._registration_conflict(fingerprint)
-            return {
-                'status': 'success', 'fingerprint': fingerprint,
-                'message': 'already_registered',
-                'registration_time_ms': (time.time() - registration_start) * 1000.,
-            }
-
-        model_id = request.get('model_id')
-        model_class = request.get('model_class', '')
-        if ('transformers' in model_class or descriptor.get('framework') == 'transformers'):
-            return {
-                'status': 'error', 'code': 'UNSUPPORTED_CONCRETE_HF_REGISTRATION',
-                'message': ('Concrete Transformers reconstruction is not qualified; '
-                            'use an immutable pinned ghost checkpoint. Offered binary '
-                            'weights will not be replaced by pretrained hub values.'),
-            }
-        
-        model = await self._run_registration_cpu(
-            self._reconstruct_registration_model_sync, fingerprint, descriptor,
-            architecture_data, uncached_weights)
-        if not self._publish_verified_registration(cache_v23, fingerprint, model, model_id, identity):
-            return self._registration_conflict(fingerprint)
-        return {
-            'status': 'success', 'fingerprint': fingerprint,
-            'registration_time_ms': (time.time() - registration_start) * 1000.,
-        }
+        from .model_registration import publish_concrete_registration
+        return await publish_concrete_registration(
+            self, request, uncached_weights, registration_start)
 
     def _reconstruct_registration_model_sync(self, fingerprint, descriptor, architecture_data, state):
         """Prepare a private CPU model; never publish into a provisional cache."""
@@ -3027,9 +3138,8 @@ class DjinnServer:
         try:
             session_id = request.get('session_id')
             if request_lifetime_v1_enabled():
-                return self._v1_error(
-                    'REQUEST_LIFETIME_UNSUPPORTED',
-                    'standalone phase protocols are outside the V1 profile')
+                from .owned_phase import handle_owned_phase
+                return await handle_owned_phase(self, request)
             from .completion_safe_launch import offloop_enabled, offloop_session_busy
             if offloop_enabled() and offloop_session_busy(self, session_id):
                 return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
@@ -3275,6 +3385,7 @@ class DjinnServer:
                 'protocol_min_version': WIRE_PROTOCOL_MIN_VERSION,
                 'protocol_max_version': WIRE_PROTOCOL_VERSION,
                 'protocol_version': negotiated,
+                'deployment_profile': self._route_profile().manifest(),
             }
             if getattr(self, '_resource_reporter', None) is None:
                 from .resource_report import ResourceReporter
@@ -3331,10 +3442,13 @@ class DjinnServer:
             }
 
     async def _handle_resource_report(self, request: Dict) -> Dict:
-        """Return one monotonic, completed worker resource sample."""
+        """Return a monotonic, qualified sample of registered resource owners."""
         if not hasattr(self, '_resource_reporter'):
             from .resource_report import ResourceReporter
             self._resource_reporter = ResourceReporter(self.node_id)
+        runtime = getattr(self, '_remote_tensor_runtime', None)
+        if runtime is not None:
+            self._resource_reporter.register_provider('remote_tensor', runtime.inventory)
         return self._resource_reporter.sample(self)
 
     async def _handle_export_state(self, request: Dict) -> Dict:
@@ -3716,6 +3830,79 @@ class DjinnServer:
                 "reason": "invalid_program",
                 "message": str(exc),
             }
+
+    async def _handle_remote_tensor(self, request):
+        """Opt-in bounded operator handles; separate from Tensor Process replay."""
+        profile = self._route_profile()
+        from djinn.wire.transport.protocol import MessageType
+        if not profile.allows(MessageType.REMOTE_TENSOR):
+            return self._v1_error('PROFILE_UNSUPPORTED', 'profile refuses remote tensor sessions')
+        expected = request.get('expected_profile')
+        if expected is not None and (type(expected) is not str or expected != profile.name):
+            return self._v1_error('PROFILE_MISMATCH', 'worker deployment profile mismatch')
+        if (os.environ.get('DJINN_REMOTE_TENSOR', '0') != '1'
+                or not request_lifetime_v1_enabled()):
+            return self._v1_error('REMOTE_TENSOR_UNSUPPORTED',
+                                  'remote tensor extension requires explicit opt-in and V1')
+        from .session_manager import get_session_manager
+        from .remote_tensor_runtime import RemoteTensorRuntime
+        from .gpu_serialization import gpu_serialization_enabled
+        from djinn.core.remote_tensor_contract import SCHEMA, configured_max_bytes
+        if not gpu_serialization_enabled() or request.get('schema') != SCHEMA:
+            return {'error': 'remote tensor requires serialization and matching schema'}
+        runtime = getattr(self, '_remote_tensor_runtime', None)
+        if runtime is None:
+            runtime = RemoteTensorRuntime(get_session_manager(),
+                'cuda:0' if torch.cuda.is_available() else 'cpu',
+                max_bytes=configured_max_bytes(),
+                worker_capacity_bytes=(int(os.environ['DJINN_REMOTE_TENSOR_WORKER_BYTES'])
+                    if 'DJINN_REMOTE_TENSOR_WORKER_BYTES' in os.environ else None),
+                host_capacity_bytes=(int(os.environ['DJINN_REMOTE_TENSOR_HOST_BYTES'])
+                    if 'DJINN_REMOTE_TENSOR_HOST_BYTES' in os.environ else None))
+            self._remote_tensor_runtime = runtime
+        reporter = getattr(self, '_resource_reporter', None)
+        if reporter is not None:
+            reporter.register_provider('remote_tensor', runtime.inventory)
+        flush_timeout = request.get('profile_flush_timeout')
+        if 'profile_flush_timeout' in request:
+            from djinn.core import remote_tensor_profile
+            if (request.get('op') != 'stats' or '_profile_tag' in request
+                    or type(flush_timeout) not in (int, float)
+                    or not 0 <= flush_timeout <= 1 or not math.isfinite(flush_timeout)
+                    or not remote_tensor_profile.enabled()):
+                return {'error': 'invalid remote profile flush request', 'error_type': 'ValueError'}
+        if request.get('op') == 'close':
+            try:
+                from djinn.core.remote_tensor_contract import CLOSE_SCHEMA
+                from .session_manager import SessionState
+                if request.get('close_schema', CLOSE_SCHEMA) != CLOSE_SCHEMA:
+                    raise ValueError('remote close schema mismatch')
+                lease = runtime.authenticate_close(request)
+                response = await self._handle_close_session(request, expected_lease=lease)
+                if response.get('status') != 'success':
+                    return response
+                with runtime.manager.lock:
+                    coordinator = runtime.manager.close_coordinator_for(lease)
+                    if (lease.state is not SessionState.CLEANED or coordinator is None
+                            or not coordinator.phase2_done.is_set()
+                            or coordinator.phase2_error is not None):
+                        raise RuntimeError('remote cleanup is not confirmed')
+                    response.update(
+                        close_schema=CLOSE_SCHEMA, close_disposition='cleaned',
+                        close_identity=dict(session_id=lease.session_id, epoch=lease.epoch,
+                                            worker_epoch=runtime.worker_epoch))
+                return response
+            except Exception as error:
+                return {'error': str(error), 'error_type': type(error).__name__}
+        response = await runtime.handle(request)
+        if request.get('op') == 'open' and response.get('status') == 'success':
+            response['deployment_profile'] = profile.manifest()
+        if flush_timeout is not None and response.get('status') == 'success':
+            # The authenticated stats request has released the GPU guard and
+            # request custody. Diagnostic delivery is a bounded control action,
+            # never a prerequisite for executing or publishing tensor work.
+            response['worker_profile_flush'] = await remote_tensor_profile.flush_async(flush_timeout)
+        return response
 
     def _ensure_tensor_process_runtime(self):
         runtime = getattr(self, "_tensor_process_runtime", None)
@@ -4161,7 +4348,7 @@ class DjinnServer:
             if mode != 'full' and not use_generate:
                 raise ValueError('GENERATION_PROJECTION_UNSUPPORTED: named projection requires use_generate')
         if use_generate:
-            generation_params = {}
+            generation_params = {'use_generate': True}
             # `extras.get(k) or request.get(k)` silently dropped every FALSY
             # value: do_sample=False, top_k=0 and stop_on_eos=False all vanished,
             # so a client could not turn an option off -- only omit it, which
@@ -4404,7 +4591,7 @@ class DjinnServer:
         # response whose tensors the allocator already owns needs no copy and
         # was therefore charged nothing, while occupying memory for the whole
         # retention window -- see _v1_retained_footprint.
-        value = request.get('_v1_retained_value', _V1_NO_VALUE)
+        value = request.pop('_v1_retained_value', _V1_NO_VALUE)
         if value is not _V1_NO_VALUE:
             cuda_bytes, host_bytes = _v1_retained_footprint(value, plan)
         else:
@@ -4421,44 +4608,57 @@ class DjinnServer:
             from djinn.backend.runtime.host_memory import (
                 HostMemoryRejected, get_host_memory_budget)
             try:
-                host_lease = get_host_memory_budget().reserve(
-                    'request_lifetime_v1', 'v1_retained_output', int(host_bytes))
+                budget = get_host_memory_budget()
+                if plan.host_bytes == 0 and value is not _V1_NO_VALUE:
+                    tensors = []
+                    _walk_v1_tensors(value, lambda t: tensors.append(t)
+                                     if t.device.type == 'cpu' else None)
+                    host_lease = budget.retain(
+                        'request_lifetime_v1', 'v1_retained_output', tensors)
+                    request['_v1_host_output_committed'] = True
+                else:
+                    host_lease = budget.reserve(
+                        'request_lifetime_v1', 'v1_retained_output', int(host_bytes))
             except HostMemoryRejected as exc:
                 raise V1OutputAdmissionRefused(
                     f'V1_OUTPUT_ADMISSION_REFUSED: {exc}') from exc
 
         if amount_gb:
-            admitted, reason = await self.tenant_resource_policy.admit_and_reserve(
-                tenant_id, amount_gb)
-            if not admitted:
+            try:
+                admitted, reason = await self.tenant_resource_policy.reserve_memory(
+                    tenant_id, amount_gb)
+                if not admitted:
+                    raise V1OutputAdmissionRefused(
+                        f'V1_OUTPUT_ADMISSION_REFUSED: {reason}')
+            except BaseException:
                 if host_lease is not None:
                     host_lease.release()
-                raise V1OutputAdmissionRefused(
-                    f'V1_OUTPUT_ADMISSION_REFUSED: {reason}')
+                raise
 
         self._v1_output_charges[key] = (
             self.tenant_resource_policy, tenant_id, amount_gb, host_lease)
 
-    async def _commit_v1_output_charge(self, request, plan):
-        """Bind the host reservation to the storages detachment actually made.
+    async def _commit_v1_output_charge(self, request, plan, result=_V1_NO_VALUE):
+        """Bind the charge to the complete detached response's CPU storages.
 
-        Commits exactly the tensors the copy allocated. Walking the response and
-        committing every CPU tensor instead handed the budget tensors the
-        reservation never covered: an ordinary response of one arena-backed view
-        plus allocator-owned logits then exceeded its own reservation, and
-        `HostMemoryRejected` -- a `MemoryError` -- escaped the handler.
-
-        The budget deduplicates storages worker-wide, so committing the real
-        tensors is what keeps a response that shares backing with another owner
-        from being counted twice.
+        Reservation covers both copied views and already-independent outputs.
+        Commit the final payload so shared backing is deduplicated, without
+        accidentally retaining the source arena that a view was copied from.
+        The optional-result fallback serves explicit copy-plan callers.
         """
         key = request.get('_v1_record_key')
         charge = getattr(self, '_v1_output_charges', {}).get(key)
         if charge is None or charge[3] is None:
             return
         host_lease = charge[3]
+        if request.pop('_v1_host_output_committed', False):
+            return
         tensors = [tensor for tensor in plan.copied_tensors
                    if tensor.device.type == 'cpu']
+        if result is not _V1_NO_VALUE:
+            tensors = []
+            _walk_v1_tensors(result, lambda t: tensors.append(t)
+                             if t.device.type == 'cpu' else None)
         try:
             host_lease.commit(tensors)
         except BaseException as exc:
@@ -4469,7 +4669,7 @@ class DjinnServer:
             self._v1_output_charges.pop(key, None)
             host_lease.release()
             if amount_gb:
-                await policy.release_resources(tenant_id, amount_gb)
+                await policy.release_memory(tenant_id, amount_gb)
             raise V1OutputAdmissionRefused(
                 f'V1_OUTPUT_ADMISSION_REFUSED: retained output could not be '
                 f'committed within its reservation: {exc}') from exc
@@ -4485,7 +4685,7 @@ class DjinnServer:
             # before the charge is committed. Release is therefore immediate.
             host_lease.release()
         if amount_gb:
-            await policy.release_resources(tenant_id, amount_gb)
+            await policy.release_memory(tenant_id, amount_gb)
 
     async def _run_with_qos(self, request: Dict) -> Dict:
         """Execute request via QoS scheduler if enabled, with tenant resource checks."""
@@ -4614,6 +4814,7 @@ class DjinnServer:
 
             request_owner = asyncio.current_task()
             if not self.qos_scheduler:
+                request['_scheduler_queue_latency_ms'] = 0.0
                 result = await execute_with_timing()
                 if hold is not None:
                     plan = _plan_v1_detach(result, self._v1_detach_vmu())
@@ -4624,12 +4825,9 @@ class DjinnServer:
                     result = _detach_v1_output(result, plan)
                     await _await_uninterruptibly(
                         _fence_detached_outputs(plan.fence_events))
-                    await self._commit_v1_output_charge(request, plan)
+                    await self._commit_v1_output_charge(request, plan, result)
                     request['_v1_output_detached'] = True
                 return result
-
-            # INSTRUMENTATION: Record queue entry time
-            queue_entry_time = time.time()
 
             metadata = {
                 'request_id': request.get('_request_id'),
@@ -4657,11 +4855,12 @@ class DjinnServer:
             )
             if hold is not None:
                 plan = _plan_v1_detach(result, self._v1_detach_vmu())
+                request['_v1_retained_value'] = result
                 await self._reserve_v1_output_charge(request, plan, tenant_id)
                 result = _detach_v1_output(result, plan)
                 await _await_uninterruptibly(
                     _fence_detached_outputs(plan.fence_events))
-                await self._commit_v1_output_charge(request, plan)
+                await self._commit_v1_output_charge(request, plan, result)
                 request['_v1_output_detached'] = True
             return result
         except asyncio.CancelledError as exc:
@@ -4687,6 +4886,13 @@ class DjinnServer:
             in_flight = exc
             raise
         finally:
+            from .completion_safe_launch import quarantine_if_completion_unknown
+            host_output = request.pop('_cohort_host_output', None)
+            if host_output is not None and not quarantine_if_completion_unknown(host_output):
+                host_output.release()
+            cohort_owner = request.pop('_cpu_cohort_output_owner', None)
+            if cohort_owner is not None:
+                await _await_uninterruptibly(cohort_owner.close())
             from .completion_safe_launch import quarantine_if_completion_unknown
             unknown_completion = quarantine_if_completion_unknown(
                 (self.tenant_resource_policy, tenant_id, vram_estimate))
@@ -4891,18 +5097,32 @@ class DjinnServer:
                 await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
             closed["pending_executions_cancelled"] = len(tasks_to_cancel)
 
+        if protected_v1 or cleanup_ticket:
+            from .owned_phase import drain_owned_phases
+            manager = get_session_manager()
+            with manager.lock:
+                phase_lease = manager.sessions.get(session_id)
+                if (phase_lease is not None and expected_epoch is not None
+                        and phase_lease.epoch != expected_epoch):
+                    raise RuntimeError('SESSION_INCARNATION_CHANGED')
+            if phase_lease is not None:
+                await drain_owned_phases(self, phase_lease)
+                remote_tensors = getattr(self, "_remote_tensor_runtime", None)
+                if remote_tensors is not None:
+                    await remote_tensors.drain_and_release(phase_lease)
+
         try:
-            from .multi_tenant.kv_session_manager import get_kv_session_manager
+            from .multi_tenant.kv_session_manager import close_existing_kv_session
 
             closed["kv_bytes"] = int(
-                await get_kv_session_manager().close_session(session_id)
+                await close_existing_kv_session(session_id)
             )
         except Exception as exc:
             failures.append(f"kv: {exc}")
 
         try:
-            from .persistent_state_store import get_persistent_state_store
-            store = get_persistent_state_store()
+            from .persistent_state_store import peek_persistent_state_store
+            store = peek_persistent_state_store()
             continuation = getattr(store, '_continuation_executor', None)
             if continuation is not None:
                 # Do not take this lock around KV close (it owns the same
@@ -4911,15 +5131,15 @@ class DjinnServer:
                 async with gpu_execution_guard(phase='continuation_close'):
                     closed['persistent_states'] = int(store.release_session(session_id))
                     closed['continuation_records'] = continuation.release_session_metadata(session_id)
-            else:
+            elif store is not None:
                 closed['persistent_states'] = int(store.release_session(session_id))
         except Exception as exc:
             failures.append(f"persistent_state: {exc}")
 
         try:
-            from .semantic_idle_detector import get_activity_tracker
+            from .semantic_idle_detector import peek_activity_tracker
 
-            tracker = get_activity_tracker()
+            tracker = peek_activity_tracker()
             if tracker is not None:
                 tracker.unregister_session(session_id)
         except Exception as exc:
@@ -4958,7 +5178,7 @@ class DjinnServer:
             )
         return closed
 
-    async def _handle_close_session(self, request: Dict) -> Dict:
+    async def _handle_close_session(self, request: Dict, *, expected_lease=None) -> Dict:
         """Acknowledge only after the complete idempotent lifecycle barrier."""
         session_id = request.get("session_id")
         if not isinstance(session_id, str) or not session_id:
@@ -4975,7 +5195,8 @@ class DjinnServer:
                     'INVALID_EPOCH', 'V1 CLOSE requires a non-negative integer epoch')
             try:
                 closed = await self._close_session_resources(
-                    session_id, expected_epoch=epoch)
+                    session_id, expected_epoch=epoch,
+                    **({'expected_lease': expected_lease} if expected_lease is not None else {}))
             except Exception as exc:
                 code = 'STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError' else 'SESSION_CLOSE_FAILED'
                 return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
@@ -5036,12 +5257,121 @@ class DjinnServer:
                 if time.monotonic() >= next_reconciliation:
                     next_reconciliation = time.monotonic() + 5.0
                     try:
-                        await get_kv_session_manager().cleanup_orphaned_resources()
+                        await cleanup_existing_kv_resources()
                     except Exception:
                         logger.exception("Bounded KV orphan reconciliation failed")
                 await asyncio.sleep(0 if drained else 0.1)
         except asyncio.CancelledError:
             raise
+
+    async def _try_cpu_decode_cohort(self, request, model, model_cache, inputs):
+        """Narrow opt-in public V1 adapter; None selects the existing executor.
+
+        Only explicit single-token continuations of pinned Qwen2 enter this
+        experimental path, including server-retained semantic KV. CUDA needs
+        its own opt-in and memory budget. Initial prefill, sampling and EOS
+        stopping retain their existing routes.
+        """
+        if (os.environ.get('DJINN_CPU_DECODE_COHORT', '0') != '1'
+                and os.environ.get('DJINN_CUDA_DECODE_COHORT', '0') != '1'):
+            return None
+        hold = request.get('_v1_hold')
+        params = inputs.get('_generation_params') or {}
+        if (hold is None or request.get('_execution_phase') not in (None, '', 'decode', 'llm_decode', 'prefill', 'llm_prefill')
+                or request.get('_continuation') or request.get('_activation_directives')
+                or set(inputs) != {'input_ids', 'past_key_values', '_generation_params'}
+                or not params.get('use_generate') or params.get('do_sample', False)
+                or params.get('stop_on_eos', False)
+                or isinstance(params.get('top_p', 1.0), bool)
+                or params.get('top_p', 1.0) != 1.0
+                or type(params.get('num_beams', 1)) is not int
+                or params.get('num_beams', 1) != 1):
+            return None
+        # Unknown generation controls cannot silently change semantics.
+        if set(params) - {'use_generate', 'max_new_tokens', 'do_sample', 'temperature',
+                         'top_p', 'top_k', 'num_beams', 'stop_on_eos', 'pad_token_id',
+                         'eos_token_id', '_revocation_check', 'generation_projection'}:
+            return None
+        from .generation_projection import generation_projection_mode
+        generation_projection_mode(params)
+        allow_cuda = os.environ.get('DJINN_CUDA_DECODE_COHORT', '0') == '1'
+        limit = int(os.environ.get('DJINN_COHORT_MAX_KV_BYTES', str(64 * 1024**2)))
+        from .decode_cohort import DecodeMember, _validate
+        steps = params.get('max_new_tokens', 50)
+        cache_value = inputs['past_key_values']
+        if hasattr(cache_value, 'to_legacy_cache'):
+            inputs = dict(inputs, past_key_values=cache_value.to_legacy_cache())
+        pending_cap = int(os.environ.get('DJINN_COHORT_MAX_PENDING_TOKENS', '1'))
+        member = DecodeMember(hold.lease.session_id, hold.epoch,
+                              inputs['input_ids'], inputs['past_key_values'])
+        try:
+            _validate(model, (member,), steps, limit, allow_cuda=allow_cuda, max_pending_tokens=pending_cap)
+        except (ValueError, TypeError, AttributeError):
+            return None
+        from .qos.decode_coordinator import DecodeCoordinator
+        from djinn.backend.runtime.host_memory import get_host_memory_budget
+        coordinator = getattr(self, '_cpu_decode_coordinator', None)
+        if coordinator is None:
+            coordinator = self._cpu_decode_coordinator = DecodeCoordinator(
+                budget=get_host_memory_budget(), allow_cuda=allow_cuda, max_pending_tokens=pending_cap,
+                max_members=int(os.environ.get('DJINN_COHORT_MAX_MEMBERS', '8')),
+                wait_seconds=float(os.environ.get('DJINN_COHORT_WAIT_SECONDS', '0')),
+                bypass_singletons=True,
+                cache_layout=os.environ.get('DJINN_COHORT_CACHE_LAYOUT', 'dynamic'),
+                device_policy=self.tenant_resource_policy, max_packed_kv_bytes=limit,
+                workspace_bytes=int(os.environ.get('DJINN_COHORT_WORKSPACE_BYTES', str(16 * 1024**2))))
+        started = time.perf_counter()
+        owner = await coordinator.submit(hold=hold, model=model, cache=model_cache,
+            fingerprint=request.get('fingerprint', ''), inputs=inputs, steps=steps,
+            tenant_id=request.get('tenant_id', 'default'),
+            qos_class=request.get('_resolved_qos_class'))
+        if owner is None:
+            return None
+        request['_cpu_cohort_output_owner'] = owner
+        output = owner.result
+        generated_ids, final_logits = output.generated_ids, output.final_logits
+        if final_logits.device.type == 'cuda':
+            # Wire-v2 accepts completed CPU outputs only. Admit the D2H payload
+            # before allocating it; retain both tiers through the completion join.
+            host_lease = get_host_memory_budget().reserve('decode_cohort', 'wire_output',
+                generated_ids.numel() * generated_ids.element_size()
+                + final_logits.numel() * final_logits.element_size())
+            request['_cohort_host_output'] = host_lease
+            from .completion_safe_launch import run_completion_safe
+            from .gpu_serialization import gpu_execution_guard
+            device = final_logits.device
+            async with gpu_execution_guard(phase='cohort_wire_output'):
+                generated_ids, final_logits = await run_completion_safe(
+                    lambda: (output.generated_ids.cpu(), output.final_logits.cpu()),
+                    lambda: torch.cuda.synchronize(device), cuda_device=device)
+            host_lease.commit([generated_ids, final_logits])
+        from .hybrid_executor import ExecutionMetrics, _resolve_eos_ids, eos_position_from_sequence
+        eos_ids = _resolve_eos_ids(model, params)
+        result = {'generated_ids': generated_ids,
+                  'past_key_values': output.past_key_values, 'logits': final_logits,
+                  'requested_new_tokens': steps, 'generated_token_count': steps,
+                  'stop_reason': 'max_new_tokens', 'stop_on_eos': False,
+                  'eos_position': eos_position_from_sequence(generated_ids, eos_ids),
+                  'eos_index_convention': 'index into generated_ids, 0-based',
+                  'eos_token_ids': eos_ids, 'pending_suffix': generated_ids[..., -1:],
+                  'cached_generated_tokens': steps - 1}
+        if params.get('generation_projection') == 'qwen2_last_position_v1':
+            result['generation_projection'] = {'mode': 'qwen2_last_position_v1',
+                'cohort_single_position': inputs['input_ids'].shape[1] == 1, 'projected_positions': steps}
+        return result, ExecutionMetrics(
+            duration_ms=(time.perf_counter() - started) * 1000,
+            memory_peak_mb=0, memory_persistent_mb=0, memory_volatile_mb=0,
+            activations_count=0, output_refs_count=0, success=True,
+            plan_summary={'executor': 'experimental_decode_cohort',
+                          'memory_telemetry': 'not_measured',
+                          'cohort_members': len(owner._group.members),
+                          'pending_tokens': inputs['input_ids'].shape[1],
+                          'cache_layout': owner._group.owner.result.cache_layout,
+                          'phase_seconds': dict(owner._group.owner.result.phase_seconds),
+                          'packed_input_bytes': owner._group.owner.result.packed_input_bytes,
+                          'detached_output_bytes': owner._group.owner.result.detached_output_bytes,
+                          'device_quota_bytes': (owner._group.device_budget.capacity
+                              if owner._group.device_budget is not None else 0)})
 
     async def _execute_model_impl(self, request: Dict) -> Dict:
         """Internal implementation of model execution (non-blocking)."""
@@ -5092,8 +5422,12 @@ class DjinnServer:
                     )
                 except Exception as metric_exc:
                     logger.debug("Unable to collect VMU metrics: %s", metric_exc)
-            from .hybrid_executor import get_hybrid_executor
+            from .hybrid_executor import get_hybrid_executor, HybridExecutor
             from .model_cache_v23 import get_model_cache_v23
+            from .state_publication import (
+                CompletedState, StateCompletion, StatePublicationConflict,
+                independently_owned_state, state_overlaps_vmu,
+            )
             
             # Get or reuse session
             session_mgr = get_session_manager()
@@ -5108,7 +5442,7 @@ class DjinnServer:
                 # V1 admission already established and borrowed this exact
                 # arena, including for an ordinary non-semantic forward.
                 session_id = v1_hold.lease.session_id
-            elif continuation is not None:
+            if continuation is not None:
                 from .continuation_contract import ContinuationError, validate_request
                 continuation = validate_request(continuation)
                 if (not isinstance(session_id_from_client, str) or not session_id_from_client
@@ -5150,9 +5484,16 @@ class DjinnServer:
             session_publication_guard = nullcontext
             if v1_hold is not None:
                 session_publication_guard = lambda: session_mgr.request_publication_guard(v1_hold)
+                session_publication_guard.lease = v1_hold.lease
             elif phase_alias in prefill_phases.union(decode_phases):
                 session_publication_guard = session_mgr.capture_request_publication_guard(
                     session_id)
+
+            if continuation is not None and v1_hold is not None:
+                inputs['_continuation_request_hold'] = v1_hold
+                inputs['_continuation_publication_guard'] = session_publication_guard
+                inputs['_continuation_capture_observer'] = lambda handle: request.__setitem__(
+                    '_v1_pending_capture', handle)
 
             kv_manager = None
             kv_session = None
@@ -5163,9 +5504,19 @@ class DjinnServer:
             gpu_index = self.capabilities.gpu_indices[0] if (self.capabilities and self.capabilities.gpu_indices) else 0
 
             if phase_alias in prefill_phases.union(decode_phases) and session_id:
+                if str(getattr(session_mgr.vmu, 'device', 'cuda:0')) == 'cpu':
+                    gpu_index = -1
                 kv_manager = get_kv_session_manager()
                 kv_session = await kv_manager.get_or_create(
                     session_id, gpu_index, publication_guard=session_publication_guard)
+                if v1_hold is not None:
+                    with session_publication_guard():
+                        identity = (fingerprint, request.get('tenant_id', 'default'))
+                        previous = getattr(kv_session, '_v1_model_owner', None)
+                        if previous is not None and previous != identity:
+                            return self._v1_error('KV_OWNER_MISMATCH',
+                                'session KV belongs to another model or tenant')
+                        kv_session._v1_model_owner = identity
                 # Any continuation, not only a single-token decode. The KV
                 # BIND below was deliberately generalized to prefill-phase
                 # continuations -- "a tool result commonly contains several
@@ -5264,6 +5615,19 @@ class DjinnServer:
                             f"whole server via a downstream CUDA device-side assert."
                         ),
                     }
+
+            # Bind computation to the exact committed version before borrowing
+            # its cache. Even a transfer fallback must not overwrite a newer
+            # concurrent publication or a close/recreated KV incarnation.
+            kv_publication_identity = None
+            completed_kv_state = None
+            if kv_manager is not None and kv_session is not None:
+                kv_publication_identity = await kv_manager.capture_publication_identity(
+                    session_id, publication_guard=session_publication_guard)
+                if kv_publication_identity.instance is not kv_session:
+                    return self._v1_error(
+                        'KV_PUBLICATION_REFUSED',
+                        'KV incarnation changed before continuation binding')
 
             # Every subsequent model call in a named session is a continuation,
             # including a multi-token tool result classified as prefill. Attach
@@ -5397,6 +5761,10 @@ class DjinnServer:
                     self.response = response
 
             async def _run_forward():
+                nonlocal completed_kv_state
+                cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
+                if cohort is not None:
+                    return cohort
                 # Serialize GPU forward and scoped model hooks with KV placement.
                 # The executor reuses its compute stream; copy streams still need
                 # ordering. This guard is a correctness boundary, not a claim that
@@ -5421,9 +5789,13 @@ class DjinnServer:
                         phase=execution_phase or "unknown",
                         timeout_seconds=queue_timeout,
                     ):
-                        request['_queue_latency_ms'] = (
+                        request['_gpu_guard_queue_latency_ms'] = (
                             time.perf_counter() - wait_start
                         ) * 1000.0
+                        request['_queue_latency_ms'] = (
+                            request.get('_scheduler_queue_latency_ms', 0.0)
+                            + request['_gpu_guard_queue_latency_ms']
+                        )
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
                         required_workspace = controller.workspace_bytes(execution_phase)
@@ -5452,6 +5824,28 @@ class DjinnServer:
                             execution_phase,
                             int(max(0.0, measured.memory_peak_mb) * 1024**2),
                         )
+                        # Only the audited native producer can issue this
+                        # metadata-publication capability. Cohort/custom paths
+                        # retain the joined transfer fallback for now.
+                        if (type(executor) is HybridExecutor
+                                and kv_publication_identity is not None
+                                and measured.success):
+                            produced_kv = self._extract_past_key_values(result)
+                            if state_overlaps_vmu(produced_kv, executor.vmu) is True:
+                                raise StatePublicationConflict(
+                                    'KV output aliases VMU-managed storage; '
+                                    'same-device placement cannot transfer its ownership')
+                            target = torch.device('cpu' if kv_session.gpu_id < 0
+                                                  else f'cuda:{kv_session.gpu_id}')
+                            if independently_owned_state(produced_kv, target, executor.vmu):
+                                if target.type == 'cpu':
+                                    proof = StateCompletion.cpu()
+                                else:
+                                    proof = StateCompletion.from_event(
+                                        measured._state_completion_event, target)
+                                completed_kv_state = CompletedState.capture(
+                                    kv_publication_identity, produced_kv,
+                                    owner=result, completion=proof, vmu=executor.vmu)
                         return result, measured
                 except GpuReservationRejected as rejection:
                     raise _HbmSafetyRejection(rejection.response()) from rejection
@@ -5463,6 +5857,8 @@ class DjinnServer:
                 execution_result, execution_metrics = await _run_forward()
             except _HbmSafetyRejection as _rej:
                 return _rej.response
+            except StatePublicationConflict as exc:
+                return self._v1_error('KV_PUBLICATION_REFUSED', str(exc))
 
             with session_publication_guard():
                 pass  # Also covers outputs without an extracted KV cache.
@@ -5474,15 +5870,24 @@ class DjinnServer:
                         await kv_manager.update_kv(
                             session_id, kv_cache,
                             publication_guard=session_publication_guard,
+                            expected_identity=kv_publication_identity,
+                            completed_state=completed_kv_state,
                             absorbed_token_ids=self._absorbed_token_ids(
                                 kv_session, inputs, execution_result, kv_cache,
                                 reconciliation=reconciliation),
                             history_trusted=bool(
-                                reconciliation.get('_djinn_history_trusted')))
+                                reconciliation.get('_djinn_history_trusted')),
+                            **({'retention_policy': self.tenant_resource_policy,
+                                'tenant_id': request.get('tenant_id', 'default')}
+                               if v1_hold is not None else {}))
                         logger.debug(f"✅ KV cache stored for session {session_id[:12]}")
                     except SessionLeaseInvalid:
                         raise
+                    except StatePublicationConflict as e:
+                        return self._v1_error('KV_PUBLICATION_REFUSED', str(e))
                     except Exception as e:
+                        if v1_hold is not None:
+                            return self._v1_error('KV_PUBLICATION_REFUSED', str(e))
                         logger.warning(f"⚠️ Failed to store KV cache: {e}")
                 else:
                     logger.debug(f"⚠️ No KV cache found in execution result for session {session_id[:12]}")
@@ -5537,7 +5942,11 @@ class DjinnServer:
             response_metrics = {
                 'duration_ms': getattr(execution_metrics, 'duration_ms', 0.0),
                 'executor_time_ms': executor_time,  # INSTRUMENTATION: Total executor time
-                'queue_latency_ms': queue_latency_ms,  # INSTRUMENTATION: Time spent in queue
+                # Sum of disjoint scheduler and forward-GPU admission waits.
+                # Excludes ingress, restore and response publication/transport.
+                'queue_latency_ms': queue_latency_ms,
+                'scheduler_queue_latency_ms': request.get('_scheduler_queue_latency_ms', 0.0),
+                'gpu_guard_queue_latency_ms': request.get('_gpu_guard_queue_latency_ms', 0.0),
                 'memory_peak_mb': getattr(execution_metrics, 'memory_peak_mb', 0.0),
                 'executor': 'hybrid_v23',
                 'session_id': session_id,
@@ -5593,12 +6002,18 @@ class DjinnServer:
             return exc.response()
 
         except Exception as e:
+            from .qos.decode_coordinator import CohortAborted
+            if isinstance(e, CohortAborted):
+                return {'status': 'error', 'code': e.code, 'message': str(e)}
             logger.error(f"Model execution failed: {e}")
             import traceback
             logger.error(f"Traceback:\n{traceback.format_exc()}")
+            message = str(e)
+            from .completion_safe_launch import release_completed_error_frames
+            release_completed_error_frames(e)
             return {
                 'status': 'error',
-                'message': str(e)
+                'message': message
             }
         finally:
             if session_finalize and session_id and request.get('_v1_hold') is None:
@@ -5881,16 +6296,31 @@ class DjinnServer:
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
             return None, None, self._v1_error(
                 'INVALID_EPOCH', 'V1 execution requires a non-negative integer epoch')
+        continuation = request.get('_continuation')
+        if continuation is not None:
+            from .continuation_contract import ContinuationError, validate_request
+            try:
+                continuation = validate_request(continuation)
+            except ContinuationError as exc:
+                return None, None, self._v1_error('REQUEST_LIFETIME_UNSUPPORTED', str(exc))
+            if (continuation['op'] not in {'forward', 'capture', 'resume'}
+                    or (request.get('_execution_phase') or '').lower() in
+                    {'prefill', 'decode', 'llm_prefill', 'llm_decode'}
+                    or request.get('_generation_params') or request.get('use_generate')
+                    or request.get('inputs', {}).get('_generation_params')):
+                return None, None, self._v1_error(
+                    'REQUEST_LIFETIME_UNSUPPORTED',
+                    'V1 continuation supports non-generation forward/capture/resume only')
+            request['_continuation'] = continuation
         unsupported = (
             request.get('_stage') is not None
-            or request.get('_continuation') is not None
             or request.get('_activation_directives') is not None
             or request.get('breakpoint_layer_index') is not None
         )
         if unsupported:
             return None, None, self._v1_error(
                 'REQUEST_LIFETIME_UNSUPPORTED',
-                'V1 supports ordinary forward/generation and semantic prefill/decode')
+                'V1 supports forward/generation, semantic KV and bounded continuation')
         request['session_id'] = request['_session_id'] = session_id
         return session_id, epoch, None
 
@@ -5936,9 +6366,80 @@ class DjinnServer:
         if owner is not None and not owner.done():
             owner.cancel()
 
+    async def _enter_v1_owner(self, request, record, started, execution_id):
+        """Transfer cleanup custody only after entering the owner's coroutine."""
+        record.owner_started = True
+        started.set_result(True)
+        # No intervening await: cancellation is first delivered inside the
+        # existing owner/retained-result cleanup scopes below.
+        if execution_id is not None:
+            return await self._run_and_record_execution(
+                record.key, execution_id, request, v1_record=record)
+        return await self._run_v1_owned(request, record)
+
+    async def _finalize_v1_before_start(self, record, result, *, retain_result):
+        """Parent-owned rollback for work that never entered its coroutine.
+
+        No tenant or output charge can have been acquired before owner entry.
+        This path must never release a started request's possibly-live storage.
+        Keep the terminal obligation until the replay disposition is recorded.
+        """
+        if record.owner_started:
+            raise RuntimeError('started V1 owner cannot use prestart rollback')
+        if record.prestart_finalized:
+            return
+        record.cancel_deadline()
+        record.hold.release()
+        # Run in the submitting task: even failure to create a task must be
+        # recoverable without allocating another task for mandatory rollback.
+        while True:
+            try:
+                async with self._task_lock:
+                    if record.prestart_finalized:
+                        return
+                    if self._pending_tasks.get(record.key) is record.owner:
+                        self._pending_tasks.pop(record.key, None)
+                    if retain_result:
+                        self._task_results[record.key] = result
+                    if self._v1_requests.get(record.key) is record:
+                        self._v1_requests.pop(record.key, None)
+                    record.prestart_finalized = True
+                break
+            except asyncio.CancelledError:
+                # The caller's cancellation is re-raised by its owning handler
+                # after rollback. Repeated cancellation cannot lose the result.
+                continue
+        get_session_manager().discharge_terminal_obligation(record.hold)
+        if retain_result:
+            self._schedule_v1_result_cleanup(record.key)
+
+    def _schedule_v1_result_cleanup(self, key):
+        cleanup = self._cleanup_task(key)
+        try:
+            asyncio.create_task(cleanup)
+        except Exception:
+            cleanup.close()
+            # Retain both the result and its independent memory charge if the
+            # optional timer cannot start. Losing replay protection or releasing
+            # storage quota while the result stays live would be incorrect.
+            # The retained entry still consumes the bounded replay-entry budget.
+            logger.exception('V1 result retention timer unavailable')
+
+    def _v1_prestart_result(self, record, error=None):
+        if record.deadline_expired:
+            return self._v1_error(
+                'REQUEST_DEADLINE_EXCEEDED', 'request expired before owner startup')
+        if error is None or isinstance(error, asyncio.CancelledError):
+            return self._v1_error(
+                'REQUEST_CANCELLED', 'request was cancelled before owner startup')
+        return self._v1_error(
+            'REQUEST_START_FAILED', f'request owner could not start: {error}')
+
     async def _run_v1_owned(self, request: Dict, record: _V1RequestRecord) -> Dict:
         """Logical parent: owns QoS completion, outcome choice and resource hold."""
         request['_v1_hold'] = record.hold
+        request.pop('_v1_pending_capture', None)
+        result = None
         if record.owner is None:
             record.owner = asyncio.current_task()
         try:
@@ -5975,7 +6476,30 @@ class DjinnServer:
             record.cancel_deadline()
             if request.get('_session_finalize'):
                 record.self_finalizing = True
-            record.hold.release()
+            from .completion_safe_launch import quarantine_if_completion_unknown
+            if not quarantine_if_completion_unknown(record.hold):
+                # A newly captured handle belongs to this attempt until its
+                # successful result survives deadline and output admission.
+                # Keep the exact request borrow through cancellation-safe rollback.
+                handle = request.pop('_v1_pending_capture', None)
+                if handle is not None and (not isinstance(result, dict)
+                                           or result.get('status') != 'success'):
+                    async def rollback_capture():
+                        from .continuation_executor import get_continuation_executor
+                        from .gpu_serialization import gpu_execution_guard
+                        async with gpu_execution_guard(phase='continuation_rollback'):
+                            get_continuation_executor().abort_capture(
+                                record.hold.lease.session_id, handle)
+                        # Release inside the shielded cleanup task: the helper
+                        # may re-raise a deferred cancellation after it returns.
+                        record.hold.release()
+                    cleanup = asyncio.ensure_future(rollback_capture())
+                    await _await_uninterruptibly(cleanup, reraise_deferred=False)
+                    # Suppress repeated caller cancellation, never a cleanup
+                    # failure: result() rethrows it with the borrow retained.
+                    cleanup.result()
+                else:
+                    record.hold.release()
 
         if request.get('_session_finalize'):
             try:
@@ -6071,6 +6595,8 @@ class DjinnServer:
         manager.register_terminal_obligation(hold)
         record.deadline_handle = asyncio.get_running_loop().call_later(
             max(0.0, deadline - time.monotonic()), self._on_v1_deadline, record)
+        started = asyncio.get_running_loop().create_future()
+        owner_coroutine = None
         try:
             async with self._task_lock:
                 # A strictly newer admitted epoch makes older compact replay
@@ -6082,13 +6608,70 @@ class DjinnServer:
                 for marker in obsolete:
                     self._execution_tombstones.pop(marker, None)
                 self._v1_requests[key] = record
-        except BaseException:
-            record.cancel_deadline()
-            hold.release()
-            manager.discharge_terminal_obligation(hold)
+                owner_coroutine = self._enter_v1_owner(
+                    request, record, started, execution_id)
+                owner = asyncio.create_task(owner_coroutine)
+                record.owner = owner
+                if async_mode:
+                    self._pending_tasks[key] = owner
+
+                def notify_unstarted(completed):
+                    if not started.done():
+                        started.set_result(False)
+
+                owner.add_done_callback(notify_unstarted)
+        except BaseException as exc:
+            if owner_coroutine is not None and record.owner is None:
+                owner_coroutine.close()
+            elif record.owner is not None:
+                # Publication itself can fail after a task was allocated. Stop
+                # that still-unstarted task before parent rollback releases its
+                # hold; otherwise it could begin using already-released state.
+                record.owner.cancel()
+                await _await_uninterruptibly(
+                    asyncio.gather(record.owner, return_exceptions=True),
+                    reraise_deferred=False)
+                if record.owner_started:
+                    # A custom eager task factory may already have transferred
+                    # custody. Its normal owner cleanup, not prestart rollback,
+                    # remains authoritative.
+                    if not async_mode:
+                        record.cancel_deadline()
+                        self._v1_requests.pop(key, None)
+                        manager.discharge_terminal_obligation(hold)
+                    raise
+            result = self._v1_prestart_result(record, exc)
+            await self._finalize_v1_before_start(
+                record, result, retain_result=async_mode)
+            if isinstance(exc, Exception):
+                return result
             raise
 
-        if not async_mode:
+        try:
+            try:
+                entered = await asyncio.shield(started)
+            except asyncio.CancelledError:
+                owner.cancel()
+                await _await_uninterruptibly(
+                    asyncio.gather(owner, return_exceptions=True),
+                    reraise_deferred=False)
+                if not record.owner_started:
+                    await self._finalize_v1_before_start(
+                        record, self._v1_prestart_result(record),
+                        retain_result=async_mode)
+                raise
+            if not entered:
+                error = None if owner.cancelled() else owner.exception()
+                result = self._v1_prestart_result(record, error)
+                await self._finalize_v1_before_start(
+                    record, result, retain_result=async_mode)
+                return result
+
+            if async_mode:
+                return {'status': 'queued', 'execution_id': execution_id,
+                        'metrics': {'execution_id': execution_id},
+                        'message': 'Execution queued, poll with QUERY_RESULT for status'}
+
             # The owner is a child task, never the caller. In blocking mode the
             # caller is the connection handler, and making *it* the owner meant
             # a CLOSE or deadline cancelled a whole connection, joined it, and
@@ -6097,18 +6680,16 @@ class DjinnServer:
             # Scoping the owner to a child keeps revocation request-sized. If
             # the connection itself goes away, the child is cancelled and joined
             # rather than orphaned.
-            owner = asyncio.create_task(self._run_v1_owned(request, record))
-            record.owner = owner
             try:
-                try:
-                    return await owner
-                except asyncio.CancelledError:
-                    if not owner.done():
-                        owner.cancel()
-                        await _await_uninterruptibly(
-                            asyncio.gather(owner, return_exceptions=True))
-                    raise
-            finally:
+                return await owner
+            except asyncio.CancelledError:
+                if not owner.done():
+                    owner.cancel()
+                    await _await_uninterruptibly(
+                        asyncio.gather(owner, return_exceptions=True))
+                raise
+        finally:
+            if not async_mode and not record.prestart_finalized:
                 # Nothing in here may await: a second cancellation arriving in
                 # this block would otherwise leave the obligation undischarged
                 # and phase 2 waiting forever on a request that is already gone.
@@ -6130,15 +6711,6 @@ class DjinnServer:
                         request['_v1_transport_release_key'] = key
                     else:
                         asyncio.create_task(self._release_v1_output_charge(key))
-
-        task = asyncio.create_task(
-            self._run_and_record_execution(key, execution_id, request, v1_record=record))
-        record.owner = task
-        async with self._task_lock:
-            self._pending_tasks[key] = task
-        return {'status': 'queued', 'execution_id': execution_id,
-                'metrics': {'execution_id': execution_id},
-                'message': 'Execution queued, poll with QUERY_RESULT for status'}
 
     async def _handle_execute_model_body(self, request: Dict) -> Dict:
         from .model_turnover import execution_refusal
@@ -6228,29 +6800,23 @@ class DjinnServer:
         # `_close_v1_session` cancels owners before it touches _task_lock, so it
         # delivers the cancel into exactly this window.
         #
-        # Shielding alone would be wrong: it lets the cancel propagate while the
-        # insertion is still in flight, so the discharge in `finally` could
-        # release the identifier before the outcome exists. The wait is
-        # therefore retried until the insertion is genuinely done.
-        insertion = asyncio.ensure_future(
-            self._store_v1_outcome(execution_key, execution_id, result))
-        try:
-            while not insertion.done():
-                try:
-                    await asyncio.shield(insertion)
-                except asyncio.CancelledError:
-                    if insertion.done():
-                        break
-        finally:
-            # Strictly after insertion: this discharge is what permits phase 2
-            # to mark the incarnation CLEANED, and CLEANED is what lets a newer
-            # incarnation take the public identifier. Discharging any earlier
-            # would let a replacement occupy the id while this outcome did not
-            # yet exist to be queried. No awaits here, so a second cancellation
-            # cannot strand it.
-            v1_record.cancel_deadline()
-            get_session_manager().discharge_terminal_obligation(v1_record.hold)
-        asyncio.create_task(self._cleanup_task(execution_key))
+        # The owner performs insertion directly. Allocating a separate task for
+        # mandatory cleanup could itself fail before a finally scope existed,
+        # stranding the terminal obligation. _store_v1_outcome only awaits lock
+        # acquisition; once acquired, publication is one non-suspending block.
+        while True:
+            try:
+                await self._store_v1_outcome(execution_key, execution_id, result)
+                break
+            except asyncio.CancelledError:
+                continue
+        # Strictly after successful insertion: this discharge permits phase 2
+        # to mark the incarnation CLEANED, and hence allows public-ID reuse.
+        # An actual publication failure retains the obligation rather than
+        # claiming an outcome exists. No await can interrupt this acknowledgement.
+        v1_record.cancel_deadline()
+        get_session_manager().discharge_terminal_obligation(v1_record.hold)
+        self._schedule_v1_result_cleanup(execution_key)
         return result
 
     async def _store_v1_outcome(self, execution_key, execution_id, result) -> None:
@@ -6538,411 +7104,180 @@ class DjinnServer:
             }
     
     async def _handle_register_model_chunked(
-        self, 
-        request: Dict, 
+        self,
+        request: Dict,
         reader: Optional[asyncio.StreamReader] = None,
         writer: Optional[asyncio.StreamWriter] = None,
-        addr: Optional[tuple] = None
+        addr: Optional[tuple] = None,
     ) -> Dict:
-        """Handle chunked model registration header."""
+        """Stage immutable registration metadata without publishing a model."""
         try:
-            fingerprint = request['fingerprint']
             total_chunks = request['total_chunks']
-            architecture_data = request.get('architecture_data')
-            
-            # Initialize chunked registration state
+            if type(total_chunks) is not int or total_chunks <= 0:
+                raise ValueError('total_chunks must be a positive integer')
+            registration = {key: request[key] for key in (
+                'fingerprint', 'descriptor', 'weight_ids', 'model_id',
+                'model_class', 'config', 'revision') if key in request}
+            # Copy metadata before any later request can mutate a caller's dict.
+            registration = json.loads(json.dumps(registration, allow_nan=False))
+            architecture = request.get('architecture_data')
+            if architecture is not None and not isinstance(architecture, (bytes, bytearray)):
+                raise ValueError('binary architecture must be JSON bytes')
+            registration['architecture_data'] = None if architecture is None else bytes(architecture)
+            self._registration_identity(registration, kind='concrete')
+            names = registration.get('weight_ids')
+            if (not isinstance(names, (list, dict))
+                    or any(not isinstance(name, str) or not name for name in names)
+                    or len(set(names)) != len(names)):
+                raise ValueError('chunked registration requires unique state names')
+            fingerprint = registration['fingerprint']
             if not hasattr(self, '_chunked_registrations'):
                 self._chunked_registrations = {}
-            
+            previous = self._chunked_registrations.get(fingerprint)
+            if previous is not None:
+                if (previous['registration'] == registration
+                        and previous['total_chunks'] == total_chunks):
+                    return {'status': 'success', 'message': 'chunked registration already initialized'}
+                if (previous['finalizing']
+                        or any(not task.done() for task in previous['deserialization_tasks'].values())):
+                    raise ValueError('cannot replace a chunk upload while it is in use')
             self._chunked_registrations[fingerprint] = {
-                'fingerprint': fingerprint,
-                'descriptor': request['descriptor'],
-                'weight_ids': request['weight_ids'],
-                'architecture_data': architecture_data,  # May be None if sent separately
-                'total_chunks': total_chunks,
-                'deserialized_chunks': {},  # ✅ Progressive deserialization storage (binary protocol only)
-                'deserialization_tasks': {},  # ✅ Background deserialization tasks
-                'deserialization_lock': asyncio.Lock(),  # ✅ Thread-safe access
-                'start_time': time.time(),  # time is imported at top of file
-                # ✅ FIX: Store HuggingFace metadata for fallback loading
-                'model_id': request.get('model_id'),
-                'model_class': request.get('model_class', ''),
-                'config': request.get('config'),
+                'registration': registration, 'total_chunks': total_chunks,
+                'deserialized_chunks': {}, 'deserialization_tasks': {},
+                'chunk_digests': {}, 'finalize_lock': asyncio.Lock(),
+                'finalizing': False, 'start_time': time.time(),
             }
-            
-            arch_size = len(architecture_data) if architecture_data else 0
-            logger.info(
-                f"Chunked registration started: {fingerprint}, "
-                f"{total_chunks} chunks expected, "
-                f"arch_data={arch_size / (1024*1024):.1f} MB"
-            )
-            
-            return {
-                'status': 'success',
-                'message': f'Chunked registration initialized, expecting {total_chunks} chunks'
-            }
-        except Exception as e:
-            logger.error(f"Chunked registration header failed: {e}")
-            import traceback
-            logger.error(f"Traceback:\n{traceback.format_exc()}")
-            return {
-                'status': 'error',
-                'message': str(e)
-            }
-    
+            return {'status': 'success',
+                    'message': f'Chunked registration initialized, expecting {total_chunks} chunks'}
+        except Exception as exc:
+            logger.error('Chunked registration header failed: %s', exc)
+            return {'status': 'error', 'message': str(exc)}
+
     async def _handle_register_model_chunk(self, request: Dict) -> Dict:
-        """Handle a single chunk of model registration.
-        
-        Optimized for speed: minimal processing, immediate response.
-        Chunk data is already deserialized by SecureSerializer.
+        """Decode one staged chunk; finalization joins every accepted producer."""
+        try:
+            fingerprint = request['fingerprint']
+            state = getattr(self, '_chunked_registrations', {}).get(fingerprint)
+            if state is None:
+                raise ValueError(f'Chunked registration not initialized for {fingerprint}')
+            if state['finalizing']:
+                raise ValueError('chunk upload is being finalized')
+            total_chunks, chunk_id = request['total_chunks'], request['chunk_id']
+            if type(total_chunks) is not int or total_chunks != state['total_chunks']:
+                raise ValueError('chunk count differs from registration header')
+            if type(chunk_id) is not int or not -1 <= chunk_id < total_chunks:
+                raise ValueError('chunk_id is outside the registration range')
+            if chunk_id == -1:
+                architecture = request.get('architecture_data')
+                if not isinstance(architecture, (bytes, bytearray)):
+                    raise ValueError('binary architecture must be JSON bytes')
+                architecture = bytes(architecture)
+                old = state['registration']['architecture_data']
+                if old is not None and old != architecture:
+                    raise ValueError('architecture differs from staged registration')
+                state['registration']['architecture_data'] = architecture
+                return {'status': 'success', 'chunk_id': chunk_id}
+            payload = request.get('chunk_data_binary')
+            if not isinstance(payload, (bytes, bytearray)):
+                raise ValueError('No chunk_data_binary provided (binary protocol required)')
+            payload = bytes(payload)
+            import hashlib
+            digest = hashlib.sha256(payload).hexdigest()
+            previous = state['deserialization_tasks'].get(chunk_id)
+            if previous is not None:
+                if not previous.done() or state['deserialized_chunks'].get(chunk_id) is not None:
+                    if state['chunk_digests'][chunk_id] != digest:
+                        raise ValueError('chunk identity reused with different bytes')
+                    return {'status': 'success', 'chunk_id': chunk_id, 'total_chunks': total_chunks}
+
+            async def deserialize():
+                from djinn.core.weight_deserializer import deserialize_weights_binary
+                try:
+                    weights = await self._run_registration_cpu(deserialize_weights_binary, payload)
+                    state['deserialized_chunks'][chunk_id] = weights
+                except Exception as exc:
+                    logger.error('Chunk %s deserialization failed: %s', chunk_id, exc)
+                    state['deserialized_chunks'][chunk_id] = None
+
+            state['chunk_digests'][chunk_id] = digest
+            state['deserialization_tasks'][chunk_id] = asyncio.create_task(deserialize())
+            return {'status': 'success', 'chunk_id': chunk_id, 'total_chunks': total_chunks}
+        except Exception as exc:
+            logger.error('Chunk registration failed: %s', exc)
+            return {'status': 'error', 'message': str(exc)}
+
+    async def _handle_register_model_finalize(self, request: Dict) -> Dict:
+        """Publish complete offered state through the canonical registration owner.
+
+        Upload state survives refusals, returned errors and exceptions. Nothing
+        is reserialized or substituted with independently loaded hub weights.
         """
         try:
             fingerprint = request['fingerprint']
-            chunk_id = request['chunk_id']
-            total_chunks = request['total_chunks']
-            
-            # Check if this is architecture_data chunk (chunk_id = -1)
-            if chunk_id == -1:
-                architecture_data = request.get('architecture_data')
-                if not hasattr(self, '_chunked_registrations'):
-                    return {
-                        'status': 'error',
-                        'message': 'No chunked registration in progress'
-                    }
-                if fingerprint not in self._chunked_registrations:
-                    return {
-                        'status': 'error',
-                        'message': f'Chunked registration not initialized for {fingerprint}'
-                    }
-                reg_state = self._chunked_registrations[fingerprint]
-                reg_state['architecture_data'] = architecture_data
-                logger.info(f"Architecture data received for {fingerprint} ({len(architecture_data) / (1024*1024):.1f} MB)")
-                return {
-                    'status': 'success',
-                    'chunk_id': chunk_id,
-                    'message': 'Architecture data received'
-                }
-            
-            # Regular weight chunk - optimized for speed
-            # ✅ Binary protocol only (legacy dict-based removed)
-            if 'chunk_data_binary' not in request:
-                return {
-                    'status': 'error',
-                    'message': 'No chunk_data_binary provided (binary protocol required)'
-                }
-            
-            chunk_data_binary = request['chunk_data_binary']
-            logger.debug(f"✅ Received binary protocol chunk {chunk_id+1}/{total_chunks}")
-            
-            if not hasattr(self, '_chunked_registrations'):
-                return {
-                    'status': 'error',
-                    'message': 'No chunked registration in progress'
-                }
-            
-            if fingerprint not in self._chunked_registrations:
-                return {
-                    'status': 'error',
-                    'message': f'Chunked registration not initialized for {fingerprint}'
-                }
-            
-            # ✅ OPTIMIZATION: Store chunk and deserialize progressively (non-blocking)
-            reg_state = self._chunked_registrations[fingerprint]
-            
-            # ✅ Binary protocol only - direct deserialization
-            async def deserialize_chunk_background():
-                """Deserialize chunk in background for progressive processing."""
+            state = getattr(self, '_chunked_registrations', {}).get(fingerprint)
+            if state is None:
+                raise ValueError(f'Chunked registration not initialized for {fingerprint}')
+            async with state['finalize_lock']:
+                if self._chunked_registrations.get(fingerprint) is not state:
+                    if state.get('response', {}).get('status') == 'success':
+                        return dict(state['response'])
+                    raise ValueError('chunk upload was replaced before finalization')
+                state['finalizing'] = True
                 try:
-                    # Binary protocol - direct deserialization
-                    from djinn.core.weight_deserializer import deserialize_weights_binary
-                    weights = await asyncio.to_thread(deserialize_weights_binary, chunk_data_binary)
-                    
-                    # Store deserialized weights (thread-safe access)
-                    async with reg_state.get('deserialization_lock', asyncio.Lock()):
-                        reg_state['deserialized_chunks'][chunk_id] = weights
-                    
-                    logger.debug(f"✅ Chunk {chunk_id+1}/{total_chunks} deserialized (background, binary protocol)")
-                except Exception as e:
-                    logger.error(f"❌ Failed to deserialize chunk {chunk_id}: {e}")
-                    # Store error for later handling
-                    async with reg_state.get('deserialization_lock', asyncio.Lock()):
-                        reg_state['deserialized_chunks'][chunk_id] = None
-            
-            # Start background deserialization (fire-and-forget)
-            if chunk_id not in reg_state.get('deserialization_tasks', {}):
-                reg_state['deserialization_tasks'][chunk_id] = asyncio.create_task(
-                    deserialize_chunk_background()
-                )
-            
-            # ✅ OPTIMIZATION: Calculate size asynchronously (don't block response)
-            received_count = len(reg_state.get('deserialized_chunks', {}))
-            
-            # Log every chunk for debugging (can be reduced to every 10th in production)
-            if chunk_id % 10 == 0 or received_count == total_chunks or chunk_id < 5:
-                # Calculate size only when logging (lazy evaluation)
-                chunk_size_mb = len(chunk_data_binary) / (1024 * 1024)
-                logger.info(
-                    f"📥 Chunk {chunk_id+1}/{total_chunks} received for {fingerprint} "
-                    f"({received_count}/{total_chunks} total, ~{chunk_size_mb:.1f} MB, binary protocol)"
-                )
-            
-            return {
-                'status': 'success',
-                'chunk_id': chunk_id,
-                'deserialized_chunks': received_count,
-                'total_chunks': total_chunks
-            }
-        except Exception as e:
-            logger.error(f"Chunk registration failed: {e}")
-            import traceback
-            logger.error(f"Traceback:\n{traceback.format_exc()}")
-            return {
-                'status': 'error',
-                'message': str(e)
-            }
-    
-    async def _handle_register_model_finalize(self, request: Dict) -> Dict:
-        """Finalize chunked model registration by reassembling and registering."""
-        try:
-            fingerprint = request['fingerprint']
-            logger.info(f"🔚 FINALIZE called for {fingerprint}")
-            logger.info(f"📥 FINALIZE request received: {request}")
-            
-            if not hasattr(self, '_chunked_registrations'):
-                logger.error("No chunked registrations state found")
-                return {
-                    'status': 'error',
-                    'message': 'No chunked registration in progress'
-                }
-            
-            if fingerprint not in self._chunked_registrations:
-                logger.error(f"Chunked registration not found for {fingerprint}")
-                logger.error(f"Available registrations: {list(self._chunked_registrations.keys())}")
-                return {
-                    'status': 'error',
-                    'message': f'Chunked registration not found for {fingerprint}'
-                }
-            
-            reg_state = self._chunked_registrations[fingerprint]
-            total_chunks = reg_state['total_chunks']
-            deserialized_chunks = reg_state.get('deserialized_chunks', {})
-            
-            logger.info(
-                f"📊 FINALIZE: {len(deserialized_chunks)}/{total_chunks} chunks deserialized "
-                f"for {fingerprint}"
-            )
-            
-            # Verify all chunks deserialized
-            if len(deserialized_chunks) != total_chunks:
-                missing = set(range(total_chunks)) - set(deserialized_chunks.keys())
-                logger.error(
-                    f"Missing chunks for {fingerprint}: {missing} "
-                    f"({len(deserialized_chunks)}/{total_chunks} deserialized)"
-                )
-                return {
-                    'status': 'error',
-                    'message': f'Missing chunks: {missing} ({len(deserialized_chunks)}/{total_chunks} deserialized)'
-                }
-            
-            # ✅ OPTIMIZATION: Progressive reassembly - use pre-deserialized chunks if available
-            logger.info(f"🔄 Reassembling {total_chunks} chunks for {fingerprint}...")
-            reassemble_start = time.time()
-            
-            # Check if chunks were deserialized progressively (background tasks)
-            deserialized_chunks = reg_state.get('deserialized_chunks', {})
-            deserialization_tasks = reg_state.get('deserialization_tasks', {})
-            
-            # Wait for any remaining background deserialization tasks
-            if deserialization_tasks:
-                logger.info(f"⏳ Waiting for {len(deserialization_tasks)} background deserialization tasks...")
-                wait_start = time.time()
-                try:
-                    # Wait with timeout to prevent hanging indefinitely
-                    await asyncio.wait_for(
-                        asyncio.gather(*deserialization_tasks.values(), return_exceptions=True),
-                        timeout=300.0  # 5 minute timeout
-                    )
-                    wait_time = time.time() - wait_start
-                    logger.info(f"✅ Background deserialization tasks completed in {wait_time:.1f}s")
-                except asyncio.TimeoutError:
-                    logger.warning(f"⚠️ Timeout waiting for deserialization tasks (after {time.time() - wait_start:.1f}s)")
-                    # Continue anyway - some chunks may be deserialized
-            
-            # Use pre-deserialized chunks if available, otherwise deserialize now
-            if len(deserialized_chunks) == total_chunks and all(
-                chunk_id in deserialized_chunks and deserialized_chunks[chunk_id] is not None 
-                for chunk_id in range(total_chunks)
-            ):
-                # All chunks already deserialized progressively - just reassemble
-                logger.info(f"✅ Using pre-deserialized chunks (progressive processing worked!)")
-                uncached_weights = {}
-                for chunk_id in sorted(deserialized_chunks.keys()):
-                    if deserialized_chunks[chunk_id] is not None:
-                        uncached_weights.update(deserialized_chunks[chunk_id])
-                deserialize_time = 0.0  # Already done
-            else:
-                # Some chunks not deserialized yet - wait for background tasks to complete
-                logger.info(f"🔄 Waiting for background deserialization to complete...")
-                deserialize_start = time.time()
-                
-                # Wait for all background deserialization tasks to complete
-                pending_tasks = [
-                    task for chunk_id, task in reg_state.get('deserialization_tasks', {}).items()
-                    if chunk_id not in deserialized_chunks or deserialized_chunks[chunk_id] is None
-                ]
-                
-                if pending_tasks:
-                    await asyncio.gather(*pending_tasks, return_exceptions=True)
-                
-                # Check if all chunks are now deserialized
-                missing_chunks = [
-                    chunk_id for chunk_id in range(total_chunks)
-                    if chunk_id not in deserialized_chunks or deserialized_chunks[chunk_id] is None
-                ]
-                
-                if missing_chunks:
-                    logger.error(f"❌ Failed to deserialize chunks: {missing_chunks}")
-                    raise RuntimeError(f"Failed to deserialize chunks: {missing_chunks}")
-                
-                deserialize_time = time.time() - deserialize_start
-                logger.info(f"✅ All chunks deserialized (waited {deserialize_time:.1f}s for background tasks)")
-                
-                # Reassemble weights from all deserialized chunks
-                uncached_weights = {}
-                for chunk_id in sorted(deserialized_chunks.keys()):
-                    if deserialized_chunks[chunk_id] is not None:
-                        uncached_weights.update(deserialized_chunks[chunk_id])
-            
-            reassemble_time = time.time() - reassemble_start
-            logger.info(
-                f"✅ Reassembled {len(uncached_weights)} weights from {total_chunks} chunks "
-                f"in {reassemble_time:.1f}s (deserialize: {deserialize_time:.1f}s)"
-            )
-            
-            # Register model with reassembled weights
-            logger.info(f"Registering model with {len(uncached_weights)} weights...")
-            register_start = time.time()
-            
-            # ✅ FIX: Try HuggingFace loading first if model_id is available (same as _handle_register_model)
-            model_id = reg_state.get('model_id') or request.get('model_id')
-            model_class = reg_state.get('model_class', '') or request.get('model_class', '')
-            
-            if model_id and 'transformers' in model_class:
-                logger.info(f"   Finalize: Loading {model_id} from HuggingFace (skipping architecture reconstruction)")
-                try:
-                    from transformers import AutoConfig, AutoModelForImageClassification, AutoModel, AutoModelForCausalLM, AutoModelForSeq2SeqLM
-                    
-                    config = AutoConfig.from_pretrained(model_id)
-                    model_type = getattr(config, "model_type", "")
-                    
-                    model = None
-                    if model_type == "whisper":
-                        from transformers import WhisperForConditionalGeneration
-                        model = WhisperForConditionalGeneration.from_pretrained(model_id)
-                    elif getattr(config, "is_encoder_decoder", False):
-                        model = AutoModelForSeq2SeqLM.from_pretrained(model_id)
-                    elif model_type in {"resnet", "vit", "efficientnet", "convnext", "deit", "swin"}:
-                        model = AutoModelForImageClassification.from_pretrained(model_id)
-                    else:
-                        try:
-                            model = AutoModelForCausalLM.from_pretrained(model_id)
-                        except:
-                            try:
-                                model = AutoModelForImageClassification.from_pretrained(model_id)
-                            except:
-                                model = AutoModel.from_pretrained(model_id)
-                    
-                    if model is not None:
-                        model.eval()
-                        # Register directly with ModelCacheV23 (skip ResilientModelHandler)
-                        from .model_cache_v23 import get_model_cache_v23
-                        cache_v23 = get_model_cache_v23()
-                        if not cache_v23.register_model(fingerprint, model, model_id):
-                            raise RuntimeError(
-                                f"ModelCacheV23 refused registration of {fingerprint[:8]}; "
-                                "see worker log for the specific mismatch"
-                            )
-                        logger.info(f"✅ Model {fingerprint[:8]} registered via HuggingFace (finalize)")
-                        register_time = time.time() - register_start
-                        logger.info(f"Model registration completed in {register_time:.1f}s")
-                        
-                        # Cleanup on success
-                        if fingerprint in self._chunked_registrations:
-                            del self._chunked_registrations[fingerprint]
-                            logger.info(f"✅ Cleaned up chunked registration state for {fingerprint}")
-                        
-                        elapsed = time.time() - reg_state['start_time']
-                        logger.info(
-                            f"Chunked registration complete: {fingerprint} "
-                            f"({total_chunks} chunks, {elapsed:.1f}s)"
-                        )
-                        
-                        return {
-                            'status': 'success',
-                            'fingerprint': fingerprint
-                        }
-                except Exception as hf_error:
-                    logger.warning(f"   HuggingFace loading failed ({hf_error}), falling back to architecture reconstruction")
-            
-            # Fallback to architecture reconstruction via ResilientModelHandler
-            from .resilient_model_handler import ResilientModelHandler
-            if self._model_handler is None:
-                self._model_handler = ResilientModelHandler(gpu_id=0)
-                if hasattr(self.executor, 'model_cache') and self.executor.model_cache:
-                    self._model_handler.model_cache = self.executor.model_cache
-            
-            # Create registration request
-            registration_request = {
-                'fingerprint': fingerprint,
-                'descriptor': reg_state['descriptor'],
-                'weight_ids': reg_state['weight_ids'],
-                'uncached_weights': uncached_weights,
-                'architecture_data': reg_state.get('architecture_data')
-            }
-            
-            # Register using existing handler
-            try:
-                registration_response = await self._model_handler._register_with_recovery(registration_request)
-                register_time = time.time() - register_start
-                logger.info(f"Model registration completed in {register_time:.1f}s")
-            except Exception as e:
-                logger.error(f"Model registration failed during finalize: {e}")
-                logger.info(f"⚠️ Registration failed, but preserving state for {fingerprint} to allow retries")
-                import traceback
-                logger.error(f"Traceback:\n{traceback.format_exc()}")
-                # ✅ FIX: Don't raise - return error but preserve state for retry
-                # Raising would cause outer handler to catch, but we want to preserve state
-                return {
-                    'status': 'error',
-                    'message': str(e),
-                    'retry_safe': True  # Signal to client that retry is safe
-                }
-            
-            # ✅ Cleanup only on success
-            if fingerprint in self._chunked_registrations:
-                del self._chunked_registrations[fingerprint]
-                logger.info(f"✅ Cleaned up chunked registration state for {fingerprint}")
-            
-            elapsed = time.time() - reg_state['start_time']
-            logger.info(
-                f"Chunked registration complete: {fingerprint} "
-                f"({total_chunks} chunks, {elapsed:.1f}s)"
-            )
-            
-            return registration_response
-            
-        except Exception as e:
-            logger.error(f"Chunked registration finalization failed: {e}")
-            import traceback
-            logger.error(f"Traceback:\n{traceback.format_exc()}")
-            # ✅ FIX: Preserve state on error to allow client retries
-            # Only clean up on success (line 1069), not on error
-            # This allows client to retry finalization if registration fails (e.g., CUDA OOM)
-            logger.info(f"⚠️ Preserving chunked registration state for {fingerprint} to allow retries")
-            return {
-                'status': 'error',
-                'message': str(e)
-            }
+                    registration = state['registration']
+                    for key in registration:
+                        if key in request and request[key] != registration[key]:
+                            raise ValueError(f'finalization changes staged {key}')
+                    # Accepted chunk tasks own their CPU work. Cancellation must
+                    # join them before allowing upload replacement or retry.
+                    from .completion_safe_launch import await_uninterruptibly
+                    tasks = tuple(state['deserialization_tasks'].values())
+                    if tasks:
+                        await await_uninterruptibly(asyncio.gather(*tasks, return_exceptions=True))
+                    chunks = state['deserialized_chunks']
+                    missing = [index for index in range(state['total_chunks'])
+                               if chunks.get(index) is None]
+                    if missing:
+                        raise ValueError(f'Missing or failed chunks: {missing}')
+                    weights = {}
+                    for index in range(state['total_chunks']):
+                        chunk = chunks[index]
+                        if weights.keys() & chunk.keys():
+                            raise ValueError('state name occurs in more than one chunk')
+                        weights.update(chunk)
+
+                    # assign=True reconstruction may expose offered CPU storage
+                    # to model load hooks. A failed hook must not turn a retry
+                    # into registration of silently changed upload bytes. Keep a
+                    # digest, not a second full payload or tensor image.
+                    from .model_cache_v23 import digest_state_dict, full_content_mode
+                    if any(not torch.is_tensor(value) or value.device.type != 'cpu'
+                           for value in weights.values()):
+                        raise ValueError('staged chunk state is no longer a CPU upload')
+                    digest_mode = state.setdefault('content_digest_mode', full_content_mode())
+                    digest = await self._run_registration_cpu(digest_state_dict, weights, digest_mode)
+                    if state.setdefault('content_digest', digest) != digest:
+                        raise ValueError('staged chunk state changed after an earlier finalization attempt')
+
+                    from .model_registration import publish_concrete_registration
+                    from .model_turnover import run_registration
+                    async def publish(concrete_request):
+                        # Use the same lock as binary/ghost registration. The
+                        # placement wrapper must precede this lock on both paths.
+                        lock = self._registration_locks.setdefault(fingerprint, asyncio.Lock())
+                        async with lock:
+                            return await publish_concrete_registration(
+                                self, concrete_request, weights, state['start_time'])
+                    response = await run_registration(self, registration, publish)
+                    if response.get('status') == 'success':
+                        state['response'] = dict(response)
+                        del self._chunked_registrations[fingerprint]
+                    return response
+                finally:
+                    state['finalizing'] = False
+        except Exception as exc:
+            logger.error('Chunked registration finalization failed: %s', exc, exc_info=True)
+            return {'status': 'error', 'message': str(exc)}
 
     async def _heartbeat_loop(self):
         """Send periodic heartbeats to connected clients."""
@@ -7027,57 +7362,61 @@ class DjinnServer:
         self._diagnostics_server = None
 
     def _collect_vmu_metrics_snapshot(self) -> Dict[str, Any]:
+        """Observe existing owners; a metrics request never constructs one.
+
+        Optional owner modules are not imported by this path. Their public peek
+        methods return only an already published instance. Absence is explicit,
+        and one unavailable provider does not hide other diagnostic data.
+        """
         snapshot: Dict[str, Any] = {
-            "node_id": self.node_id,
-            "timestamp": time.time(),
+            "node_id": self.node_id, "timestamp": time.time(),
+            "status": "uninitialized", "vmu": {},
+            "summary": self._summarize_vmu_metrics({}), "owners": {},
         }
         try:
-            vmu = get_vmu()
-            vmu_metrics = vmu.get_metrics().to_dict()
-            snapshot["status"] = "ok"
-            snapshot["vmu"] = vmu_metrics
-            snapshot["summary"] = self._summarize_vmu_metrics(vmu_metrics)
-            
-            # ✅ Add Phase 3 semantic scheduler metrics
+            vmu = peek_vmu()
+            snapshot["owners"]["vmu"] = "initialized" if vmu is not None else "uninitialized"
+            if vmu is not None:
+                metrics = vmu.get_metrics().to_dict()
+                snapshot.update(status="ok", vmu=metrics,
+                                summary=self._summarize_vmu_metrics(metrics))
+        except Exception as exc:
+            snapshot.update(status="error", error=str(exc))
+            snapshot["owners"]["vmu"] = "error"
+
+        semantic_metrics = {}
+        providers = (
+            ("activity_tracker", "djinn.server.semantic_idle_detector", "peek_activity_tracker", "get_stats"),
+            ("swap_pool", "djinn.server.host_swap_pool_v2", "peek_swap_pool", "get_stats"),
+            ("plan_cache", "djinn.server.meta_simulator", "peek_meta_simulator", "get_cache_stats"),
+        )
+        for name, module_name, peek_name, stats_name in providers:
             try:
-                from .semantic_idle_detector import get_activity_tracker
-                from .host_swap_pool_v2 import get_swap_pool
-                
-                activity_tracker = get_activity_tracker()
-                swap_pool = get_swap_pool()
-                
-                semantic_metrics = {}
-                if activity_tracker:
-                    semantic_metrics["activity_tracker"] = activity_tracker.get_stats()
-                if swap_pool:
-                    semantic_metrics["swap_pool"] = swap_pool.get_stats()
-                
-                snapshot["semantic_scheduler"] = semantic_metrics
-            except Exception as e:
-                logger.debug(f"Could not collect semantic scheduler metrics: {e}")
-            
-            # ✅ Add QoS scheduler stats
-            try:
-                if self.qos_scheduler:
-                    snapshot["scheduler"] = {
-                        "lifo_switches": self.qos_scheduler.stats.get("lifo_switches", 0),
-                        "lifo_scheduled": self.qos_scheduler.stats.get("lifo_scheduled", 0),
-                        "fifo_scheduled": self.qos_scheduler.stats.get("fifo_scheduled", 0),
-                        "max_concurrency": self.qos_scheduler._max_concurrency,
-                    }
-            except Exception as e:
-                logger.debug(f"Could not collect QoS scheduler metrics: {e}")
-            
-            # ✅ Add plan cache stats for ablation study
-            try:
-                from .meta_simulator import get_meta_simulator
-                simulator = get_meta_simulator()
-                snapshot["plan_cache"] = simulator.get_cache_stats()
-            except Exception as e:
-                logger.debug(f"Could not collect plan cache metrics: {e}")
-        except Exception as exc:  # pragma: no cover - defensive
-            snapshot["status"] = "error"
-            snapshot["error"] = str(exc)
+                module = sys.modules.get(module_name)
+                owner = getattr(module, peek_name)() if module is not None else None
+                snapshot["owners"][name] = "initialized" if owner is not None else "uninitialized"
+                if owner is not None:
+                    value = getattr(owner, stats_name)()
+                    if name == "plan_cache":
+                        snapshot[name] = value
+                    else:
+                        semantic_metrics[name] = value
+            except Exception as exc:
+                snapshot["owners"][name] = "error"
+                logger.debug("Could not observe %s metrics: %s", name, exc)
+        snapshot["semantic_scheduler"] = semantic_metrics
+        try:
+            scheduler = getattr(self, "qos_scheduler", None)
+            if scheduler is not None:
+                snapshot["scheduler"] = {
+                    "lifo_switches": scheduler.stats.get("lifo_switches", 0),
+                    "lifo_scheduled": scheduler.stats.get("lifo_scheduled", 0),
+                    "fifo_scheduled": scheduler.stats.get("fifo_scheduled", 0),
+                    "max_concurrency": scheduler._max_concurrency,
+                }
+        except Exception as exc:
+            snapshot["owners"]["scheduler"] = "error"
+            logger.debug("Could not observe scheduler metrics: %s", exc)
         return snapshot
 
     @staticmethod
@@ -7165,6 +7504,9 @@ class DjinnServer:
         import numpy as np
 
         from .model_turnover import enabled as turnover_enabled
+        profile = getattr(self, '_deployment_profile', None)
+        if profile is not None and profile.name != "compatibility":
+            raise RuntimeError("PROFILE_UNSUPPORTED: legacy transfer execution is outside this profile")
         if turnover_enabled():
             raise RuntimeError(
                 "RING_TURNOVER_PROFILE_UNSUPPORTED: legacy tensor transfer execution "

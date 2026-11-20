@@ -55,8 +55,52 @@ _SHARED_RING: Dict[int, Any] = {}
 _SHARED_RING_LOCK = threading.Lock()
 
 
+RING_LOCK_WAITS = []
+
+
+def _other_thread_stacks():
+    import sys, threading, traceback
+    names = {t.ident: t.name for t in threading.enumerate()}
+    out = {}
+    for ident, frame in sys._current_frames().items():
+        if ident == threading.get_ident():
+            continue
+        out[names.get(ident, str(ident))] = [
+            f"{f.filename.split('/')[-1]}:{f.lineno} {f.name}"
+            for f in traceback.extract_stack(frame)[-10:]]
+    return out
+
+
+def assert_ring_registration_not_poisoned(fingerprint, device):
+    """A failed ring ID cannot become usable by choosing a different cache."""
+    import time as _tm
+    with _SHARED_RING_LOCK:
+        entry = _SHARED_RING.get(torch.device(device).index or 0)
+    if entry is not None:
+        ring = entry[0]
+        # This is the only blocking call on the turnover scope's entry path, and
+        # retire_ring_streaming holds this same lock across its whole D2H loop.
+        # Record any real wait and what the other threads were doing.
+        _began = _tm.perf_counter()
+        _samples = []
+        if not ring.lock.acquire(timeout=0.25):
+            _samples.append({'at_s': 0.25, 'stacks': _other_thread_stacks()})
+            if not ring.lock.acquire(timeout=5.0):
+                _samples.append({'at_s': 5.25, 'stacks': _other_thread_stacks()})
+                ring.lock.acquire()
+        _waited = _tm.perf_counter() - _began
+        try:
+            if _waited > 0.25:
+                RING_LOCK_WAITS.append({'fingerprint': fingerprint, 'waited_s': _waited,
+                                        'samples': _samples})
+            if fingerprint in ring._poisoned_model_ids:
+                raise RuntimeError("RING_REGISTRATION_POISONED: worker restart required")
+        finally:
+            ring.lock.release()
+
+
 def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: int,
-                          content_digest: str = None):
+                          content_digest: str = None, publish=None, host_source=None):
     """Register `model` for weight streaming and INSTALL its hooks.
 
     This exists because ModelCacheV23's ring branch used to store the model and
@@ -131,45 +175,19 @@ def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: in
             _SHARED_RING[idx] = entry
         ring, streamer = entry
 
-    state_dict = {k: v for k, v in model.state_dict().items()}
-    registration = ring.register_model(
-        model_id=fingerprint, state_dict=state_dict, content_digest=content_digest,
+    if host_source is not None:
+        host_source.validate()
+        if host_source.content_digest != content_digest:
+            raise RuntimeError('IMMUTABLE_HOST_WEIGHTS_CHANGED: registration source identity differs')
+        state_dict = dict(host_source.tensors)
+    else:
+        state_dict = dict(model.state_dict())
+    hook_manager = _register_and_attach_ring_model(
+        ring=ring, streamer=streamer, model=model, fingerprint=fingerprint,
+        state_dict=state_dict, content_digest=content_digest, publish=publish,
+        host_source=host_source,
     )
-    hook_manager = None
-    try:
-        hook_manager = RingBufferHookManager(
-            model=model, ring_buffer=ring, model_id=fingerprint,
-            streamer=streamer, layer_names=registration.layer_names,
-        )
-        hook_manager.install_hooks()
-    except BaseException as exc:
-        # The ring registration is already published at this point. Leaving it
-        # there is what let a retry under the same fingerprint be served from
-        # the failed attempt's resident bytes: the cache had published nothing,
-        # so its own conflict check never ran, and the ring returned the orphan
-        # by id. Reconcile here, where both outcomes are known.
-        mutated = bool(getattr(hook_manager, "mutation_started", False))
-        rolled_back = False
-        if not mutated:
-            try:
-                rolled_back = ring.discard_failed_registration(fingerprint, model=model)
-            except Exception:
-                logger.exception(
-                    "Rollback of failed ring registration %s itself failed; "
-                    "poisoning instead.", fingerprint[:16],
-                )
-        if not rolled_back:
-            ring.poison_registration(
-                fingerprint,
-                f"attachment failed after binding began: "
-                f"{type(exc).__name__}: {exc}",
-            )
-        logger.error(
-            "Ring attachment failed for %s (%s: %s); registration %s.",
-            fingerprint[:16], type(exc).__name__, exc,
-            "rolled back" if rolled_back else "POISONED, backing retained",
-        )
-        raise
+    registration = ring.registrations[fingerprint]
     streamed = sum(1 for b in registration.blocks if not b.is_resident)
     if streamed:
         logger.info(
@@ -182,16 +200,77 @@ def attach_ring_streaming(*, model, fingerprint: str, device, capacity_bytes: in
             "Model %s registered in the ring and fits resident: 0 blocks stream, "
             "no hooks installed. This is NOT streaming.", fingerprint[:16],
         )
-    # Mark the model so the execution path can tell that its weights are
-    # ring-resident and hook-bound. Without this marker HybridExecutor's
-    # _ensure_model_on_gpu moved every parameter to the device before the first
-    # forward -- which is precisely what streaming exists to avoid. On OPT-30B
-    # that move tried to place 56.5 GB on a 44.45 GiB card and died with a CUDA
-    # OOM *after* the ring had correctly installed 52 blocks with 39 streamed,
-    # so the mechanism was configured, reported active, and then defeated by a
-    # blanket device placement it had no way to signal against.
-    model._djinn_ring_streaming = hook_manager
     return hook_manager
+
+
+def _register_and_attach_ring_model(*, ring, streamer, model, fingerprint,
+                                    state_dict, content_digest, publish=None, host_source=None):
+    """Common maintained registration boundary; caller serializes GPU use.
+
+    Reserve/register, validate coverage and staging, bind, then publish. A
+    clean failed candidate is discarded; a candidate that changed bindings is
+    poisoned with backing retained. Failure never selects another cache.
+    An unchanged failed reuse does not discard or poison the incumbent.
+    """
+    if model is None:
+        raise RuntimeError("RING_MODEL_REQUIRED: attachment requires a concrete model")
+    if content_digest is None:
+        from .model_cache_v23 import digest_state_dict, full_content_mode, DIGEST_MODE_FULL
+        content_digest = digest_state_dict(state_dict, full_content_mode())
+    with ring.lock:
+        incumbent = ring.registrations.get(fingerprint)
+        manager = None
+        try:
+            if host_source is not None:
+                host_source.validate()
+                existing_source = getattr(model, '_djinn_immutable_host_source', None)
+                if existing_source is not None and existing_source is not host_source:
+                    raise RuntimeError('IMMUTABLE_HOST_WEIGHTS_CHANGED: model source authority differs')
+                # Direct callers need canonical binding and shared poison checks
+                # too. Retain source authority if attachment later fails.
+                model._djinn_immutable_host_source = host_source
+            registration = ring.register_model(
+                model_id=fingerprint, state_dict=state_dict,
+                content_digest=content_digest,
+            )
+            source = getattr(model, '_djinn_immutable_host_source', None)
+            if source is not None:
+                source.validate()
+                if source.content_digest != registration.content_digest:
+                    raise RuntimeError('IMMUTABLE_HOST_WEIGHTS_CHANGED: binding source identity differs')
+                registration.immutable_host_source = source
+            manager = RingBufferHookManager(
+                model=model, ring_buffer=ring, model_id=fingerprint,
+                streamer=streamer, layer_names=registration.layer_names,
+            )
+            manager.install_hooks()
+            # The executor must skip whole-model device placement on both routes.
+            model._djinn_ring_streaming = manager
+            if publish is not None:
+                publish(manager)
+            return manager
+        except BaseException as exc:
+            mutated = bool(getattr(manager, "mutation_started", False))
+            if incumbent is not None and not mutated:
+                raise
+            rolled_back = False
+            if not mutated:
+                try:
+                    rolled_back = ring.discard_failed_registration(fingerprint, model=model)
+                except Exception:
+                    logger.exception("Ring attachment rollback failed for %s", fingerprint[:16])
+            if not rolled_back:
+                ring.poison_registration(fingerprint, f"attachment failed: {type(exc).__name__}: {exc}")
+                if manager is not None:
+                    try:
+                        manager.refuse_failed_attachment()
+                    except BaseException:
+                        logger.exception("Failed to contain attachment for %s", fingerprint[:16])
+            logger.error(
+                "Ring attachment failed for %s (%s); %s", fingerprint[:16], exc,
+                "rolled back" if rolled_back else "POISONED, backing retained",
+            )
+            raise
 
 
 def retire_ring_streaming(*, model, fingerprint, permit, resident_sources=None):
@@ -218,23 +297,30 @@ def retire_ring_streaming(*, model, fingerprint, permit, resident_sources=None):
             raise RuntimeError('RING_RETIREMENT_BUSY: execution region is active')
         if streamer is not None:
             streamer.assert_retirement_idle(fingerprint)
+        from .registration_phase_trace import current as _phase
         before = sorted(ring.registrations)
         if ring.device.type == 'cuda':
             # The PoC serializes the whole transition. An event on the default
             # stream alone does not cover an interrupted forward or prefetch.
-            torch.cuda.synchronize(ring.device)
+            with _phase().phase('retire_entry_fence'):
+                torch.cuda.synchronize(ring.device)
         permit.validate(fingerprint, model)
         if streamer is not None:
             streamer.assert_retirement_idle(fingerprint)
         try:
-            if resident_sources is None:
-                receipt = manager._retire_quiescent_to_host()
-            else:
-                receipt = manager._retire_quiescent_to_host(resident_sources=resident_sources)
-            if streamer is not None:
-                streamer.forget_retired_model(fingerprint)
-            reclaimed = ring._forget_retired_registration(
-                fingerprint, registration=registration, manager=manager)
+            with _phase().phase('retire_to_host') as _span:
+                if resident_sources is None:
+                    receipt = manager._retire_quiescent_to_host()
+                else:
+                    receipt = manager._retire_quiescent_to_host(resident_sources=resident_sources)
+                _span['host_destination_alloc_ns'] = receipt.get('host_destination_alloc_ns')
+                _span['device_copy_ns'] = receipt.get('device_copy_ns')
+                _span['resident_d2h_bytes'] = receipt.get('resident_d2h_bytes')
+            with _phase().phase('retire_forget'):
+                if streamer is not None:
+                    streamer.forget_retired_model(fingerprint)
+                reclaimed = ring._forget_retired_registration(
+                    fingerprint, registration=registration, manager=manager)
         except BaseException as exc:
             if resident_sources is not None and (
                     resident_sources.write_started or resident_sources.mutation_started
@@ -355,6 +441,8 @@ class RingBufferModelCache:
         """
         
         # Estimate model size
+        if self.ring_buffer is not None and fingerprint in self.ring_buffer._poisoned_model_ids:
+            raise RuntimeError("RING_REGISTRATION_POISONED: worker restart required")
         total_weight_bytes = sum(
             w.numel() * w.element_size() 
             for w in uncached_weights.values()
@@ -367,6 +455,8 @@ class RingBufferModelCache:
             self.ring_buffer_config.enabled and
             total_weight_gb > (self.max_vram_gb * self.ring_buffer_config.vram_threshold)
         )
+        if self.ring_buffer is not None and fingerprint in self.ring_buffer.registrations:
+            should_use_ring_buffer = True
         
         logger.info(
             f"Model {fingerprint[:16]}... size: {total_weight_gb:.1f}GB / "
@@ -397,6 +487,8 @@ class RingBufferModelCache:
     ) -> Dict[str, Any]:
         """Register model using ring buffer for streaming."""
         
+        if model is None:
+            raise RuntimeError("RING_MODEL_REQUIRED: attachment requires a concrete model")
         try:
             # Initialize ring buffer if needed
             if self.ring_buffer is None:
@@ -469,34 +561,19 @@ class RingBufferModelCache:
             # supplied no identity, so same-id reuse here could bind a new model
             # to a previous one's resident weights. It is the registering
             # authority on this path, so it computes the digest itself.
-            from .model_cache_v23 import digest_state_dict, DIGEST_MODE_FULL
-            registration = self.ring_buffer.register_model(
-                model_id=fingerprint,
-                state_dict=uncached_weights,
-                content_digest=digest_state_dict(uncached_weights, DIGEST_MODE_FULL),
-            )
-            logger.info(
-                f"✅ Ring buffer registration complete: "
-                f"{len(registration.layer_names)} layers, "
-                f"buffer range: {registration.buffer_start_offset / 1024**2:.1f}MB - "
-                f"{registration.buffer_end_offset / 1024**2:.1f}MB"
-            )
-            
-            # Install weight hooks on model
-            if model is not None:
-                logger.info(f"Installing weight hooks for {fingerprint[:16]}...")
-                hook_manager = RingBufferHookManager(
-                    model=model,
-                    ring_buffer=self.ring_buffer,
-                    model_id=fingerprint,
-                    streamer=self.weight_streamer,
-                    layer_names=registration.layer_names
-                )
-                hook_manager.install_hooks()
-                self.hook_managers[fingerprint] = hook_manager
+            from .model_cache_v23 import digest_state_dict, full_content_mode, DIGEST_MODE_FULL
+            def publish(manager):
+                self.hook_managers[fingerprint] = manager
                 self.models_using_ring_buffer.add(fingerprint)
-                logger.info(f"✅ Weight hooks installed")
-            
+
+            _register_and_attach_ring_model(
+                ring=self.ring_buffer, streamer=self.weight_streamer,
+                model=model, fingerprint=fingerprint, state_dict=uncached_weights,
+                content_digest=digest_state_dict(uncached_weights, full_content_mode()),
+                publish=publish,
+            )
+            registration = self.ring_buffer.registrations[fingerprint]
+
             return {
                 'status': 'success',
                 'method': 'ring_buffer',
@@ -506,29 +583,12 @@ class RingBufferModelCache:
                 'fingerprint': fingerprint
             }
         
-        except Exception as e:
-            # A refusal must not be routed around. Identity conflicts, poisoned
-            # ids and unsupported topology are decisions, not transient ring
-            # failures: falling back to another cache would publish the very
-            # model the ring just refused to bind, through a different door.
-            # The fallback also never reconciled a partially bound ring
-            # registration, so it could leave one behind on its way out.
-            refusal = ('RING_REGISTRATION_IDENTITY_CONFLICT',
-                       'RING_REGISTRATION_UNVERIFIED',
-                       'RING_REGISTRATION_POISONED',
-                       'RING_COVERAGE_UNSUPPORTED',
-                       'RING_EXCLUSIVE_STREAMING')
-            if any(token in str(e) for token in refusal):
-                logger.error("Ring buffer registration refused for %s: %s",
-                             fingerprint[:16], e)
-                raise
-            logger.error(f"❌ Ring buffer registration failed: {e}")
-            logger.info("Falling back to standard cache...")
-            return self._register_with_standard_cache(
-                fingerprint, descriptor, weight_ids, uncached_weights,
-                architecture_data, model
-            )
-    
+        except Exception:
+            # Routing to the ring is a resource/identity decision. There is no
+            # proven unchanged fallback state after entering this protocol.
+            logger.exception("Ring registration failed for %s", fingerprint[:16])
+            raise
+
     def _register_with_standard_cache(
         self,
         fingerprint: str,
@@ -567,6 +627,9 @@ class RingBufferModelCache:
         """
         
         if fingerprint in self.models_using_ring_buffer:
+            with self.ring_buffer.lock:
+                if fingerprint in self.ring_buffer._poisoned_model_ids:
+                    raise RuntimeError("RING_REGISTRATION_POISONED: worker restart required")
             # Ring buffer model - ensure resident first
             logger.debug(f"Executing {fingerprint[:16]}... via ring buffer")
 
@@ -578,7 +641,8 @@ class RingBufferModelCache:
                 # read_pin keeps the model resident and excludes it from
                 # select_victim until the forward completes.
                 async with self.switch_coordinator.read_pin(fingerprint):
-                    model = self.standard_cache.models.get(fingerprint)
+                    manager = self.hook_managers.get(fingerprint)
+                    model = manager.model if manager is not None else None
                     if model is None:
                         raise ValueError(f"Model {fingerprint} not found in cache")
                     with torch.no_grad():
@@ -596,7 +660,8 @@ class RingBufferModelCache:
                 return output
 
             # No coordinator: fall back to direct execution.
-            model = self.standard_cache.models.get(fingerprint)
+            manager = self.hook_managers.get(fingerprint)
+            model = manager.model if manager is not None else None
             if model is None:
                 raise ValueError(f"Model {fingerprint} not found in cache")
             with torch.no_grad():

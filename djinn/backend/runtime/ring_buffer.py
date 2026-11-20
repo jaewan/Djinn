@@ -2,12 +2,14 @@
 Skip-End Ring Buffer for Weight Streaming
 
 Implements circular buffer for streaming model weights through VRAM that's
-smaller than model size. Enables running 140GB models on 60GB GPUs.
+smaller than model size. Supported model/layout paths require independent
+correctness and host-resource qualification; capacity arithmetic alone does
+not establish successful execution of a particular large checkpoint.
 
 Key Features:
 - Skip-End Allocator: Pre-computed layer offsets, never splits tensors across buffer wrap
 - Pre-Computed Views: Tensor views into ring buffer computed at startup
-- Slot Management: Track in-use slots with CUDA events (no CPU blocking in hot path)
+- Slot Management: Track in-use slots with CUDA events
 - Async Pipelining: Dual-stream architecture (prefetch + compute)
 
 Architecture:
@@ -21,7 +23,7 @@ Architecture:
 │   └─ Skip to start if new layer doesn't fit here       │
 └─────────────────────────────────────────────────────────┘
 
-Event Tracking (GPU-side synchronization, zero CPU blocking):
+Event Tracking (bounded host staging additionally uses CPU completion waits):
 - layer_ready_events[i]: Signals weight for layer i is available in ring
 - layer_done_events[i]: Signals layer i computation is complete, slot can be reused
 
@@ -42,7 +44,7 @@ import re
 import torch
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -146,9 +148,10 @@ class TransformerBlock:
     param_offsets: Dict[str, Tuple[int, int]] = field(default_factory=dict)  # param → (start, end) in host_buffer
     # Bounded host backing: the checkpoint's own per-parameter slices, in
     # param_offsets order, instead of one concatenated pinned copy of the block.
-    # These are normally mmap views of the safetensors blob, so the bytes stay
-    # reclaimable page cache rather than becoming pinned anonymous memory.
+    # Their storage can be anonymous, file mapped or shared. This view layout
+    # alone establishes neither file backing nor reclaimability.
     host_sources: Dict[str, torch.Tensor] = field(default_factory=dict)
+    host_lease: Any = None
 
 
 @dataclass
@@ -561,12 +564,8 @@ class WeightRingBuffer:
         authority. When the incumbent carries one, a reuser must match it and
         must not omit it.
 
-        Structural fallback (legacy direct callers that never supply a digest):
-        the offered names/dtypes/shapes must match exactly. This catches a
-        different model, NOT different values under the same architecture --
-        it is a consistency check, not an identity proof, and is logged as such.
-        Content confusion under identical structure is prevented upstream, by
-        never leaving a usable registration behind a failed attachment.
+        Digest-less lower-level callers may reserve new backing, but same-id
+        reuse is refused: matching structure never proves matching weights.
         """
         if existing.content_digest is not None or content_digest is not None:
             if content_digest is None:
@@ -616,6 +615,14 @@ class WeightRingBuffer:
         """
         with self.lock:
             self._poisoned_model_ids[model_id] = reason
+            for manager in list(getattr(self, '_bound_hook_managers', {}).get(model_id, ())):
+                try:
+                    manager.refuse_failed_attachment()
+                except BaseException:
+                    # One failed containment must not skip the other owners or
+                    # replace the attachment error being reconciled. The poison
+                    # record remains authoritative for admission and execution.
+                    logger.exception("Failed to install refusal guards for %r", model_id)
             logger.error(
                 "RING_REGISTRATION_POISONED %r: %s. Backing remains owned; "
                 "explicit recovery is required.", model_id, reason,
@@ -654,6 +661,10 @@ class WeightRingBuffer:
                     "registration with live bindings/aliases.", model_id,
                 )
                 return False
+            if self.device.type == 'cuda':
+                # Registration copies may have been issued before attachment
+                # failed. Do not reuse their destinations until they finish.
+                torch.cuda.synchronize(self.device)
             end = max([registration.buffer_end_offset] +
                       [slot.offset + slot.capacity_bytes
                        for slot in registration.streaming_slots])
@@ -1017,7 +1028,7 @@ class WeightRingBuffer:
         )
         
         # Phase 1: Partition model into transformer blocks
-        source_view_bytes = source_copied_bytes = 0
+        source_normalization = {}
         blocks = self._partition_into_blocks(state_dict, layer_order)
         registration.blocks = blocks
         aliases = self._exact_resident_aliases(state_dict, layer_order, blocks)
@@ -1122,6 +1133,7 @@ class WeightRingBuffer:
                 # Concatenate all params in this block into one pinned buffer
                 block_tensors = []
                 block_sources = {}
+                normalization_leases = []
                 param_offset = 0
                 block.param_offsets = {}
                 
@@ -1136,23 +1148,33 @@ class WeightRingBuffer:
                     block.param_offsets[param_name] = (param_offset, param_offset + param_bytes)
                     param_offset += param_bytes
                     
-                    # Flatten tensor for concatenation
-                    if tensor.is_cuda:
-                        tensor = tensor.cpu()
-                    flattened = tensor.flatten().contiguous()
-                    # Bounded backing claims its retained sources are the
-                    # checkpoint's own mappings, hence reclaimable page cache.
-                    # That is only true when this is a VIEW. A GPU input was
-                    # already copied to host above, and a noncontiguous tensor
-                    # is materialised by `.contiguous()`; either produces
-                    # anonymous memory that is NOT reclaimable, silently
-                    # converting the policy's central property into its
-                    # opposite. Record which happened rather than assume.
-                    if (flattened.untyped_storage().data_ptr()
-                            == tensor.untyped_storage().data_ptr()):
-                        source_view_bytes += param_bytes
-                    else:
-                        source_copied_bytes += param_bytes
+                    # Record device normalization BEFORE replacing the source.
+                    # A view of an anonymous CPU copy is still anonymous backing.
+                    origin_device = str(tensor.device)
+                    device_copy_bytes = 0
+                    normalization_lease = None
+                    if tensor.device.type != 'cpu' or not tensor.is_contiguous():
+                        from .host_memory import get_host_memory_budget
+                        normalization_lease = get_host_memory_budget().reserve(
+                            f'ring-normalization:{model_id}:{param_name}',
+                            'source_normalization', param_bytes)
+                        normalization_leases.append(normalization_lease)
+                    if tensor.device.type != 'cpu':
+                        # Produce one contiguous CPU destination; a subsequent
+                        # flatten must not allocate a second temporary copy.
+                        tensor = tensor.to('cpu', memory_format=torch.contiguous_format)
+                        device_copy_bytes = param_bytes
+                    flattened = tensor.contiguous().view(-1)
+                    if normalization_lease is not None:
+                        normalization_lease.commit([flattened])
+                    is_view = (flattened.untyped_storage().data_ptr()
+                               == tensor.untyped_storage().data_ptr())
+                    source_normalization[param_name] = dict(
+                        input_device=origin_device,
+                        device_to_host_copy_bytes=device_copy_bytes,
+                        flatten_view_bytes=param_bytes if is_view else 0,
+                        flatten_copy_bytes=0 if is_view else param_bytes,
+                    )
                     block_tensors.append(flattened)
                     # Keyed HERE, next to the span it belongs to. Pairing this
                     # by position after the fact would be silently wrong the
@@ -1177,12 +1199,16 @@ class WeightRingBuffer:
                     registration.streamed_layers.append(param_name)
                 
                 if block_tensors and self.host_backing == "bounded":
-                    # Keep the source slices. No torch.cat (which materialises
+                    # Retain source storage owners through staging/DMA. No torch.cat (which materialises
                     # the block in anonymous memory) and no pin_memory (which
-                    # copies it again and makes it unreclaimable). The streamer
+                    # copies it again). Source mapping/reclaimability is observed
+                    # separately and never inferred from this policy. The streamer
                     # assembles each block into a bounded pinned staging buffer
                     # at transfer time instead.
                     block.host_sources = block_sources
+                    from .host_memory import get_host_memory_budget
+                    block.host_lease = get_host_memory_budget().retain(
+                        f'ring:{model_id}:{block.block_name}', 'stream_sources', block_sources.values())
                 elif block_tensors:
                     # Fill ONE destination directly from the verified source
                     # slices. `torch.cat` followed by `.pin_memory()` copies the
@@ -1194,12 +1220,24 @@ class WeightRingBuffer:
                     # same reason: `.pin_memory()` on an existing tensor is
                     # itself a copy.
                     pinned = self.device.type == 'cuda'
+                    from .host_memory import get_host_memory_budget
+                    lease = get_host_memory_budget().reserve(
+                        f'ring:{model_id}:{block.block_name}', 'pinned_weights', block.total_bytes)
                     buffer = torch.empty(block.total_bytes, dtype=torch.uint8,
                                          pin_memory=pinned)
                     for name, (start, end) in block.param_offsets.items():
                         buffer[start:end].copy_(
                             block_sources[name].view(torch.uint8))
                     block.host_buffer = buffer
+                    block.host_lease = lease.commit([buffer])
+                # Ownership has transferred to bounded source leases or the
+                # completed pinned destination. Drop temporary tensor refs
+                # before releasing their normalization reservations.
+                block_tensors = []
+                block_sources = None
+                flattened = tensor = None
+                for normalization_lease in normalization_leases:
+                    normalization_lease.release()
             
             # Pre-create GPU events for this block
             if self.device.type == 'cuda':
@@ -1317,6 +1355,18 @@ class WeightRingBuffer:
         )
         # Machine-readable byte ledger: reserved storage is not live weight
         # payload, and neither is a measured CUDA copy rate.
+        from .host_source_provenance import describe_host_sources
+        from .host_memory import get_host_memory_budget
+        retained_sources = {}
+        for block in blocks:
+            retained_sources.update(block.host_sources)
+            if block.host_buffer is not None:
+                retained_sources[block.block_name + '::__packed_backing__'] = block.host_buffer
+        provenance = describe_host_sources(
+            retained_sources, source_normalization,
+            additional_copy_bytes=sum(b.host_buffer.numel() for b in blocks
+                                      if b.host_buffer is not None),
+        )
         registration.streaming_layout = {
             "residency_policy": self.residency_policy,
             "resident_aliases": self.resident_aliases,
@@ -1344,11 +1394,12 @@ class WeightRingBuffer:
             "host_source_bytes": sum(
                 sum(t.numel() * t.element_size() for t in b.host_sources.values())
                 for b in blocks if b.host_sources),
-            # Only the view bytes are reclaimable checkpoint mappings. Copied
-            # bytes are anonymous and cost exactly what pinning would, minus the
-            # pinning.
-            "host_source_view_bytes": source_view_bytes,
-            "host_source_copied_bytes": source_copied_bytes,
+            # Compatibility counters measure flattening only, including
+            # temporary sources in pinned mode. They never prove file backing.
+            "host_source_view_bytes": provenance['flatten_view_bytes'],
+            "host_source_copied_bytes": provenance['flatten_copy_bytes'],
+            "host_source_provenance": provenance,
+            "host_payload_budget": get_host_memory_budget().snapshot(),
         }
         logger.info("RING_LAYOUT=%s", json.dumps(registration.streaming_layout,
                                                sort_keys=True))

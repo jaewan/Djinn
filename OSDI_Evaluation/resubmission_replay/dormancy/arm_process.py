@@ -29,9 +29,12 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -75,10 +78,23 @@ class _Worker:
             except Exception:
                 pass
 
+        # stderr to a FILE, not a pipe. transformers writes shard-loading
+        # progress and warnings there, and a pipe nobody drains fills its 64 KiB
+        # buffer and blocks the worker mid-load -- which would look exactly like
+        # a slow model load and be recorded as this arm's failure.
+        self._err_path = Path(tempfile.mkdtemp()) / f"session-{session}.err"
+        self._err = self._err_path.open("w")
         self.proc = subprocess.Popen(
             [sys.executable, "-B", str(WORKER)], env=env, preexec_fn=isolate,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1)
+            stderr=self._err, text=True, bufsize=1)
+        # One reader thread per worker, so stdout is always being drained and a
+        # read can be given a real deadline. A bare readline() cannot: it blocks
+        # forever, which made the timeouts below decoration rather than bounds.
+        self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._reader = threading.Thread(target=self._drain, daemon=True,
+                                        name=f"armA-reader-{session}")
+        self._reader.start()
         self._send({"model": work.model, "revision": work.revision,
                     "dtype": work.dtype})
         hello = self._recv(READY_TIMEOUT_S)
@@ -91,23 +107,54 @@ class _Worker:
                 f"start: {detail}")
         self.device_bytes_at_start = hello.get("device_bytes")
 
+    def __repr__(self):
+        return f"<armA session {self.session} pid {self.proc.pid}>"
+
     def _send(self, payload) -> None:
         if self.proc.stdin is None or self.proc.poll() is not None:
             raise ArmFailure(f"worker for session {self.session} is gone")
         self.proc.stdin.write(json.dumps(payload) + "\n")
         self.proc.stdin.flush()
 
+    def _drain(self) -> None:
+        try:
+            for line in self.proc.stdout:
+                self._lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._lines.put(None)          # EOF
+
+    def _stderr_tail(self) -> str:
+        # Reads the FILE, and tolerates the handle already being closed: the
+        # timeout path kills the worker before reporting, and an exception
+        # raised while building a diagnostic would replace the diagnostic.
+        try:
+            if not self._err.closed:
+                self._err.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            return self._err_path.read_text().strip()[-1500:]
+        except OSError:
+            return ""
+
     def _recv(self, timeout: float) -> dict:
-        # The worker answers exactly one line per command, so a blocking
-        # readline is the protocol; the timeout is enforced by the caller's
-        # process teardown rather than by polling, which would busy-wait
-        # against a GPU-bound child and distort what this arm measures.
-        line = self.proc.stdout.readline() if self.proc.stdout else ""
-        if not line:
-            err = (self.proc.stderr.read() or "").strip() if self.proc.stderr else ""
-            rc = self.proc.poll()
+        """One answer, or a bounded failure. Never an unbounded wait."""
+        try:
+            line = self._lines.get(timeout=timeout)
+        except queue.Empty:
+            # Tail first, then kill: killing closes the handle this reads.
+            tail = self._stderr_tail()
+            self.kill()
             return {"ready": False,
-                    "error": f"worker exited rc={rc}: {err[-1500:]}" if err
+                    "error": f"worker did not answer within {timeout:.0f}s; "
+                             f"stderr tail: {tail}"}
+        if line is None:                   # the worker's stdout closed
+            rc = self.proc.poll()
+            err = self._stderr_tail()
+            return {"ready": False,
+                    "error": f"worker exited rc={rc}: {err}" if err
                              else f"worker exited rc={rc} with no output"}
         return json.loads(line)
 
@@ -128,6 +175,10 @@ class _Worker:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     self.proc.wait(timeout=30)
+        except OSError:
+            pass
+        try:
+            self._err.close()
         except OSError:
             pass
 

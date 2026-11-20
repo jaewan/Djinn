@@ -116,17 +116,12 @@ class EnhancedModelManager:
 
     def _optimize_tcp_socket(self, sock) -> None:
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, 64 * 1024 * 1024)
-            except (AttributeError, OSError):
-                pass
+            from djinn.wire.tcp_options import configure_low_latency
+            configure_low_latency(sock)
             actual_sndbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
             actual_rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
             logger.debug(
-                "✅ TCP optimized: NODELAY=1, SNDBUF=%sMB, RCVBUF=%sMB",
+                "✅ TCP policy: NODELAY=1, autotuned SNDBUF=%sMB, RCVBUF=%sMB",
                 f"{actual_sndbuf/(1024*1024):.1f}",
                 f"{actual_rcvbuf/(1024*1024):.1f}",
             )

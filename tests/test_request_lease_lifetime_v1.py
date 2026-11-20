@@ -339,7 +339,14 @@ async def test_reclaimable_old_epoch_marker_does_not_exhaust_replay_capacity(
         "execution_id": "new",
     })
     assert queued["status"] == "queued"
-    await next(iter(server._pending_tasks.values()))
+    # Owner entry is acknowledged before QUEUED; an immediate body may already
+    # have published its result by the time the submitting handler resumes.
+    pending = server._pending_tasks.get(("reuse", 2, "new"))
+    if pending is not None:
+        await pending
+    result = await server._handle_query_result(
+        {"session_id": "reuse", "epoch": 2, "execution_id": "new"})
+    assert result["status"] == "success" and result["result"] == "ok"
     assert ("reuse", 1, "old") not in server._execution_tombstones
 
 

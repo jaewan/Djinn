@@ -32,12 +32,16 @@ class Model(torch.nn.Module):
 
 
 def attach(cache, ring, streamer, fingerprint, model):
-    registration = ring.register_model(fingerprint, model.state_dict())
+    from djinn.server.model_cache_v23 import digest_state_dict
+    state = model.state_dict()
+    cache._digests[fingerprint] = digest_state_dict(state, 'full')
+    registration = ring.register_model(fingerprint, state, content_digest=cache._digests[fingerprint])
     manager = RingBufferHookManager(model, ring, fingerprint, streamer=streamer,
                                    layer_names=registration.layer_names)
     manager.install_hooks()
     model._djinn_ring_streaming = manager
-    cache.models[fingerprint] = model
+    with cache.lock:
+        cache._publish_model_locked(fingerprint, model)
     return manager
 
 

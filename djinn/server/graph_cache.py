@@ -103,43 +103,6 @@ class GraphCache:
             "use_cache=False and use_blocks=False for direct model invocation."
         )
 
-    def _compute_cache_key(self, model, sample_input) -> str:
-        """
-        Compute stable cache key for model.
-        
-        IMPROVED: Better handling of dynamic batch sizes
-        
-        Strategy: Hash model class name + parameter shapes + input shape signature
-        
-        Why this works:
-        - Model class identifies architecture
-        - Parameter shapes identify size/configuration
-        - Input shape ensures graph structure matches
-        - Doesn't change during inference (unless fine-tuned)
-        - Handles variable batch sizes via shape signature
-        
-        Why NOT parameter values:
-        - Too expensive to hash (millions of floats)
-        - Changes don't affect graph structure
-        - Would invalidate cache unnecessarily
-        """
-        # Model class name
-        class_name = model.__class__.__name__
-        
-        # Parameter shapes (not values!)
-        param_structure = []
-        for name, param in model.named_parameters():
-            param_structure.append(f"{name}:{tuple(param.shape)}:{param.dtype}")
-        
-        # Input shape signature (improved: handle batch size variations)
-        input_shape_sig = self._get_input_shape_signature(sample_input)
-        
-        # Hash for compact key
-        structure_str = f"{class_name}|{input_shape_sig}|" + "|".join(param_structure)
-        hash_obj = hashlib.sha256(structure_str.encode())
-        cache_key = f"{class_name}_{hash_obj.hexdigest()[:16]}"
-        
-        return cache_key
     
     def _get_input_shape_signature(self, sample_input) -> str:
         """

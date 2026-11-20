@@ -53,7 +53,8 @@ class DjinnArm:
                  ring_buffer_gb: Optional[float] = None,
                  prefetch: bool = True,
                  lease_timeout_seconds: Optional[float] = None,
-                 attention: str = "sdpa"):
+                 attention: str = "sdpa",
+                 generation_projection: Optional[str] = None):
         self.name = "djinn_declared" if declare else "djinn_inferred"
         self.declare = declare
         # The plan declares this; it used to be dropped on the floor here, so
@@ -89,6 +90,16 @@ class DjinnArm:
         # REQUIRES eager is the hook-based continuation executor, which this
         # arm never routes through. Recorded in the run's spec either way.
         self.attention = attention
+        # Vocabulary-head projection. Left off, the server projects logits for
+        # EVERY input position; generation needs only the last. At 16384 tokens
+        # with Qwen2.5's 152064-entry vocabulary that is 13.9 GiB of logits the
+        # request cannot use, and it is what the admission controller sees:
+        # "llm_prefill requires 16014115328 bytes" refused this arm at N=8 on a
+        # 44 GiB card. `qwen2_last_position_v1` projects one position instead,
+        # 0.87 MiB. Opt-in because it is scoped to the pinned Qwen2
+        # implementation and can change a near-tie token; the arm names it
+        # rather than inferring it.
+        self.generation_projection = generation_projection
         self._endpoint = endpoint          # injected for tests; real client otherwise
         self._model = None
         self._sessions = {}
@@ -109,6 +120,7 @@ class DjinnArm:
             if self.lease_timeout_seconds is not None:
                 kwargs["lease_timeout_seconds"] = self.lease_timeout_seconds
             kwargs["attention"] = self.attention
+            kwargs["generation_projection"] = self.generation_projection
             self._endpoint = _LiveDjinn(**kwargs)
         self._model, self._pids = self._endpoint.start(work)
 
@@ -260,7 +272,9 @@ class _LiveDjinn:
                  ring_buffer_gb: Optional[float] = None,
                  prefetch: bool = True,
                  lease_timeout_seconds: Optional[float] = None,
-                 attention: str = "sdpa"):
+                 attention: str = "sdpa",
+                 generation_projection: Optional[str] = None):
+        self.generation_projection = generation_projection
         if attention not in {"eager", "sdpa"}:
             raise ArmFailure(
                 f"unsupported attention implementation {attention!r}; the worker "
@@ -459,6 +473,8 @@ class _LiveDjinn:
                  "do_sample": False, "stop_on_eos": False, "generation_response": True,
                  "session_id": handle, "execution_phase": "llm_prefill",
                  "session_prompt": "full"}
+        if self.generation_projection:
+            hints["generation_projection"] = self.generation_projection
         result, metrics = self._loop.run_until_complete(
             self._manager.execute_model(model, {"input_ids": torch.tensor([prompt_ids])},
                                         hints=hints, return_metrics=True))

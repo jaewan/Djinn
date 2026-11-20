@@ -12,6 +12,7 @@ so an absolute SLO is reported alongside it rather than instead of it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Callable, Optional
 
 from .workload import CellResult, Workload
@@ -25,6 +26,12 @@ class Budget:
     max_cells: int = 12
     max_sessions: int = 128
     max_wall_seconds: float = 6 * 3600
+
+    def __post_init__(self):
+        if any(type(n) is not int or n < 1 for n in (self.max_cells, self.max_sessions)):
+            raise ValueError('cell and session budgets must be positive integers')
+        if not math.isfinite(self.max_wall_seconds) or self.max_wall_seconds <= 0:
+            raise ValueError('wall-clock budget must be finite and positive')
 
 
 class SearchRefused(RuntimeError):
@@ -53,6 +60,11 @@ def find_n_max(run: Callable[[Workload], CellResult], base: Workload, *,
     every cell says the same thing.
     """
     budget = budget or Budget()
+    if budget.max_sessions < 1 or budget.max_cells < 1:
+        raise ValueError('search budgets must be positive')
+    if any(not math.isfinite(limit) or limit <= 0 for limit in
+           (slo_seconds, absolute_slo_seconds) if limit is not None):
+        raise ValueError('SLOs must be finite and positive')
     cells, spent, wall = [], 0, 0.0
 
     def attempt(n: int) -> CellResult:
@@ -109,4 +121,8 @@ def find_n_max(run: Callable[[Workload], CellResult], base: Workload, *,
             raise SearchRefused(
                 "no feasible N under the absolute SLO of "
                 f"{absolute_slo_seconds:.3f}s; report the arm as failing it")
+    if n_max == budget.max_sessions or n_absolute == budget.max_sessions:
+        raise SearchRefused(
+            f'session ceiling {budget.max_sessions} reached without an observed '
+            'failure above it; the feasible value is a lower bound, not N_max')
     return n_max, n_absolute, cells

@@ -34,7 +34,8 @@ def build_arm(spec: dict):
                         ring_buffer_gb=spec.get("ring_buffer_gb"),
                         prefetch=spec.get("prefetch", True),
                         lease_timeout_seconds=spec.get("lease_timeout_seconds"),
-                        attention=spec.get("attention", "sdpa"))
+                        attention=spec.get("attention", "sdpa"),
+                        generation_projection=spec.get("generation_projection"))
     if kind in ("process_per_session", "process_per_session_mps"):
         # Arm A / A'. No options: the whole point is that it has none -- a
         # private process per session, nothing shared, nothing tunable.

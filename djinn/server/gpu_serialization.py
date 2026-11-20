@@ -119,6 +119,8 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
             ...  # forward / evict / restore -- exactly one at a time on the GPU
     """
     global _owner_task
+    from .completion_safe_launch import assert_gpu_completion_known
+    assert_gpu_completion_known()
     if not gpu_serialization_enabled():
         yield
         return
@@ -145,6 +147,9 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
         ) from exc
     _owner_task = asyncio.current_task()
     try:
+        # A prior holder can fault while this task waits for the mutex. Never
+        # let that already queued registration/retirement/forward enter.
+        assert_gpu_completion_known()
         yield
     finally:
         _owner_task = None

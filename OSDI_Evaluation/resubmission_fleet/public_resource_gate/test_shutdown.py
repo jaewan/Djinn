@@ -104,10 +104,11 @@ class FakeVMU:
 
 
 class Fixture:
-    def __init__(self, out, *, release='drain', missing_event=False, event_ready=True, join_timeout=5.0):
+    def __init__(self, out, *, release='drain', missing_event=False, event_ready=True, join_timeout=5.0,
+                 copy_inventory='observed_positive'):
         self.torch = FakeTorch(release)
         self.gate = shutdown.ShutdownGate(Path(out) / 'shutdown', enabled=True,
-            torch_module=self.torch, join_timeout=join_timeout)
+            torch_module=self.torch, join_timeout=join_timeout, copy_inventory=copy_inventory)
         self.pool = FakePool(event=not missing_event, ready=event_ready)
         self.pool_module = SimpleNamespace(HostSwapPool=FakePool, _global_swap_pool=self.pool)
         self.manager = SimpleNamespace(_sessions={})
@@ -126,7 +127,7 @@ class Fixture:
         self.original_restore = FakePool.restore_and_copy
         self.observation = None
 
-    async def run(self, mutate=None, *, keep_observer=False):
+    async def run(self, mutate=None, *, keep_observer=False, copies=True):
         import torch
         loop = asyncio.get_running_loop()
         self.gate.bind(self.server, self.manager, self.controls, loop,
@@ -139,14 +140,19 @@ class Fixture:
         source = torch.arange(8, dtype=torch.float32)
         # Exercise actual executor/asyncio completion tracking and positional
         # versus keyword pass-through without touching CUDA.
-        await asyncio.to_thread(self.pool.allocate_and_swap, 'sid', source)
+        if copies:
+            await asyncio.to_thread(self.pool.allocate_and_swap, 'sid', source)
+        else:
+            self.gate._watch(source, 'sid', 'resident_cpu_control')
         self.observation = self.gate.observe()
         if mutate is not None:
             mutate(self, source)
-        events = []
-        restored = await loop.run_in_executor(None, self.pool.restore_and_copy, 'sid', 0, events)
-        self.gate._watch(restored, 'sid', 'test_final_result')
-        del restored, source
+        if copies:
+            events = []
+            restored = await loop.run_in_executor(None, self.pool.restore_and_copy, 'sid', 0, events)
+            self.gate._watch(restored, 'sid', 'test_final_result')
+            del restored
+        del source
         await loop.run_in_executor(self.executor, lambda: 7)
         if not keep_observer:
             self.observer_stop.set()
@@ -250,6 +256,78 @@ class ShutdownTests(unittest.TestCase):
         self.assertEqual((tensor['shape'], tensor['logical_bytes'], tensor['storage_bytes']), ([8], 32, 32))
         self.assertGreater(tensor['storage_data_ptr'], 0)
         self.assertTrue(fixture.finish()['qualified'])
+
+    def test_default_positive_copy_policy_refuses_actual_zero_copy_lifecycle(self):
+        fixture = self.fixture()
+        asyncio.run(fixture.run(copies=False))
+        report = fixture.finish()
+        self.assert_refused(fixture, report)
+        self.assertEqual(report['copies'], [])
+        self.assertEqual(fixture.torch.calls, ['fence'])
+        self.assertTrue(all(row['storage_expired'] for row in report['tracked_storages']))
+        self.assertIn('actual copy completion was not established', report['errors'][-1]['error'])
+
+    def test_explicit_zero_copy_lifecycle_still_fences_expires_and_drains(self):
+        fixture = self.fixture(copy_inventory='exactly_zero')
+        asyncio.run(fixture.run(copies=False))
+        report = fixture.finish()
+        self.assertTrue(report['qualified'], report['errors'])
+        self.assertEqual(report['copy_inventory'], 'exactly_zero')
+        self.assertEqual(report['copies'], [])
+        self.assertEqual(fixture.torch.calls, ['fence', 'release'])
+        self.assertGreater(len(report['tracked_storages']), 0)
+        self.assertTrue(all(row['storage_expired'] and row['tensor_wrappers_alive'] == 0
+                            for row in report['tracked_storages']))
+        self.assertGreater(report['host_snapshots']['after_gc']['host']['reserved_bytes.current'], 0)
+        self.assertTrue(all(report['checks'].values()))
+
+    def test_exactly_zero_rejects_actual_unexpected_copy_lifecycle(self):
+        fixture = self.fixture(copy_inventory='exactly_zero')
+        asyncio.run(fixture.run())
+        report = fixture.finish()
+        self.assert_refused(fixture, report)
+        self.assertEqual(len(report['copies']), 2)
+        self.assertIn('unexpected copy', report['errors'][-1]['error'])
+
+    def test_exactly_zero_retains_all_other_quiescence_requirements(self):
+        changes = ('fence_error', 'storage_alias', 'staging_alias', 'owner', 'lease', 'producer',
+                   'worker', 'missing_storage', 'copy_journal', 'copy_event', 'non_draining')
+        for change in changes:
+            with self.subTest(change=change), tempfile.TemporaryDirectory(prefix='zero-copy-refusal-') as out:
+                fixture = Fixture(out, copy_inventory='exactly_zero', join_timeout=.03,
+                                  release='noop' if change == 'non_draining' else 'drain')
+                try:
+                    def mutate(value, source):
+                        if change == 'storage_alias': value.hold.append(source.detach())
+                        if change == 'staging_alias': value.hold.append(value.vmu.staging.detach())
+                        if change == 'owner': value.controls['live'] = source
+                        if change == 'lease':
+                            value.lease.sessions['sid'] = SimpleNamespace(state=SimpleNamespace(value='active'),
+                                refs={'tensor'}, reference_count={'tensor': 1}, cleanup_in_progress=False)
+                    asyncio.run(fixture.run(mutate, copies=False, keep_observer=change == 'producer'))
+                    if change == 'fence_error':
+                        def bad_fence():
+                            raise RuntimeError('injected fence failure')
+                        fixture.torch.cuda.synchronize = bad_fence
+                    if change == 'missing_storage': fixture.gate._storage_states = lambda: []
+                    if change == 'copy_journal': fixture.gate._mark('copy_begin', index=0)
+                    if change == 'copy_event': fixture.gate.copy_events[0] = FakeEvent()
+                    report = fixture.finish(RuntimeError('worker failed') if change == 'worker' else None)
+                    self.assertFalse(report['qualified'])
+                    self.assertTrue(report['errors'])
+                    self.assertEqual(report['drain']['called'], change == 'non_draining')
+                    if change in ('owner', 'lease', 'producer', 'worker'):
+                        self.assertNotIn('fence', fixture.torch.calls)
+                    if change == 'non_draining':
+                        self.assertEqual(fixture.torch.calls, ['fence', 'release'])
+                        self.assertGreater(report['host_snapshots']['after_drain']['host']['reserved_bytes.current'], 0)
+                finally:
+                    fixture.cleanup()
+
+    def test_copy_inventory_is_an_explicit_closed_enum(self):
+        for value in (None, True, False, '', 'allow_empty', [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(shutdown.ShutdownRefused, 'copy inventory'):
+                shutdown.ShutdownGate(Path(self.tmp.name) / 'never_created', enabled=True, copy_inventory=value)
 
     def test_exact_staging_owner_stays_live_during_serving_then_expires_after_detach(self):
         fixture = self.fixture()

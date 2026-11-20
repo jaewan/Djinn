@@ -4,9 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "djinn-gpu"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Djinn: Semantic Disaggregated Execution Framework"
-requires-python = ">=3.8"
+# Runtime request handling uses asyncio.timeout (Python 3.11+). The observed
+# qualification stack is recorded separately in requirements/replay-py311-cu128.txt;
+# this metadata is not a claim that every allowed environment was qualified.
+requires-python = ">=3.11"
 # ---------------------------------------------------------------------------
 # GPU-free client is the DEFAULT install. Because Djinn interposes at the
 # framework-dispatch (ATen/meta-device) boundary -- above CUDA -- the client
@@ -47,9 +50,9 @@ dev = [
 # turns a client env into a full server env; keeping it OUT of the base is what
 # keeps the client GPU-free.
 server = [
-    # transformers 4.46+ / 5.x require a newer torch.distributed.tensor (DTensor)
-    # than torch 2.4.x provides; cap it so the reference environment is
-    # reproducible. accelerate is required by HF from_pretrained(device_map=...).
+    # Keep the existing compatibility range; selected model/KV qualification
+    # uses 4.44.2, recorded in the replay constraints, not a full environment lock.
+    # accelerate is required by HF from_pretrained(device_map=...).
     "transformers>=4.40.0,<4.45",
     "accelerate>=0.30.0",
     "huggingface-hub>=0.19.0",
@@ -73,6 +76,9 @@ eval = [
 [tool.setuptools.packages.find]
 include = ["djinn*"]
 
+[tool.setuptools.dynamic]
+version = {attr = "djinn.__version__"}
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
@@ -90,7 +96,7 @@ asyncio_mode = "auto"
 # ---------------------------------------------------------------------------
 [tool.ruff]
 line-length = 120
-target-version = "py38"
+target-version = "py311"
 # Scope linting to the package itself (CI invokes `ruff check djinn/`).
 src = ["djinn"]
 extend-exclude = ["**/__pycache__", "build", "dist"]

@@ -354,10 +354,13 @@ def build_harness(monkeypatch, *, heartbeat_timeout_secs: float = 10.0,
     import djinn.server.persistent_state_store as store_module
     import djinn.server.semantic_idle_detector as idle_module
     monkeypatch.setattr(kv_module, "get_kv_session_manager", lambda: kv)
+    monkeypatch.setattr(kv_module, "_global_kv_session_manager", kv)
     monkeypatch.setattr(server_module, "get_kv_session_manager", lambda: kv,
                         raising=False)
     monkeypatch.setattr(store_module, "get_persistent_state_store", lambda: store)
+    monkeypatch.setattr(store_module, "_store", store)
     monkeypatch.setattr(idle_module, "get_activity_tracker", lambda: tracker)
+    monkeypatch.setattr(idle_module, "_global_activity_tracker", tracker)
 
     server = server_module.DjinnServer.__new__(server_module.DjinnServer)
     server.node_id = "harness-worker"

@@ -18,6 +18,11 @@ def run(a):
     from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=False)
+    try:
+        from .acquisition_contract import runner_contract, verify_checkpoint
+    except ImportError:
+        from acquisition_contract import runner_contract, verify_checkpoint
+    contract = runner_contract(a, 'native', out)
     spec = dict(vars(a), prompt_text=PROMPT, schema='a40-capacity-native/1',
                 source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                 torch=torch.__version__, transformers=transformers.__version__,
@@ -44,11 +49,19 @@ def run(a):
                 if p.resolve().name!=h.hexdigest():
                     raise ValueError('checkpoint SHA256 differs from content-addressed blob')
         (out / 'checkpoint.json').write_text(json.dumps(hashes, indent=2))
+        verify_checkpoint(contract, hashes)
         tok = AutoTokenizer.from_pretrained(snapshot, local_files_only=True)
         ids = tok(PROMPT)['input_ids'][:48]
         if len(ids) != 48:
             raise ValueError('prompt is not exactly 48 tokens')
         (out / 'inputs.json').write_text(json.dumps(dict(input_ids=ids, attention_mask=[1]*48)))
+        if contract is not None:
+            try:
+                from .acquisition_contract import digest
+            except ImportError:
+                from acquisition_contract import digest
+            if digest(dict(input_ids=ids, attention_mask=[1]*48)) != contract['endpoint']['input_digest']:
+                raise ValueError('CONTRACT_INPUT_MISMATCH')
         t = time.perf_counter()
         model = AutoModelForCausalLM.from_pretrained(
             snapshot, local_files_only=True, torch_dtype=torch.float16,
@@ -105,6 +118,12 @@ def run(a):
                     max_cuda_reserved=torch.cuda.max_memory_reserved(),
                     parameter_dtypes=sorted({str(p.dtype) for p in model.parameters()}))
         (out / 'result.json').write_text(json.dumps(report, indent=2))
+        if contract is not None:
+            try:
+                from .acquisition_contract import seal_prospective_capture
+            except ImportError:
+                from acquisition_contract import seal_prospective_capture
+            seal_prospective_capture(out)
         print(json.dumps(report), flush=True)
     except Exception as e:
         (out / 'error.json').write_text(json.dumps(dict(status='FAILED', error_type=type(e).__name__, error=str(e)), indent=2))
@@ -121,4 +140,6 @@ if __name__=='__main__':
     p.add_argument('--tokens',type=int,default=50)
     p.add_argument('--out',required=True)
     p.add_argument('--verified-checkpoint')
+    p.add_argument('--contract')
+    p.add_argument('--contract-sha256')
     run(p.parse_args())

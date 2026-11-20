@@ -1,0 +1,9 @@
+# Actual outstanding CUDA work and repeated owner cancellation.
+tests/test_response_scheduling_gpu.py::test_cancelled_offloop_owner_joins_real_cuda_before_guard_reuse
+tests/test_remote_tensor_placement_repairs.py::test_cuda_placement_alias_fault_cuts
+
+tests/test_remote_observation_completion_gpu.py
+
+tests/test_remote_tensor_phase_retain_gpu.py
+
+tests/test_remote_tensor_common_custody_gpu.py

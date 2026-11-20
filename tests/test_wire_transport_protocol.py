@@ -40,6 +40,8 @@ def test_model_protocol_message_values_match_existing_worker_contract():
         "EXECUTE_STATE_PROGRAM": 0x1D,
         "TENSOR_PROCESS_ADOPT": 0x1E,
         "TENSOR_PROCESS_EXECUTE": 0x1F,
+        "REMOTE_TENSOR": 0x20,
+        "REMOTE_TENSOR_RENEW": 0x21,
         "ERROR": 0xFF,
     }
 

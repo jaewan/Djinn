@@ -3003,7 +3003,8 @@ class DjinnCoordinator:
                                    semantic_hints: Optional[Dict[str, Any]] = None,
                                    execution_id: Optional[str] = None,
                                    async_mode: bool = False,
-                                   worker_id: Optional[str] = None):
+                                   worker_id: Optional[str] = None,
+                                   request_timeout_ms: Optional[int] = None):
         """
         Execute registered model on remote server via RPC.
         
@@ -3053,6 +3054,12 @@ class DjinnCoordinator:
                     )
                 extra_metadata['async_mode'] = True
                 extra_metadata['execution_id'] = execution_id
+            if request_timeout_ms is not None:
+                if (isinstance(request_timeout_ms, bool)
+                        or not isinstance(request_timeout_ms, int)
+                        or request_timeout_ms <= 0):
+                    raise ValueError('request_timeout_ms must be a positive integer')
+                extra_metadata['request_timeout_ms'] = request_timeout_ms
             
             profiler = None
             try:

@@ -63,14 +63,18 @@ class ShutdownGate:
     installed pinned Torch and real pool/lease-manager modules. A disabled gate
     installs nothing and performs no GC, CUDA observation, join, or drain.
     """
-    def __init__(self, out, *, enabled, emit=None, torch_module=None, join_timeout=5.0):
+    def __init__(self, out, *, enabled, emit=None, torch_module=None, join_timeout=5.0,
+                 copy_inventory='observed_positive'):
         require(type(enabled) is bool, 'enabled must be explicit bool')
         require(0 < join_timeout <= 5, 'join deadline must be in (0,5] seconds')
+        require(type(copy_inventory) is str and copy_inventory in ('observed_positive', 'exactly_zero'),
+                'unknown prospective copy inventory')
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=False)
         (self.out / 'owners').mkdir()
         self.enabled, self.emit = enabled, emit
         self.torch, self.join_timeout = torch_module, join_timeout
+        self.copy_inventory = copy_inventory
         self.lock = threading.RLock()
         self.stage = 'new'
         self.server = self.manager = self.controls = self.loop = None
@@ -81,7 +85,7 @@ class ShutdownGate:
         self.tasks, self.futures, self.executors = {}, {}, {}
         self.progress_monitors = {}
         self.patches = []
-        self.report = dict(schema='r9w-shutdown/1', enabled=enabled,
+        self.report = dict(schema='r9w-shutdown/1', enabled=enabled, copy_inventory=copy_inventory,
             scope='build-pinned public-worker harness epilogue; not portable/runtime shutdown repair',
             events=[], owner_observations=[], copies=[], tracked_storages=[],
             tasks=[], futures=[], executors=[], threads=[], progress_monitors=[], host_snapshots={},
@@ -642,9 +646,17 @@ class ShutdownGate:
             for row in self.report['copies']:
                 event = self.copy_events.get(row['index'])
                 row['event_ready_after_fence'] = None if event is None else bool(event.query())
-            require(bool(self.report['copies']) and all(row['success'] and row['returned_ns'] is not None
-                and row['event_recorded'] and row['event_ready_after_fence'] is True for row in self.report['copies']),
-                'actual copy completion was not established')
+            # A prospectively selected resident/no-park evaluator has no swap
+            # calls. It still needs every owner, fence, expiry and physical
+            # drain check surrounding this inventory-specific predicate.
+            if self.copy_inventory == 'exactly_zero':
+                require(not self.report['copies'] and not self.copy_events and
+                    not any(row['event'] in ('copy_begin', 'copy_return') for row in self.report['events']),
+                    'unexpected copy in prospective exactly-zero inventory')
+            else:
+                require(bool(self.report['copies']) and all(row['success'] and row['returned_ns'] is not None
+                    and row['event_recorded'] and row['event_ready_after_fence'] is True for row in self.report['copies']),
+                    'actual copy completion was not established')
             before = self._host('after_gc')
             require(before['segment.current'] > 0 and before['reserved_bytes.current'] > 0,
                     'no cached host footprint remains for a discriminating drain')

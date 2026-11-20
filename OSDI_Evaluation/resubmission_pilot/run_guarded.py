@@ -22,6 +22,26 @@ QUERY_TIMEOUT_S = 10
 MAX_TIMEOUT_S = 3600
 
 
+def process_identity(pid, proc_root=Path('/proc')):
+    raw = (proc_root / str(pid) / 'stat').read_text()
+    fields = raw[raw.rfind(')') + 2:].split()
+    return int(fields[1]), int(fields[19])  # parent PID, birth ticks
+
+
+def owned_descendant(pid, root_pid, proc_root=Path('/proc')):
+    """Prove current ancestry; a shared UID or experiment marker is insufficient."""
+    seen = set()
+    while pid > 1 and pid not in seen:
+        if pid == root_pid:
+            return True
+        seen.add(pid)
+        try:
+            pid, _ = process_identity(pid, proc_root)
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+    return False
+
+
 def query(fields, *, apps=False):
     return subprocess.run([
         'nvidia-smi', '--query-compute-apps=' + fields if apps else '--query-gpu=' + fields,
@@ -95,6 +115,8 @@ def main():
     ap.add_argument('--hf-hub-cache', type=Path, required=True)
     ap.add_argument('--gpu-uuid', required=True)
     ap.add_argument('--exclusive-host', action='store_true')
+    ap.add_argument('--descendant-workers', action='store_true',
+                    help='Accept supervisor children in separate process groups after ancestry proof')
     ap.add_argument('--timeout', type=float, default=1200)
     ap.add_argument('command', nargs=argparse.REMAINDER)
     a = ap.parse_args()
@@ -131,6 +153,7 @@ def main():
         if Path(cmd[0]).is_absolute():
             env['PATH'] = str(Path(cmd[0]).parent) + os.pathsep + env.get('PATH', '')
         child = None
+        owned_gpu_births = {}
         started = time.monotonic()
         failure = initial = final_device = final_rows = cleanup = None
         try:
@@ -146,6 +169,17 @@ def main():
                         same = os.getpgid(row['pid']) == child.pid
                     except ProcessLookupError:
                         continue
+                    if not same and a.descendant_workers:
+                        same = owned_descendant(row['pid'], child.pid)
+                        if same:
+                            try:
+                                _, birth = process_identity(row['pid'])
+                                # Recheck after reading birth identity to reject PID reuse.
+                                same = owned_descendant(row['pid'], child.pid)
+                                if same:
+                                    owned_gpu_births[row['pid']] = birth
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
                     if not same:
                         foreign.append(row)
                 trace.write(json.dumps({'elapsed_s': time.monotonic()-started, 'processes': rows, 'foreign': foreign})+'\n')
@@ -161,6 +195,25 @@ def main():
             if child is not None:
                 try:
                     cleanup = stop_owned_group(child)
+                    # The parent may have exited before its detached GPU worker.
+                    # Signal only a worker whose ancestry was proven and whose
+                    # process incarnation still matches that observation.
+                    for pid, birth in owned_gpu_births.items():
+                        try:
+                            if process_identity(pid)[1] == birth:
+                                os.kill(pid, signal.SIGTERM)
+                        except (FileNotFoundError, ProcessLookupError):
+                            pass
+                    deadline = time.monotonic() + 5
+                    while owned_gpu_births and time.monotonic() < deadline:
+                        for pid, birth in list(owned_gpu_births.items()):
+                            try:
+                                if process_identity(pid)[1] != birth:
+                                    owned_gpu_births.pop(pid)
+                            except (FileNotFoundError, ProcessLookupError):
+                                owned_gpu_births.pop(pid)
+                        if owned_gpu_births:
+                            time.sleep(.05)
                     if not cleanup['cleanup_complete']:
                         failure = failure or 'owned process group cleanup incomplete'
                 except BaseException as exc:
@@ -180,6 +233,7 @@ def main():
                   'lock_dir': str(a.lock_dir), 'lock_names': [n for n, _ in names],
                   'hf_hub_cache': str(a.hf_hub_cache), 'timeout_s': a.timeout,
                   'group_cleanup': cleanup, 'peer_termination_attempts': 0}
+        status['descendant_workers'] = a.descendant_workers
         json.dump(status, status_stream, indent=2)
         print(json.dumps(status), flush=True)
         return 0 if not failure and child is not None and child.returncode == 0 else 1

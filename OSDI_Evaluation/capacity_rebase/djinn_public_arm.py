@@ -119,8 +119,10 @@ async def observe_registered_models():
     """
     from djinn.server.model_cache_v23 import get_model_cache_v23
     seen = set()
-    while True:
-        await asyncio.sleep(2)
+    def _observe_once(seen):
+        # Keep registration, tensor and staging references within this poll.
+        # Retaining them across sleep would keep retired backing alive after
+        # the seen fingerprint makes later polls skip the model.
         try:
             cache = get_model_cache_v23()
             for fp in list(getattr(cache, "models", {}) or {}):
@@ -152,6 +154,10 @@ async def observe_registered_models():
                 seen.add(fp)
         except Exception:
             pass
+
+    while True:
+        await asyncio.sleep(2)
+        _observe_once(seen)
 
 
 async def main():

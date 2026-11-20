@@ -11,7 +11,7 @@ import torch
 from ..core.exceptions import MaterializationError, NotApplicableError, ExecutionException, NetworkError
 from .optimizations.batch_compiler import get_batch_compiler, get_batch_compiler_stats
 from ..frontend.core.universal_dispatcher import get_universal_dispatcher
-from ..frontend.core.operator_identity import UnsupportedOperatorError
+from ..core.operator_identity import UnsupportedOperatorError
 from ..frontend.core.interception_control import disable_interception, InterceptionContext
 from .type_utils import is_tensor_fast
 from ..common.async_local import AsyncLocal
@@ -739,16 +739,6 @@ class SimpleExecutor:
 				self._executing_threads.discard(current_thread)
 			_in_executor.active = False # Reset flag after execution
 
-	def get_stats(self) -> Dict[str, Any]:
-		"""Get executor statistics."""
-		return {
-			'execution_count': self.execution_count,
-			'supported_operations': len(self.operation_handlers),
-			'total_executions': self.stats['total_executions'],
-			'ops_executed': self.stats['ops_executed'],
-			'failure_count': len(self.stats['failures']),
-			'recent_failures': self.stats['failures'][-10:],  # Last 10
-		}
 
 	def _track_operation(self, op_name: str):
 		"""Track operation execution for statistics."""
@@ -1692,10 +1682,16 @@ class SimpleExecutor:
 		return result
 
 	def get_stats(self) -> Dict[str, Any]:
-		"""Get executor statistics."""
+		"""Return independent snapshots of execution and failure counters."""
+		stats = getattr(self, "stats", {})
+		failures = stats.get("failures", ())
 		return {
 			"execution_count": self.execution_count,
-			"supported_operations": len(self.operation_handlers)
+			"supported_operations": len(self.operation_handlers),
+			"total_executions": stats.get("total_executions", 0),
+			"ops_executed": dict(stats.get("ops_executed", {})),
+			"failure_count": len(failures),
+			"recent_failures": list(failures[-10:]),
 		}
 	
 	# FX-based execution removed for Phase 1 - simplifies debugging and reduces complexity

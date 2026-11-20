@@ -1104,93 +1104,34 @@ class LazyTensor(torch.Tensor):
             return result
 
     # Operator methods that route through torch_dispatch
-    def __matmul__(self, other):
-        """Matrix multiplication using @ operator."""
-        # Use torch.matmul to ensure it goes through __torch_dispatch__
-        return torch.matmul(self, other)
     
     def __rmatmul__(self, other):
         """Right matrix multiplication."""
         return torch.ops.aten.matmul(other, self)
 
-    def __add__(self, other):
-        """Addition using + operator."""
-        return torch.add(self, other)
 
     def __radd__(self, other):
         """Right addition."""
         return torch.add(other, self)
 
-    def __sub__(self, other):
-        """Subtraction using - operator."""
-        return torch.sub(self, other)
 
     def __rsub__(self, other):
         """Right subtraction."""
         return torch.sub(other, self)
 
-    def __mul__(self, other):
-        """Multiplication using * operator."""
-        return torch.mul(self, other)
 
     def __rmul__(self, other):
         """Right multiplication."""
         return torch.mul(other, self)
 
-    def __truediv__(self, other):
-        """Division using / operator."""
-        return torch.div(self, other)
 
     def __rtruediv__(self, other):
         """Right division."""
         return torch.div(other, self)
 
-    def __index__(self):
-        """
-        Support indexing operations (e.g., tensor[:, :seq_length] where seq_length is LazyTensor).
-        
-        This is needed for HuggingFace model compatibility where LazyTensor values
-        are used as tensor indices.
-        
-        Returns:
-            int: The materialized tensor value as an integer
-        """
-        # Materialize the tensor and convert to Python int
-        concrete = self.materialize()
-        
-        # Handle scalar tensors
-        if concrete.numel() == 1:
-            return int(concrete.item())
-        
-        # Handle multi-element tensors (take first element)
-        # This matches PyTorch's behavior for indexing
-        return int(concrete.flatten()[0].item())
     
-    def __bool__(self):
-        """
-        Boolean conversion for control flow.
-        
-        Called by:
-          - if tensor: ...
-          - while tensor: ...
-          - assert tensor
-        
-        This is WHERE control flow materialization happens,
-        not in the operations that produce the values.
-        """
-        logger.debug(f"__bool__ called on LazyTensor: {self.operation}")
-        concrete = self.materialize()
-        return bool(concrete)
     
-    def __int__(self):
-        """Integer conversion."""
-        concrete = self.materialize()
-        return int(concrete)
     
-    def __float__(self):
-        """Float conversion."""
-        concrete = self.materialize()
-        return float(concrete)
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):

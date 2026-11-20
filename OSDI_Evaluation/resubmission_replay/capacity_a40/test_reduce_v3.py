@@ -52,8 +52,8 @@ class CaptureFixture:
             generated_token_count=2, requested=2, cached_generated_tokens=1,
             pending_suffix=[1], stop_reason='max_new_tokens',
             contract_present=True, session_closed=True))
-        self.put(self.public, 'result_repeat.json', dict(
-            generated_ids=ids, logits_last=[1.0, 2.0], session_closed=True))
+        self.put(self.public, 'result_repeat.json',
+                 json.loads((self.public/'result.json').read_text()))
         self.put(self.native, 'result.json', dict(generated_ids=ids, eos_disabled=True))
         for p in [self.public, self.native]:
             self.put(p, 'checkpoint.json', dict(weights=dict(sha256='abc', bytes=1)))
@@ -95,18 +95,31 @@ class CaptureFixture:
         self.runner_sha = manifest[RUNNER_REL]
 
         self.guard(self.pg, 'public', self.public, runner_sha256=self.runner_sha)
-        self.guard(self.ng, 'native', self.native)
+        native_source = self.ng/'executed_source'
+        native_source.mkdir()
+        native_manifest = {}
+        for name, text in [('run.py', 'native runner\n'), ('checkpoint.py', 'checkpoint helper\n')]:
+            (native_source/name).write_text(text)
+            native_manifest[name] = hashlib.sha256(text.encode()).hexdigest()
+        scope = json.loads((self.native/'scope.json').read_text())
+        scope['source_sha256'] = native_manifest['run.py']
+        self.put(self.native, 'scope.json', scope)
+        self.guard(self.ng, 'native', self.native,
+                   runner_sha256=native_manifest['run.py'], source_hashes=native_manifest)
 
     def put(self, p, name, value):
         (p/name).write_text(json.dumps(value))
 
     def guard(self, root, role, capture, **extra):
-        self.put(root, 'guard.json', dict(
+        record = dict(
             schema='a40-capacity-guard/2', runner=role, status='PASS',
             owned_gpu_remaining=[], capture_out=str(capture.resolve()),
+            limit_mode='raw-rss', rss_limit_bytes=64 * 2**30,
+            committed_limit_bytes=20 * 2**30,
             teardown=dict(cleared=True, monitor_error=None,
-                          initial_processes=[], final_processes=[]),
-            **extra))
+                          initial_processes=[], final_processes=[]))
+        record.update(extra)
+        self.put(root, 'guard.json', record)
 
     #: Gates that need the real checkpoint to establish. A synthetic capture
     #: has no snapshot, so these are legitimately unknown here and are covered
@@ -531,13 +544,24 @@ class GeometryGateTests(unittest.TestCase):
 class ReducerEntryPointTests(CaptureFixture, unittest.TestCase):
     """The executable path invoked version 2 and exited before /3 was defined."""
 
-    def test_command_line_reduces_with_version_3(self):
+    def test_command_line_defaults_to_current_physical_boundary(self):
         from OSDI_Evaluation.resubmission_replay.capacity_a40 import public_reduce
         out = self.root/'verdict.json'
         public_reduce.main([
             '--public', str(self.public), '--native', str(self.native),
             '--public-guard', str(self.pg), '--native-guard', str(self.ng),
             '--out', str(out)])
+        self.assertEqual(json.loads(out.read_text())['schema'],
+                         'capacity-public-native-comparison/4')
+        self.assertEqual(json.loads(out.read_text())['status'], 'NOT_ESTABLISHED')
+
+    def test_version_3_remains_explicitly_reproducible(self):
+        from OSDI_Evaluation.resubmission_replay.capacity_a40 import public_reduce
+        out = self.root/'historical.json'
+        public_reduce.main([
+            '--public', str(self.public), '--native', str(self.native),
+            '--public-guard', str(self.pg), '--native-guard', str(self.ng),
+            '--schema', '3', '--out', str(out)])
         self.assertEqual(json.loads(out.read_text())['schema'],
                          'capacity-public-native-comparison/3')
 
@@ -665,3 +689,129 @@ class GuardBoundPolicyTests(CaptureFixture, unittest.TestCase):
     def test_scope_is_the_fallback_when_the_guard_records_no_policy(self):
         r = self.result()
         self.assertEqual(r['host_backing_declared_by'], 'capture scope')
+
+
+class PanelAcceptanceTests(CaptureFixture, unittest.TestCase):
+    """Full-reader controls for the panel's endpoint/source/budget findings."""
+
+    def update_guard(self, root, **changes):
+        record = json.loads((root/'guard.json').read_text())
+        record.update(changes)
+        self.put(root, 'guard.json', record)
+
+    def test_each_repeat_endpoint_obligation_is_checked_independently(self):
+        original = json.loads((self.public/'result_repeat.json').read_text())
+        cases = [
+            ('schema', 'unrelated-schema', 'repeat_schema'),
+            ('contract_present', False, 'repeat_contract'),
+            ('cached_generated_tokens', 0, 'repeat_boundary'),
+            ('pending_suffix', [], 'repeat_boundary'),
+            ('stop_reason', 'eos', 'repeat_stop'),
+            ('generated_token_count', 1, 'repeat_count'),
+            ('requested', 1, 'repeat_requested'),
+            ('logits_shape', [1, 48, 2], 'repeat_shape'),
+        ]
+        for field, value, failure in cases:
+            with self.subTest(field=field):
+                self.put(self.public, 'result_repeat.json', dict(original, **{field: value}))
+                result = self.result()
+                self.assertTrue(result['checks']['repeat_pass_agrees'])
+                self.assertFalse(result['checks'][failure])
+                self.assertEqual(result['status'], 'NOT_ESTABLISHED')
+
+    def test_native_runner_identity_must_match_scope(self):
+        self.update_guard(self.ng, runner_sha256='0' * 64)
+        self.assert_rejected('native_guard_runner_hash', 'native_source_validated')
+        self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_native_scope_cannot_substitute_another_runner(self):
+        scope = json.loads((self.native/'scope.json').read_text())
+        scope['source_sha256'] = '0' * 64
+        self.put(self.native, 'scope.json', scope)
+        self.assert_rejected('native_guard_runner_hash', 'native_source_validated')
+
+    def test_native_runner_bytes_are_rehashed(self):
+        (self.ng/'executed_source/run.py').write_text('different oracle\n')
+        self.assert_rejected('native_source_validated')
+        self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_native_recorded_helper_bytes_are_rehashed(self):
+        (self.ng/'executed_source/checkpoint.py').write_text('different verification\n')
+        self.assert_rejected('native_source_validated')
+
+    def test_native_manifest_cannot_read_outside_flat_capture(self):
+        original = json.loads((self.ng/'guard.json').read_text())
+        outside = self.ng/'outside.py'
+        outside.write_text('outside recorded source tree\n')
+        digest = hashlib.sha256(outside.read_bytes()).hexdigest()
+        for name in ('../outside.py', str(outside.resolve()), 'nested/run.py'):
+            with self.subTest(name=name):
+                self.put(self.ng, 'guard.json', dict(original,
+                    source_hashes=dict(original['source_hashes'], **{name: digest})))
+                self.assert_unknown('native_source_validated')
+                self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_missing_native_source_does_not_claim_independence(self):
+        (self.ng/'executed_source/run.py').unlink()
+        self.assert_unknown('native_source_validated')
+        self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_missing_native_source_identity_stays_unknown(self):
+        record = json.loads((self.ng/'guard.json').read_text())
+        record.pop('runner_sha256')
+        self.put(self.ng, 'guard.json', record)
+        self.assert_unknown('native_guard_runner_hash')
+        self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_missing_public_runner_identity_stays_unknown(self):
+        record = json.loads((self.pg/'guard.json').read_text())
+        record.pop('runner_sha256')
+        self.put(self.pg, 'guard.json', record)
+        self.assert_unknown('public_guard_runner_hash')
+        self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_invalid_public_runner_identity_does_not_claim_independence(self):
+        self.update_guard(self.pg, runner_sha256='')
+        self.assert_rejected('public_guard_runner_hash')
+        self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_invalid_public_source_does_not_claim_independence(self):
+        (self.public/'executed_source'/RUNNER_REL).write_text('different public runner\n')
+        self.assert_rejected('source_manifest_validated')
+        self.assertFalse(self.result()['independent_decode_implementations'])
+
+    def test_mismatched_host_modes_are_rejected(self):
+        self.update_guard(self.pg, limit_mode='committed', committed_limit_bytes=2 * 1024**4)
+        self.assert_rejected('paired_host_limit')
+
+    def test_mismatched_effective_host_budgets_are_rejected(self):
+        self.update_guard(self.ng, rss_limit_bytes=32 * 2**30)
+        self.assert_rejected('paired_host_limit')
+
+    def test_common_alternative_policy_passes_without_work_order_approval(self):
+        for root in (self.pg, self.ng):
+            self.update_guard(root, limit_mode='committed', committed_limit_bytes=2 * 1024**4)
+        self.assert_qualifies_apart_from_geometry()
+        result = self.result()
+        self.assertTrue(result['checks']['paired_host_limit'])
+        self.assertEqual(result['resource_policies']['public']['effective_limit_bytes'], 2 * 1024**4)
+        self.assertFalse(result['resource_contract']['prospective_work_order_verified'])
+        self.assertFalse(result['resource_contract']['requested_guard_deadline_verified'])
+        self.assertTrue(result['limitations'])
+
+    def test_inactive_budget_does_not_change_effective_policy(self):
+        self.update_guard(self.pg, committed_limit_bytes=2 * 1024**4)
+        self.assert_qualifies_apart_from_geometry()
+        self.assertTrue(self.result()['checks']['paired_host_limit'])
+
+    def test_missing_host_budget_stays_unknown(self):
+        record = json.loads((self.ng/'guard.json').read_text())
+        record.pop('rss_limit_bytes')
+        self.put(self.ng, 'guard.json', record)
+        self.assert_unknown('native_host_limit_declared', 'paired_host_limit')
+
+    def test_invalid_host_budget_cannot_establish_pairing(self):
+        for budget in (0, -1, True, '112 GiB'):
+            with self.subTest(budget=budget):
+                self.update_guard(self.ng, rss_limit_bytes=budget)
+                self.assert_rejected('native_host_limit_declared', 'paired_host_limit')

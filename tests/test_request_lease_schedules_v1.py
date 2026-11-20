@@ -1017,8 +1017,16 @@ async def test_a_resolved_coordinator_is_not_inherited_by_the_next_closer(
     lease = harness.manager.sessions["s"]
     await asyncio.sleep(0.1)
 
-    killer = harness.kill_in_thread("s", only_if_expired=True)
+    errors = []
+    def expected_timeout():
+        try:
+            harness.manager.kill_session("s", only_if_expired=True)
+        except BaseException as exc:
+            errors.append(exc)
+    killer = threading.Thread(target=expected_timeout)
+    killer.start()
     assert await harness.join_thread(killer, 5)
+    assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
     assert lease.state == SessionState.FAILED
     assert harness.manager.close_coordinator_for(lease).phase1_error is not None
 
@@ -1201,7 +1209,9 @@ def test_thread_state_captures_the_thread_local_cuda_stream():
     """Current stream is thread-local and must be carried, not assumed."""
     import djinn.server.completion_safe_launch as csl
 
-    state = csl._TorchThreadState.capture()
+    import torch
+    device = torch.cuda.current_device() if torch_cuda_available() else None
+    state = csl._TorchThreadState.capture(device)
     assert hasattr(state, "cuda_stream")
     if not torch_cuda_available():
         assert state.cuda_stream is None

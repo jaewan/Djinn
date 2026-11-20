@@ -13,6 +13,7 @@ which bytes are gathered.
 """
 
 import torch
+import pytest
 
 import djinn.server.model_cache_v23 as cache
 
@@ -78,3 +79,56 @@ def test_the_digest_value_is_unchanged_by_how_bytes_are_gathered():
     # Same logical content, different layout, must agree under a given mode.
     assert cache.digest_state_dict({"w": strided.contiguous()}, "full_tree") == once, (
         "the digest now depends on the source tensor's layout")
+
+
+def test_strided_normalization_is_admitted_before_allocating(monkeypatch):
+    from djinn.backend.runtime import host_memory
+    budget = host_memory.HostMemoryBudget(1)
+    monkeypatch.setattr(host_memory, 'get_host_memory_budget', lambda: budget)
+    state = {'w': torch.arange(64., dtype=torch.float32).reshape(8, 8).t()}
+    with pytest.raises(host_memory.HostMemoryRejected):
+        cache.digest_state_dict(state, 'full_tree')
+    assert budget.snapshot()['reserved_bytes'] == 0
+
+
+def test_normalization_charge_spans_hashing_and_then_releases(monkeypatch):
+    from djinn.backend.runtime import host_memory
+    budget = host_memory.HostMemoryBudget(1024)
+    monkeypatch.setattr(host_memory, 'get_host_memory_budget', lambda: budget)
+    state = {'w': torch.arange(64., dtype=torch.float32).reshape(8, 8).t()}
+    original = cache._tensor_bytes
+    observed = []
+    def inspecting(tensor):
+        observed.append(budget.snapshot()['reserved_bytes'])
+        return original(tensor)
+    monkeypatch.setattr(cache, '_tensor_bytes', inspecting)
+    cache.digest_state_dict(state, 'full_tree')
+    assert observed and all(n == 256 for n in observed)
+    assert budget.snapshot()['reserved_bytes'] == 0
+
+
+def test_verification_resource_refusal_does_not_poison_unchanged_weights(monkeypatch):
+    from djinn.backend.runtime import host_memory
+    from djinn.backend.runtime.host_weights import ImmutableHostWeights
+    state = {'w': torch.arange(64., dtype=torch.float32).reshape(8, 8).t()}
+    digest = cache.digest_state_dict(state, 'full_tree')
+    source = ImmutableHostWeights(digest, state, digest_mode='full_tree',
+                                  budget=host_memory.HostMemoryBudget(1024))
+    monkeypatch.setattr(host_memory, 'get_host_memory_budget',
+                        lambda: host_memory.HostMemoryBudget(1))
+    with pytest.raises(host_memory.HostMemoryRejected):
+        source.validate(verify_bytes=True)
+    assert source.valid
+
+
+def test_failed_leaf_joins_workers_before_releasing_normalization(monkeypatch):
+    from djinn.backend.runtime import host_memory
+    budget = host_memory.HostMemoryBudget(1024)
+    monkeypatch.setattr(host_memory, 'get_host_memory_budget', lambda: budget)
+    _small_leaves(monkeypatch, nbytes=16)
+    def fail(_tensor):
+        raise RuntimeError('injected leaf failure')
+    monkeypatch.setattr(cache, '_tensor_bytes', fail)
+    with pytest.raises(RuntimeError, match='injected leaf failure'):
+        cache.digest_state_dict({'w': torch.arange(64.).reshape(8, 8).t()}, 'full_tree')
+    assert budget.snapshot()['reserved_bytes'] == 0

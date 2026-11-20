@@ -142,15 +142,49 @@ async def handle_control(server, request):
         return _error("RING_TURNOVER_BUSY", "serialized GPU execution is required")
     cache = get_model_cache_v23()
     started = time.perf_counter()
+    # turnover_elapsed_ms spans three things the service reports as one number:
+    # waiting for the process-wide GPU guard, proving quiescence, and the
+    # transition itself. Record them apart -- a retirement that is mostly guard
+    # wait is a scheduling observation, not a cost of retiring.
+    stamps = {}
     try:
+        _t = time.perf_counter()
         async with gpu_execution_guard(phase="model_turnover"):
+            stamps["guard_wait_ms"] = (time.perf_counter() - _t) * 1000.0
+            _t = time.perf_counter()
             validator = lambda: assert_quiescent(server, cache, fingerprint)
             validator()
+            stamps["quiescence_ms"] = (time.perf_counter() - _t) * 1000.0
+            # Split the transition exhaustively rather than by hypothesis: entering
+            # the scope, the call itself, and leaving the scope. These three must
+            # sum to transition_ms, so nothing can hide between them.
+            _t = time.perf_counter()
+            _exit_began = None
             with cache.ring_turnover_scope(fingerprint, assert_quiescent=validator) as permit:
+                stamps["scope_enter_ms"] = (time.perf_counter() - _t) * 1000.0
                 method = cache.retire_ring_model if action == "retire" else cache.reactivate_ring_model
-                receipt = method(fingerprint, permit=permit)
+                _m = time.perf_counter()
+                from .stall_watchdog import StallWatchdog
+                with StallWatchdog(f"{action}:{fingerprint[:12]}", threshold_s=5.0,
+                                   period_s=3.0) as _wd:
+                    receipt = method(fingerprint, permit=permit)
+                stamps["method_ms"] = (time.perf_counter() - _m) * 1000.0
+                stamps["stall_samples"] = len(_wd.samples)
+                _exit_began = time.perf_counter()
+            stamps["scope_exit_ms"] = (time.perf_counter() - _exit_began) * 1000.0
+            stamps["retire_inner_ms"] = (receipt or {}).get("retire_inner_s", 0.0) * 1000.0
+            stamps["retire_after_with_ms"] = (receipt or {}).get("retire_after_with_s", 0.0) * 1000.0
+            stamps["retire_gc_ms"] = (receipt or {}).get("retire_epilogue_gc_s", 0.0) * 1000.0
+            stamps["transition_ms"] = (time.perf_counter() - _t) * 1000.0
+            stamps["scope_lock_wait_ms"] = getattr(cache, "_last_scope_lock_wait_s", 0.0) * 1000.0
+            stamps["scope_lock_contention"] = getattr(cache, "_last_scope_contention", None)
+            stamps["permit_build_ms"] = getattr(cache, "_permit_build_s", 0.0) * 1000.0
+            stamps["permit_validate_ms"] = getattr(cache, "_permit_validate_s", 0.0) * 1000.0
+            from .ring_buffer_model_cache import RING_LOCK_WAITS
+            stamps["ring_lock_waits"] = list(RING_LOCK_WAITS)
+            RING_LOCK_WAITS.clear()
             return {"status": "success", "fingerprint": fingerprint,
-                    "action": action, "turnover": receipt,
+                    "action": action, "turnover": receipt, **stamps,
                     "turnover_elapsed_ms": (time.perf_counter() - started) * 1000.0}
     except RingTurnoverRefused as exc:
         return _error(exc.code, str(exc))
@@ -162,7 +196,7 @@ async def run_registration(server, request, body):
     if "model_cache_action" in request:
         return await handle_control(server, request)
     if not enabled():
-        return await body(request)
+        return _registration_readiness(request, await body(request))
     from .model_cache_v23 import get_model_cache_v23
     from .gpu_serialization import gpu_execution_guard, gpu_serialization_enabled
     if not gpu_serialization_enabled():
@@ -184,7 +218,18 @@ async def run_registration(server, request, body):
     # Registration can mutate ring views too. In this finite profile its entire
     # load/attach interval is serialized and charged as registration, never decode.
     async with gpu_execution_guard(phase="model_registration"):
-        return await body(request)
+        return _registration_readiness(request, await body(request))
+
+
+def _registration_readiness(request, response):
+    """A successful service registration names the executable incarnation."""
+    if response.get('status') != 'success':
+        return response
+    from .model_cache_v23 import get_model_cache_v23
+    identity = get_model_cache_v23().get_placement_identity(request.get('fingerprint'))
+    if identity is None:
+        return _error('MODEL_PLACEMENT_STALE', 'registered placement is no longer READY')
+    return dict(response, placement_identity=identity)
 
 
 def execution_refusal(request):

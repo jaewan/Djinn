@@ -35,5 +35,21 @@ def test_source_extension_is_explicit():
     assert ServerConfig(registration_dtype='float16',registration_attention_implementation='eager')
     client,server=adapted_sources(arm)
     assert 'final = output_record(_res)' in client and 'physical_blocks' in server
+    assert 'obs["fingerprint"] = mgr_.model_id' in server
+    assert 'capacity-public-worker-observation/3' in server
     assert 'output_record' not in arm.CLIENT_CODE
+    assert 'hints = {"epoch": 1' in client and 'fh = {"epoch": 1' in client
+    assert 'close_session_async(hints["session_id"], epoch=1)' in client
+    compile(client, '<adapted-capacity-client>', 'exec')
     with pytest.raises(ValueError):replace_once('xx','x','y')
+
+
+@pytest.mark.parametrize('reply,expected', [
+    ({'status':'success','session_id':'owner'}, True),
+    ({'status':'error','session_id':'owner'}, False),
+    ({'status':'success','session_id':'other'}, False),
+    (True, False), (None, False),
+])
+def test_close_requires_success_for_exact_owner(reply, expected):
+    from OSDI_Evaluation.resubmission_replay.capacity_a40.public_qualification import close_succeeded
+    assert close_succeeded(reply, 'owner') is expected

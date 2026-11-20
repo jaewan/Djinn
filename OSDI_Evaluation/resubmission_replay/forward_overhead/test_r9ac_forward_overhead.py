@@ -326,7 +326,8 @@ class FakeManager:
 def test_real_driver_control_flow(tmp_path, monkeypatch, tensors, mode):
     replies, closed, saved = [], [], []
     manager = FakeManager(tensors['good'], replies, mode)
-    async def close(owner):
+    async def close(owner, *, epoch):
+        assert epoch == 1
         closed.append(owner)
         return {'status': 'error' if mode == 'close_error' else 'success',
                 'session_id': 'other' if mode == 'wrong_close_owner' else owner}
@@ -341,9 +342,19 @@ def test_real_driver_control_flow(tmp_path, monkeypatch, tensors, mode):
         assert len(manager.calls) == len(closed) == 5 and len(saved) == 10
         assert len({h['session_id'] for _,h,_ in manager.calls}) == 5
         assert all(set(x)=={'input_ids'} and list(x['input_ids'].shape)==[1,128]
-                   and h['use_generate'] is False and ret for x,h,ret in manager.calls)
+                   and h['use_generate'] is False and h['epoch'] == 1 and ret for x,h,ret in manager.calls)
         assert all(shape == [1,128,50257] for shape,_ in saved)
     else:
         assert code == 2 and not result['completed'] and len(manager.calls) == 1
         if mode == 'wrong_owner':
             assert closed == ['wrong','r9ac-forward-00']
+
+
+def test_owned_response_uses_completed_receiver_storage():
+    from djinn.wire.owned_response import OwnedModelResponse
+    value = torch.arange(4)
+    metrics = {'session_id': 'owner'}
+    response = OwnedModelResponse(value, metrics, 'success', None, 128, None, {})
+    decoded, observed, status, message = acquire.decode_received_response(response)
+    assert decoded is value and observed is metrics
+    assert status == 'success' and message is None

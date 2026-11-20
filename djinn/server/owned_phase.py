@@ -1,0 +1,176 @@
+"""Bounded, exact-incarnation placement transitions for the V1 profile.
+
+A phase is an owned session mutation, not a hint to a detached scheduler. Copies
+already issued finish before the hold is released. Multi-layout transitions are
+not atomic: a completed placement stays authoritative if a later stage refuses;
+the response reports progress and a caller may retry the same desired phase.
+"""
+from __future__ import annotations
+
+import asyncio
+import uuid
+
+
+def _error(code, message, **details):
+    return dict(status="error", code=code, message=message, **details)
+
+
+async def handle_owned_phase(server, request):
+    from .session_manager import get_session_manager, SessionState
+    from .completion_safe_launch import await_uninterruptibly
+
+    if getattr(server, "_v1_stopping", False):
+        return _error("REQUEST_ADMISSION_REFUSED", "worker shutdown has stopped phase admission")
+    sid, epoch = request.get("session_id"), request.get("epoch")
+    phase = request.get("phase")
+    if not isinstance(sid, str) or not sid:
+        return _error("SESSION_ID_REQUIRED", "phase requires session_id")
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        return _error("INVALID_EPOCH", "phase requires a non-negative integer epoch")
+    if not isinstance(phase, str) or phase.upper() not in ("IO_WAIT", "COMPUTE"):
+        return _error("INVALID_PHASE", "phase must be IO_WAIT or COMPUTE")
+    phase = phase.upper()
+    manager = get_session_manager()
+    try:
+        deadline = server._v1_deadline(request)
+        # Keep the existence check and admission atomic: admit_request by itself
+        # may create/reopen a session, which phase signals must never do.
+        with manager.lock:
+            lease = manager.sessions.get(sid)
+            if lease is None or lease.state is not SessionState.ACTIVE:
+                return _error("SESSION_LEASE_INVALID", "phase requires a live existing session")
+            if lease.epoch != epoch:
+                return _error("STALE_EPOCH", "phase epoch must match the existing incarnation")
+            if lease.resource_borrows or lease.terminal_obligations:
+                return _error("REQUEST_LIFETIME_SESSION_BUSY", "phase requires a quiescent session")
+            hold = manager.admit_request(sid, epoch, "phase:" + uuid.uuid4().hex, deadline)
+    except Exception as exc:
+        return _error("REQUEST_ADMISSION_REFUSED", str(exc))
+
+    task = None
+    record = None
+    try:
+        # CLOSE joins this operation completion, never the long-lived ingress
+        # task that happened to submit it. Register before the first await.
+        owners = getattr(server, "_v1_phase_owners", None)
+        if owners is None:
+            owners = server._v1_phase_owners = {}
+        record = (hold.lease, asyncio.get_running_loop().create_future())
+        owners[hold.request_id] = record
+        hold.grant_started()
+        coroutine = _transition(sid, phase, hold)
+        try:
+            task = asyncio.create_task(coroutine)
+        except BaseException:
+            coroutine.close()
+            raise
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Withdrawal forbids dispatch of subsequent stages; an issued mover
+            # retains authority to finish its placement before session teardown.
+            manager.revoke_request_hold(hold, reason="phase_cancelled")
+            await await_uninterruptibly(task, reraise_deferred=False)
+            raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _error("PHASE_TRANSITION_FAILED", str(exc), phase=phase, session_id=sid)
+    finally:
+        from .completion_safe_launch import quarantine_if_completion_unknown
+        if not quarantine_if_completion_unknown(hold):
+            hold.release()
+        if record is not None:
+            owners.pop(hold.request_id, None)
+            if not record[1].done():
+                record[1].set_result(None)
+
+
+async def _transition(sid, phase, hold):
+    from .persistent_state_store import get_persistent_state_store
+    from .multi_tenant.kv_session_manager import get_kv_session_manager
+    from .gpu_serialization import gpu_execution_guard
+    from .gpu_reservation import get_gpu_reservation_controller
+    from .completion_safe_launch import run_completion_safe
+    import torch
+
+    def synchronize():
+        device = torch.device(getattr(store, "device", "cpu"))
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+    progress = {}
+    store = get_persistent_state_store()
+    store_device = torch.device(getattr(store, "device", "cpu"))
+    cuda_device = store_device if store_device.type == "cuda" else None
+    kv = get_kv_session_manager()
+    try:
+        hold.check()
+        if phase == "IO_WAIT" and kv is not None:
+            progress["kv_bytes"] = await kv.evict_kv_to_host(sid)
+        hold.check()
+        # This outer guard covers only the persistent mover: KV takes its own
+        # guard and must never be called while this non-reentrant guard is held.
+        async with gpu_execution_guard(phase="owned_phase"):
+            hold.check()
+            if phase == "COMPUTE":
+                size = store.get_parked_size_bytes(sid)
+                with get_gpu_reservation_controller().reservation(
+                        phase="persistent_restore", required_bytes=size):
+                    result = await run_completion_safe(
+                        lambda: store.restore_session(sid), synchronize,
+                        cuda_device=cuda_device)
+            else:
+                result = await run_completion_safe(
+                    lambda: store.park_session(sid), synchronize,
+                    cuda_device=cuda_device)
+            progress["persistent_state"] = result
+            if result["failed_states"]:
+                return _error("PHASE_TRANSITION_PARTIAL", "one or more state placements failed; completed placements remain authoritative", phase=phase, session_id=sid, progress=progress)
+        hold.check()
+        if phase == "COMPUTE" and kv is not None:
+            publication_guard = lambda: hold.manager.request_publication_guard(hold)
+            publication_guard.lease = hold.lease
+            progress["kv_bytes"] = await kv.restore_kv_from_host(
+                sid, publication_guard=publication_guard)
+        hold.check()
+        residency = await kv.phase_residency(sid) if kv is not None else "absent"
+        hold.check()
+        progress["kv_residency"] = residency
+        moved = progress.get("kv_bytes", 0)
+        target = "resident" if phase == "COMPUTE" else "swapped"
+        if residency not in {"absent", target}:
+            progress["kv_action"] = (
+                "kv_state_missing" if residency == "missing" else
+                "restore_refused" if phase == "COMPUTE" and residency == "swapped" else
+                "park_refused" if phase == "IO_WAIT" and residency == "resident" else
+                "kv_state_unknown")
+            return _error("PHASE_TRANSITION_PARTIAL",
+                          "KV placement did not reach the requested phase; completed placements remain authoritative",
+                          phase=phase, session_id=sid, progress=progress)
+        if phase == "COMPUTE":
+            progress["kv_action"] = "restored" if moved else {
+                "resident": "already_resident", "absent": "no_kv_state",
+            }.get(residency, "kv_state_unknown")
+        else:
+            progress["kv_action"] = ("evicted" if moved else
+                                     "no_kv_state" if residency == "absent" else
+                                     "no_resident_kv")
+        return dict(status="ok", phase=phase, session_id=sid, epoch=hold.epoch,
+                    action="parked" if phase == "IO_WAIT" else "restored", **progress)
+    except Exception as exc:
+        return _error("PHASE_TRANSITION_PARTIAL" if progress else "PHASE_TRANSITION_FAILED",
+                      str(exc), phase=phase, session_id=sid, progress=progress)
+
+
+async def drain_owned_phases(server, lease):
+    """Join phase storage ownership before CLOSE touches KV or persistent state."""
+    from .completion_safe_launch import assert_gpu_completion_known
+    completions = [done for owner, done in
+                   list(getattr(server, "_v1_phase_owners", {}).values())
+                   if owner is lease]
+    if completions:
+        await asyncio.shield(asyncio.gather(*completions))
+    # A completed handler may have quarantined its hold rather than freed it.
+    # Never run storage cleanup on the strength of task completion alone.
+    assert_gpu_completion_known()

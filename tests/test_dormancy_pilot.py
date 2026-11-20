@@ -76,7 +76,7 @@ def test_the_plan_supplies_prompt_ids_so_no_arm_tokenizes(tmp_path):
 
 
 def test_an_arm_that_refuses_is_recorded_and_the_others_still_run(tmp_path):
-    plan = {"repo": str(REPO), "base_ids": [1, 2, 3],
+    plan = {"repo": str(REPO), "base_ids": [1, 2, 3], "absolute_slo_seconds": 5,
             "workload": {"sessions": 1, "turns": 2, "think_seconds": 1.0},
             "arms": [{"arm": "djinn_declared", "python": "/nonexistent/python"},
                      {"arm": "vllm_apc", "python": "/nonexistent/python"}]}
@@ -126,7 +126,7 @@ def test_pilot_refuses_to_start_on_a_card_another_user_holds():
 def _run_with(pilot):
     import json, tempfile
     from pathlib import Path
-    plan = {"base_ids": [1, 2], "workload": {"sessions": 1, "turns": 1,
+    plan = {"base_ids": [1, 2], "absolute_slo_seconds": 5, "workload": {"sessions": 1, "turns": 1,
             "think_seconds": 1.0, "prompt_tokens": 2, "generated_tokens": 1,
             "model": "m", "revision": "r", "dtype": "float16", "suffix_tokens": 1},
             "arms": []}

@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import List, Optional
 
@@ -104,7 +105,7 @@ def percentile(values, q):
     ordered = sorted(v for v in values if v is not None)
     if not ordered:
         return None
-    index = min(len(ordered) - 1, max(0, int(round(q / 100.0 * len(ordered) + 0.5)) - 1))
+    index = min(len(ordered) - 1, max(0, math.ceil(q / 100.0 * len(ordered)) - 1))
     return ordered[index]
 
 
@@ -120,7 +121,13 @@ class CellResult:
     notes: dict = field(default_factory=dict)
 
     def complete(self, expected_turns: int) -> bool:
-        return self.failure is None and sum(1 for t in self.turns if t.ok) == expected_turns
+        if (self.failure is not None or self.sessions < 1 or expected_turns < 1
+                or expected_turns % self.sessions or len(self.turns) != expected_turns
+                or not all(t.ok for t in self.turns)):
+            return False
+        expected = {(session, turn) for session in range(self.sessions)
+                    for turn in range(expected_turns // self.sessions)}
+        return {(t.session, t.turn) for t in self.turns} == expected
 
     def p99(self):
         return percentile([t.latency for t in self.turns if t.ok], 99)
@@ -169,6 +176,8 @@ class CellResult:
         """
         import hashlib
 
+        if self.failure is not None:
+            return None
         material = []
         for turn in sorted(self.turns, key=lambda t: (t.session, t.turn)):
             if turn.error:

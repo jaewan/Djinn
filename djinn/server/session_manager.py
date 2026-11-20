@@ -96,6 +96,14 @@ class SessionLease:
     epoch: Optional[int] = None
     initialization_error: Optional[str] = None
     protected_v1: bool = False
+    # CLOSE-only protocol authentication survives tensor cleanup on this exact
+    # bounded lease entry. It is neither execution authority nor a second
+    # terminal state: successful close still requires the existing coordinator.
+    # (worker incarnation, opening epoch, SHA-256 digest); never the bearer token.
+    remote_close_auth: Optional[tuple] = field(default=None, repr=False)
+    # Immutable for this incarnation: some routes own PyTorch storage instead
+    # of VMU Data backing, but still require the same request/close authority.
+    uses_vmu_arena: bool = True
     resource_borrows: int = 0
     request_holds: Dict[str, "RequestResourceHold"] = field(default_factory=dict)
     hard_revoked: bool = False
@@ -609,6 +617,7 @@ class SessionManager:
         model_kv_bytes: Optional[int] = None,
         expected_tokens: Optional[int] = None,
         session_id: Optional[str] = None,
+        uses_vmu_arena: bool = True,
     ) -> str:
         """
         Create new session.
@@ -616,6 +625,8 @@ class SessionManager:
         Returns:
             session_id
         """
+        if type(uses_vmu_arena) is not bool:
+            raise ValueError("uses_vmu_arena must be boolean")
         if session_id is None:
             session_id = f"session_{uuid.uuid4().hex[:12]}"
         
@@ -633,6 +644,8 @@ class SessionManager:
                     if self.sessions.get(session_id) is not lease:
                         raise RuntimeError("session incarnation changed during admission")
                 if lease.state == SessionState.ACTIVE:
+                    if lease.uses_vmu_arena != uses_vmu_arena:
+                        raise RuntimeError("session storage ownership mismatch")
                     if lease.protected_v1:
                         raise RuntimeError(
                             "REQUEST_LIFETIME_PROTOCOL_UNSUPPORTED: protected sessions "
@@ -670,21 +683,23 @@ class SessionManager:
                 timeout_secs=self.heartbeat_timeout_secs,
                 epoch=previous_epoch,
                 state=SessionState.INITIALIZING,
+                uses_vmu_arena=uses_vmu_arena,
             )
             self.sessions[session_id] = lease
             self.stats['sessions_created'] += 1
 
         try:
-            self._reserve_session_arena(
-                session_id,
-                max_session_bytes,
-                model_kv_bytes=model_kv_bytes,
-                expected_tokens=expected_tokens,
-            )
+            if lease.uses_vmu_arena:
+                self._reserve_session_arena(
+                    session_id,
+                    max_session_bytes,
+                    model_kv_bytes=model_kv_bytes,
+                    expected_tokens=expected_tokens,
+                )
         except BaseException as exc:
             logger.error("Failed to reserve session arena for %s: %s", session_id, exc)
             cleanup_failed = False
-            if self.vmu:
+            if self.vmu and lease.uses_vmu_arena:
                 try:
                     self.vmu.free_session_data(session_id)
                 except Exception:
@@ -701,7 +716,7 @@ class SessionManager:
             if self._closing:
                 cleanup_failed = False
                 try:
-                    if self.vmu:
+                    if self.vmu and lease.uses_vmu_arena:
                         self.vmu.free_session_data(session_id)
                 except Exception:
                     cleanup_failed = True
@@ -730,6 +745,7 @@ class SessionManager:
     def admit_request(
         self, session_id: str, epoch: int, request_id: str,
         deadline_monotonic: float,
+        *, uses_vmu_arena: bool = True,
     ) -> RequestResourceHold:
         """Atomically admit one V1 mutation and take its resource hold.
 
@@ -737,6 +753,8 @@ class SessionManager:
         execution cannot advance an existing incarnation, and reopening a
         cleaned public identifier requires a strictly newer epoch.
         """
+        if type(uses_vmu_arena) is not bool:
+            raise ValueError("uses_vmu_arena must be boolean")
         epoch = self._validate_epoch(epoch)
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("V1 requests require a non-empty session_id")
@@ -770,12 +788,14 @@ class SessionManager:
                     )
 
         if lease is None or reopen:
-            self.create_session(session_id=session_id)
+            self.create_session(session_id=session_id, uses_vmu_arena=uses_vmu_arena)
 
         with self.lock:
             lease = self.sessions.get(session_id)
             if lease is None or lease.state != SessionState.ACTIVE or lease.is_expired:
                 raise SessionLeaseInvalid(session_id, "session_admission_closed")
+            if lease.uses_vmu_arena != uses_vmu_arena:
+                raise RuntimeError("session storage ownership mismatch")
             if reopen:
                 lease.epoch = epoch
             elif lease.epoch is None:
@@ -797,7 +817,8 @@ class SessionManager:
             lease.protected_v1 = True
             lease.request_holds[request_id] = hold
             lease.resource_borrows += 1
-            if self.vmu is not None and hasattr(self.vmu, "protect_session_data"):
+            if (lease.uses_vmu_arena and self.vmu is not None
+                    and hasattr(self.vmu, "protect_session_data")):
                 self.vmu.protect_session_data(session_id, lease)
             self._record("request_admit", session_id, epoch=epoch, request_id=request_id)
             return hold
@@ -986,7 +1007,8 @@ class SessionManager:
             lease.last_heartbeat_monotonic = time.monotonic()
             return True
     
-    def register_ref(self, session_id: str, ref_id: str, size_bytes: int = 0) -> bool:
+    def register_ref(self, session_id: str, ref_id: str, size_bytes: int = 0,
+                     *, request_hold: Optional[RequestResourceHold] = None) -> bool:
         """
         Register heap allocation with session.
         
@@ -1005,7 +1027,11 @@ class SessionManager:
             
             lease = self.sessions[session_id]
             
-            if lease.state != SessionState.ACTIVE or lease.is_expired:
+            if request_hold is not None:
+                if request_hold.manager is not self or request_hold.lease is not lease:
+                    raise SessionLeaseInvalid(session_id, 'foreign_request_authority')
+                self.check_request_authority(request_hold)
+            elif lease.state != SessionState.ACTIVE or lease.is_expired:
                 logger.warning(f"Register ref for expired session: {session_id}")
                 return False
             
@@ -1316,7 +1342,7 @@ class SessionManager:
                         "Acknowledged cleanup failed for %s: %s", session_id, exc
                     )
 
-        if self.vmu and cleanup_succeeded:
+        if self.vmu and lease.uses_vmu_arena and cleanup_succeeded:
             try:
                 self.vmu.free_session_data(
                     session_id, authority=lease if protected else None)
@@ -1502,8 +1528,9 @@ class SessionManager:
             ):
                 return False
         with self.lock:
-            owned = [(sid, lease.protected_v1) for sid, lease in self.sessions.items()]
-        for session_id, protected in owned:
+            owned = [(sid, lease.protected_v1, lease.uses_vmu_arena)
+                     for sid, lease in self.sessions.items()]
+        for session_id, protected, uses_vmu_arena in owned:
             if protected:
                 # Shutdown uses the same drain/callback/arena authority. This
                 # may exceed the caller's wait budget; it never force-frees.
@@ -1516,7 +1543,7 @@ class SessionManager:
                     logger.exception(
                         "close(): protected session %s did not drain", session_id)
                     return False
-            elif self.vmu:
+            elif self.vmu and uses_vmu_arena:
                 try:
                     self.vmu.free_session_data(session_id)
                 except Exception as exc:

@@ -19,12 +19,14 @@ FLEET = HERE.parent
 sys.path[:0] = [str(HERE), str(FLEET), str(FLEET / 'service_projection'), str(FLEET / 'quick_pilot')]
 from fleet_common import MODEL, REVISION, REPO, digest, identity, seal, verify, write_json
 from public_fleet import AUTH, worker as public_worker
-from public_smoke import (DecodedCapture, Journal, PublicClient, generation_boundary,
+from public_smoke import (Journal, PublicClient, generation_boundary,
                           generation_hints, preflight_ports, require_placement, stop_owned)
+from OSDI_Evaluation.resubmission_fleet.merged_replay.observer import DecodedCapture
 from r9s_reference import reference_ready
 from monitor import emit_child_event, process_identity
 
-STAGES = ('small', 'fleet', 'pressure')
+STAGES = ('small', 'fleet', 'pressure', 'pressure_resume')
+PRESSURE_STAGES = ('pressure', 'pressure_resume')
 
 
 def session_id(run_id, name):
@@ -36,9 +38,10 @@ def offered_labels(stage):
         return ['s000_v0', 's000_v1']
     if stage == 'fleet':
         return [f's{i:03d}_v0' for i in range(80)] + ['s000_v1']
-    if stage == 'pressure':
+    if stage in PRESSURE_STAGES:
         return ['warm_v0', 'warm_v1', *[f'blocker{i}_v0' for i in range(4)],
-                'target_refused', 'target_v0', 'target_v1']
+                'target_refused', 'target_v0', 'target_v1',
+                *([f'blocker{i}_v1' for i in range(4)] if stage == 'pressure_resume' else [])]
     raise ValueError('unselected stage')
 
 
@@ -90,14 +93,15 @@ async def acquire_shutdown(io, cases, stage):
     await io.close(sid)
 
 
-async def acquire_pressure(io, case):
+async def acquire_pressure(io, case, *, resume_blockers=False):
     warm = await first(io, case, 'warm', opted_in=True)
     await resume(io, case, 'warm', warm, opted_in=True)
     await io.close(session_id(io.run_id, 'warm'))
     await io.observe('warm_complete')
     blockers = [session_id(io.run_id, f'blocker{i}') for i in range(4)]
+    blocker_rows = []
     for index in range(4):
-        await first(io, case, f'blocker{index}', opted_in=True)
+        blocker_rows.append(await first(io, case, f'blocker{index}', opted_in=True))
     await io.observe('blockers_resident')
     target = session_id(io.run_id, 'target')
     await io.command('pressure_prepare', 'pressure_prepare',
@@ -128,7 +132,14 @@ async def acquire_pressure(io, case):
     await resume(io, case, 'target', accepted, opted_in=True)
     await io.observe('continued')
     await io.close(target)
-    for sid in blockers:
+    for index, sid in enumerate(blockers):
+        if resume_blockers:
+            # Keep the same ballast. Restore only one original private owner
+            # after useful B completes and closes, then validate its full
+            # continuation before releasing it and restoring the next owner.
+            await io.phase(sid, 'COMPUTE')
+            require_placement(await io.observe(f'restored_blocker{index}'), sid, 8193)
+            await resume(io, case, f'blocker{index}', blocker_rows[index], opted_in=True)
         await io.close(sid)
     await io.command('after_pressure_release', 'pressure_release')
 
@@ -136,7 +147,7 @@ async def acquire_pressure(io, case):
 class GateClient(PublicClient):
     async def observe(self, tag):
         value = await super().observe(tag)
-        if self.report.get('stage') == 'pressure':
+        if self.report.get('stage') in PRESSURE_STAGES:
             # Preserve the ordinary placement/executor observation; add a
             # separately timed, fresh guarded allocator/controller snapshot.
             self.conn.send({'op': 'pressure_observe', 'tag': tag})
@@ -164,12 +175,13 @@ class GateClient(PublicClient):
 
 class GateExtension:
     """Optional evaluation observer; ordinary public worker remains unextended."""
-    def __init__(self, out, stage):
+    def __init__(self, out, stage, *, shutdown_copy_inventory='observed_positive'):
         from shutdown import ShutdownGate
         from pressure import PressureGate
         self.out, self.stage = Path(out), stage
-        self.shutdown = ShutdownGate(Path(out) / 'shutdown', enabled=True, emit=emit_child_event)
-        self.pressure = PressureGate(out) if stage == 'pressure' else None
+        self.shutdown = ShutdownGate(Path(out) / 'shutdown', enabled=True, emit=emit_child_event,
+                                     copy_inventory=shutdown_copy_inventory)
+        self.pressure = PressureGate(out) if stage in PRESSURE_STAGES else None
         self.model_hooks, self.executor_calls, self.forward_calls = [], [], []
         self.active_session = None
         self._models = []
@@ -260,8 +272,8 @@ async def client(out):
         try:
             await io.observe('before')
             emit_child_event('public_cohort_begin', stage=inputs['stage'])
-            if inputs['stage'] == 'pressure':
-                await acquire_pressure(io, inputs['cases'][0])
+            if inputs['stage'] in PRESSURE_STAGES:
+                await acquire_pressure(io, inputs['cases'][0], resume_blockers=inputs['stage'] == 'pressure_resume')
             else:
                 await acquire_shutdown(io, inputs['cases'], inputs['stage'])
             await io.observe('final')
@@ -272,7 +284,7 @@ async def client(out):
             journal.emit('client_failure', error=repr(exc), traceback=traceback.format_exc())
             raise
         finally:
-            if inputs['stage'] == 'pressure':
+            if inputs['stage'] in PRESSURE_STAGES:
                 try:
                     await io.command('cleanup_pressure_release', 'pressure_release')
                 except BaseException as exc:
@@ -301,9 +313,12 @@ def driver(out, stage, reference_path, oracle_path):
     verify(oracle_path)
     reference = json.loads((reference_path / 'reference.json').read_text())
     cases = reference['fixture']['rows']
-    if (not reference_ready(reference) or reference['fixture'].get('fixture_role') != 'workload'
-            or len(cases) != 80 or any(len(c['prompt_ids']) != 8192 or len(c['tool_ids']) != 8 for c in cases)):
-        raise ValueError('selected 80-case sealed native reference required')
+    historical_population = reference['fixture'].get('fixture_role') == 'workload' and len(cases) == 80
+    selected_population = (stage == 'pressure_resume' and reference['fixture'].get('fixture_role') == 'pressure_resume'
+        and reference['fixture'].get('n') == 1 and len(cases) == 1 and cases[0].get('id') == 'r9r-s000')
+    if (not reference_ready(reference) or not (historical_population or selected_population)
+            or any(len(c['prompt_ids']) != 8192 or len(c['tool_ids']) != 8 for c in cases)):
+        raise ValueError('sealed historical population or explicitly selected pressure-resume reference required')
     out.mkdir(parents=True, exist_ok=False)
     journal = Journal(out / 'driver_events.jsonl')
     write_json(out / 'input.json', dict(stage=stage, run_id=uuid.uuid4().hex[:12],
@@ -313,6 +328,7 @@ def driver(out, stage, reference_path, oracle_path):
         oracle=str(oracle_path), oracle_manifest_sha256=digest(oracle_path / 'manifest.json')))
     write_json(out / 'protocol.json', dict(schema='r9w-public-resource-protocol/1', stage=stage,
         offered_calls=offered_labels(stage), client_gpu_free=True,
+        response_observer='merged-fleet-owned-decoded/1', response_receive_hashing=True,
         scope='public correctness/shutdown/controlled-pressure qualification only; no comparison'))
     env = dict(os.environ, PYTHONPATH=str(REPO), DJINN_SESSION_LEASE_TIMEOUT_SECONDS='7200',
         DJINN_MODEL_REGISTRATION_TIMEOUT_S='1200', DJINN_KV_HOST_POOL_GB='48',

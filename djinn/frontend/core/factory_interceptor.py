@@ -174,6 +174,19 @@ class FactoryInterceptor:
             logger.warning("Factory functions already wrapped")
             return
 
+        # PyTorch's DeviceContext lazily caches the factory callables that
+        # receive __torch_function__ dispatch. Prime that registry before our
+        # Python wrappers replace torch.*; otherwise the cache contains wrapper
+        # identities while dispatch receives native functions, and a scoped
+        # default device (including meta) is silently ignored.
+        try:
+            from torch.utils._device import _device_constructors
+        except ImportError as error:
+            raise RuntimeError(
+                "Djinn factory wrapping requires PyTorch DeviceContext constructor registry support"
+            ) from error
+        _device_constructors()
+
         for func_name in self.FACTORY_FUNCTIONS:
             if not hasattr(torch, func_name):
                 logger.debug(f"torch.{func_name} not found, skipping")

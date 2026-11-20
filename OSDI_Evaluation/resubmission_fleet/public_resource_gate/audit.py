@@ -24,6 +24,8 @@ from r9s_oracle import reduce_scores
 from service_projection.reduce_smoke import (MODE, VOCAB, NATIVE, ORACLE, _object, _tokens,
     _number, _ordered, _plain_equal, _tensor, _shape, _kv_paths, _projection)
 from resource_lifecycle.audit import monitor_facts, _freeze_bound
+from OSDI_Evaluation.resubmission_fleet.quick_pilot.monitor import Config as MonitorConfig
+from OSDI_Evaluation.resubmission_fleet.public_resource_gate.pressure import PressureConfig
 
 GIB, MIB = 1024 ** 3, 1024 ** 2
 KV_BYTES = 8193 * KV_BYTES_PER_TOKEN
@@ -48,10 +50,12 @@ def call_inventory(stage):
         owners = [f's{i:03}' for i in range(1 if stage == 'small' else 80)]
         return [dict(label=owner + '_v0', owner=owner, case_id='r9r-' + owner, visit=0, refused=False)
                 for owner in owners] + [dict(label='s000_v1', owner='s000', case_id='r9r-s000', visit=1, refused=False)]
-    if stage == 'pressure':
+    if stage in ('pressure', 'pressure_resume'):
         calls = [('warm_v0', 'warm', 0), ('warm_v1', 'warm', 1)]
         calls += [(f'blocker{i}_v0', f'blocker{i}', 0) for i in range(4)]
         calls += [('target_refused', 'target', 0), ('target_v0', 'target', 0), ('target_v1', 'target', 1)]
+        if stage == 'pressure_resume':
+            calls += [(f'blocker{i}_v1', f'blocker{i}', 1) for i in range(4)]
         return [dict(label=label, owner=owner, case_id='r9r-s000', visit=visit, refused=label == 'target_refused')
                 for label, owner, visit in calls]
     raise ValueError('unselected R9-W stage')
@@ -63,12 +67,15 @@ def _safe_load(loader, name):
     return loader(name)
 
 
-def _wire_matches(decoded, receipt):
+def _wire_matches(decoded, receipt, *, owning=False):
     """Reconstruct the actual protocol payload, not merely its producer digest."""
     from djinn.core.model_execution_serializer import ModelExecutionSerializer
     wire = ModelExecutionSerializer.serialize_execute_response(*decoded)
     return (type(receipt.get('wire_bytes')) is int and receipt['wire_bytes'] == len(wire)
-            and receipt.get('wire_sha256') == hashlib.sha256(wire).hexdigest())
+            and receipt.get('wire_sha256') == hashlib.sha256(wire).hexdigest()
+            and (not owning or receipt.get('observer_schema') == 'merged-fleet-owned-decoded/1'
+                and receipt.get('receive_hashing') is True
+                and receipt.get('received_frame_sha256') == hashlib.sha256(len(wire).to_bytes(8, 'big') + wire).hexdigest()))
 
 
 def _physical_refusal(metrics, message):
@@ -101,6 +108,12 @@ def numerical_facts(report, tensor_loader, native_reference, native_tensor_loade
     checks['cpu_only_client'] = type(data.get('client_visible_gpus')) is int and data['client_visible_gpus'] == 0 and data.get('client_cuda_initialized') is False
     checks['no_recorded_failure'] = not any(data.get(k) for k in ('failure', 'cleanup_errors', 'journal_errors'))
     fixture = _object(source.get('fixture'))
+    if stage == 'pressure_resume':
+        population = _list(fixture.get('rows'))
+        checks['explicit_reference_population'] = (
+            fixture.get('fixture_role') == 'workload' and len(population) == 80
+            or fixture.get('fixture_role') == 'pressure_resume' and fixture.get('n') == 1
+            and len(population) == 1 and _object(population[0]).get('id') == 'r9r-s000')
     source_cases = {_object(c).get('id'): c for c in _list(fixture.get('rows'))}
     case_ids = [f'r9r-s{i:03}' for i in range(80 if stage == 'fleet' else 1)]
     cases = [source_cases.get(sid, {}) for sid in case_ids]
@@ -124,7 +137,7 @@ def numerical_facts(report, tensor_loader, native_reference, native_tensor_loade
         label, owner, visit = spec['label'], spec['owner'], spec['visit']
         row, case = indexed.get(label, {}), _object(source_cases.get(spec['case_id']))
         base, sid = label + '.', f'r9w-{run_id}-{owner}'
-        opted_in = stage == 'pressure'
+        opted_in = stage in ('pressure', 'pressure_resume')
         prompt, tool = _list(case.get('prompt_ids')), _list(case.get('tool_ids'))
         actual_first = first_ids.get(owner, [])
         full = prompt + (actual_first + tool if visit else [])
@@ -157,8 +170,12 @@ def numerical_facts(report, tensor_loader, native_reference, native_tensor_loade
         checks[base + 'no_kv_in_actual_tree'] = decoded_ok and not _kv_paths(decoded) and not _kv_paths(row.get('metrics'))
         try:
             checks[base + 'actual_wire_binding'] = decoded_ok and _wire_matches(decoded, receipt)
+            if stage == 'pressure_resume':
+                checks[base + 'owning_receive_evidence'] = decoded_ok and _wire_matches(decoded, receipt, owning=True)
         except (ValueError, TypeError, RuntimeError, OverflowError):
             checks[base + 'actual_wire_binding'] = False
+            if stage == 'pressure_resume':
+                checks[base + 'owning_receive_evidence'] = False
         metrics = decoded[1] if decoded_ok else {}
         decoded_rows[label] = dict(metrics=metrics, status=decoded[2] if decoded_ok else None,
                                    message=decoded[3] if decoded_ok else None)
@@ -212,7 +229,7 @@ def numerical_facts(report, tensor_loader, native_reference, native_tensor_loade
                 reused_witness_count=len(witnesses), max_regret_nats=max(regrets) if regrets else None))
     checks['unique_actual_decoded_files'] = (len(filenames) == len(specs) and all(type(x) is str for x in filenames)
                                            and len(set(filenames)) == len(filenames))
-    if stage == 'pressure':
+    if stage in ('pressure', 'pressure_resume'):
         before, after = indexed.get('target_refused', {}), indexed.get('target_v0', {})
         checks['same_target_contract_across_refusal'] = all(_plain_equal(before.get(k), after.get(k))
             for k in ('id', 'case_id', 'visit', 'sent_ids', 'full_prompt_ids', 'hints'))
@@ -258,9 +275,12 @@ def public_lifecycle_facts(report, worker_final):
         return item
 
     phases = _list(data.get('phases'))
-    expected_phases = [(sid(o), 'IO_WAIT') for o in (owners if stage != 'pressure' else [f'blocker{i}' for i in range(4)])]
-    if stage != 'pressure':
+    is_pressure = stage in ('pressure', 'pressure_resume')
+    expected_phases = [(sid(o), 'IO_WAIT') for o in (owners if not is_pressure else [f'blocker{i}' for i in range(4)])]
+    if not is_pressure:
         expected_phases.append((sid('s000'), 'COMPUTE'))
+    elif stage == 'pressure_resume':
+        expected_phases.extend((sid(f'blocker{i}'), 'COMPUTE') for i in range(4))
     checks['exact_phase_inventory_and_acks'] = ([(p.get('id'), p.get('phase')) for p in phases if type(p) is dict] == expected_phases
         and len(phases) == len(expected_phases) and all(type(p) is dict and p.get('ack') is True and not p.get('error')
             and _ordered(p.get('started_at'), p.get('ended_at')) for p in phases))
@@ -292,6 +312,22 @@ def public_lifecycle_facts(report, worker_final):
         for owner in owners[1:]:
             checks[owner + '.closed_between_barrier_and_restore'] = _ordered(barrier.get('t'),
                 _object(observations.get(sid(owner) + ':closed')).get('t'), last_phase.get('started_at'))
+    if stage == 'pressure_resume':
+        # Compile the new tail independently of the acquisition's offered list.
+        previous_close = _object(observations.get(sid('target') + ':closed')).get('t')
+        checks['target_finished_before_tail_close'] = _ordered(rows.get('target_v1', {}).get('response_at'), previous_close)
+        for index in range(4):
+            owner = f'blocker{index}'
+            remaining = {f'blocker{i}': 8193 for i in range(index + 1, 4)}
+            restored = placement('restored_' + owner, {owner: 8193}, remaining)
+            continued = placement('continued_' + owner, {owner: 8203}, remaining)
+            closed_at = placement(sid(owner) + ':closed', {}, remaining).get('t')
+            phase = _object(phases[4 + index]) if len(phases) > 4 + index else {}
+            row = rows.get(owner + '_v1', {})
+            checks[owner + '.same_owner_resume_then_close_before_next_restore'] = _ordered(previous_close,
+                phase.get('started_at'), phase.get('ended_at'), restored.get('t'), row.get('submitted_at'),
+                row.get('response_at'), continued.get('t'), closed_at)
+            previous_close = closed_at
     executions = _list(final.get('executions'))
     expected = [sid(s['owner']) for s in specs if not s['refused']]
     checks['actual_below_admission_execution_inventory'] = len(executions) == len(expected) and [_object(e).get('id') for e in executions] == expected
@@ -438,10 +474,13 @@ def shutdown_facts(raw, report):
         and _int(r.get('storage_cdata'), 1) and bool(_list(r.get('sources'))) for r in tracked)
         and len({_object(r).get('storage_cdata') for r in tracked}) == len(tracked))
     copies = _list(data.get('copies'))
-    owners = [f's{i:03}' for i in range(80 if stage == 'fleet' else 1)] if stage != 'pressure' else [f'blocker{i}' for i in range(4)]
+    is_pressure = stage in ('pressure', 'pressure_resume')
+    owners = [f's{i:03}' for i in range(80 if stage == 'fleet' else 1)] if not is_pressure else [f'blocker{i}' for i in range(4)]
     expected = [('allocate_and_swap', f'r9w-{run_id}-{o}') for o in owners]
-    if stage != 'pressure':
+    if not is_pressure:
         expected += [('restore_and_copy', f'r9w-{run_id}-s000')]
+    elif stage == 'pressure_resume':
+        expected += [('restore_and_copy', f'r9w-{run_id}-{o}') for o in owners]
     checks['exact_actual_dma_call_inventory'] = (len(copies) == len(expected)
         and [(_object(r).get('direction'), _object(r).get('session_id')) for r in copies] == expected
         and [_object(r).get('index') for r in copies] == list(range(len(expected))))
@@ -480,7 +519,7 @@ def shutdown_facts(raw, report):
         and _ordered(*[_object(snapshots.get(s)).get('monotonic_ns') for s in stages])
         and _ordered(_object(snapshots.get('after_gc')).get('monotonic_ns'), drain.get('start_ns'), drain.get('end_ns'),
                      _object(snapshots.get('after_drain')).get('monotonic_ns')))
-    barrier = _object(_object(public.get('observations')).get('barrier_parked' if stage != 'pressure' else 'blockers_parked'))
+    barrier = _object(_object(public.get('observations')).get('blockers_parked' if is_pressure else 'barrier_parked'))
     owned = _object(_object(barrier.get('resource_gate')).get('shutdown'))
     host_tensors = _object(owned.get('host_tensors'))
     expected_host = {f'r9w-{run_id}-{o}': KV_BYTES for o in owners}
@@ -528,7 +567,7 @@ def execution_facts(report, receipts, worker_final):
     final = _object(_object(worker_final).get('resource_gate'))
     checks['post_loop_receipts_match_last_worker_observation'] = (_plain_equal(actual.get('executor_calls'), final.get('executor_calls'))
         and _plain_equal(actual.get('forward_calls'), final.get('forward_calls')))
-    if data.get('stage') == 'pressure':
+    if data.get('stage') in ('pressure', 'pressure_resume'):
         obs = _object(data.get('observations'))
         for tag, count in [('refusal_before', 6), ('refusal_after', 6), ('blockers_parked', 6), ('admitted_after', 7), ('continued', 8)]:
             value = _object(_object(obs.get(tag)).get('resource_gate'))
@@ -573,9 +612,10 @@ def pressure_facts(raw, report, decoded):
     checks['client_binds_fresh_pressure_observations'] = all(_plain_equal(_object(observations.get(tag)).get('pressure_observation'), snap[tag])
         for tag in ('refusal_before', 'refusal_after', 'blockers_parked', 'admitted_after', 'continued'))
     rows = {_object(r).get('label'): _object(r) for r in _list(public.get('rows'))}
-    specs = [s for s in call_inventory('pressure') if not s['refused']]
+    specs = [s for s in call_inventory(public.get('stage')) if not s['refused']]
     executions = _list(data.get('executions'))
-    checks['eight_actual_same_model_public_generation_executions'] = len(executions) == 8 and len({_object(e).get('model_identity') for e in executions}) == 1
+    inventory_key = ('twelve' if public.get('stage') == 'pressure_resume' else 'eight') + '_actual_same_model_public_generation_executions'
+    checks[inventory_key] = len(executions) == len(specs) and len({_object(e).get('model_identity') for e in executions}) == 1
     for index, spec in enumerate(specs):
         e = _object(executions[index]) if index < len(executions) else {}
         request, row = _object(e.get('request')), rows.get(spec['label'], {})
@@ -595,7 +635,7 @@ def pressure_facts(raw, report, decoded):
     prepared = snap['prepared']
     highwater = _object(_object(prepared.get('controller')).get('workspace_highwater_bytes')).get('prefill')
     peaks = [_object(e).get('memory_peak_bytes') for e in executions]
-    arithmetic_ready = (_int(highwater, 1) and len(peaks) == 8 and all(_int(p, 1) for p in peaks)
+    arithmetic_ready = (_int(highwater, 1) and len(peaks) == len(specs) and all(_int(p, 1) for p in peaks)
         and all(_int(prepared.get(k)) for k in ('free', 'allocated')))
     ballast = threshold = overlap = None
     if arithmetic_ready:
@@ -688,6 +728,34 @@ def pressure_facts(raw, report, decoded):
         and all(_object(c).get('completed') is True and not _object(c).get('error')
             and _ordered(_object(c).get('began_ns'), _object(c).get('ended_ns')) for c in _list(data.get('commands'))))
     checks['actual_final_ballast_and_session_release'] = snap['ballast_released'].get('sessions') == {} and snap['ballast_released'].get('host_mappings') == {} and snap['ballast_released'].get('ballast_bytes') == 0
+    if public.get('stage') == 'pressure_resume':
+        tail_tags = [target_sid + ':closed']
+        for index in range(4):
+            tail_tags += [f'restored_blocker{index}', f'continued_blocker{index}', blockers[index] + ':closed']
+        tail = {tag: _object(snapshots.get(tag)) for tag in tail_tags}
+        checks['tail_same_ballast_and_physical_caps'] = all(
+            s.get('ballast_bytes') == ballast and _int(ballast, 1)
+            and all(_int(s.get(k)) for k in ('allocated', 'reserved', 'peak_allocated', 'peak_reserved', 'free', 'total'))
+            and s['allocated'] <= s['reserved'] <= s['peak_reserved']
+            and s['allocated'] <= s['peak_allocated'] <= 41 * GIB
+            and 0 <= s['free'] <= s['total'] == prepared.get('total')
+            and _int(s.get('host_available_bytes')) and s['host_available_bytes'] >= 8 * GIB
+            for s in tail.values())
+        checks['tail_observations_bound_and_ordered_before_ballast_release'] = (
+            all(_plain_equal(_object(observations.get(tag)).get('pressure_observation'), tail[tag]) for tag in tail_tags)
+            and _ordered(snap['continued'].get('monotonic_ns'), *[tail[tag].get('monotonic_ns') for tag in tail_tags],
+                         snap['ballast_released'].get('monotonic_ns')))
+        checks['tail_same_admission_policy_no_retry'] = all(
+            _object(s.get('controller')).get('safety_margin_bytes') == int(2.5 * GIB)
+            and all(_object(s.get('controller')).get(k) == 0 for k in ('retry_count', 'telemetry_errors', 'cache_reclaim_errors', 'active'))
+            and _int(_object(_object(s.get('controller')).get('workspace_highwater_bytes')).get('prefill'), 1)
+            and _int(highwater, 1)
+            and _object(_object(s.get('controller')).get('workspace_highwater_bytes'))['prefill'] >= highwater
+            for s in tail.values())
+        for index in range(4):
+            for prefix, count in [('restored', 8 + index), ('continued', 9 + index)]:
+                tag = f'{prefix}_blocker{index}'
+                checks[tag + '.actual_executor_boundary'] = tail[tag].get('executor_begins') == count
     return dict(valid=all(checks.values()), checks=checks, pressure_plan=plan,
         aggregate_live_release_bytes=a - b if _int(a) and _int(b) else None,
         observed_target_kv_address_overlap_bytes=overlap, overlap_is_not_a_driver_or_allocator_reuse_gate=True)
@@ -701,7 +769,7 @@ def reduce_stage(report, tensor_loader, native_reference, native_tensor_loader, 
     lifecycle = public_lifecycle_facts(report, worker_final)
     teardown = shutdown_facts(shutdown, report)
     executions = execution_facts(report, execution_receipts, worker_final)
-    pressure_gate = pressure_facts(pressure, report, output['decoded']) if stage == 'pressure' else None
+    pressure_gate = pressure_facts(pressure, report, output['decoded']) if stage in ('pressure', 'pressure_resume') else None
     monitor = monitor_facts(monitor_status, monitor_events)
     exits, selected = _object(exit_record), _object(protocol)
     checks = {'actual_client_worker_exits_and_no_cleanup_failure': all(type(exits.get(k)) is int and exits[k] == 0 for k in ('client', 'worker'))
@@ -774,6 +842,8 @@ def main(argv=None):
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--auditor-cpu-gate', type=Path,
                         help='optional separate CPU/source qualification for a changed auditor')
+    parser.add_argument('--reference', type=Path, help='explicit relocated sealed native reference for pressure_resume')
+    parser.add_argument('--oracle', type=Path, help='explicit relocated sealed FP32 reference for pressure_resume')
     args = parser.parse_args(argv)
     torch.set_num_threads(1)
     outer = args.capture.resolve()
@@ -785,9 +855,13 @@ def main(argv=None):
     try:
         verify(outer)
         selected = _read(outer / 'result.json')
+        native = args.reference.resolve() if args.reference else NATIVE
+        oracle = args.oracle.resolve() if args.oracle else ORACLE
+        if selected.get('stage') != 'pressure_resume' and (native != NATIVE or oracle != ORACLE):
+            raise ValueError('relocated references require the pressure_resume stage')
         acquisition = outer / 'acquisition'
         status, events = _read(outer / 'worker.status.json'), _lines(outer / 'worker.events.jsonl')
-        roots = (outer, acquisition, NATIVE, ORACLE)
+        roots = (outer, acquisition, native, oracle)
         for root in roots:
             verify(root)
         manifests = {str(root): digest(root / 'manifest.json') for root in roots}
@@ -795,9 +869,9 @@ def main(argv=None):
         def loader(root):
             return lambda name: torch.load(root / name, map_location='cpu', weights_only=True)
         shutdown = _read(acquisition / 'shutdown/result.json')
-        result = reduce_stage(public, loader(acquisition), _read(NATIVE / 'reference.json'), loader(NATIVE), _read(ORACLE / 'scores.json'),
+        result = reduce_stage(public, loader(acquisition), _read(native / 'reference.json'), loader(native), _read(oracle / 'scores.json'),
             input_record=inputs, worker_final=_read(acquisition / 'worker_final.json'), shutdown=shutdown,
-            pressure=_read(acquisition / 'pressure_worker.json') if selected['stage'] == 'pressure' else None,
+            pressure=_read(acquisition / 'pressure_worker.json') if selected['stage'] in ('pressure', 'pressure_resume') else None,
             execution_receipts=_read(acquisition / 'execution_receipts.json'), monitor_status=status, monitor_events=events,
             child_events=_lines(outer / 'worker.child_events.jsonl'), exit_record=_read(acquisition / 'exit.json'), protocol=_read(acquisition / 'protocol.json'))
         cpu = Path(selected['cpu_gate']).resolve()
@@ -812,10 +886,43 @@ def main(argv=None):
                 and not (cpu / 'failure.json').exists() and _plain_equal(_read(cpu / 'source_check.json'), {'unchanged': True, 'changed': []})
                 and _plain_equal(cpu_result.get('frozen_sources'), selected.get('frozen_sources')),
             qualification_not_inferred_from_driver=selected.get('qualification_inferred') is False,
-            native_reference_bound=inputs.get('reference') == str(NATIVE) and inputs.get('reference_manifest_sha256') == manifests[str(NATIVE)]
-                and selected.get('reference_manifest_sha256') == manifests[str(NATIVE)],
-            fp32_reference_bound=inputs.get('oracle') == str(ORACLE) and inputs.get('oracle_manifest_sha256') == manifests[str(ORACLE)]
-                and selected.get('oracle_manifest_sha256') == manifests[str(ORACLE)])
+            native_reference_bound=inputs.get('reference') == str(native) and inputs.get('reference_manifest_sha256') == manifests[str(native)]
+                and selected.get('reference_manifest_sha256') == manifests[str(native)],
+            fp32_reference_bound=inputs.get('oracle') == str(oracle) and inputs.get('oracle_manifest_sha256') == manifests[str(oracle)]
+                and selected.get('oracle_manifest_sha256') == manifests[str(oracle)])
+        if selected.get('stage') == 'pressure_resume':
+            from dataclasses import asdict
+            contract = _read(outer / 'prospective_contract.json')
+            lineage = _object(selected.get('selected_prerequisite'))
+            if lineage.get('role') == 'historical_pressure_lineage_only':
+                lineage_root = Path(lineage['audit']).resolve()
+                verify(lineage_root)
+                historical = _read(lineage_root / 'reduction.json')
+                checks['selected_pressure_lineage_accounted'] = (
+                    lineage.get('current_source_qualification') is False
+                    and digest(lineage_root / 'manifest.json') == lineage.get('audit_manifest_sha256')
+                    and historical.get('qualified') is True and historical.get('stage') == 'pressure')
+            else:
+                checks['selected_pressure_lineage_accounted'] = _plain_equal(lineage,
+                    dict(role='fresh_selected_cell_no_historical_lineage', current_source_qualification=False))
+            checks['fixed_prospective_resume_contract'] = (
+                selected.get('prospective_contract_sha256') == digest(outer / 'prospective_contract.json')
+                and contract.get('schema') == 'r9w-pressure-resume-contract/1' and contract.get('stage') == 'pressure_resume'
+                and _plain_equal(contract.get('monitor'), asdict(MonitorConfig(timeout=900)))
+                and _plain_equal(status.get('bounds'), contract.get('monitor'))
+                and _plain_equal(contract.get('pressure'), asdict(PressureConfig()))
+                and contract.get('offered_calls') == [s['label'] for s in call_inventory('pressure_resume')]
+                and contract.get('participating_host_payload_limit_bytes') == 32 * GIB
+                and _object(contract.get('environment')).get('DJINN_HOST_PAYLOAD_LIMIT_BYTES') == str(32 * GIB)
+                and contract.get('host_load_buffer_allowance_bytes') == 16 * MIB
+                and contract.get('retain_immutable_sources') is False and contract.get('ring_turnover_enabled') is False
+                and _object(contract.get('environment')).get('DJINN_HOST_LOAD_BUFFER_ALLOWANCE_BYTES') == str(16 * MIB)
+                and _object(contract.get('environment')).get('DJINN_RETAIN_IMMUTABLE_HOST_SOURCES') == '0'
+                and _object(contract.get('environment')).get('DJINN_ENABLE_RING_TURNOVER') == '0'
+                and _object(contract.get('environment')).get('DJINN_RING_TURNOVER_ALLOWED_MODELS') == ''
+                and contract.get('response_observer') == 'merged-fleet-owned-decoded/1'
+                and contract.get('response_receive_hashing') is True
+                and contract.get('comparison') is False and contract.get('timing_qualified') is False)
         owners = {}
         for record in _list(shutdown.get('owner_observations')):
             name = _object(record).get('file')

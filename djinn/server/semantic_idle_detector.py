@@ -30,6 +30,7 @@ This enables 50 agents to share 60GB GPU VRAM by time-sharing:
 import logging
 import threading
 import time
+from contextlib import nullcontext
 import asyncio
 from typing import Dict, Optional, Set, Callable, Awaitable, Any
 from dataclasses import dataclass, field
@@ -207,7 +208,7 @@ class SemanticActivityTracker:
             self.stats["sessions_tracked"] += 1
             logger.debug(f"Registered session for tracking: {session_id}")
     
-    def record_operation(self, session_id: str) -> None:
+    def record_operation(self, session_id: str, *, publication_guard=None) -> None:
         """
         Record GPU operation for a session (update timestamp).
         
@@ -220,40 +221,41 @@ class SemanticActivityTracker:
             return
         
         with self._lock:
-            if session_id not in self._sessions:
-                # Auto-register inline. We already hold self._lock, which is a
-                # non-reentrant threading.Lock, so we must NOT call
-                # register_session() here (it re-acquires self._lock -> deadlock).
-                now = time.time()
-                self._sessions[session_id] = SessionActivity(
-                    session_id=session_id,
-                    created_at=now,
-                    last_op_time=now,
-                )
-                self.stats["sessions_tracked"] += 1
-                logger.debug(f"Auto-registered session for tracking: {session_id}")
-                return
+            with publication_guard() if publication_guard is not None else nullcontext():
+                if session_id not in self._sessions:
+                    # Auto-register inline. We already hold self._lock, which is a
+                    # non-reentrant threading.Lock, so we must NOT call
+                    # register_session() here (it re-acquires self._lock -> deadlock).
+                    now = time.time()
+                    self._sessions[session_id] = SessionActivity(
+                        session_id=session_id,
+                        created_at=now,
+                        last_op_time=now,
+                    )
+                    self.stats["sessions_tracked"] += 1
+                    logger.debug(f"Auto-registered session for tracking: {session_id}")
+                    return
 
-            activity = self._sessions[session_id]
-            was_idle = activity.is_idle
-            
-            # Update timestamp and state
-            activity.last_op_time = time.time()
-            
-            # Track cumulative idle time if resuming
-            if was_idle and activity.idle_detected_at is not None:
-                idle_duration = activity.last_op_time - activity.idle_detected_at
-                activity.total_idle_time_seconds += idle_duration
-                activity.idle_detected_at = None
-            
-            resume_callbacks_to_run = []
-            if activity.state != SessionIdleState.ACTIVE:
-                activity.state = SessionIdleState.ACTIVE
-                activity.restore_event_count += 1
-                self.stats["resume_detections"] += 1
-                logger.debug(f"Session {session_id} resumed (was idle)")
-                resume_callbacks_to_run = list(self._resume_callbacks)
-        
+                activity = self._sessions[session_id]
+                was_idle = activity.is_idle
+
+                # Update timestamp and state
+                activity.last_op_time = time.time()
+
+                # Track cumulative idle time if resuming
+                if was_idle and activity.idle_detected_at is not None:
+                    idle_duration = activity.last_op_time - activity.idle_detected_at
+                    activity.total_idle_time_seconds += idle_duration
+                    activity.idle_detected_at = None
+
+                resume_callbacks_to_run = []
+                if activity.state != SessionIdleState.ACTIVE:
+                    activity.state = SessionIdleState.ACTIVE
+                    activity.restore_event_count += 1
+                    self.stats["resume_detections"] += 1
+                    logger.debug(f"Session {session_id} resumed (was idle)")
+                    resume_callbacks_to_run = list(self._resume_callbacks)
+
         # Run resume callbacks (outside lock)
         for callback in resume_callbacks_to_run:
             self._invoke_callback(callback, session_id, "resume")
@@ -511,6 +513,11 @@ class SemanticActivityTracker:
 
 # Global singleton instance
 _global_activity_tracker: Optional[SemanticActivityTracker] = None
+
+
+def peek_activity_tracker() -> Optional[SemanticActivityTracker]:
+    """Return the existing tracker; observation never starts a new owner."""
+    return _global_activity_tracker
 
 
 def get_activity_tracker(

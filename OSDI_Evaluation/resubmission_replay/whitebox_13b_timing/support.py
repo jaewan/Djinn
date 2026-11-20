@@ -1,13 +1,33 @@
 """Acquisition-bound validation and source custody; no Djinn imports."""
 import os
+import json
 from pathlib import Path
 import secrets
 import sys
+import tempfile
 from . import protocol
 from OSDI_Evaluation.resubmission_replay.whitebox_13b_actual import support as af
 
-read_json, write_json, fingerprint = af.read_json, af.write_json, protocol.fingerprint
+read_json, fingerprint = af.read_json, protocol.fingerprint
 REPO = af.REPO
+
+
+def write_json(path, value):
+    """Publish complete evidence atomically, preserving exclusive-create semantics."""
+    path = Path(path)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent,
+                                         prefix='.' + path.name + '.', delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(value, stream, indent=2, allow_nan=False)
+            stream.write('\n')
+        # Same-directory hard link makes the complete file visible at once and
+        # refuses an existing artifact. Readiness readers never see partial JSON.
+        os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def file_identity(path):

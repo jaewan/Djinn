@@ -1,5 +1,5 @@
 """
-Subgraph execution with optional grouping diagnostics and TensorRT execution.
+Subgraph execution with optional grouping diagnostics.
 
 The grouping compiler currently produces metadata only: its blocks are not an
 executable replacement for the original request. The legacy registry integration
@@ -44,7 +44,7 @@ class OptimizationExecutor:
     Wrap SubgraphExecutor without changing operation order for grouping metadata.
 
     Registry reuse and executable fusion are not implemented in this wrapper.
-    The optional TensorRT path has its own execution and reporting flags.
+    Legacy TensorRT fields remain diagnostic; bound cached code is not executed.
     """
 
     def __init__(self, gpu_id: int = 0):
@@ -62,7 +62,7 @@ class OptimizationExecutor:
         self.tensorrt_compiler: Optional['TensorRTCompiler'] = None
         self.monitor = PerformanceMonitor()
 
-        # TensorRT cache for compiled modules
+        # Compatibility field only; model-ID-only compiled bindings are unsafe.
         self.tensorrt_cache: Dict[str, Any] = {}
         
         # Configuration
@@ -187,95 +187,20 @@ class OptimizationExecutor:
                         # executed fused request. Keep diagnostics in these stats
                         # until a separate grouping-only monitor API exists.
             
-            # Step 3: Apply TensorRT compilation for repeated executions
-            tensorrt_start = time.time()
-            if self.tensorrt_compiler and model_id:
-                # Check if we should compile to TensorRT
-                profile = self.tensorrt_compiler.get_profile(model_id)
-                if profile and profile.should_compile_tensorrt():
-                    logger.info(f"Compiling {model_id} to TensorRT for optimization")
-                    try:
-                        # Step 3a: Synthesize TorchScript from operations
-                        from djinn.server.torchscript_synthesizer import get_synthesizer
-                        synthesizer = get_synthesizer()
-
-                        operations = optimized_request.get('operations', [])
-                        sample_inputs = list(input_data.values())
-
-                        torchscript_module = synthesizer.synthesize_block(
-                            operations=operations,
-                            block_id=model_id,
-                            sample_inputs=sample_inputs
-                        )
-
-                        if torchscript_module is None:
-                            logger.warning(f"TorchScript synthesis failed for {model_id}")
-                            stats.tensorrt_compiled = False
-                        else:
-                            # Step 3b: Compile TorchScript to TensorRT
-                            trt_module = self.tensorrt_compiler.try_compile_tensorrt(
-                                block_id=model_id,
-                                torchscript_module=torchscript_module,
-                                sample_input=sample_inputs[0] if sample_inputs else None,
-                                use_fp16=True
-                            )
-
-                            if trt_module:
-                                # Cache the compiled module
-                                self.tensorrt_cache[model_id] = trt_module
-                                stats.tensorrt_compiled = True
-                                logger.info(f"✓ TensorRT compilation completed for {model_id}")
-                            else:
-                                stats.tensorrt_compiled = False
-
-                    except Exception as e:
-                        logger.warning(f"TensorRT compilation failed: {e}")
-                        stats.tensorrt_compiled = False
-                else:
-                    stats.tensorrt_compiled = False
-            else:
-                stats.tensorrt_compiled = False
-
-            tensorrt_ms = (time.time() - tensorrt_start) * 1000
-
-            # Step 4: Execute subgraph (with all optimizations applied)
+            # The legacy TensorRT cache is keyed only by model_id. It cannot
+            # prove request, model-version, input-shape or backing identity, so
+            # a cache hit must never replace this invocation. Retain diagnostic
+            # fields for compatibility; the research compiler stays separate.
+            # In particular, do not repair the old synthesizer import here and
+            # thereby activate unqualified bound-code reuse.
             exec_start = time.time()
-
-            # Check if we have a cached TensorRT module (hot path)
-            if model_id and model_id in self.tensorrt_cache:
-                logger.info(f"🔥 Using cached TensorRT module for {model_id}")
-                trt_module = self.tensorrt_cache[model_id]
-
-                # Prepare inputs for TensorRT
-                gpu_inputs = []
-                for tensor in input_data.values():
-                    if isinstance(tensor, torch.Tensor) and not tensor.is_cuda:
-                        gpu_inputs.append(tensor.cuda())
-                    else:
-                        gpu_inputs.append(tensor)
-
-                # Execute with TensorRT
-                with torch.no_grad():
-                    result = trt_module(*gpu_inputs)
-
-                stats.tensorrt_used = True
-                logger.info(f"🚀 TensorRT execution completed for {model_id}")
-
-            else:
-                # Regular execution
-                result = self.executor.execute(
-                    subgraph_request=optimized_request,
-                    input_data=input_data,
-                    timeout=timeout
-                )
-                stats.tensorrt_used = False
-
+            result = self.executor.execute(
+                subgraph_request=optimized_request,
+                input_data=input_data,
+                timeout=timeout,
+            )
             stats.execution_ms = (time.time() - exec_start) * 1000
 
-            # Add TensorRT time to execution time if compilation happened
-            if stats.tensorrt_compiled:
-                stats.execution_ms += tensorrt_ms
-            
             # Step 4: Track end-to-end metrics
             stats.total_ms = (time.time() - total_start) * 1000
             self.monitor.record_end_to_end_request(
@@ -317,27 +242,6 @@ class OptimizationExecutor:
         """
         return False, input_data
 
-    @staticmethod
-    def _is_cacheable_tensor(tensor_name: str) -> bool:
-        """Check if tensor is worth caching (weights, not activations)."""
-        # Cache weights and KV cache, skip activations/gradients
-        cacheable_patterns = ['weight', 'kv_cache', 'cache', 'embedding']
-        ephemeral_patterns = ['activation', 'hidden', 'logits', 'gradient', 'grad']
-        
-        name_lower = tensor_name.lower()
-        
-        # Don't cache if matches ephemeral patterns
-        for pattern in ephemeral_patterns:
-            if pattern in name_lower:
-                return False
-        
-        # Cache if matches cacheable patterns
-        for pattern in cacheable_patterns:
-            if pattern in name_lower:
-                return True
-        
-        # Conservative: default to caching if not explicitly ephemeral
-        return True
 
     def get_metrics(self) -> Dict[str, Any]:
         """Get performance metrics snapshot."""

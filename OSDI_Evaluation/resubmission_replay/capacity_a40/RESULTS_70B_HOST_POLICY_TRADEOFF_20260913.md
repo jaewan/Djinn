@@ -1,5 +1,18 @@
 # Actual70B host-backing trade-off on the A40 host — 2026-09-13
 
+> **Historical interpretation notice — 2026-09-13 expert review.** Preserve the
+> recorded measurements and refusals below. The current
+> [implementation plan, §§2 and 5](../../../DJINN_IMPLEMENTATION_AND_BENEFIT_PLAN_20260912.md)
+> supersedes this note's broader interpretations: the headings/claims that bounded
+> staging cannot be made fast, does not parallelise, or cannot match pinned backing
+> are not established by these microbenchmarks. Neither policy reached a measured
+> 70B forward. Assumptions below that retained source mappings are clean and freely
+> reclaimable are also not a current backing/physical-residency qualification.
+> The newer Tiny observation found anonymous CPU sources; it does not determine
+> the earlier 70B sources. A prospective common host contract, actual provenance
+> and a qualified execution trace must govern further design decisions. No new
+> resource limit or performance conclusion is selected by this notice.
+
 Two labelled resource diagnostics, same model, same ring, same machine, one per
 host-backing policy. Neither reached generation. **Actual70B correctness remains
 unestablished.** What they do establish is the shape of the trade-off, measured

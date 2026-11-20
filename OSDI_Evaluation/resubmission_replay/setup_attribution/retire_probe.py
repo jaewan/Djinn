@@ -61,7 +61,8 @@ def run(out: Path, name: str, keys: list[str]):
     origin = _assert_runtime_under_test()
     record = dict(schema="djinn-retire-probe/1", name=name, order=keys, djinn_origin=origin,
                   gpu=torch.cuda.get_device_name(0), steps=[],
-                  ring_threshold=os.environ.get("GENIE_VMU_RING_THRESHOLD"))
+                  environment={k: v for k, v in os.environ.items()
+                               if k.startswith(("DJINN_", "GENIE_"))})
     vmu = get_vmu(0)
     cache = ModelCacheV23(vmu=vmu)
 
@@ -71,7 +72,8 @@ def run(out: Path, name: str, keys: list[str]):
         fingerprint = f"probe-{key}"
 
         began = time.monotonic_ns()
-        registered = cache.register_model(fingerprint, model, model_id=key)
+        # The roster keys off the upstream model id, not the trace nickname.
+        registered = cache.register_model(fingerprint, model, model_id=model_id)
         torch.cuda.synchronize()
         register_ns = time.monotonic_ns() - began
 

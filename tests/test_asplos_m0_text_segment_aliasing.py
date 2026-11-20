@@ -229,7 +229,7 @@ def test_full_mode_is_the_default_so_sharing_is_on_by_default(monkeypatch):
         assert instance.register_model("a", _Tiny(5.0), "n") is True
         assert instance.register_model("b", _Tiny(5.0), "n") is True
     stats = instance.stats()
-    assert stats["digest_mode"] == "full", stats
+    assert stats["digest_mode"] == "full_tree", stats
     assert stats["text_entries"] == 1, stats
 
 

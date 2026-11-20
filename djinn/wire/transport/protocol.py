@@ -64,6 +64,9 @@ class MessageType(IntEnum):
     EXECUTE_STATE_PROGRAM = 0x1D
     TENSOR_PROCESS_ADOPT = 0x1E
     TENSOR_PROCESS_EXECUTE = 0x1F
+    # Optional, separately schema-negotiated eager tensor-handle extension.
+    REMOTE_TENSOR = 0x20
+    REMOTE_TENSOR_RENEW = 0x21
     ERROR = 0xFF
 
     @classmethod
