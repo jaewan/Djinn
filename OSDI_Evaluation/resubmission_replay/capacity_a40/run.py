@@ -86,8 +86,12 @@ def run(a):
                 return_dict_in_generate=True, output_logits=True)
             return model.generate(input_ids=inp, attention_mask=mask, generation_config=cfg)
         with torch.inference_mode():
+            first_start = time.perf_counter()
             warm = generate(2)
+            first_ids = warm.sequences[0, 48:].cpu().tolist()
+            first_logits = warm.logits[-1][0].float().cpu()
             torch.cuda.synchronize()
+            first_s = time.perf_counter() - first_start
             del warm
             torch.cuda.reset_peak_memory_stats()
             start = time.perf_counter()
@@ -105,10 +109,16 @@ def run(a):
             raise ValueError('nonfinite raw logits')
         if logits.argmax(-1).tolist()!=generated:
             raise ValueError('raw logits do not explain greedy tokens')
+        if a.tokens == 2 and (first_ids != generated or not torch.equal(first_logits, last_logits)):
+            raise ValueError('native first and repeat CPU-visible results differ')
+        from endpoint_observation import process_identity
+        process_identity(out/'native_process.json')
+        torch.save(first_logits, out/'first_logits.pt')
         torch.save(logits, out / 'raw_logits.pt')
         report=dict(status='EXECUTED', qualification='cross-placement check pending',
                     model=a.model, revision=a.revision, generated_ids=generated,
-                    load_s=load_s, complete_generate_s=elapsed,
+                    load_s=load_s, first_generate_s=first_s, first_generated_ids=first_ids,
+                    first_generated_tokens=2, complete_generate_s=elapsed,
                     includes_prefill=True, includes_all_raw_logits_cpu=False,
                     endpoint='CPU generated IDs and final-step last-position FP32 logits',
                     raw_logits_capture_s=capture_s,

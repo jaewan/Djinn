@@ -103,7 +103,26 @@ def adapted_sources(arm, physical_capture=None):
         server = ('from OSDI_Evaluation.resubmission_replay.capacity_a40.physical_use import install_observer\n'
                   f'install_observer({str(root/"physical_expected.json")!r}, '
                   f'{str(root/"physical_use.jsonl")!r}, {str(root/"physical_control")!r})\n') + server
+    observer = 'from OSDI_Evaluation.resubmission_replay.capacity_a40.endpoint_observation import '
+    client = replace_once(client, 'mgr = get_model_manager()', (
+        observer + 'observe_registration, process_identity\n'
+        'mgr = get_model_manager()\nregistration_samples = []\n'
+        'observe_registration(mgr, registration_samples)'))
+    client = replace_once(client, '    final = output_record(_res)', (
+        '    final = output_record(_res)\n'
+        '    final["registration_calls"] = registration_samples.copy()\n'
+        '    registration_samples.clear()\n'
+        '    if "DJINN_ENDPOINT_CAPTURE" in os.environ:\n'
+        '        process_identity(os.path.join(os.environ["DJINN_ENDPOINT_CAPTURE"], "client_process.json"))'))
+    server = replace_once(server, '                print("WORKER_DTYPE="', (
+        '                if "DJINN_ENDPOINT_CAPTURE" in os.environ:\n'
+        '                    ' + observer + 'process_identity\n'
+        '                    process_identity(os.path.join(os.environ["DJINN_ENDPOINT_CAPTURE"], "worker_process.json"))\n'
+        '                print("WORKER_DTYPE="'))
     compile(client, '<qualified-client>', 'exec')
+    if os.environ.get('DJINN_OWNERSHIP_TRACE'):
+        server = ('from OSDI_Evaluation.resubmission_replay.capacity_a40.ownership_observer '
+                  'import install\ninstall()\n' + server)
     compile(server, '<qualified-server>', 'exec')
     return client, server
 
@@ -194,7 +213,11 @@ def run(a):
     worker = arm.DjinnPublicPathArm(a.model, cfg, revision=a.revision,
         control_port=15990, data_port=15991, ghost=True, log_dir=out/'logs')
     try:
+        os.environ['DJINN_ENDPOINT_CAPTURE'] = str(out.resolve())
         worker.load_model()
+        (out/'setup.json').write_text(json.dumps(dict(
+            worker_and_ghost_client_ready_ms=worker.load_time_ms,
+            first_registration_in_request=True), indent=2))
         # Short correctness request only: cold registration is deliberately not a latency result.
         first_start = time.monotonic_ns()
         result = worker._request(dict(input_ids=ids, max_new_tokens=a.tokens,
