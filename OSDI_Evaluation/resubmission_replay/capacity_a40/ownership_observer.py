@@ -81,6 +81,11 @@ def install():
         def __setitem__(self, sid, arena):
             super().__setitem__(sid, arena)
             segment = self.segment
+            if controls and (Path(controls) / f"{sid}.canary").is_file():
+                # Preallocate the fixture before model workspace metering. An
+                # on-demand slab allocation inside forward inflates the next
+                # reservation by the whole persistent slab size.
+                _ = segment.slab
             with lock:
                 identities.pop(sid, None)
                 arenas[sid] = dict(allocation=next(serial), segment=id(segment),
