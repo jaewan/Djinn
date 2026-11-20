@@ -219,12 +219,36 @@ def install():
             raise RuntimeError("qualification terminal event unconfirmed")
         result = sync_event(event)
         if sid:
-            observation, storage = final_storage.pop(sid)
+            observation, storage = final_storage[sid]
             emit("cuda_complete", sid, event_id=id(event), query=event.query(),
                  storage_observation=observation,
                  live_storage={key: not ref.expired() for key, ref in storage.items()})
         return result
 
+    join_error = completion.join_inline_launch_error
+
+    @functools.wraps(join_error)
+    async def observe_error_join(error, synchronize, *, cuda_device=None):
+        sid = current.get()
+        observation, storage = final_storage.get(sid, (None, {}))
+
+        def bound_join():
+            # This is the existing fallback for a cancelled/failed event wait.
+            # Its device-wide fence runs on another thread. Carry the specific
+            # request identity at handoff independently of context propagation.
+            token = current.set(sid)
+            try:
+                result = synchronize()
+                emit("device_error_join_complete", sid, device=str(cuda_device),
+                     storage_observation=observation, live_storage={
+                         key: not ref.expired() for key, ref in storage.items()})
+                return result
+            finally:
+                current.reset(token)
+
+        return await join_error(error, bound_join, cuda_device=cuda_device)
+
+    completion.join_inline_launch_error = observe_error_join
     torch.cuda.Event.record = observed_record
     torch.cuda.Event.synchronize = observed_join
     device_sync = torch.cuda.synchronize
@@ -234,13 +258,6 @@ def install():
         frame = sys._getframe(1)
         sid = current.get()
         if frame.f_code.co_filename == hybrid.__file__ and frame.f_code.co_name == "<lambda>":
-            # The error join is transferred to a helper thread; its closure is
-            # bound to the sole launch inside the serialized GPU guard.
-            if not sid and controls:
-                for known in identities:
-                    if inject(known):
-                        sid = known
-                        break
             if sid and inject(sid):
                 emit("injected_device_join_failure", sid)
                 raise RuntimeError("qualification fallback device fence unconfirmed")
