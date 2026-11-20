@@ -203,7 +203,8 @@ def install():
         sid = current.get()
         if sid and frame.f_code.co_name == "launch" and frame.f_code.co_filename == hybrid.__file__:
             with lock:
-                event_owners[id(event)] = sid
+                identity = {**arenas[sid], **identities[sid]}
+                event_owners[id(event)] = (sid, identity, *final_storage[sid])
             emit("last_device_issue", sid, event_id=id(event), stream=args[0].cuda_stream)
         return result
 
@@ -213,16 +214,17 @@ def install():
     @functools.wraps(sync_event)
     def observed_join(event):
         with lock:
-            sid = event_owners.pop(id(event), None)
-        if sid and inject(sid):
-            emit("injected_event_join_failure", sid)
+            binding = event_owners.pop(id(event), None)
+        if not binding:
+            return sync_event(event)
+        sid, identity, observation, storage = binding
+        if inject(sid):
+            emit("injected_event_join_failure", sid, **identity)
             raise RuntimeError("qualification terminal event unconfirmed")
         result = sync_event(event)
-        if sid:
-            observation, storage = final_storage[sid]
-            emit("cuda_complete", sid, event_id=id(event), query=event.query(),
-                 storage_observation=observation,
-                 live_storage={key: not ref.expired() for key, ref in storage.items()})
+        emit("cuda_complete", sid, event_id=id(event), query=event.query(),
+             storage_observation=observation,
+             live_storage={key: not ref.expired() for key, ref in storage.items()}, **identity)
         return result
 
     join_error = completion.join_inline_launch_error
@@ -231,6 +233,7 @@ def install():
     async def observe_error_join(error, synchronize, *, cuda_device=None):
         sid = current.get()
         observation, storage = final_storage.get(sid, (None, {}))
+        identity = {**arenas.get(sid, {}), **identities.get(sid, {})}
 
         def bound_join():
             # This is the existing fallback for a cancelled/failed event wait.
@@ -241,7 +244,7 @@ def install():
                 result = synchronize()
                 emit("device_error_join_complete", sid, device=str(cuda_device),
                      storage_observation=observation, live_storage={
-                         key: not ref.expired() for key, ref in storage.items()})
+                         key: not ref.expired() for key, ref in storage.items()}, **identity)
                 return result
             finally:
                 current.reset(token)
