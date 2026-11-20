@@ -85,6 +85,9 @@ class KVSession:
     retained_charge: Any = field(default=None, repr=False, compare=False)
     # Semantic version; residency changes do not rewrite the history.
     content_version: int = 0
+    # Use the same admission lock as the exact lease's request borrows when
+    # idle cleanup detaches this record. Standalone sessions need only _lock.
+    _lease_lock: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         self.had_authoritative_kv = bool(self.had_authoritative_kv or self.kv_cache is not None)
@@ -303,7 +306,8 @@ class KVSessionManager:
                 with publication_guard() if publication_guard is not None else nullcontext():
                     sess = KVSession(session_id=session_id, gpu_id=gpu_id, kv_cache=kv_gpu,
                                      bytes_used=bytes_used, step_count=1,
-                                     _publication_lease=getattr(publication_guard, 'lease', None))
+                                     _publication_lease=getattr(publication_guard, 'lease', None),
+                                     _lease_lock=getattr(getattr(publication_guard, 'manager', None), 'lock', None))
                     self._sessions[session_id] = sess
                     self.stats['sessions_created'] += 1
                     self.stats['kv_bytes_pinned'] += bytes_used
@@ -419,13 +423,30 @@ class KVSessionManager:
 
     async def close_session(self, session_id: str) -> int:
         """Remove exact metadata, then retire its owners without the registry lock."""
+        result = await self._close_session(session_id)
+        return result if result is not None else 0
+
+    async def _close_session(self, session_id: str, *, idle_candidate=None) -> Optional[int]:
         from djinn.server.host_swap_pool_v2 import peek_swap_pool
         from djinn.server.completion_safe_launch import await_uninterruptibly
         async with self._session_operation(session_id):
             async with self._lock:
-                sess = self._sessions.pop(session_id, None)
+                sess = self._sessions.get(session_id)
                 if sess is None:
-                    return 0
+                    return None
+                if idle_candidate is None:
+                    del self._sessions[session_id]
+                else:
+                    if sess is not idle_candidate:
+                        return None
+                    # Admission may have borrowed the session after the idle
+                    # scan. Recheck and detach in the same critical section.
+                    # Retire tensors and async quota outside the lease lock.
+                    with sess._lease_lock if sess._lease_lock is not None else nullcontext():
+                        if (sess.is_swapped or time.time() - sess.last_access <= self.idle_timeout_seconds
+                                or getattr(sess._publication_lease, "resource_borrows", 0)):
+                            return None
+                        del self._sessions[session_id]
                 old_kv, old_history, charge = sess.kv_cache, sess.token_ids, sess.retained_charge
                 resident_bytes = sess.bytes_used if old_kv is not None else 0
                 self.stats['sessions_closed'] += 1
@@ -496,10 +517,12 @@ class KVSessionManager:
                     continue          # declared dormant, not abandoned
                 idle_time = now - sess.last_access
                 if idle_time > self.idle_timeout_seconds:
-                    to_close.append((session_id, idle_time))
+                    to_close.append((sess, idle_time))
         
-        for session_id, idle_time in to_close:
-            await self.close_session(session_id)
+        for sess, idle_time in to_close:
+            session_id = sess.session_id
+            if await self._close_session(session_id, idle_candidate=sess) is None:
+                continue
             self.stats["cleanup_evictions"] += 1
             logger.info(
                 "Idle session evicted: session_id=%s, idle_time=%.1fs",

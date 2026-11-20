@@ -227,3 +227,51 @@ async def test_expired_lease_after_charge_acquisition_releases_new_charge_once(m
     finally:
         await manager.close_session('a')
         leases.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_sweep_preserves_exact_borrow_until_release(manager):
+    from contextlib import nullcontext
+    import time
+    from djinn.server.session_manager import SessionManager
+
+    owners = SessionManager(vmu=None)
+    hold = owners.admit_request('long', 1, 'req', time.monotonic() + 120)
+    try:
+        hold.grant_started()
+
+        def guarded():
+            return owners.request_publication_guard(hold)
+
+        guarded.lease, guarded.manager = hold.lease, owners
+        session = await manager.get_or_create('long', -1, publication_guard=guarded)
+        unowned = await manager.get_or_create('idle', -1, publication_guard=nullcontext)
+        session.last_access = unowned.last_access = time.time() - 120
+        await manager._cleanup_idle_sessions()
+        assert manager._sessions == {'long': session}
+        assert manager.stats['cleanup_evictions'] == 1
+        hold.release()
+        await manager._cleanup_idle_sessions()
+        assert not manager._sessions and manager.stats['cleanup_evictions'] == 2
+    finally:
+        hold.release()
+        owners.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('intervening', ['refresh', 'swap', 'replace'])
+async def test_idle_candidate_rechecks_identity_and_age_at_detach(manager, intervening):
+    import time
+    session = await manager.get_or_create('name', -1)
+    session.last_access = time.time() - 120
+    if intervening == 'refresh':
+        current = await manager.get_or_create('name', -1)
+    elif intervening == 'swap':
+        current = session
+        current.is_swapped = True
+    else:
+        await manager.close_session('name')
+        current = await manager.get_or_create('name', -1)
+        current.last_access = time.time() - 120
+    assert await manager._close_session('name', idle_candidate=session) is None
+    assert manager._sessions['name'] is current

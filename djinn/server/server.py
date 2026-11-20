@@ -5485,6 +5485,7 @@ class DjinnServer:
             if v1_hold is not None:
                 session_publication_guard = lambda: session_mgr.request_publication_guard(v1_hold)
                 session_publication_guard.lease = v1_hold.lease
+                session_publication_guard.manager = session_mgr
             elif phase_alias in prefill_phases.union(decode_phases):
                 session_publication_guard = session_mgr.capture_request_publication_guard(
                     session_id)
