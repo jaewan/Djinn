@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 
 
 def install():
@@ -30,7 +31,8 @@ def install():
     generation = uuid.uuid4().hex
     serial = itertools.count(1)
     lock = threading.RLock()
-    arenas, identities, event_owners, final_storage = {}, {}, {}, {}
+    arenas, identities, final_storage = {}, {}, {}
+    event_owners = weakref.WeakKeyDictionary()
     current = ContextVar("observed_model_owner", default=None)
     controls = os.environ.get("DJINN_OWNERSHIP_CONTROLS")
 
@@ -204,7 +206,7 @@ def install():
         if sid and frame.f_code.co_name == "launch" and frame.f_code.co_filename == hybrid.__file__:
             with lock:
                 identity = {**arenas[sid], **identities[sid]}
-                event_owners[id(event)] = (sid, identity, *final_storage[sid])
+                event_owners[event] = (sid, identity, *final_storage[sid])
             emit("last_device_issue", sid, event_id=id(event), stream=args[0].cuda_stream)
         return result
 
@@ -214,7 +216,7 @@ def install():
     @functools.wraps(sync_event)
     def observed_join(event):
         with lock:
-            binding = event_owners.pop(id(event), None)
+            binding = event_owners.pop(event, None)
         if not binding:
             return sync_event(event)
         sid, identity, observation, storage = binding
