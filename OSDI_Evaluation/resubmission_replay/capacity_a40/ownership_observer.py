@@ -220,7 +220,7 @@ def install():
         if not binding:
             return sync_event(event)
         sid, identity, observation, storage = binding
-        if inject(sid):
+        if inject(sid) or (controls and (Path(controls) / f"{sid}.event_only").is_file()):
             emit("injected_event_join_failure", sid, **identity)
             raise RuntimeError("qualification terminal event unconfirmed")
         result = sync_event(event)
@@ -244,7 +244,7 @@ def install():
             token = current.set(sid)
             try:
                 result = synchronize()
-                emit("device_error_join_complete", sid, device=str(cuda_device),
+                emit("device_error_join_complete", sid, completion_device=str(cuda_device),
                      storage_observation=observation, live_storage={
                          key: not ref.expired() for key, ref in storage.items()}, **identity)
                 return result
