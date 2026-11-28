@@ -107,10 +107,26 @@ async def _transition(sid, phase, hold):
     store_device = torch.device(getattr(store, "device", "cpu"))
     cuda_device = store_device if store_device.type == "cuda" else None
     kv = get_kv_session_manager()
+    publication_guard = lambda: hold.manager.request_publication_guard(hold)
+    publication_guard.lease = hold.lease
+    placement = None
     try:
         hold.check()
         if phase == "IO_WAIT" and kv is not None:
-            progress["kv_bytes"] = await kv.evict_kv_to_host(sid)
+            # Bound to this hold's exact lease and epoch at entry and commit.
+            placement = await kv.park_kv_to_host(sid, publication_guard=publication_guard)
+            progress["kv_bytes"] = placement.moved_bytes
+            progress["kv_placement"] = placement.as_dict()
+            if placement.outcome in ("indeterminate", "stale"):
+                # Never launch explicit-state copies into a worker whose device
+                # completion is unknown, or on behalf of a lost incarnation.
+                progress["kv_action"] = ("kv_state_unknown" if placement.outcome == "indeterminate"
+                                         else "stale_epoch")
+                progress["persistent_state"] = {"outcome": "not_attempted"}
+                return _error("KV_PARK_INDETERMINATE" if placement.outcome == "indeterminate"
+                              else "STALE_EPOCH",
+                              f"KV placement {placement.outcome}: {placement.reason}",
+                              phase=phase, session_id=sid, progress=progress)
         hold.check()
         # This outer guard covers only the persistent mover: KV takes its own
         # guard and must never be called while this non-reentrant guard is held.
@@ -132,14 +148,19 @@ async def _transition(sid, phase, hold):
                 return _error("PHASE_TRANSITION_PARTIAL", "one or more state placements failed; completed placements remain authoritative", phase=phase, session_id=sid, progress=progress)
         hold.check()
         if phase == "COMPUTE" and kv is not None:
-            publication_guard = lambda: hold.manager.request_publication_guard(hold)
-            publication_guard.lease = hold.lease
             progress["kv_bytes"] = await kv.restore_kv_from_host(
                 sid, publication_guard=publication_guard)
         hold.check()
         residency = await kv.phase_residency(sid) if kv is not None else "absent"
         hold.check()
         progress["kv_residency"] = residency
+        if placement is not None and placement.outcome not in ("moved", "already_parked", "absent"):
+            progress["kv_action"] = {"refused": "park_refused",
+                                     "state_lost": "kv_state_missing"}.get(
+                placement.outcome, "kv_state_unknown")
+            return _error("PHASE_TRANSITION_PARTIAL",
+                          "KV placement did not reach the requested phase; completed placements remain authoritative",
+                          phase=phase, session_id=sid, progress=progress)
         moved = progress.get("kv_bytes", 0)
         target = "resident" if phase == "COMPUTE" else "swapped"
         if residency not in {"absent", target}:
@@ -156,9 +177,9 @@ async def _transition(sid, phase, hold):
                 "resident": "already_resident", "absent": "no_kv_state",
             }.get(residency, "kv_state_unknown")
         else:
-            progress["kv_action"] = ("evicted" if moved else
-                                     "no_kv_state" if residency == "absent" else
-                                     "no_resident_kv")
+            progress["kv_action"] = {"moved": "evicted", "already_parked": "already_parked",
+                                     "absent": "no_kv_state"}.get(
+                placement.outcome if placement is not None else "absent", "kv_state_unknown")
         return dict(status="ok", phase=phase, session_id=sid, epoch=hold.epoch,
                     action="parked" if phase == "IO_WAIT" else "restored", **progress)
     except Exception as exc:

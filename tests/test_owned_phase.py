@@ -8,7 +8,17 @@ from types import SimpleNamespace
 import pytest
 
 from djinn.server.owned_phase import handle_owned_phase
+from djinn.server.multi_tenant.kv_session_manager import KVPlacementResult
 import djinn.server.session_manager as leases
+
+# Typed park outcome a manager reports for each pre-existing residency.
+_PARK_FOR_RESIDENCY = {
+    'absent': KVPlacementResult('absent'),
+    'swapped': KVPlacementResult('already_parked'),
+    'resident': KVPlacementResult('refused', 'memory_limit'),
+    'missing': KVPlacementResult('state_lost', 'missing_authoritative_kv'),
+    'unknown': KVPlacementResult('state_lost', 'conflicting_kv_authority'),
+}
 
 
 @pytest.fixture
@@ -24,8 +34,10 @@ def rig(monkeypatch):
         restore_session=lambda sid: calls.append('restore') or result,
         get_parked_size_bytes=lambda sid: 16)
     class KV:
-        async def evict_kv_to_host(self, sid):
-            calls.append('kv_park'); return 8
+        async def park_kv_to_host(self, sid, *, publication_guard):
+            with publication_guard():
+                assert publication_guard.lease is manager.sessions[sid]
+            calls.append('kv_park'); return KVPlacementResult('moved', moved_bytes=8)
         async def restore_kv_from_host(self, sid, *, publication_guard):
             with publication_guard():
                 assert publication_guard.lease is manager.sessions[sid]
@@ -244,8 +256,8 @@ def test_kv_action_distinguishes_restore_from_missing_state(rig, monkeypatch):
     ('IO_WAIT', 'missing'), ('COMPUTE', 'missing'), ('IO_WAIT', 'unknown'), ('COMPUTE', 'unknown')])
 def test_unachieved_kv_placement_refuses_and_preserves_persistent_progress(rig, monkeypatch, phase, residency):
     class KV:
-        async def evict_kv_to_host(self, sid):
-            return 0
+        async def park_kv_to_host(self, sid, **kwargs):
+            return _PARK_FOR_RESIDENCY[residency]
         async def restore_kv_from_host(self, sid, **kwargs):
             return 0
         def session_residency(self, sid):
@@ -263,12 +275,12 @@ def test_unachieved_kv_placement_refuses_and_preserves_persistent_progress(rig, 
 
 
 @pytest.mark.parametrize('phase,residency,action', [('IO_WAIT', 'absent', 'no_kv_state'),
-    ('COMPUTE', 'absent', 'no_kv_state'), ('IO_WAIT', 'swapped', 'no_resident_kv'),
+    ('COMPUTE', 'absent', 'no_kv_state'), ('IO_WAIT', 'swapped', 'already_parked'),
     ('COMPUTE', 'resident', 'already_resident')])
 def test_zero_copy_already_target_or_absent_is_success(rig, monkeypatch, phase, residency, action):
     class KV:
-        async def evict_kv_to_host(self, sid):
-            return 0
+        async def park_kv_to_host(self, sid, **kwargs):
+            return _PARK_FOR_RESIDENCY[residency]
         async def restore_kv_from_host(self, sid, **kwargs):
             return 0
         def session_residency(self, sid):
@@ -317,8 +329,8 @@ def test_public_close_waits_before_releasing_any_state(rig, monkeypatch):
     released = []
     rig.store.release_session = lambda sid: released.append('persistent') or 1
     class KV:
-        async def evict_kv_to_host(self, sid):
-            return 0
+        async def park_kv_to_host(self, sid, **kwargs):
+            return KVPlacementResult('absent')
         async def close_session(self, sid):
             released.append('kv'); return 0
     kv_owner = KV()
@@ -350,3 +362,36 @@ def test_public_close_waits_before_releasing_any_state(rig, monkeypatch):
         asyncio.run(run())
     finally:
         finish.set()
+
+
+@pytest.mark.parametrize('outcome,code', [('indeterminate', 'KV_PARK_INDETERMINATE'),
+                                          ('stale', 'STALE_EPOCH')])
+def test_unsafe_kv_park_outcome_skips_persistent_copies(rig, monkeypatch, outcome, code):
+    class KV:
+        async def park_kv_to_host(self, sid, *, publication_guard):
+            return KVPlacementResult(outcome, 'injected')
+        async def phase_residency(self, sid):
+            return 'resident'
+    monkeypatch.setattr('djinn.server.multi_tenant.kv_session_manager.get_kv_session_manager', lambda: KV())
+    result = asyncio.run(handle_owned_phase(rig.server, request()))
+    assert result['status'] == 'error' and result['code'] == code
+    assert result['progress']['persistent_state'] == {'outcome': 'not_attempted'}
+    assert result['progress']['kv_placement']['outcome'] == outcome
+    assert 'park' not in rig.calls
+    assert not rig.manager.sessions['s'].resource_borrows
+
+
+def test_owned_phase_passes_hold_bound_guard_to_typed_park(rig, monkeypatch):
+    seen = []
+    class KV:
+        async def park_kv_to_host(self, sid, *, publication_guard):
+            with publication_guard():
+                seen.append((publication_guard.lease is rig.manager.sessions[sid],
+                             rig.manager.sessions[sid].epoch))
+            return KVPlacementResult('already_parked')
+        async def phase_residency(self, sid):
+            return 'swapped'
+    monkeypatch.setattr('djinn.server.multi_tenant.kv_session_manager.get_kv_session_manager', lambda: KV())
+    result = asyncio.run(handle_owned_phase(rig.server, request()))
+    assert result['status'] == 'ok' and result['kv_action'] == 'already_parked'
+    assert seen == [(True, 3)]

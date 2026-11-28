@@ -114,24 +114,45 @@ class AgentPhaseHandler(PhaseHandler):
             # never race a fire-and-forget placement transition.
             kv_manager = get_kv_session_manager()
             kv_action = "no_kv_state"
+            kv_placement = {'outcome': 'absent', 'reason': 'no_kv_manager', 'moved_bytes': 0}
             if kv_manager:
-                evicted_bytes = await kv_manager.evict_kv_to_host(session_id)
-                logger.info(f"IO_WAIT signal: completed eviction for {session_id[:12]}")
-                kv_action = "evicted" if evicted_bytes else "no_resident_kv"
+                # Typed outcome: a zero byte count never certifies absence.
+                placement = await kv_manager.park_kv_to_host(session_id)
+                kv_placement = placement.as_dict()
+                kv_action = {
+                    'moved': 'evicted', 'already_parked': 'already_parked',
+                    'absent': 'no_kv_state', 'refused': 'retained',
+                    'state_lost': 'state_lost', 'stale': 'stale_epoch',
+                }.get(placement.outcome, 'indeterminate')
+                if placement.outcome == 'indeterminate':
+                    return {
+                        'status': 'error', 'code': 'KV_PARK_INDETERMINATE',
+                        'phase': 'IO_WAIT', 'session_id': session_id[:12],
+                        'action': 'park_failed', 'kv_action': kv_action,
+                        'kv_placement': kv_placement,
+                        'persistent_state': {'outcome': 'not_attempted'},
+                        'message': 'KV placement completion is indeterminate',
+                    }
                 
             persistent_result = await asyncio.to_thread(
                 store.park_session,
                 session_id,
             )
-            if persistent_result["failed_states"]:
+            kv_failure = kv_placement['outcome'] not in ('absent', 'already_parked', 'moved')
+            if persistent_result["failed_states"] or kv_failure:
+                # Completed component placements stay authoritative; no rollback.
                 return {
                     'status': 'error',
+                    'code': {'refused': 'KV_PARK_REFUSED', 'state_lost': 'KV_STATE_LOST',
+                             'stale': 'STALE_EPOCH'}.get(kv_placement['outcome'],
+                                                         'PERSISTENT_PARK_FAILED'),
                     'phase': 'IO_WAIT',
                     'session_id': session_id[:12],
                     'action': 'park_failed',
                     'kv_action': kv_action,
+                    'kv_placement': kv_placement,
                     'persistent_state': persistent_result,
-                    'message': 'one or more persistent states could not be parked',
+                    'message': 'one or more state components could not be parked',
                 }
 
             action = (
@@ -146,6 +167,7 @@ class AgentPhaseHandler(PhaseHandler):
                 'session_id': session_id[:12],
                 'action': action,
                 'kv_action': kv_action,
+                'kv_placement': kv_placement,
                 'persistent_state': persistent_result,
             }
         

@@ -185,8 +185,10 @@ async def main():
         # **CRITICAL**: Wire semantic scheduler components together
         # Register KV manager callbacks for idle/resume events
         kv_manager = get_kv_session_manager()
-        activity_tracker.register_idle_callback(kv_manager.evict_kv_to_host)
-        activity_tracker.register_resume_callback(kv_manager.restore_kv_from_host)
+        # Session-ID-only callbacks cannot name an exact incarnation: the idle
+        # wrapper refuses lease-bound sessions and resume is left on demand.
+        activity_tracker.register_idle_callback(kv_manager.idle_park_callback)
+        activity_tracker.register_resume_callback(kv_manager.resume_restore_callback)
         
         # Start activity tracker (pass current event loop for async callbacks)
         try:
@@ -197,7 +199,7 @@ async def main():
         
         logger.info(f"   ✅ SemanticActivityTracker started (idle_threshold={args.idle_threshold_seconds}s)")
         logger.info(f"   ✅ HostSwapPool initialized ({args.host_swap_pool_gb} GB)")
-        logger.info(f"   ✅ Callbacks wired: idle→evict, resume→restore")
+        logger.info(f"   ✅ Callbacks wired: idle→typed park (unbound sessions only), resume→on-demand")
     
     # Experiment 3: Initialize breakpoint debugging components
     if args.enable_breakpoints:

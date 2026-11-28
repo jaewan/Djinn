@@ -264,11 +264,12 @@ async def test_phase_ack_waits_for_legacy_kv_transition(monkeypatch):
             pass
 
     class KV:
-        async def evict_kv_to_host(self, _session_id):
+        async def park_kv_to_host(self, _session_id):
+            from djinn.server.multi_tenant.kv_session_manager import KVPlacementResult
             events.append('evict-start')
             await __import__('asyncio').sleep(0)
             events.append('evict-complete')
-            return 128
+            return KVPlacementResult('moved', moved_bytes=128)
 
         async def restore_kv_from_host(self, _session_id):
             events.append('restore-start')

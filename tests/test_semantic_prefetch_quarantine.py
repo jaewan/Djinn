@@ -11,9 +11,10 @@ class _Manager:
         self.generation = 'old'
         self.events = []
 
-    async def evict_kv_to_host(self, sid):
+    async def park_kv_to_host(self, sid):
+        from djinn.server.multi_tenant.kv_session_manager import KVPlacementResult
         self.events.append(('park', sid, self.generation))
-        return 16
+        return KVPlacementResult('moved', moved_bytes=16)
 
     async def set_prefetch_in_progress(self, sid, value):
         self.events.append(('flag', sid, self.generation, value))

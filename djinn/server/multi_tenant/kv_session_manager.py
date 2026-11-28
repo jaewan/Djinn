@@ -927,6 +927,36 @@ class KVSessionManager:
             raise GpuCompletionUnknown(result.reason or 'KV park completion unknown')
         return result.moved_bytes
 
+    async def idle_park_callback(self, session_id: str) -> KVPlacementResult:
+        """Semantic idle callback: session ID only, emitted earlier on another thread.
+
+        It carries no lease, epoch or ticket, so it must not act on a session
+        bound to a lease (a V1 incarnation, possibly a successor of the one that
+        went idle). Those park only through the epoch-checked owned phase.
+        Unbound legacy sessions keep placement-only semantics.
+        """
+        async with self._lock:
+            sess = self._sessions.get(session_id)
+            bound = sess is not None and sess._publication_lease is not None
+        if bound:
+            result = KVPlacementResult('refused', 'requires_epoch_bound_phase',
+                                       incarnation=sess.incarnation,
+                                       content_version=sess.content_version)
+        else:
+            result = await self.park_kv_to_host(session_id)
+        logger.debug('idle park %s: %s', session_id[:12], result.outcome)
+        return result
+
+    async def resume_restore_callback(self, session_id: str) -> None:
+        """Semantic resume callback: deliberately inert.
+
+        Without an exact ticket captured at park time, a delayed resume can
+        target a successor. The request path restores on demand under its own
+        publication guard, so nothing is lost by declining here.
+        """
+        logger.debug('resume callback for %s left to on-demand restore', session_id[:12])
+        return None
+
     def _park_precheck(self, sess) -> Optional[KVPlacementResult]:
         """Classify a session that needs no copy. Caller holds self._lock."""
         from djinn.server.host_swap_pool_v2 import peek_swap_pool

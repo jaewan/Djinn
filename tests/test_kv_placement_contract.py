@@ -357,3 +357,36 @@ async def test_delayed_ticket_restore_after_close_reopen_race(env):
     assert reopened.outcome == 'moved'
     assert isinstance(stale, env.module.StaleKVParkTicket)
     assert env.manager._sessions['s'].is_swapped
+
+
+# -- Session-ID-only callbacks ---------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_idle_callback_refuses_lease_bound_session(env):
+    sess = env.add(lease=env.lease())
+    source = sess.kv_cache
+    result = await env.manager.idle_park_callback('s')
+    assert (result.outcome, result.reason) == ('refused', 'requires_epoch_bound_phase')
+    assert sess.kv_cache is source and not env.pool.swapped_sessions
+
+
+@pytest.mark.asyncio
+async def test_idle_callback_parks_unbound_legacy_session(env):
+    env.add()
+    assert (await env.manager.idle_park_callback('s')).outcome == 'moved'
+
+
+@pytest.mark.asyncio
+async def test_resume_callback_never_restores_by_session_id(env):
+    sess = env.add()
+    await env.manager.park_kv_to_host('s')
+    assert await env.manager.resume_restore_callback('s') is None
+    assert sess.is_swapped and env.pool.is_swapped('s')
+
+
+def test_server_main_wires_ticket_safe_callbacks():
+    from pathlib import Path
+    text = Path(__file__).resolve().parents[1].joinpath('djinn/server/server_main.py').read_text()
+    assert 'register_idle_callback(kv_manager.idle_park_callback)' in text
+    assert 'register_resume_callback(kv_manager.resume_restore_callback)' in text
+    assert 'register_resume_callback(kv_manager.restore_kv_from_host)' not in text
