@@ -256,12 +256,30 @@ async def test_actual_server_restore_publication_and_stale_refusal(system, monke
     class Pool:
         def get_swapped_size_bytes(self, _sid):
             return 16
-        def restore_and_copy(self, sid, device, copy_events, *, retain_mapping):
-            assert retain_mapping
+        def begin_managed_restore(self, sid):
+            return object()
+        def restore_and_copy(self, sid, device, copy_events, *, retain_mapping, restore_token):
+            assert retain_mapping and restore_token is not None
             copy_events.append(Event())
             if stale:
                 expire(system.manager, sid)
             return cache
+        def validate_managed_restore(self, sid, token, restored):
+            assert sid and token is not None and restored is not None
+
+        def finish_managed_restore(self, sid, token, publish):
+            publish()
+            owner = self
+            class Mapping:
+                @property
+                def cpu_data(self):
+                    return True
+                @cpu_data.setter
+                def cpu_data(self, _value):
+                    owner.release_session(sid)
+            return Mapping()
+        def abort_managed_restore(self, sid, token):
+            assert stale
         def release_session(self, sid):
             assert not system.manager.lock._is_owned()
             assert events == ['joined']

@@ -150,6 +150,28 @@ def installed_package(tmp_path_factory):
     return root, installed
 
 
+def test_installed_model_step_api_is_gpu_free(installed_package):
+    root, installed = installed_package
+    run_isolated('''
+import pathlib, sys, torch
+installed = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(installed))
+def forbidden(*args, **kwargs):
+    raise AssertionError('client import initialized CUDA')
+torch.cuda._lazy_init = forbidden
+import djinn
+assert 'ModelStepClient' not in vars(djinn)
+from djinn import ModelStepClient, ModelStepClientError
+assert ModelStepClient.__module__ == 'djinn.core.model_step_client'
+assert issubclass(ModelStepClientError, RuntimeError)
+assert callable(djinn.retry_model_step)
+assert callable(djinn.acknowledge_model_step_unavailable)
+assert callable(djinn.forget_model_step_session)
+assert not any(name == 'djinn.server' or name.startswith('djinn.server.') for name in sys.modules)
+assert not torch.cuda.is_initialized()
+''', installed, cwd=root)
+
+
 @pytest.mark.parametrize("generation_mode", ["off", "timers"])
 def test_installed_worker_diagnostic_hooks_do_not_require_evaluators(installed_package, generation_mode):
     root, installed = installed_package

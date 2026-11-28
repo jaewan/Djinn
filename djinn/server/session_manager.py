@@ -96,6 +96,9 @@ class SessionLease:
     epoch: Optional[int] = None
     initialization_error: Optional[str] = None
     protected_v1: bool = False
+    # A fenced semantic session cannot be mutated through an older request
+    # path that does not carry the model-step version/sequence contract.
+    model_step_protocol: bool = False
     # CLOSE-only protocol authentication survives tensor cleanup on this exact
     # bounded lease entry. It is neither execution authority nor a second
     # terminal state: successful close still requires the existing coordinator.
@@ -345,7 +348,7 @@ class SessionManager:
                 ``vmu or self._try_get_vmu()``, so ``vmu=None`` silently meant
                 "auto-detect". Whether a manager ended up VMU-bearing then
                 depended on whether anything earlier in the process had called
-                ``get_vmu()`` (constructing a HostSwapPool does), which made the
+                ``get_vmu()`` (historically also implicit in HostSwapPool), which made the
                 identical constructor call mean two different things and left
                 session ids leaking between managers. See
                 OSDI_Evaluation/KNOWN_ISSUE_TEST_ISOLATION_20260905.md.
@@ -745,7 +748,7 @@ class SessionManager:
     def admit_request(
         self, session_id: str, epoch: int, request_id: str,
         deadline_monotonic: float,
-        *, uses_vmu_arena: bool = True,
+        *, uses_vmu_arena: bool = True, model_step: bool = False,
     ) -> RequestResourceHold:
         """Atomically admit one V1 mutation and take its resource hold.
 
@@ -755,6 +758,8 @@ class SessionManager:
         """
         if type(uses_vmu_arena) is not bool:
             raise ValueError("uses_vmu_arena must be boolean")
+        if type(model_step) is not bool:
+            raise ValueError("model_step must be boolean")
         epoch = self._validate_epoch(epoch)
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("V1 requests require a non-empty session_id")
@@ -786,6 +791,8 @@ class SessionManager:
                         f"session {session_id} epoch {epoch} does not match current "
                         f"epoch {lease.epoch}"
                     )
+                if lease.protected_v1 and lease.model_step_protocol != model_step:
+                    raise RuntimeError("MODEL_STEP_PROTOCOL_MISMATCH")
 
         if lease is None or reopen:
             self.create_session(session_id=session_id, uses_vmu_arena=uses_vmu_arena)
@@ -796,6 +803,8 @@ class SessionManager:
                 raise SessionLeaseInvalid(session_id, "session_admission_closed")
             if lease.uses_vmu_arena != uses_vmu_arena:
                 raise RuntimeError("session storage ownership mismatch")
+            if lease.protected_v1 and lease.model_step_protocol != model_step:
+                raise RuntimeError("MODEL_STEP_PROTOCOL_MISMATCH")
             if reopen:
                 lease.epoch = epoch
             elif lease.epoch is None:
@@ -814,6 +823,7 @@ class SessionManager:
                 manager=self, lease=lease, epoch=epoch, request_id=request_id,
                 deadline_monotonic=deadline_monotonic,
             )
+            lease.model_step_protocol = model_step
             lease.protected_v1 = True
             lease.request_holds[request_id] = hold
             lease.resource_borrows += 1

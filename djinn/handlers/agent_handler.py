@@ -15,21 +15,10 @@ that was merely scheduled.
 import asyncio
 import logging
 from typing import Dict, Any, List
-import time
 
 from djinn.interfaces import PhaseHandler
 
 logger = logging.getLogger(__name__)
-
-
-def _handle_task_exception(task: asyncio.Task, task_name: str) -> None:
-    """Log exceptions from fire-and-forget tasks."""
-    try:
-        exc = task.exception()
-        if exc is not None:
-            logger.error(f"Background task '{task_name}' failed: {exc}", exc_info=exc)
-    except (asyncio.CancelledError, asyncio.InvalidStateError):
-        pass
 
 
 class AgentPhaseHandler(PhaseHandler):
@@ -41,7 +30,7 @@ class AgentPhaseHandler(PhaseHandler):
     - COMPUTE: GPU computation (generation, reasoning)
     
     Implements the semantic scheduler policy:
-    1. On IO_WAIT: Immediately evict KV cache, schedule proactive prefetch
+    1. On IO_WAIT: Immediately evict KV cache
     2. On COMPUTE: Restore KV cache and prepare for inference
     """
     
@@ -55,10 +44,10 @@ class AgentPhaseHandler(PhaseHandler):
                 - max_swapped_sessions: max concurrent swapped sessions
         """
         self.config = config or {}
-        # Balanced margin: 100ms (reduced from 150ms for faster prefetch)
-        # Gives restore operation enough time without being too aggressive
+        # Retain the configuration field for compatibility. It is unused
+        # until a committed-park ticket makes speculative KV prefetch safe.
         self.prefetch_margin_ms = self.config.get('prefetch_margin_ms', 100)
-        logger.info(f"AgentPhaseHandler initialized (prefetch_margin_ms={self.prefetch_margin_ms})")
+        logger.info("AgentPhaseHandler initialized (speculative KV prefetch disabled)")
     
     async def on_phase_signal(
         self,
@@ -96,10 +85,10 @@ class AgentPhaseHandler(PhaseHandler):
         Strategy:
         1. Schedule the existing specialized KV eviction path.
         2. Park explicitly persisted state and await completed placement.
-        3. If estimated_resume_ms is provided, schedule KV prefetch.
+        3. Await the caller's next COMPUTE phase for any KV restore.
         
-        This enables parking lot solution: GPU freed during tool execution,
-        pre-fetches before agent resumes.
+        This frees the GPU allocation during tool execution. Speculative KV
+        prefetch is disabled until it can bind to the exact committed park.
         """
         try:
             from djinn.server.multi_tenant.kv_session_manager import get_kv_session_manager
@@ -130,17 +119,6 @@ class AgentPhaseHandler(PhaseHandler):
                 logger.info(f"IO_WAIT signal: completed eviction for {session_id[:12]}")
                 kv_action = "evicted" if evicted_bytes else "no_resident_kv"
                 
-                # If client provided estimated resume time, schedule proactive prefetch
-                estimated_resume_ms = hints.get('estimated_resume_ms')
-                if estimated_resume_ms and estimated_resume_ms > 0:
-                    restore_delay_ms = max(0, estimated_resume_ms - self.prefetch_margin_ms)
-                    prefetch_task = asyncio.create_task(
-                        self._schedule_prefetch(session_id, restore_delay_ms, kv_manager)
-                    )
-                    prefetch_task.add_done_callback(lambda t: _handle_task_exception(t, f"prefetch:{session_id[:12]}"))
-                    logger.debug(f"Prefetch scheduled for {session_id[:12]}: "
-                               f"delay={restore_delay_ms}ms (estimated_resume={estimated_resume_ms}ms)")
-
             persistent_result = await asyncio.to_thread(
                 store.park_session,
                 session_id,
@@ -190,8 +168,7 @@ class AgentPhaseHandler(PhaseHandler):
         
         Strategy:
         1. Restore explicitly persisted state and await completed placement.
-        2. Check whether specialized KV prefetch is already in progress.
-        3. Otherwise schedule the existing KV restore path.
+        2. Restore specialized KV on demand.
         
         This ensures KV is ready for the next generation step.
         """
@@ -259,10 +236,7 @@ class AgentPhaseHandler(PhaseHandler):
             kv_manager = get_kv_session_manager()
             kv_action = "no_kv_state"
             if kv_manager:
-                # restore_kv_from_host is serialized by the manager. If a
-                # proactive prefetch is in flight, this awaits that transition
-                # and then observes an already-resident cache; otherwise it
-                # performs the restore itself.
+                # The manager serializes the on-demand KV transition.
                 try:
                     restored_bytes = await kv_manager.restore_kv_from_host(session_id)
                 except Exception as restore_exc:
@@ -324,41 +298,3 @@ class AgentPhaseHandler(PhaseHandler):
                 'session_id': session_id[:12],
                 'message': str(e)
             }
-    
-    async def _schedule_prefetch(
-        self,
-        session_id: str,
-        delay_ms: int,
-        kv_manager: Any
-    ) -> None:
-        """Schedule proactive KV restore ahead of expected compute resumption."""
-        try:
-            # Mark prefetch as in progress
-            await kv_manager.set_prefetch_in_progress(session_id, True)
-            
-            # Wait for the specified delay
-            await asyncio.sleep(delay_ms / 1000.0)
-            
-            # Perform restoration
-            start_time = time.perf_counter()
-            await kv_manager.restore_kv_from_host(session_id)
-            latency_ms = (time.perf_counter() - start_time) * 1000
-            
-            logger.debug(f"✅ Prefetch completed: {session_id[:12]} (scheduled {delay_ms}ms ahead) "
-                        f"restore_latency={latency_ms:.1f}ms")
-            
-            # Record metrics
-            from djinn.server.memory_metrics import get_metrics
-            metrics = get_metrics()
-            metrics.record_semantic_prefetch(latency_ms)
-            
-            # Clear the prefetch_in_progress flag
-            await kv_manager.set_prefetch_in_progress(session_id, False)
-        
-        except Exception as e:
-            logger.error(f"Scheduled prefetch error for {session_id[:12]}: {e}", exc_info=True)
-            # Ensure flag is cleared even on error
-            try:
-                await kv_manager.set_prefetch_in_progress(session_id, False)
-            except Exception:
-                pass

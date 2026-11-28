@@ -339,51 +339,12 @@ class SemanticActivityTracker:
             ]
     
     def schedule_prefetch(self, session_id: str) -> None:
-        """
-        TIER 2 OPTIMIZATION: Schedule proactive KV prefetch before expected resume.
-        
-        Uses estimated_resume_ms to prefetch KV cache 100ms before agent resumes,
-        hiding PCIe transfer latency behind agent's external work.
-        """
-        with self._lock:
-            activity = self._sessions.get(session_id)
-            if not activity or activity.estimated_resume_ms <= 0:
-                return
-            
-            # Schedule prefetch 100ms before expected resume
-            prefetch_delay_ms = max(0, activity.estimated_resume_ms - 100)
-            prefetch_delay_s = prefetch_delay_ms / 1000.0
-            
-            # Cancel any existing prefetch task
-            if activity.prefetch_task and not activity.prefetch_task.done():
-                activity.prefetch_task.cancel()
-            
-            # Schedule new prefetch
-            if self._event_loop:
-                try:
-                    activity.prefetch_task = self._event_loop.call_later(
-                        prefetch_delay_s,
-                        lambda: asyncio.create_task(self._execute_prefetch(session_id))
-                    )
-                    logger.info(f"📅 Scheduled prefetch for {session_id[:12]} in {prefetch_delay_ms}ms")
-                except Exception as e:
-                    logger.warning(f"Failed to schedule prefetch for {session_id[:12]}: {e}")
+        """Do not schedule by reusable session ID without a committed park ticket."""
+        logger.debug("KV prefetch disabled until an exact park ticket is available: %s", session_id[:12])
     
     async def _execute_prefetch(self, session_id: str) -> None:
-        """Execute the prefetch operation (restore KV from host to GPU)."""
-        try:
-            from .multi_tenant.kv_session_manager import get_kv_session_manager
-            kv_manager = get_kv_session_manager()
-            
-            logger.info(f"🔄 Executing prefetch for {session_id[:12]}")
-            bytes_restored = await kv_manager.restore_kv_from_host(session_id)
-            
-            if bytes_restored > 0:
-                logger.info(f"✅ Prefetch complete for {session_id[:12]}: {bytes_restored/(1024**2):.1f}MB")
-            else:
-                logger.debug(f"Prefetch skipped for {session_id[:12]} (not swapped or already restored)")
-        except Exception as e:
-            logger.error(f"Prefetch failed for {session_id[:12]}: {e}", exc_info=True)
+        """Refuse legacy unbound timers, including ones created before shutdown."""
+        logger.debug("Skipped unbound KV prefetch for %s", session_id[:12])
     
     def _invoke_callback(
         self, 

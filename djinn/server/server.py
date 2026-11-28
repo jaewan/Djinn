@@ -181,6 +181,32 @@ def _walk_v1_tensors(value, visit):
     return value
 
 
+def _model_step_metadata_footprint(response, segments):
+    """Conservatively charge retained Python objects and wire control bytes.
+
+    Tensor backing is charged by the existing output owner; count only the
+    small tensor wrappers here. Shared Python objects are counted once per
+    reply, and storage held by a memoryview is covered by that output owner.
+    """
+    total, seen = 0, set()
+    stack = [response, segments, segments.parts, segments.owners]
+    while stack:
+        value = stack.pop()
+        identity = id(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        total += sys.getsizeof(value)
+        if torch.is_tensor(value):
+            continue
+        if isinstance(value, dict):
+            stack.extend(value.keys())
+            stack.extend(value.values())
+        elif isinstance(value, (tuple, list)):
+            stack.extend(value)
+    return total
+
+
 def _v1_retained_footprint(value, plan: "_V1DetachPlan") -> tuple:
     """Bytes a retained response actually occupies, as (cuda, host).
 
@@ -414,7 +440,7 @@ def _request_private_session_kv(cache_obj):
 
 
 def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
-                     prompt_mode: str = "delta"):
+                     prompt_mode: str = "delta", strict_session: bool = False):
     """Attach authoritative KV to a continuation, reconciled against its history.
 
     A tool result commonly contains several tokens and is therefore classified
@@ -440,6 +466,10 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
     than failing; under "delta" it is simply a delta and passes through.
     """
     cache_obj = kv_session.kv_cache
+    if strict_session and "past_key_values" in inputs:
+        return _continuation_error(
+            kv_session, "SESSION_CONTEXT_UNSUPPORTED", "client_supplied_cache",
+            "cannot use a client-supplied cache in a managed session")
     # A failed first admission increments the manager's lookup counter but
     # never produces KV. Retrying it is still a first forward, not a lost
     # continuation. Older/foreign state objects lacking explicit history keep
@@ -463,6 +493,8 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
                     "KV cache for a continuation"
                 ),
             }
+        if strict_session:
+            return _reconcile_strict_session_prompt(inputs, kv_session, None, prompt_mode)
         return inputs, None
     try:
         request_cache = _request_private_session_kv(cache_obj)
@@ -479,6 +511,8 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
     # Reconciliation reads the authoritative version; model execution receives
     # only the private candidate. Failure, cancellation or refused publication
     # leaves both authoritative wrapper metadata and token history untouched.
+    if strict_session:
+        return _reconcile_strict_session_prompt(bound, kv_session, cache_obj, prompt_mode)
     return _reconcile_continuation_prompt(bound, kv_session, cache_obj, prompt_mode)
 
 
@@ -495,6 +529,78 @@ def _continuation_error(kv_session, code: str, reason: str, message: str):
         "reason": reason,
         "message": f"session {kv_session.session_id[:12]} {message}",
     }
+
+
+def _reconcile_strict_session_prompt(bound: Dict, kv_session, cache_obj,
+                                     prompt_mode: str):
+    """V1 semantic-KV contract: literal deltas or verified full prefixes.
+
+    Only single unpadded token sequences with default positions are supported.
+    Restrict the first prefill as well as later calls: token IDs alone cannot
+    verify a prefix whose mask, positions or other conditioning were different.
+    The legacy reconciliation helper remains unchanged for compatibility.
+    """
+    from .multi_tenant.kv_session_manager import kv_seq_length
+
+    if prompt_mode not in ("delta", "full"):
+        return _continuation_error(
+            kv_session, "SESSION_CONTEXT_UNSUPPORTED", "invalid_prompt_mode",
+            "requires session_prompt='delta' or 'full'")
+    allowed = {"input_ids", "attention_mask", "past_key_values"}
+    if set(bound) - allowed:
+        return _continuation_error(
+            kv_session, "SESSION_CONTEXT_UNSUPPORTED", "unsupported_conditioning",
+            "requires token IDs, an optional all-ones mask, and default positions")
+    ids = bound.get("input_ids")
+    if (not torch.is_tensor(ids) or ids.dim() != 2 or ids.shape[0] != 1
+            or ids.shape[1] < 1 or ids.dtype not in (torch.int32, torch.int64)):
+        return _continuation_error(
+            kv_session, "SESSION_CONTEXT_UNSUPPORTED", "invalid_token_shape",
+            "requires one nonempty integer token sequence")
+
+    cached_length = 0 if cache_obj is None else kv_seq_length(cache_obj)
+    if cached_length is None or cached_length < 0:
+        return _continuation_error(
+            kv_session, "SESSION_STATE_INCONSISTENT", "unknown_cache_length",
+            "has a KV cache with an unknown sequence length")
+    history = getattr(kv_session, "token_ids", None)
+    if cache_obj is not None and (history is None or getattr(kv_session, "token_ids_trusted", False)):
+        return _continuation_error(
+            kv_session, "SESSION_HISTORY_UNVERIFIABLE", "unverified_cached_prefix",
+            "cannot verify the token history of its KV cache")
+    if cache_obj is not None and history is not None:
+        if (not torch.is_tensor(history) or history.dim() != 1
+                or history.device.type != "cpu" or history.dtype != torch.int64
+                or int(history.numel()) != cached_length):
+            return _continuation_error(
+                kv_session, "SESSION_STATE_INCONSISTENT", "history_cache_length_mismatch",
+                "has token history that does not describe its KV cache")
+
+    total = int(ids.shape[1])
+    mask = bound.get("attention_mask")
+    mask_length = total if prompt_mode == "full" else cached_length + total
+    if mask is not None and (not torch.is_tensor(mask) or mask.dim() != 2
+            or tuple(mask.shape) != (1, mask_length) or not bool(torch.all(mask == 1))):
+        return _continuation_error(
+            kv_session, "SESSION_CONTEXT_UNSUPPORTED", "noncanonical_attention_mask",
+            "requires an all-ones mask covering the complete cached and new sequence")
+
+    if cache_obj is None or prompt_mode == "delta":
+        # Every supplied delta token is new, even when it echoes the history.
+        return bound, None
+    if total < cached_length or not torch.equal(
+            ids[0, :cached_length].detach().to(device="cpu", dtype=torch.int64), history):
+        return _continuation_error(
+            kv_session, "SESSION_STATE_MISMATCH", "prompt_does_not_extend_history",
+            "was sent a full prompt that does not extend its cached history")
+    if total == cached_length:
+        return _continuation_error(
+            kv_session, "CONTINUATION_EMPTY", "no_tokens_beyond_history",
+            "was sent no tokens beyond its cached history")
+    bound = dict(bound)
+    bound["input_ids"] = ids[:, cached_length:]
+    bound["_djinn_trimmed_prefix"] = cached_length
+    return bound, None
 
 
 def _reconcile_continuation_prompt(bound: Dict, kv_session, cache_obj,
@@ -752,6 +858,10 @@ class DjinnServer:
         self._execution_tombstones: Dict[tuple, float] = {}
         self._v1_requests: Dict[tuple, _V1RequestRecord] = {}
         self._v1_output_charges: Dict[tuple, tuple] = {}
+        from .model_step import ModelStepLedger
+        self._model_steps = ModelStepLedger()
+        from .capture_attempt import CaptureAttemptLedger
+        self._capture_attempts = CaptureAttemptLedger()
         self._task_lock = asyncio.Lock()
         retention_raw = os.getenv("DJINN_EXECUTION_RESULT_RETENTION_SECONDS", "60")
         try:
@@ -1584,6 +1694,21 @@ class DjinnServer:
                         self._close_v1_session(sid, epoch, expected_lease=lease),
                         timeout=remaining,
                     )
+                # Model-step replies have ownership independent of their
+                # sessions. A transport still reading one must finish before
+                # shutdown is allowed to drain its accounting.
+                for step in self._model_step_ledger().records():
+                    if step.senders:
+                        raise RuntimeError('model-step response transport is still active')
+                    if step.expiry is not None:
+                        step.expiry.cancel()
+                    self._retire_model_step(step)
+                for attempt in self._capture_attempt_ledger().records():
+                    if attempt.senders:
+                        raise RuntimeError('capture-attempt response transport is still active')
+                    if attempt.expiry is not None:
+                        attempt.expiry.cancel()
+                    self._retire_capture_attempt(attempt)
                 # Bounded, not uninterruptible: shutdown has a deadline, and a
                 # stuck release must not hold the process open past it. A cancel
                 # landing mid-loop strands the charges after it -- acceptable at
@@ -2003,6 +2128,17 @@ class DjinnServer:
                                 self._normalize_qos_metadata(request, exec_options)
                                 self._ensure_request_id(request)
                                 self._attach_stage_metadata(request, exec_options)
+                                if msg_type == MessageType.EXECUTE_MODEL and any(
+                                        key in exec_options for key in ('model_step', 'capture_attempt')):
+                                    import hashlib
+                                    # Retries resend the exact serialized request;
+                                    # compare the actual ingress bytes, not a
+                                    # caller-supplied or partial input digest.
+                                    digest = hashlib.sha256(request_bytes).hexdigest()
+                                    if 'model_step' in exec_options:
+                                        request['_model_step_digest'] = digest
+                                    if 'capture_attempt' in exec_options:
+                                        request['_capture_attempt_digest'] = digest
                                 logger.info("✅ Binary protocol request deserialized successfully")
                             
                             # Store request for keep-alive decision
@@ -2016,6 +2152,10 @@ class DjinnServer:
                         if profile_ingress:
                             deserialize_started_ns = time.perf_counter_ns()
                         request = SecureSerializer.deserialize_request(request_bytes)
+                        if msg_type == MessageType.EXECUTE_MODEL and any(
+                                k in request for k in ('model_step', '_model_step', '_model_step_digest',
+                                                       'capture_attempt', '_capture_attempt', '_capture_attempt_digest')):
+                            raise ValueError('replayable model execution requires the binary model protocol')
                         if (profile_ingress
                                 and type(request.get("_profile_tag")) is str):
                             completed_ns = time.perf_counter_ns()
@@ -2391,12 +2531,16 @@ class DjinnServer:
                     if response.get('epoch') is not None:
                         metrics['epoch'] = response['epoch']
                     status = response.get('status', 'success')
-                    response_bytes = ModelExecutionSerializer.serialize_execute_response_segments(
-                        result=result,
-                        metrics=metrics,
-                        status=status,
-                        message=response.get('message')
-                    )
+                    response_bytes = request.get('_model_step_segments')
+                    if response_bytes is None:
+                        response_bytes = request.get('_capture_attempt_segments')
+                    if response_bytes is None:
+                        response_bytes = ModelExecutionSerializer.serialize_execute_response_segments(
+                            result=result,
+                            metrics=metrics,
+                            status=status,
+                            message=response.get('message')
+                        )
                     logger.info("✅ Response serialized using binary protocol (EXECUTE_MODEL)")
                 elif msg_type == MessageType.EXECUTE_WITH_BREAKPOINT:
                     # Use pre-serialized binary response from handler
@@ -2539,6 +2683,14 @@ class DjinnServer:
                 logger.error(f"Failed to send error response: {send_error}")
                 # Connection might be closed, but we tried
         finally:
+            step_send = (request.get('_model_step_send')
+                         if isinstance(request, dict) else None)
+            if step_send is not None:
+                self._release_model_step_borrow(step_send)
+            capture_send = (request.get('_capture_attempt_send')
+                            if isinstance(request, dict) else None)
+            if capture_send is not None:
+                self._release_capture_attempt_borrow(capture_send)
             deferred = (request.get('_v1_transport_release_key')
                         if isinstance(request, dict) else None)
             if deferred is not None:
@@ -3123,6 +3275,24 @@ class DjinnServer:
                     return self._v1_error(
                         'REQUEST_LIFETIME_SESSION_BUSY',
                         'V1 FENCE requires a live quiescent session')
+                if lease.model_step_protocol and epoch != lease.epoch:
+                    return self._v1_error(
+                        'MODEL_STEP_FENCE_UNSUPPORTED',
+                        'close and reopen a model-step session to advance its epoch')
+                capture_ledger = getattr(self, '_capture_attempts', None)
+                if (epoch != lease.epoch and capture_ledger is not None and
+                        capture_ledger.current_for(session_id, lease.epoch) is not None):
+                    return self._v1_error(
+                        'CAPTURE_ATTEMPT_FENCE_UNSUPPORTED',
+                        'close and reopen a protected capture session to advance its epoch')
+                # The quiescence/protocol check and epoch update must be one
+                # manager-locked transition, so a new request cannot be
+                # admitted between the check and the fence.
+                error = self._accept_request_epoch(request, session_id)
+                if error is not None:
+                    return error
+                current = lease.epoch
+            return {'status': 'success', 'session_id': session_id, 'epoch': current}
         error = self._accept_request_epoch(request, session_id)
         if error is not None:
             return error
@@ -4290,6 +4460,10 @@ class DjinnServer:
     def _normalize_qos_metadata(self, request: Dict, extras: Optional[Dict[str, Any]] = None) -> None:
         """Normalize QoS hints and semantic hints provided by client metadata."""
         extras = extras or {}
+        if request_lifetime_v1_enabled():
+            for key in ('_session_prompt', '_execution_phase'):
+                if key in request or key in extras:
+                    raise ValueError(f"{key} is reserved; use its public spelling")
         raw_qos = extras.get('qos_class') or request.get('_qos_class') or request.get('qos_class')
         if raw_qos:
             request['_qos_class'] = str(raw_qos).strip().lower()
@@ -4309,7 +4483,14 @@ class DjinnServer:
             request['_request_timeout_ms'] = request_timeout
         
         # Phase 3: Extract semantic hints from extras or request
-        execution_phase = extras.get('execution_phase') or request.get('execution_phase')
+        if request_lifetime_v1_enabled():
+            supplied_phase = 'execution_phase' in extras or 'execution_phase' in request
+            execution_phase = (extras['execution_phase'] if 'execution_phase' in extras
+                               else request.get('execution_phase'))
+            if supplied_phase and (not isinstance(execution_phase, str) or not execution_phase.strip()):
+                raise ValueError('execution_phase must be a nonempty string')
+        else:
+            execution_phase = extras.get('execution_phase') or request.get('execution_phase')
         if execution_phase:
             request['_execution_phase'] = str(execution_phase).strip().lower()
         
@@ -4376,10 +4557,19 @@ class DjinnServer:
 
         # What the client claims its prompt contains on a continuation:
         # "delta" (new tokens only -- the historical default) or "full" (the
-        # whole conversation every turn). The server reconciles either way;
-        # this only decides whether a prompt that does NOT extend the session's
-        # history is a mismatch to refuse or just a delta to pass through.
-        prompt_mode = extras.get('session_prompt') or request.get('session_prompt')
+        # whole conversation every turn). V1 treats deltas literally and
+        # validates full prefixes; compatibility mode retains its old heuristic.
+        if request_lifetime_v1_enabled():
+            # Only the normalized public field may select the V1 contract;
+            # rejecting an old internal spelling avoids silently interpreting
+            # a previously full-prompt request as a literal delta.
+            supplied = 'session_prompt' in extras or 'session_prompt' in request
+            prompt_mode = (extras['session_prompt'] if 'session_prompt' in extras
+                           else request.get('session_prompt'))
+            if supplied and prompt_mode is None:
+                raise ValueError("session_prompt must be 'delta' or 'full', not null")
+        else:
+            prompt_mode = extras.get('session_prompt') or request.get('session_prompt')
         if prompt_mode is not None:
             normalized = str(prompt_mode).strip().lower()
             if normalized not in ('delta', 'full'):
@@ -4412,6 +4602,10 @@ class DjinnServer:
             request['_async_mode'] = bool(extras.get('async_mode'))
         if extras.get('epoch') is not None:
             request['epoch'] = extras.get('epoch')
+        if 'model_step' in extras:
+            request['_model_step'] = extras['model_step']
+        if 'capture_attempt' in extras:
+            request['_capture_attempt'] = extras['capture_attempt']
         if extras.get('_worker_id') is not None:
             request['_worker_id'] = extras.get('_worker_id')
         # djinn.capture_activation / djinn.patch_activation directives. Each names
@@ -4887,6 +5081,9 @@ class DjinnServer:
             raise
         finally:
             from .completion_safe_launch import quarantine_if_completion_unknown
+            compact_output = request.pop('_compact_host_output', None)
+            if compact_output is not None and not quarantine_if_completion_unknown(compact_output):
+                compact_output.release()
             host_output = request.pop('_cohort_host_output', None)
             if host_output is not None and not quarantine_if_completion_unknown(host_output):
                 host_output.release()
@@ -4984,6 +5181,8 @@ class DjinnServer:
         if finished is not None and finished.phase2_done.is_set():
             if finished.phase2_error is not None:
                 raise finished.phase2_error
+            if getattr(self, '_capture_attempts', None) is not None:
+                self._retire_capture_session(lease, epoch)
             return empty
 
         # Declare the cause before cancelling anything: an executing request
@@ -5060,6 +5259,8 @@ class DjinnServer:
                 # turn an unrelated request's fate into this CLOSE's fate.
                 await asyncio.gather(
                     asyncio.shield(elected.owner), return_exceptions=True)
+            if getattr(self, '_capture_attempts', None) is not None:
+                self._retire_capture_session(lease, epoch)
         return result
 
     async def _close_session_resources_impl(
@@ -5433,7 +5634,7 @@ class DjinnServer:
             session_mgr = get_session_manager()
             v1_hold = request.get('_v1_hold')
             # For semantic phases, reuse client-provided session_id to persist state
-            phase_alias = (execution_phase or "").lower()
+            phase_alias = (execution_phase or "").strip().lower()
             decode_phases = {'decode', 'llm_decode'}
             prefill_phases = {'prefill', 'llm_prefill'}
             
@@ -5512,6 +5713,10 @@ class DjinnServer:
                     session_id, gpu_index, publication_guard=session_publication_guard)
                 if v1_hold is not None:
                     with session_publication_guard():
+                        step = request.get('_model_step_record')
+                        if step is not None and kv_session.content_version != step.identity.base_version:
+                            return self._v1_error('MODEL_STEP_VERSION_CONFLICT',
+                                'KV version differs from the expected step version')
                         identity = (fingerprint, request.get('tenant_id', 'default'))
                         previous = getattr(kv_session, '_v1_model_owner', None)
                         if previous is not None and previous != identity:
@@ -5669,6 +5874,7 @@ class DjinnServer:
                     kv_session,
                     restore_attempted=restore_task is not None,
                     prompt_mode=request.get('_session_prompt', 'delta'),
+                    strict_session=request_lifetime_v1_enabled(),
                 )
                 if inputs is not None:
                     # The reconciliation's own metadata must never reach the
@@ -5753,6 +5959,9 @@ class DjinnServer:
 
             # Execute via HybridExecutor
             executor = get_hybrid_executor()
+            if request.get('_model_step_record') is not None and type(executor) is not HybridExecutor:
+                return self._v1_error('MODEL_STEP_UNSUPPORTED',
+                    'model-step replay requires the qualified native executor')
 
             class _HbmSafetyRejection(Exception):
                 """Raised inside _run_forward when free HBM is below the
@@ -5820,7 +6029,16 @@ class DjinnServer:
                                 session_id=session_id,
                                 return_lazy=False,
                                 execution_phase=execution_phase,
+                                **({'compact_last_logits': True}
+                                   if type(executor) is HybridExecutor
+                                   and v1_hold is not None
+                                   and request.get('_logits_reduction') == 'last_token'
+                                   and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
+                                   else {}),
                             )
+                        compact_host_output = getattr(measured, '_compact_output_lease', None)
+                        if compact_host_output is not None:
+                            request['_compact_host_output'] = compact_host_output
                         controller.observe_workspace(
                             execution_phase,
                             int(max(0.0, measured.memory_peak_mb) * 1024**2),
@@ -5864,20 +6082,60 @@ class DjinnServer:
             with session_publication_guard():
                 pass  # Also covers outputs without an extracted KV cache.
 
-            if kv_manager and execution_phase in ('prefill', 'llm_prefill', 'decode', 'llm_decode'):
+            if kv_manager and phase_alias in prefill_phases.union(decode_phases):
                 kv_cache = self._extract_past_key_values(execution_result)
                 if kv_cache is not None:
                     try:
+                        absorbed = self._absorbed_token_ids(
+                            kv_session, inputs, execution_result, kv_cache,
+                            reconciliation=reconciliation)
+                        if v1_hold is not None:
+                            from .multi_tenant.kv_session_manager import kv_seq_length
+                            # Publication must establish a reusable cache and an
+                            # exact history, not merely report successful logits.
+                            # The returned wrapper is only a validation probe;
+                            # the completion receipt remains bound to kv_cache.
+                            _request_private_session_kv(kv_cache)
+                            covered = kv_seq_length(kv_cache)
+                            pairs = (list(kv_cache) if type(kv_cache) is tuple else
+                                     list(zip(kv_cache.key_cache, kv_cache.value_cache)))
+                            config = getattr(model, 'config', None)
+                            expected_layers = getattr(config, 'num_hidden_layers', None)
+                            if expected_layers is None:
+                                expected_layers = getattr(config, 'n_layer', None)
+                            if (type(expected_layers) is not int or expected_layers <= 0
+                                    or len(pairs) != expected_layers):
+                                raise ValueError('semantic KV output has an unsupported or incomplete layer count')
+                            attention_heads = getattr(config, 'num_attention_heads', None)
+                            kv_heads = getattr(config, 'num_key_value_heads', attention_heads)
+                            hidden_size = getattr(config, 'hidden_size', None)
+                            head_dim = getattr(config, 'head_dim', None)
+                            if head_dim is None and type(hidden_size) is int and type(attention_heads) is int and attention_heads > 0:
+                                head_dim = hidden_size // attention_heads
+                            if any(
+                                key.ndim != 4 or key.shape[0] != 1 or value.shape != key.shape
+                                or value.device != key.device or value.dtype != key.dtype
+                                or key.shape[-2] != covered
+                                or (type(kv_heads) is int and key.shape[1] != kv_heads)
+                                or (type(head_dim) is int and key.shape[-1] != head_dim)
+                                for key, value in pairs
+                            ):
+                                raise ValueError('semantic KV layers have inconsistent geometry')
+                            if (type(kv_cache) is not tuple
+                                    and getattr(kv_cache, '_seen_tokens', covered) != covered):
+                                raise ValueError('semantic KV token counter does not match its length')
+                            if (covered is None or covered <= 0 or absorbed is None
+                                    or int(absorbed.numel()) != covered):
+                                raise ValueError('semantic KV output has no verifiable nonempty history')
                         await kv_manager.update_kv(
                             session_id, kv_cache,
                             publication_guard=session_publication_guard,
                             expected_identity=kv_publication_identity,
                             completed_state=completed_kv_state,
-                            absorbed_token_ids=self._absorbed_token_ids(
-                                kv_session, inputs, execution_result, kv_cache,
-                                reconciliation=reconciliation),
+                            absorbed_token_ids=absorbed,
                             history_trusted=bool(
                                 reconciliation.get('_djinn_history_trusted')),
+                            model_step=request.get('_model_step_record'),
                             **({'retention_policy': self.tenant_resource_policy,
                                 'tenant_id': request.get('tenant_id', 'default')}
                                if v1_hold is not None else {}))
@@ -5891,6 +6149,10 @@ class DjinnServer:
                             return self._v1_error('KV_PUBLICATION_REFUSED', str(e))
                         logger.warning(f"⚠️ Failed to store KV cache: {e}")
                 else:
+                    if v1_hold is not None:
+                        return self._v1_error(
+                            'KV_PUBLICATION_REFUSED',
+                            'stateful semantic execution produced no KV cache')
                     logger.debug(f"⚠️ No KV cache found in execution result for session {session_id[:12]}")
             
             # ✅ CRITICAL FIX: Register activity REGARDLESS of KV extraction success
@@ -5935,6 +6197,12 @@ class DjinnServer:
                 result_descriptor,
                 request.get('_logits_reduction'),
             )
+            original_length = getattr(execution_metrics, '_compact_original_sequence_length', None)
+            if original_length is not None:
+                if (not result_descriptor or result_descriptor.get('payload_field') != 'logits'
+                        or result_descriptor.get('payload_reduction') != 'last_token'):
+                    raise RuntimeError('compact logits lost their response descriptor')
+                result_descriptor['original_sequence_length'] = original_length
             vmu_stats = get_vmu().get_stats()
             
             # INSTRUMENTATION: Extract queue latency from request metadata
@@ -6006,6 +6274,9 @@ class DjinnServer:
             from .qos.decode_coordinator import CohortAborted
             if isinstance(e, CohortAborted):
                 return {'status': 'error', 'code': e.code, 'message': str(e)}
+            from djinn.backend.runtime.host_memory import HostMemoryRejected
+            if isinstance(e, HostMemoryRejected):
+                return self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(e))
             logger.error(f"Model execution failed: {e}")
             import traceback
             logger.error(f"Traceback:\n{traceback.format_exc()}")
@@ -6282,6 +6553,171 @@ class DjinnServer:
         return {'status': 'error', 'code': code,
                 'reason': code.lower(), 'message': message, **fields}
 
+    def _model_step_ledger(self):
+        # __new__-constructed test workers use the same bounded implementation.
+        if not hasattr(self, '_model_steps'):
+            from .model_step import ModelStepLedger
+            self._model_steps = ModelStepLedger()
+        return self._model_steps
+
+    def _capture_attempt_ledger(self):
+        if not hasattr(self, '_capture_attempts'):
+            from .capture_attempt import CaptureAttemptLedger
+            self._capture_attempts = CaptureAttemptLedger()
+        return self._capture_attempts
+
+    def _release_model_step_retired(self, retired):
+        if retired is None:
+            return
+        key, response, segments, metadata_lease = retired
+        # Keep response and segment owners alive until after the ledger lock has
+        # been released; destructors must not run under metadata locks.
+        if key is not None:
+            asyncio.create_task(self._release_v1_output_charge(key))
+        if metadata_lease is not None:
+            metadata_lease.release()
+
+    def _release_model_step_borrow(self, record):
+        self._release_model_step_retired(
+            self._model_step_ledger().release_borrow(record))
+
+    def _retire_model_step(self, record):
+        self._release_model_step_retired(self._model_step_ledger().retire(record))
+
+    def _release_capture_attempt_borrow(self, record):
+        self._release_model_step_retired(self._capture_attempt_ledger().release_borrow(record))
+
+    def _retire_capture_attempt(self, record):
+        self._release_model_step_retired(self._capture_attempt_ledger().retire(record))
+
+    def _retire_capture_session(self, lease, epoch):
+        record = self._capture_attempt_ledger().current_for(lease.session_id, epoch)
+        if record is not None and record.terminal and getattr(record, '_capture_lease', None) is lease:
+            if record.expiry is not None:
+                record.expiry.cancel()
+            self._retire_capture_attempt(record)
+
+    def _schedule_model_step_expiry(self, record):
+        async def expire():
+            await asyncio.sleep(self.execution_result_retention_seconds)
+            self._retire_model_step(record)
+        coroutine = expire()
+        try:
+            record.expiry = asyncio.create_task(coroutine)
+        except Exception:
+            coroutine.close()
+            # Keep the charged payload if the optional timer cannot start.
+            logger.exception('Model-step retention timer unavailable')
+
+    def _schedule_capture_attempt_expiry(self, record):
+        async def expire():
+            await asyncio.sleep(self.execution_result_retention_seconds)
+            self._retire_capture_attempt(record)
+        coroutine = expire()
+        try:
+            record.expiry = asyncio.create_task(coroutine)
+        except Exception:
+            coroutine.close()
+            logger.exception('Capture-attempt retention timer unavailable')
+
+    @staticmethod
+    def _model_step_metrics(record):
+        return {
+            'worker_epoch': record.identity.worker_epoch,
+            'sequence': record.identity.sequence,
+            'base_version': record.identity.base_version,
+            'version': record.state.version,
+            'effect': 'committed' if record.committed else 'not_committed',
+        }
+
+    def _finish_model_step(self, request, record, result, *, send=True):
+        return self._finish_replayable_attempt(request, record, result, kind='model_step', send=send)
+
+    def _finish_capture_attempt(self, request, record, result, *, send=True):
+        return self._finish_replayable_attempt(request, record, result, kind='capture_attempt', send=send)
+
+    def _finish_replayable_attempt(self, request, record, result, *, kind, send=True):
+        """Retain a bounded response without relabeling an already committed effect."""
+        from djinn.core.model_execution_serializer import ModelExecutionSerializer
+        if kind == 'model_step':
+            ledger, prefix = self._model_step_ledger(), 'MODEL_STEP'
+            schedule = self._schedule_model_step_expiry
+        elif kind == 'capture_attempt':
+            ledger, prefix = self._capture_attempt_ledger(), 'CAPTURE_ATTEMPT'
+            schedule = self._schedule_capture_attempt_expiry
+        else:  # pragma: no cover - internal caller bug
+            raise ValueError('unknown replayable attempt type')
+        if not isinstance(result, dict):
+            message = 'model step did not produce a response' if kind == 'model_step' else 'capture did not produce a response'
+            result = self._v1_error(prefix + '_RESULT_UNAVAILABLE', message)
+        result = dict(result)
+        if result.get('status', 'success') == 'success' and not record.committed:
+            message = ('semantic step produced no committed KV transition' if kind == 'model_step'
+                       else 'capture produced no committed transition')
+            result = self._v1_error(prefix + '_NOT_COMMITTED', message)
+        metrics = dict(result.get('metrics') or {})
+        metrics[kind] = self._model_step_metrics(record)
+        result['metrics'] = metrics
+
+        def encode(value):
+            metadata = dict(value.get('metrics') or {})
+            if value.get('code'):
+                metadata['error_code'] = value['code']
+            if value.get('reason'):
+                metadata['error_reason'] = value['reason']
+            # The segmented serializer may allocate for non-contiguous values.
+            # Until those copies are pre-admitted, only already-owned contiguous
+            # response tensors are eligible for replay.
+            tensors = []
+            _walk_v1_tensors(value.get('result'), lambda tensor: tensors.append(tensor))
+            if any(t.device.type != 'cpu' or not t.is_contiguous()
+                   or t.is_conj() or t.is_neg() for t in tensors):
+                raise ValueError('replay requires completed contiguous CPU outputs')
+            return ModelExecutionSerializer.serialize_execute_response_segments(
+                result=value.get('result'), metrics=metadata,
+                status=value.get('status', 'success'), message=value.get('message'))
+
+        try:
+            segments = encode(result)
+        except Exception as exc:
+            result = self._v1_error(
+                prefix + ('_OUTPUT_UNAVAILABLE' if record.committed else '_RESULT_UNAVAILABLE'),
+                f'response could not be retained: {exc}')
+            result['metrics'] = {kind: self._model_step_metrics(record)}
+            try:
+                segments = encode(result)
+            except Exception:
+                # Even a broken serializer cannot erase the state transition or
+                # leave the close coordinator waiting for a terminal outcome.
+                ledger.finish(record, None, None, None)
+                return result
+        from djinn.backend.runtime.host_memory import HostMemoryRejected, get_host_memory_budget
+        # Tensor storage is already charged by the V1 output owner. Keep the
+        # independently allocated immutable wire metadata charged as well.
+        metadata_bytes = _model_step_metadata_footprint(result, segments)
+        try:
+            metadata_lease = get_host_memory_budget().reserve(
+                kind, 'retained_wire_metadata', metadata_bytes)
+        except HostMemoryRejected:
+            # The effect marker is still sufficient to prevent replay. The
+            # short error is sent by the ordinary transport, not retained.
+            result = self._v1_error(prefix + '_OUTPUT_UNAVAILABLE',
+                'response retention budget was exhausted')
+            result['metrics'] = {kind: self._model_step_metrics(record)}
+            ledger.finish(record, None, None, None)
+            return result
+        key = request.get('_v1_record_key')
+        retained_key = (key if result.get('result') is not None
+                        and key in getattr(self, '_v1_output_charges', {}) else None)
+        ledger.finish(record, result, segments, retained_key, metadata_lease)
+        schedule(record)
+        if send and request.get('_v1_transport_owned'):
+            if not ledger.borrow(record):
+                raise RuntimeError('attempt response was retired before initial transport')
+            request['_' + kind + '_send'] = record
+            request['_' + kind + '_segments'] = segments
+        return result
+
     def _validate_v1_request(self, request: Dict):
         """Normalize the selected profile before legacy epoch mutation."""
         supplied = request.get('session_id')
@@ -6297,6 +6733,13 @@ class DjinnServer:
         if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
             return None, None, self._v1_error(
                 'INVALID_EPOCH', 'V1 execution requires a non-negative integer epoch')
+        phase = request.get('_execution_phase')
+        phase = phase.strip().lower() if isinstance(phase, str) else ''
+        if request.get('_session_prompt') is not None and phase not in {
+                'prefill', 'decode', 'llm_prefill', 'llm_decode'}:
+            return None, None, self._v1_error(
+                'SESSION_PHASE_REQUIRED',
+                'session_prompt requires a supported semantic KV execution phase')
         continuation = request.get('_continuation')
         if continuation is not None:
             from .continuation_contract import ContinuationError, validate_request
@@ -6455,6 +6898,26 @@ class DjinnServer:
             # refusal and has no session mutation to publish.
             if not isinstance(result, dict) or result.get('status') == 'success':
                 record.hold.check()
+            attempt = request.get('_capture_attempt_record')
+            if attempt is not None and isinstance(result, dict) and result.get('status') == 'success':
+                pending = request.get('_v1_pending_capture')
+                continuation = (result.get('metrics') or {}).get('continuation') or {}
+                if pending is None or continuation.get('handle') != pending:
+                    result = self._v1_error('CAPTURE_ATTEMPT_NOT_COMMITTED',
+                        'successful capture did not report its request-owned handle')
+                else:
+                    from .model_step import ModelStepError
+                    from .capture_attempt import capture_error
+                    try:
+                        # The captured state is complete and passed output
+                        # admission. Bind the attempt effect to the same exact
+                        # live incarnation before relinquishing the hold.
+                        with get_session_manager().request_publication_guard(record.hold):
+                            attempt.validate_publication(attempt.identity.base_version)
+                            attempt.committed_publication(attempt.identity.base_version + 1)
+                    except ModelStepError as exc:
+                        error = capture_error(exc)
+                        result = self._v1_error(error.code, str(error))
         except V1OutputAdmissionRefused as exc:
             # The work itself succeeded; only its retained output was refused.
             # That is a typed refusal, not an unhandled server fault.
@@ -6539,12 +7002,111 @@ class DjinnServer:
         if error is not None:
             return error
         async_mode = bool(request.get('_async_mode', False))
+        profile = getattr(self, '_deployment_profile', None)
+        phase = request.get('_execution_phase')
+        if (getattr(profile, 'name', None) == 'model-v1'
+                and os.environ.get('DJINN_MODEL_STEP_REQUIRED', '1') == '1'
+                and phase in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}
+                and '_model_step' not in request):
+            return self._v1_error('MODEL_STEP_REQUIRED',
+                'semantic KV requires the negotiated model-step client')
+        step_identity = None
+        step_record = None
+        step_digest = None
+        capture_identity = None
+        capture_record = None
+        capture_digest = None
+        if '_model_step' in request and '_capture_attempt' in request:
+            return self._v1_error('CAPTURE_ATTEMPT_UNSUPPORTED',
+                'semantic model steps and generic capture attempts cannot be combined')
+        if '_model_step' in request:
+            from .model_step import ModelStepError, ModelStepIdentity
+            reporter = getattr(self, '_resource_reporter', None)
+            if (async_mode or not request.get('_binary_protocol')
+                    or getattr(profile, 'name', None) != 'model-v1'
+                    or phase not in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}
+                    or request.get('_session_prompt') not in {'delta', 'full'}
+                    or request.get('_session_finalize')
+                    or reporter is None):
+                return self._v1_error('MODEL_STEP_UNSUPPORTED',
+                    'model_step requires synchronous binary semantic KV with an explicit prompt mode')
+            step_digest = request.get('_model_step_digest')
+            if not isinstance(step_digest, str) or len(step_digest) != 64:
+                return self._v1_error('MODEL_STEP_INVALID', 'model-step ingress digest is unavailable')
+            try:
+                step_identity = ModelStepIdentity.parse(
+                    request['_model_step'], session_id, epoch, reporter.process_epoch)
+                disposition, prior = self._model_step_ledger().inspect(step_identity, step_digest)
+            except ModelStepError as exc:
+                return self._v1_error(exc.code, str(exc))
+            if disposition == 'pending':
+                return self._v1_error('MODEL_STEP_PENDING', 'the original attempt is still running')
+            if disposition == 'expired':
+                result = self._v1_error('MODEL_STEP_RESULT_EXPIRED',
+                    'the attempt completed but its retained response expired')
+                result['metrics'] = {'model_step': self._model_step_metrics(prior)}
+                return result
+            if disposition == 'replay':
+                if request.get('_v1_transport_owned'):
+                    if not self._model_step_ledger().borrow(prior):
+                        return self._v1_error('MODEL_STEP_RESULT_EXPIRED', 'the retained response expired')
+                    request['_model_step_send'] = prior
+                    request['_model_step_segments'] = prior.segments
+                return dict(prior.response)
+        if '_capture_attempt' in request:
+            from .model_step import ModelStepError
+            from .capture_attempt import parse_identity, capture_error
+            reporter = getattr(self, '_resource_reporter', None)
+            continuation = request.get('_continuation') or {}
+            if (async_mode or not request.get('_binary_protocol')
+                    or getattr(profile, 'name', None) != 'model-v1'
+                    or phase != 'generic' or continuation.get('op') != 'capture'
+                    or request.get('_session_finalize') or reporter is None):
+                return self._v1_error('CAPTURE_ATTEMPT_UNSUPPORTED',
+                    'capture attempts require synchronous binary model-v1 generic capture')
+            capture_digest = request.get('_capture_attempt_digest')
+            if not isinstance(capture_digest, str) or len(capture_digest) != 64:
+                return self._v1_error('CAPTURE_ATTEMPT_INVALID', 'capture ingress digest is unavailable')
+            try:
+                capture_identity = parse_identity(request['_capture_attempt'], session_id, epoch,
+                                                  reporter.process_epoch)
+                disposition, prior = self._capture_attempt_ledger().inspect(capture_identity, capture_digest)
+            except ModelStepError as exc:
+                error = capture_error(exc)
+                return self._v1_error(error.code, str(error))
+            if disposition != 'new':
+                manager = get_session_manager()
+                with manager.lock:
+                    lease = getattr(prior, '_capture_lease', None)
+                    live = (lease is not None and manager.sessions.get(session_id) is lease
+                            and lease.epoch == epoch and lease.is_alive)
+                if not live:
+                    result = self._v1_error('CAPTURE_ATTEMPT_SESSION_CLOSED',
+                        'the captured handle no longer belongs to a live session')
+                    result['metrics'] = {'capture_attempt': self._model_step_metrics(prior)}
+                    return result
+            if disposition == 'pending':
+                return self._v1_error('CAPTURE_ATTEMPT_PENDING', 'the original capture is still running')
+            if disposition == 'expired':
+                result = self._v1_error('CAPTURE_ATTEMPT_RESULT_EXPIRED',
+                    'the capture completed but its retained response expired')
+                result['metrics'] = {'capture_attempt': self._model_step_metrics(prior)}
+                return result
+            if disposition == 'replay':
+                if request.get('_v1_transport_owned'):
+                    if not self._capture_attempt_ledger().borrow(prior):
+                        return self._v1_error('CAPTURE_ATTEMPT_RESULT_EXPIRED', 'the retained response expired')
+                    request['_capture_attempt_send'] = prior
+                    request['_capture_attempt_segments'] = prior.segments
+                return dict(prior.response)
         execution_id = request.get('execution_id') if async_mode else None
         if async_mode and (not isinstance(execution_id, str) or not execution_id):
             return self._v1_error(
                 'INVALID_EXECUTION_ID',
                 'async execution requires a non-empty caller-supplied execution_id')
-        logical_id = execution_id or request.get('_request_id') or uuid.uuid4().hex
+        logical_id = (f'model-step-{step_identity.sequence}' if step_identity is not None
+                      else f'capture-attempt-{capture_identity.sequence}' if capture_identity is not None
+                      else execution_id or request.get('_request_id') or uuid.uuid4().hex)
         key = (session_id, epoch, logical_id)
         if not hasattr(self, '_v1_requests'):
             self._v1_requests = {}
@@ -6582,12 +7144,47 @@ class DjinnServer:
         try:
             deadline = self._v1_deadline(request)
             hold = get_session_manager().admit_request(
-                session_id, epoch, logical_id, deadline)
+                session_id, epoch, logical_id, deadline,
+                **({'model_step': True} if step_identity is not None else {}))
         except Exception as exc:
             code = 'STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError' else 'REQUEST_ADMISSION_REFUSED'
             return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
         record = _V1RequestRecord(key=key, hold=hold)
         request['_v1_record_key'] = key
+        if step_identity is not None:
+            from .model_step import ModelStepError
+            try:
+                step_record, previous = self._model_step_ledger().begin(step_identity, step_digest)
+            except ModelStepError as exc:
+                hold.release()
+                return self._v1_error(exc.code, str(exc))
+            request['_model_step_record'] = step_record
+            if previous is not None:
+                if previous.expiry is not None:
+                    previous.expiry.cancel()
+                self._retire_model_step(previous)
+        if capture_identity is not None:
+            from .model_step import ModelStepError
+            from .capture_attempt import capture_error
+            try:
+                capture_record, previous = self._capture_attempt_ledger().begin(capture_identity, capture_digest)
+            except ModelStepError as exc:
+                hold.release()
+                error = capture_error(exc)
+                return self._v1_error(error.code, str(error))
+            capture_record._capture_lease = hold.lease
+            request['_capture_attempt_record'] = capture_record
+            if previous is not None:
+                if previous.expiry is not None:
+                    previous.expiry.cancel()
+                self._retire_capture_attempt(previous)
+
+        def finish_selected(result, *, send=True):
+            if step_record is not None:
+                return self._finish_model_step(request, step_record, result, send=send)
+            if capture_record is not None:
+                return self._finish_capture_attempt(request, capture_record, result, send=send)
+            return result
         # Admission creates two obligations with different lifetimes: a session
         # storage borrow (released when execution stops touching the arena) and
         # a terminal outcome record (discharged when the result or tombstone is
@@ -6636,16 +7233,34 @@ class DjinnServer:
                     # A custom eager task factory may already have transferred
                     # custody. Its normal owner cleanup, not prestart rollback,
                     # remains authoritative.
+                    if ((step_record is not None and not step_record.terminal)
+                            or (capture_record is not None and not capture_record.terminal)):
+                        try:
+                            terminal_result = record.owner.result()
+                        except BaseException:
+                            terminal_result = self._v1_error(
+                                'REQUEST_START_FAILED',
+                                'the started owner ended before its outcome was delivered')
+                        # The owner may already have committed before parent
+                        # publication failed. Retain its real result when one
+                        # exists, or an effect-aware failure, before discharging
+                        # the exact session's terminal obligation.
+                        finish_selected(terminal_result, send=False)
                     if not async_mode:
                         record.cancel_deadline()
                         self._v1_requests.pop(key, None)
                         manager.discharge_terminal_obligation(hold)
+                        if (key in getattr(self, '_v1_output_charges', {})
+                                and not (step_record is not None and step_record.charge_key == key)
+                                and not (capture_record is not None and capture_record.charge_key == key)):
+                            asyncio.create_task(self._release_v1_output_charge(key))
                     raise
             result = self._v1_prestart_result(record, exc)
             await self._finalize_v1_before_start(
                 record, result, retain_result=async_mode)
             if isinstance(exc, Exception):
-                return result
+                return finish_selected(result)
+            finish_selected(result, send=False)
             raise
 
         try:
@@ -6666,7 +7281,7 @@ class DjinnServer:
                 result = self._v1_prestart_result(record, error)
                 await self._finalize_v1_before_start(
                     record, result, retain_result=async_mode)
-                return result
+                return finish_selected(result)
 
             if async_mode:
                 return {'status': 'queued', 'execution_id': execution_id,
@@ -6682,7 +7297,8 @@ class DjinnServer:
             # the connection itself goes away, the child is cancelled and joined
             # rather than orphaned.
             try:
-                return await owner
+                result = await owner
+                return finish_selected(result)
             except asyncio.CancelledError:
                 if not owner.done():
                     owner.cancel()
@@ -6690,6 +7306,14 @@ class DjinnServer:
                         asyncio.gather(owner, return_exceptions=True))
                 raise
         finally:
+            if step_record is not None and not step_record.terminal:
+                self._finish_model_step(request, step_record, self._v1_error(
+                    'MODEL_STEP_OUTPUT_UNAVAILABLE',
+                    'the request ended before its output was retained'), send=False)
+            if capture_record is not None and not capture_record.terminal:
+                self._finish_capture_attempt(request, capture_record, self._v1_error(
+                    'CAPTURE_ATTEMPT_OUTPUT_UNAVAILABLE',
+                    'the capture ended before its output was retained'), send=False)
             if not async_mode and not record.prestart_finalized:
                 # Nothing in here may await: a second cancellation arriving in
                 # this block would otherwise leave the obligation undischarged
@@ -6700,7 +7324,9 @@ class DjinnServer:
                 # request owes nothing further and must stop holding the
                 # identifier's close open.
                 manager.discharge_terminal_obligation(hold)
-                if key in getattr(self, '_v1_output_charges', {}):
+                if (key in getattr(self, '_v1_output_charges', {})
+                        and not (step_record is not None and step_record.charge_key == key)
+                        and not (capture_record is not None and capture_record.charge_key == key)):
                     # A blocking request retains no result, so its output charge
                     # ends with the request rather than on the retained-result
                     # timer, which used to hold tenant quota for the whole

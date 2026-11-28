@@ -337,8 +337,10 @@ def test_real_kv_transitions_still_resolve_required_pool(monkeypatch):
         pool = existing_pool(monkeypatch, {})
         monkeypatch.setattr(pools, '_global_swap_pool', None)
         def allocate(sid, source, gpu_device, **kwargs):
+            assert kwargs['managed'] is True
             pool.swapped_sessions[sid] = pools.SwapMapping(
-                sid, source.clone(), source.numel() * source.element_size(), gpu_device, timestamp=0)
+                sid, source.clone(), source.numel() * source.element_size(), gpu_device,
+                timestamp=0, managed=True, park_pending=True, park_token=kwargs['park_token'])
             pool.stats['current_swapped_mb'] = 32 / 1024**2
             return 32
         def resolve():
@@ -346,9 +348,10 @@ def test_real_kv_transitions_still_resolve_required_pool(monkeypatch):
             monkeypatch.setattr(pools, '_global_swap_pool', pool)
             return pool
         pool.allocate_and_swap = allocate
-        pool.restore_and_copy = lambda sid, device, events, retain_mapping: (
+        pool.restore_and_copy = lambda sid, device, events, retain_mapping, restore_token: (
             pool.swapped_sessions[sid].cpu_data.clone())
         monkeypatch.setattr(pools, 'get_swap_pool', resolve)
+        monkeypatch.setattr(pools, '_require_restore_device', lambda *_args: None)
         assert await manager.evict_kv_to_host('session') == 32
         assert manager._sessions['session'].is_swapped and manager._sessions['session'].kv_cache is None
         assert manager.stats['kv_bytes_pinned'] == 0

@@ -41,6 +41,9 @@ _PROFILE_ENV = (
     "DJINN_REMOTE_REGION_EXECUTOR", "DJINN_REMOTE_REGION_PLAN_CACHE",
     "DJINN_REMOTE_TENSOR_MAX_BYTES", "DJINN_REMOTE_REGION_TEMPORARY_BYTES",
     "DJINN_CPU_DECODE_COHORT", "DJINN_CUDA_DECODE_COHORT",
+    "DJINN_COMPACT_LAST_LOGITS",
+    "DJINN_MODEL_STEP_REQUIRED",
+    "DJINN_DONOR_PREFIX_ENABLED",
 )
 
 
@@ -93,6 +96,43 @@ class DeploymentProfile:
                       serialized_gpu=self.serialized_gpu,
                       remote_model_qos=False,
                       model_execution="synchronous_only")
+        if self.lifetime_v1 and self.allows(MessageType.EXECUTE_MODEL):
+            result["semantic_kv"] = dict(
+                schema="djinn.semantic-kv-context/1",
+                prompt_delta="literal_append",
+                prompt_full="verified_history_prefix",
+                context="single_unpadded_tokens_default_positions",
+                unverified_full_history="refuse",
+                unverified_cache_history="refuse",
+                missing_or_mismatched_output_cache="refuse",
+                cache_layout="legacy_pairs_or_transformers_4_44_2_dynamic_cache",
+                explicit_prompt_requires_semantic_phase=True,
+            )
+            if self.name == 'model-v1':
+                configured = self.configuration[_PROFILE_ENV.index('DJINN_MODEL_STEP_REQUIRED')]
+                result["model_step"] = dict(
+                    schema="djinn.model-step/1", scope="single_live_worker",
+                    required_for_semantic_kv=configured != '0',
+                    ordering="one_outstanding_attempt_per_session",
+                    retry="identical_serialized_request", response="bounded_retained_reply",
+                    worker_restart="unknown", session_epoch_advance="close_and_reopen",
+                )
+                prefix = self.configuration[_PROFILE_ENV.index('DJINN_DONOR_PREFIX_ENABLED')]
+                result['continuation'] = dict(
+                    schema='recipient-continuation/1',
+                    donor_handle_only='qualified_resident_gpt2_4.44.2_eager_default_positions',
+                    donor_prefix_recipes={'gpt2': 'transformers-4.44.2-eager',
+                                          'opt': 'transformers-4.44.2-eager',
+                                          'llama': 'transformers-4.44.2-eager-unscaled-rope'},
+                    donor_execution='full_forward' if prefix == '0' else 'prefix',
+                    unsupported_context='refuse',
+                    capture_attempt=dict(schema='djinn.capture-attempt/1',
+                        scope='single_live_worker_and_session',
+                        ordering='one_outstanding_attempt_per_session',
+                        retry='identical_serialized_request',
+                        response='bounded_retained_reply',
+                        closed_session='refuse', worker_restart='unknown'),
+                )
         if self.remote_enabled and self.allows(MessageType.REMOTE_TENSOR):
             from .remote_tensor_contract import (
                 SCHEMA, OUTCOME_SCHEMA, RENEWAL_SCHEMA, ALLOWED, MAX_HANDLES,
@@ -130,6 +170,10 @@ def configured_profile(environ=None):
     remote = env.get("DJINN_REMOTE_TENSOR", "0") == "1" and v1 and serial
     executor = env.get("DJINN_REMOTE_REGION_EXECUTOR", "off")
     if name != "compatibility":
+        if env.get('DJINN_MODEL_STEP_REQUIRED', '1') not in ('0', '1'):
+            raise ValueError('DJINN_MODEL_STEP_REQUIRED must be 0 or 1')
+        if env.get('DJINN_DONOR_PREFIX_ENABLED', '1') not in ('0', '1'):
+            raise ValueError('DJINN_DONOR_PREFIX_ENABLED must be 0 or 1')
         if not v1 or not serial:
             raise ValueError("named profiles require V1 ownership and serialized GPU execution")
         if executor not in ("off", "fx"):

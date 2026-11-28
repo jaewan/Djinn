@@ -213,15 +213,7 @@ class ModelExecutionSerializer:
             # hazard as above: absent here, the client's request is dropped and the
             # worker silently returns the full sequence.
             'logits_reduction': metadata.get('logits_reduction'),
-            # What the client claims its prompt contains on a continuation
-            # ("delta" or "full"). Same allowlist hazard as the two above, and
-            # it bit for the third time: the arm declared "full", the key was
-            # dropped here, and the server reconciled in delta mode -- so the
-            # explicit mismatch refusal and the history-recovery path were both
-            # unreachable in the live system while passing every unit test.
-            'session_prompt': metadata.get('session_prompt'),
             # Phase 3: Extract semantic hints from metadata
-            'execution_phase': metadata.get('execution_phase'),
             'priority': metadata.get('priority'),
             'kv_cache_size_mb': metadata.get('kv_cache_size_mb'),
             'expected_tokens': metadata.get('expected_tokens'),
@@ -246,6 +238,15 @@ class ModelExecutionSerializer:
         # explicit null/False/unknown values must reach validation, not vanish.
         if 'generation_projection' in metadata:
             extras['generation_projection'] = metadata['generation_projection']
+        if 'model_step' in metadata:
+            extras['model_step'] = metadata['model_step']
+        if 'capture_attempt' in metadata:
+            extras['capture_attempt'] = metadata['capture_attempt']
+        # Presence matters for the strict model contract: null is invalid and
+        # an internal spelling must be rejected, not silently treated as delta.
+        for key in ('session_prompt', '_session_prompt', 'execution_phase', '_execution_phase', '_worker_id'):
+            if key in metadata:
+                extras[key] = metadata[key]
 
         return fingerprint, inputs, profile_id, extras
 

@@ -29,6 +29,30 @@ from .memory_metrics import get_metrics
 logger = logging.getLogger(__name__)
 
 
+def _record_transfer_metric(name: str) -> None:
+    """Metrics are observational and must not roll back a completed transfer."""
+    try:
+        getattr(get_metrics(), name)()
+    except Exception:
+        logger.warning("Unable to record KV transfer metric %s", name, exc_info=True)
+
+
+def _drain_failed_transfer(gpu_device: int, owners: tuple) -> None:
+    """Keep partially issued copies owned until completion is actually known.
+
+    The manager normally fences after this method returns. On a partial failure
+    that is too late: recursively constructed intermediate buffers would have
+    disappeared with the stack frame. This slow path runs while the caller's
+    GPU guard is still held. An unjoinable copy poisons the worker and retains
+    all staging owners, including the host accounting lease.
+    """
+    try:
+        torch.cuda.synchronize(gpu_device)
+    except BaseException as error:
+        from .completion_safe_launch import mark_gpu_completion_unknown
+        mark_gpu_completion_unknown(error, owners=owners)
+
+
 # Safety limits. These are DEFAULTS: both are overridable via environment so a
 # density experiment can set the swap ceiling deliberately and report which
 # memory bound actually binds, rather than silently capping at a hardcoded
@@ -91,6 +115,12 @@ class SwapMapping:
     # the same failure the fixed 600 s constant caused, with a different
     # number. Evaluated at reap time, and never allowed to raise.
     deadline_probe: Optional[Any] = None
+    # Manager-owned parks live until their session retires them. The pending
+    # flag protects the interval between pool publication and manager commit.
+    managed: bool = False
+    park_pending: bool = False
+    park_token: Optional[Any] = None
+    restore_token: Optional[Any] = None
 
 
 def _host_tensors(data):
@@ -99,6 +129,85 @@ def _host_tensors(data):
     elif isinstance(data, (list, tuple)):
         for item in data:
             yield from _host_tensors(item)
+
+
+def _require_independent_kv_storage(data) -> None:
+    """Fail closed when a copy would silently discard storage relationships.
+
+    The current transfer format allocates each tensor independently. Until a
+    model-specific opaque-cache contract or alias-preserving transfer is
+    qualified, distinct views of the same backing cannot be reconstructed with
+    that format. Also reject layouts whose storage is not an ordinary dense
+    strided tensor. This check runs before allocation or asynchronous copies.
+    """
+    seen = set()
+    for tensor in _host_tensors(data):
+        if (tensor.layout != torch.strided or tensor.is_quantized
+                or tensor.is_conj() or tensor.is_neg()):
+            raise TypeError('unsupported KV tensor storage layout')
+        storage = tensor.untyped_storage()
+        if (not tensor.numel() or tensor.storage_offset() != 0
+                or storage.nbytes() != tensor.numel() * tensor.element_size()):
+            raise TypeError('unsupported KV storage extent or offset')
+        if any(stride < 0 for stride in tensor.stride()):
+            raise TypeError('unsupported KV storage stride')
+        # Ignore singleton dimensions, whose strides do not address storage.
+        # The remaining dimensions must tile the backing exactly, so that an
+        # equally strided allocation neither overlaps elements nor has holes.
+        expected_stride = 1
+        for size, stride in sorted(
+                ((size, stride) for size, stride in zip(tensor.shape, tensor.stride())
+                 if size > 1), key=lambda dim: dim[1]):
+            if stride != expected_stride:
+                raise TypeError('unsupported overlapping or non-dense KV storage')
+            expected_stride *= size
+        storage_id = storage._cdata
+        if storage_id in seen:
+            raise TypeError('shared or aliased KV storage is not supported')
+        seen.add(storage_id)
+
+
+def _allocate_host_kv_tensor(data):
+    """Allocate the same physical layout in pinned host memory."""
+    return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
+                               device='cpu', pin_memory=True)
+
+
+def _allocate_cuda_kv_tensor(data, gpu_device: int):
+    """Allocate the same physical layout on the session's device."""
+    return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
+                               device=f'cuda:{gpu_device}')
+
+
+def _require_restore_device(data, gpu_device: int) -> None:
+    expected = torch.device('cuda', gpu_device)
+    if any(tensor.device != expected for tensor in _host_tensors(data)):
+        raise RuntimeError('restored KV is not entirely on the session CUDA device')
+
+
+def _kv_layout_signature(data):
+    """Metadata for an already validated tensor tree, excluding its device."""
+    if isinstance(data, torch.Tensor):
+        return (tuple(data.shape), data.dtype, tuple(data.stride()),
+                data.storage_offset(), data.untyped_storage().nbytes())
+    return tuple(_kv_layout_signature(item) for item in data)
+
+
+def _require_stream_device(stream, gpu_device: int) -> None:
+    """A process-wide pool stream must belong to the requested device."""
+    if type(gpu_device) is not int or gpu_device < 0:
+        raise TypeError('KV transfer requires a non-negative CUDA device')
+    stream_device = getattr(stream, 'device', None)
+    if stream_device is not None and torch.device(stream_device) != torch.device('cuda', gpu_device):
+        raise TypeError('KV transfer stream belongs to a different device')
+
+
+def _require_cuda_source(data, gpu_device: int, stream) -> None:
+    """Refuse mixed, CPU, or foreign-device state before reserving staging."""
+    _require_stream_device(stream, gpu_device)
+    expected = torch.device('cuda', gpu_device)
+    if any(tensor.device != expected for tensor in _host_tensors(data)):
+        raise TypeError('KV cache is not entirely on the session CUDA device')
 
 
 def _record_source_stream(data, stream) -> None:
@@ -177,6 +286,53 @@ def _dynamic_cache_to_legacy(cache):
     raise TypeError(f"Cannot convert cache of type {type(cache)} to legacy format")
 
 
+def _full_history_pairs(layers) -> bool:
+    """Validate the full-history layout before reconstructing a cache."""
+    if type(layers) not in (tuple, list) or not layers:
+        return False
+    geometry = None
+    for layer in layers:
+        if type(layer) not in (tuple, list) or len(layer) != 2:
+            return False
+        key, value = layer
+        if not torch.is_tensor(key) or not torch.is_tensor(value):
+            return False
+        if (key.ndim != 4 or value.ndim != 4 or key.shape[:3] != value.shape[:3]
+                or key.dtype != value.dtype or not key.numel() or not value.numel()):
+            return False
+        current = (key.shape[0], key.shape[-2])
+        if geometry is not None and geometry != current:
+            return False
+        geometry = current
+    return True
+
+
+def _supported_dynamic_cache(cache):
+    """Only a complete, ordinary DynamicCache has a supported conversion."""
+    try:
+        from transformers import cache_utils
+    except ImportError:
+        return None
+    if type(cache) is not cache_utils.DynamicCache or getattr(cache, 'offloading', False):
+        return None
+    layers = getattr(cache, 'layers', None)
+    if layers is not None and any(
+            type(layer) is not getattr(cache_utils, 'DynamicLayer', None) for layer in layers):
+        return None
+    if layers is None and len(getattr(cache, 'key_cache', ())) != len(getattr(cache, 'value_cache', ())):
+        return None
+    try:
+        legacy = _dynamic_cache_to_legacy(cache)
+    except (TypeError, IndexError, ValueError):
+        return None
+    if not _full_history_pairs(legacy):
+        return None
+    length = legacy[0][0].shape[-2]
+    if getattr(cache, '_seen_tokens', length) != length:
+        return None
+    return legacy
+
+
 def _legacy_to_dynamic_cache(legacy):
     """Rebuild a transformers ``DynamicCache`` from the legacy
     tuple-of-(key, value)-per-layer format.
@@ -240,13 +396,16 @@ class HostSwapPool:
         from djinn.backend.runtime.host_memory import get_host_memory_budget
         self._host_budget = host_budget or get_host_memory_budget()
 
-        # Declare this pinned pool against the VMU host tier so device and host
-        # budgets are visible in one place. Best-effort: the pool is fully
-        # functional without a VMU, and never fails construction over accounting.
+        # A host pool must not initialize a device VMU merely for declarative
+        # telemetry: its default Text segment may allocate a large GPU arena.
+        # Register only with a VMU that already exists. The host budget remains
+        # authoritative when VMU telemetry is absent or initialized later.
         self._vmu_pool_name = f"host_swap_pool:{id(self):x}"
         try:
-            from djinn.backend.runtime.unified_vmu import get_vmu
-            get_vmu().register_host_pool(self._vmu_pool_name, self.pool_size_bytes)
+            from djinn.backend.runtime.unified_vmu import peek_vmu
+            vmu = peek_vmu()
+            if vmu is not None:
+                vmu.register_host_pool(self._vmu_pool_name, self.pool_size_bytes)
         except Exception as exc:
             logger.debug(
                 "HostSwapPool not registered with a VMU host tier (%s: %s)",
@@ -362,7 +521,8 @@ class HostSwapPool:
         now = time.time()
         stale_sessions = [
             sid for sid, mapping in self.swapped_sessions.items()
-            if self._deadline_passed(mapping, now)
+            if (not mapping.managed and mapping.restore_token is None
+                and self._deadline_passed(mapping, now))
         ]
         
         for sid in stale_sessions:
@@ -391,14 +551,21 @@ class HostSwapPool:
         """
         # If it's a tuple (legacy cache format), keep it as-is
         if isinstance(data, tuple):
+            if not _full_history_pairs(data):
+                raise TypeError('unsupported legacy KV cache layout')
+            _require_independent_kv_storage(data)
             return data, "tuple"
         
         # If it's a list (also legacy format), keep it
         if isinstance(data, list):
+            if not _full_history_pairs(data):
+                raise TypeError('unsupported legacy KV cache layout')
+            _require_independent_kv_storage(data)
             return data, "list"
         
         # If it's a single tensor, return it
         if torch.is_tensor(data):
+            _require_independent_kv_storage(data)
             return data, "tensor"
 
         # HuggingFace DynamicCache (and other Cache subclasses): convert to the
@@ -407,16 +574,20 @@ class HostSwapPool:
         # transformers-5.x adapter: to_legacy_cache/key_cache were removed, so we
         # read cache.layers[i].keys/.values directly (see _dynamic_cache_to_legacy).
         if _is_hf_cache(data):
-            legacy = _dynamic_cache_to_legacy(data)
+            legacy = _supported_dynamic_cache(data)
+            if legacy is None:
+                raise TypeError('unsupported KV cache class or incomplete history')
+            _require_independent_kv_storage(legacy)
             return legacy, "dynamic_cache"
 
         # For anything else, raise error to caller
-        return data, "unknown"
+        raise TypeError(f'unsupported KV cache type: {type(data)}')
     
     def allocate_and_swap(self, session_id: str, kv_cache_gpu,
                          gpu_device: int = 0,
                          ttl_seconds: Optional[float] = None,
-                         deadline_probe: Optional[Any] = None) -> int:
+                         deadline_probe: Optional[Any] = None, *,
+                         managed: bool = False, park_token: Optional[Any] = None) -> int:
         """
         Swap KV cache from GPU to pinned host memory.
         
@@ -433,6 +604,8 @@ class HostSwapPool:
         Returns:
             Bytes swapped, or 0 if rejected/failed (graceful degradation)
         """
+        if type(managed) is not bool or managed != (park_token is not None):
+            raise TypeError('managed KV park requires exactly one owner token')
         with self._lock:
             # Cleanup stale swaps first
             self._cleanup_stale_swaps()
@@ -449,9 +622,15 @@ class HostSwapPool:
                              f"session limit reached ({self.max_swapped_sessions})")
                 return 0  # Graceful degradation: don't crash, just skip swap
             
+            host_lease = None
+            mapping = None
+            staged_sources, staged_destinations = [], []
+            cuda_work_possible = False
+            publication_stats = None
             try:
                 # ✅ CRITICAL FIX: Keep structure, don't flatten
                 data_to_swap, data_type = self._prepare_for_swap(kv_cache_gpu)
+                _require_cuda_source(data_to_swap, gpu_device, self.swap_stream)
                 
                 # Calculate size based on structure
                 if isinstance(data_to_swap, torch.Tensor):
@@ -473,6 +652,8 @@ class HostSwapPool:
                 else:
                     logger.error(f"Unknown KV type for {session_id[:12]}: {type(data_to_swap)}")
                     return 0
+                if size_bytes <= 0:
+                    raise TypeError('empty KV cache cannot be parked')
                 
                 size_mb = size_bytes / (1024**2)
                 
@@ -493,13 +674,13 @@ class HostSwapPool:
                     if stream is not None:
                         host_lease.record_event(stream)
                 def move_to_cpu(data):
+                    nonlocal cuda_work_possible
                     if isinstance(data, torch.Tensor):
-                        # Make contiguous (no clone - contiguous() returns same tensor if already contiguous)
-                        # This handles views without wasteful GPU→GPU copy
-                        data_contiguous = data.contiguous()
-                        # Create empty pinned buffer THEN copy
-                        cpu_buf = torch.empty(data_contiguous.shape, dtype=data_contiguous.dtype, device='cpu', pin_memory=True)
-                        cpu_buf.copy_(data_contiguous, non_blocking=True)
+                        cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
+                        staged_sources.append(data)
+                        cpu_buf = _allocate_host_kv_tensor(data)
+                        staged_destinations.append(cpu_buf)
+                        cpu_buf.copy_(data, non_blocking=True)
                         return cpu_buf
                     elif isinstance(data, (tuple, list)):
                         return type(data)(move_to_cpu(item) for item in data)
@@ -540,7 +721,13 @@ class HostSwapPool:
                     data_type=data_type,
                     completion_event=swap_event,
                     host_lease=host_lease,
+                    managed=managed,
+                    park_pending=managed,
+                    park_token=park_token,
                 )
+                publication_stats = {name: self.stats[name] for name in (
+                    "swaps_performed", "total_swapped_bytes", "current_swapped_mb",
+                    "max_concurrent_swapped_mb")}
                 self.swapped_sessions[session_id] = mapping
                 
                 # Update stats
@@ -562,24 +749,119 @@ class HostSwapPool:
                 )
                 
                 # Record success metric
-                metrics = get_metrics()
-                metrics.record_swap_success()
+                _record_transfer_metric("record_swap_success")
                 
                 return size_bytes
                 
-            except torch.cuda.OutOfMemoryError as e:
-                self.stats["swap_errors"] += 1
-                logger.error(f"[CRITICAL] CUDA OOM during swap for {session_id[:12]}: {e}", exc_info=True)
-                metrics = get_metrics()
-                metrics.record_swap_failure()
-                return 0  # Graceful degradation
-                
-            except Exception as e:
+            except BaseException as e:
+                owners = (self, kv_cache_gpu, staged_sources, staged_destinations,
+                          host_lease, mapping)
+                if cuda_work_possible:
+                    _drain_failed_transfer(gpu_device, owners)
+                # No other pool caller can observe the tentative mapping while
+                # this lock is held. Restore the prior state before returning a
+                # failure, including when bookkeeping itself raised.
+                if mapping is not None and self.swapped_sessions.get(session_id) is mapping:
+                    del self.swapped_sessions[session_id]
+                    if publication_stats is not None:
+                        self.stats.update(publication_stats)
+                if host_lease is not None:
+                    try:
+                        host_lease.release()
+                    except BaseException as fence_error:
+                        from .completion_safe_launch import mark_gpu_completion_unknown
+                        mark_gpu_completion_unknown(fence_error, owners=owners)
+                if not isinstance(e, Exception):
+                    raise
                 self.stats["swap_errors"] += 1
                 logger.error(f"[CRITICAL] Failed to swap session {session_id[:12]}: {e}", exc_info=True)
-                metrics = get_metrics()
-                metrics.record_swap_failure()
+                _record_transfer_metric("record_swap_failure")
                 return 0  # Graceful degradation instead of raising
+
+    def commit_managed_park(self, session_id: str, size_bytes: int, park_token, publish) -> None:
+        """Atomically publish manager state against the exact pending mapping."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if (mapping is None or not mapping.managed or not mapping.park_pending
+                    or mapping.park_token is not park_token
+                    or mapping.cpu_data is None or mapping.size_bytes != size_bytes
+                    or size_bytes <= 0):
+                raise RuntimeError('managed KV park mapping changed before publication')
+            publish()
+            mapping.park_pending = False
+
+    def discard_managed_park(self, session_id: str, park_token) -> None:
+        """Discard only an uncommitted managed mapping after a joined copy."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if mapping is None:
+                return
+            if not mapping.managed or not mapping.park_pending or mapping.park_token is not park_token:
+                raise RuntimeError('cannot discard a committed KV park')
+            del self.swapped_sessions[session_id]
+            self.stats['current_swapped_mb'] = sum(
+                item.size_bytes for item in self.swapped_sessions.values()) / 1024**2
+        mapping.cpu_data = None
+
+    def begin_managed_restore(self, session_id: str):
+        """Pin the exact authoritative mapping until commit or safe abort."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if (mapping is None or mapping.park_pending or mapping.cpu_data is None
+                    or mapping.size_bytes <= 0 or mapping.restore_token is not None):
+                raise RuntimeError('managed KV restore has no available host mapping')
+            token = object()
+            mapping.restore_token = token
+            return token
+
+    def abort_managed_restore(self, session_id: str, token) -> None:
+        """Unlock a host image only after the attempted copy is known complete."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if mapping is None or mapping.restore_token is not token:
+                raise RuntimeError('managed KV restore source identity changed')
+            mapping.restore_token = None
+
+    def validate_managed_restore(self, session_id: str, token, restored) -> None:
+        """Check the result against the pinned authoritative image before commit."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if (mapping is None or not mapping.managed or mapping.park_pending
+                    or mapping.restore_token is not token or mapping.cpu_data is None):
+                raise RuntimeError('managed KV restore source identity changed')
+            source = mapping.cpu_data
+            if mapping.data_type == 'tensor':
+                if not isinstance(restored, torch.Tensor):
+                    raise RuntimeError('restored KV layout differs from source')
+                result = restored
+            elif mapping.data_type in ('tuple', 'list', 'dynamic_cache'):
+                result = _supported_dynamic_cache(restored)
+                if not _full_history_pairs(source) or result is None:
+                    raise RuntimeError('restored KV layout differs from source')
+            else:
+                raise RuntimeError('unsupported restored KV layout')
+            try:
+                _require_independent_kv_storage(source)
+                _require_independent_kv_storage(result)
+                if _kv_layout_signature(source) != _kv_layout_signature(result):
+                    raise RuntimeError('restored KV layout, shape or dtype differs from source')
+                _require_restore_device(result, mapping.gpu_device)
+            except TypeError as error:
+                raise RuntimeError('restored KV layout is unsupported') from error
+
+    def finish_managed_restore(self, session_id: str, token, publish):
+        """Publish the manager result and consume the same source atomically."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if mapping is None or mapping.restore_token is not token:
+                raise RuntimeError('managed KV restore source identity changed')
+            usage = sum(item.size_bytes for sid, item in self.swapped_sessions.items()
+                        if sid != session_id) / 1024**2
+            publish()
+            del self.swapped_sessions[session_id]
+            mapping.restore_token = None
+            self.stats['current_swapped_mb'] = usage
+            return mapping
     
     def restore_and_copy(
         self,
@@ -588,6 +870,7 @@ class HostSwapPool:
         event_out: Optional[list] = None,
         *,
         retain_mapping: bool = False,
+        restore_token: Optional[Any] = None,
     ) -> Optional[Any]:
         """
         Restore KV cache from pinned host memory back to GPU.
@@ -620,12 +903,30 @@ class HostSwapPool:
             if mapping is None:
                 logger.debug(f"Session {session_id[:12]} not swapped, skipping restore")
                 return None
+            if mapping.park_pending:
+                return None
+            if mapping.managed and not retain_mapping:
+                raise RuntimeError('managed KV restore requires manager publication')
+            if ((mapping.restore_token is not None or mapping.managed)
+                    and (restore_token is None or mapping.restore_token is not restore_token)):
+                raise RuntimeError('managed KV restore requires its active owner token')
             
+            staged_destinations = []
+            cuda_work_possible = False
+            publication_stats = {name: self.stats[name] for name in (
+                "restores_performed", "current_swapped_mb")}
             try:
+                if mapping.gpu_device != gpu_device:
+                    raise TypeError('KV restore device differs from the parked session device')
+                _require_stream_device(self.restore_stream, gpu_device)
                 # ✅ Move structure back to GPU WITHOUT flattening
                 def move_to_gpu(data):
+                    nonlocal cuda_work_possible
                     if isinstance(data, torch.Tensor):
-                        gpu_tensor = torch.empty_like(data, device=f'cuda:{gpu_device}')
+                        # Allocation/copy may enqueue work even if it then raises.
+                        cuda_work_possible = True
+                        gpu_tensor = _allocate_cuda_kv_tensor(data, gpu_device)
+                        staged_destinations.append(gpu_tensor)
                         gpu_tensor.copy_(data, non_blocking=True)
                         return gpu_tensor
                     elif isinstance(data, (tuple, list)):
@@ -695,51 +996,53 @@ class HostSwapPool:
                 )
                 
                 # Record success metric
-                metrics = get_metrics()
-                metrics.record_restore_success()
+                _record_transfer_metric("record_restore_success")
                 
                 return gpu_data
                 
-            except torch.cuda.OutOfMemoryError as e:
-                self.stats["restore_errors"] += 1
-                logger.error(f"[CRITICAL] CUDA OOM during restore for {session_id[:12]}: {e}", exc_info=True)
-                metrics = get_metrics()
-                metrics.record_restore_failure()
-                # Keep the swap in place - maybe we can restore later
-                return None
-                
-            except Exception as e:
+            except BaseException as e:
+                owners = (self, mapping, mapping.cpu_data, staged_destinations)
+                if cuda_work_possible:
+                    _drain_failed_transfer(gpu_device, owners)
+                # Roll back a tentative consume before exposing the failure.
+                self.swapped_sessions[session_id] = mapping
+                self.stats.update(publication_stats)
+                if not isinstance(e, Exception):
+                    raise
                 self.stats["restore_errors"] += 1
                 logger.error(f"[CRITICAL] Failed to restore session {session_id[:12]}: {e}", exc_info=True)
-                metrics = get_metrics()
-                metrics.record_restore_failure()
+                _record_transfer_metric("record_restore_failure")
                 return None  # Graceful degradation
     
     def get_swapped_data(self, session_id: str) -> Optional[Any]:
         """Get the pinned CPU data for a swapped session (for inspection/testing)."""
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
-            if mapping:
+            if mapping and not mapping.park_pending and mapping.restore_token is None:
                 return mapping.cpu_data
             return None
     
     def is_swapped(self, session_id: str) -> bool:
         """Check if session is currently swapped."""
         with self._lock:
-            return session_id in self.swapped_sessions
+            mapping = self.swapped_sessions.get(session_id)
+            return mapping is not None and not mapping.park_pending
 
     def get_swapped_size_bytes(self, session_id: str) -> int:
         """Return the exact H2D allocation required to restore one session."""
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
-            return int(mapping.size_bytes) if mapping is not None else 0
+            return int(mapping.size_bytes) if mapping is not None and not mapping.park_pending else 0
 
     def release_session(self, session_id: str) -> int:
         """Idempotently destroy one session's parked host mapping."""
         with self._lock:
-            mapping = self.swapped_sessions.pop(session_id, None)
+            mapping = self.swapped_sessions.get(session_id)
             if mapping is None:
                 return 0
+            if mapping.park_pending or mapping.restore_token is not None:
+                raise RuntimeError('cannot release a pending managed KV park or restore')
+            del self.swapped_sessions[session_id]
             released = int(mapping.size_bytes)
             self.stats["current_swapped_mb"] = sum(
                 item.size_bytes for item in self.swapped_sessions.values()
@@ -760,6 +1063,9 @@ class HostSwapPool:
     def clear(self) -> None:
         """Clear all swapped sessions (for testing/reset)."""
         with self._lock:
+            if any(mapping.park_pending or mapping.restore_token is not None
+                   for mapping in self.swapped_sessions.values()):
+                raise RuntimeError('cannot clear a pending managed KV park or restore')
             self.swapped_sessions.clear()
             self.stats["current_swapped_mb"] = 0.0
             logger.info("Cleared host swap pool")
@@ -797,7 +1103,8 @@ class HostSwapPool:
             
             # Sort by timestamp (oldest first)
             sorted_sessions = sorted(
-                self.swapped_sessions.items(),
+                ((sid, mapping) for sid, mapping in self.swapped_sessions.items()
+                 if not mapping.managed and mapping.restore_token is None),
                 key=lambda x: x[1].timestamp
             )
             

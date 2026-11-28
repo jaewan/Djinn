@@ -30,7 +30,9 @@ def test_failed_kv_fence_blocks_already_queued_gpu_work(monkeypatch, direction):
         return source
     pool = SimpleNamespace(allocate_and_swap=lambda *a, **k: 16,
                            restore_and_copy=restore,
-                           get_swapped_size_bytes=lambda sid: 16)
+                           get_swapped_size_bytes=lambda sid: 16,
+                           begin_managed_restore=lambda sid: object(),
+                           abort_managed_restore=lambda sid, token: None)
     monkeypatch.setattr('djinn.server.host_swap_pool_v2.get_swap_pool', lambda: pool)
     monkeypatch.setattr('djinn.server.gpu_reservation.get_gpu_reservation_controller',
                         lambda: SimpleNamespace(reservation=lambda **kw: nullcontext()))
@@ -58,6 +60,9 @@ def test_failed_kv_fence_blocks_already_queued_gpu_work(monkeypatch, direction):
         assert all(isinstance(error, completion.GpuCompletionUnknown) for error in outcomes)
         assert not launched
         assert completion._quarantine
+        if direction == 'restore':
+            assert any(source is item for owners, _error in completion._quarantine
+                       for item in owners), 'restored output is not an explicit quarantined owner'
         assert session.is_swapped == (direction == 'restore')
         assert manager.stats['kv_bytes_pinned'] == (16 if direction == 'park' else 0)
     try:

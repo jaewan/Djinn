@@ -113,6 +113,10 @@ from .frontend.core.capture import capture, get_graph, is_capturing
 _LAZY_EXPORTS = {
     'RemoteTensorSession': '.frontend.core.remote_tensor_rpc',
     'RemoteTensorPlan': '.frontend.core.remote_tensor_plan',
+    'ModelStepClient': '.core.model_step_client',
+    'ModelStepClientError': '.core.model_step_client',
+    'ContinuationCaptureClient': '.core.continuation_capture_client',
+    'ContinuationCaptureError': '.core.continuation_capture_client',
     'SubgraphBuilder': '.frontend.graph.subgraph_builder',
     'RemoteSubgraph': '.frontend.graph.subgraph_builder',
     'SmartSubgraphBuilder': '.frontend.graph.smart_subgraph_builder',
@@ -159,6 +163,50 @@ from .backend.runtime.initialization import (
 
 # Public API - Phase 3 (Semantic Hints)
 from .core.semantic_hints import session, SemanticHints, Priority, get_current_hints
+
+
+def retry_model_step(session_id: str, epoch: int):
+    """Recover the last unresolved notebook/model call on the same worker.
+
+    A transport exception leaves the original request pending. This resends its
+    exact bytes, and reconstructs the same supported Hugging Face output shape.
+    Worker loss or an expired reply remains an explicit error.
+    """
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+
+    async def recover():
+        from .core.enhanced_model_manager import get_model_manager
+        from .frontend.core.model_loader_interceptor import _restore_structured_output
+        from .frontend.core.response_contract import verify_response
+        manager = get_model_manager()
+        requested = manager.pending_model_step_reduction(session_id, epoch)
+        result, metrics = await manager.retry_model_step(session_id, epoch)
+        verify_response(metrics, requested)
+        return _restore_structured_output(result, metrics)
+
+    return run_coroutine_blocking(recover())
+
+
+def acknowledge_model_step_unavailable(session_id: str, epoch: int) -> None:
+    """Accept a confirmed committed step whose output cannot be recovered."""
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+
+    async def acknowledge():
+        from .core.enhanced_model_manager import get_model_manager
+        await get_model_manager().acknowledge_model_step_unavailable(session_id, epoch)
+
+    run_coroutine_blocking(acknowledge())
+
+
+def forget_model_step_session(session_id: str, epoch: int) -> None:
+    """Drop resolved client bookkeeping after closing a model session."""
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+
+    async def forget():
+        from .core.enhanced_model_manager import get_model_manager
+        await get_model_manager().forget_model_step_session(session_id, epoch)
+
+    run_coroutine_blocking(forget())
 
 
 def fence_session(session_id: str, epoch: int) -> int:
@@ -665,6 +713,13 @@ __all__ = [
     # Managed framework route; resolve lazily without importing worker code.
     'RemoteTensorSession',
     'RemoteTensorPlan',
+    'ModelStepClient',
+    'ModelStepClientError',
+    'ContinuationCaptureClient',
+    'ContinuationCaptureError',
+    'retry_model_step',
+    'acknowledge_model_step_unavailable',
+    'forget_model_step_session',
     # Phase 1 (Core)
     'LazyTensor',
     'capture',

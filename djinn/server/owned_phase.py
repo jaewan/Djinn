@@ -43,7 +43,10 @@ async def handle_owned_phase(server, request):
                 return _error("STALE_EPOCH", "phase epoch must match the existing incarnation")
             if lease.resource_borrows or lease.terminal_obligations:
                 return _error("REQUEST_LIFETIME_SESSION_BUSY", "phase requires a quiescent session")
-            hold = manager.admit_request(sid, epoch, "phase:" + uuid.uuid4().hex, deadline)
+            # Placement signals do not advance semantic KV content, but must
+            # borrow the same protected session authority as its model route.
+            hold = manager.admit_request(sid, epoch, "phase:" + uuid.uuid4().hex, deadline,
+                                         model_step=lease.model_step_protocol)
     except Exception as exc:
         return _error("REQUEST_ADMISSION_REFUSED", str(exc))
 

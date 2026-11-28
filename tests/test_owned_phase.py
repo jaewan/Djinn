@@ -61,6 +61,17 @@ def test_completed_transition_and_repeat(rig, phase, expected):
     asyncio.run(run())
 
 
+def test_model_step_session_can_park_and_restore(rig):
+    rig.manager.sessions['s'].model_step_protocol = True
+    async def run():
+        for phase in ('IO_WAIT', 'COMPUTE'):
+            result = await handle_owned_phase(rig.server, dict(session_id='s', epoch=3, phase=phase))
+            assert result['status'] == 'ok'
+        assert rig.calls == ['kv_park', 'park', 'restore', 'kv_restore']
+        assert rig.manager.sessions['s'].model_step_protocol
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('phase', ['IO_WAIT', 'COMPUTE'])
 @pytest.mark.parametrize('device', ['cpu', 'cuda:3'])
 def test_persistent_transition_passes_its_selected_device(rig, monkeypatch, phase, device):

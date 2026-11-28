@@ -118,6 +118,52 @@ async def test_new_capture_custody_survives_until_request_outcome(harness, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['success', 'deadline', 'cancel', 'output_refused'])
+async def test_handle_only_capture_uses_same_request_custody(harness, monkeypatch, outcome):
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    config = GPT2Config(vocab_size=32, n_embd=16, n_layer=2, n_head=2, n_positions=16,
+                        _attn_implementation='eager')
+    model = GPT2LMHeadModel(config).eval()
+    store = PersistentStateStore(device='cpu', host_capacity_bytes=1024**2,
+                                 session_manager=harness.manager)
+    executor = ContinuationExecutor(store)
+    monkeypatch.setattr(continuation_module, 'get_continuation_executor', lambda: executor)
+    monkeypatch.setenv('DJINN_DONOR_PREFIX_ENABLED', '1')
+    payload = request()
+    payload['_continuation'].update(role='donor', output='handle_only')
+    captures = []
+
+    async def execute(value):
+        with torch.no_grad():
+            output, meta = executor.execute(model, {'input_ids': torch.tensor([[1, 2, 3]])},
+                owner='s', fingerprint='fp', request=value['_continuation'], request_hold=value['_v1_hold'])
+        assert output is None
+        captures.append(meta['handle'])
+        value['_v1_pending_capture'] = meta['handle']
+        if outcome == 'deadline':
+            value['_v1_hold'].deadline_monotonic = time.monotonic() - 1
+        if outcome == 'cancel':
+            raise asyncio.CancelledError()
+        if outcome == 'output_refused':
+            return {'status': 'error', 'code': 'V1_OUTPUT_ADMISSION_REFUSED'}
+        return {'status': 'success', 'result': output}
+
+    harness.server._execute_model_impl = execute
+    try:
+        result = await harness.server._handle_execute_model(payload)
+        assert captures
+        assert (result.get('status') == 'success') == (outcome == 'success')
+        assert bool(store._entries) == (outcome == 'success')
+        assert bool(executor._records) == (outcome == 'success')
+        assert harness.manager.sessions['s'].resource_borrows == 0
+        assert not harness.manager.sessions['s'].terminal_obligations
+    finally:
+        executor.release_session_metadata('s')
+        store.release_session('s')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('revoke', [False, True])
 async def test_hybrid_capture_checks_exact_request_authority_and_aborts(harness, monkeypatch, revoke):
     from types import SimpleNamespace

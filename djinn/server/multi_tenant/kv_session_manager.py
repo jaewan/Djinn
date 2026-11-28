@@ -321,7 +321,7 @@ class KVSessionManager:
         self, session_id: str, kv_cache: Any, *, publication_guard=None,
         absorbed_token_ids: Any = None, history_trusted: bool = False,
         retention_policy=None, tenant_id="default", expected_identity=None,
-        completed_state=None,
+        completed_state=None, model_step=None,
     ) -> KVSession:
         """Stage outside metadata locks, then commit one exact cache version.
 
@@ -390,6 +390,8 @@ class KVSessionManager:
                                           getattr(getattr(publication_guard, 'lease', None), 'epoch', None))
                         if completed_state is not None:
                             completed_state.validate(identity, kv_cache, device)
+                        if model_step is not None:
+                            model_step.validate_publication(sess.content_version)
                         old_kv, old_charge = sess.kv_cache, sess.retained_charge
                         old_history = sess.token_ids
                         was_swapped = sess.is_swapped
@@ -404,6 +406,8 @@ class KVSessionManager:
                         sess.last_access = time.time()
                         sess.step_count += 1
                         sess.content_version += 1
+                        if model_step is not None:
+                            model_step.committed_publication(sess.content_version)
                         sess.retained_charge = charge
                         self.stats['kv_bytes_pinned'] += new_bytes - old_bytes
                         committed = True
@@ -426,7 +430,8 @@ class KVSessionManager:
         result = await self._close_session(session_id)
         return result if result is not None else 0
 
-    async def _close_session(self, session_id: str, *, idle_candidate=None) -> Optional[int]:
+    async def _close_session(self, session_id: str, *, idle_candidate=None,
+                             inconsistent_candidate=None) -> Optional[int]:
         from djinn.server.host_swap_pool_v2 import peek_swap_pool
         from djinn.server.completion_safe_launch import await_uninterruptibly
         async with self._session_operation(session_id):
@@ -434,17 +439,40 @@ class KVSessionManager:
                 sess = self._sessions.get(session_id)
                 if sess is None:
                     return None
-                if idle_candidate is None:
+                if idle_candidate is None and inconsistent_candidate is None:
                     del self._sessions[session_id]
-                else:
+                elif idle_candidate is not None:
                     if sess is not idle_candidate:
                         return None
                     # Admission may have borrowed the session after the idle
                     # scan. Recheck and detach in the same critical section.
                     # Retire tensors and async quota outside the lease lock.
                     with sess._lease_lock if sess._lease_lock is not None else nullcontext():
-                        if (sess.is_swapped or time.time() - sess.last_access <= self.idle_timeout_seconds
+                        # V1 session close/expiry owns its retained KV even
+                        # between requests. A request borrow alone only protects
+                        # in-flight work; the shorter KV timer is not authority
+                        # to discard a live, expired-but-draining or quarantined
+                        # incarnation. Exact close still uses the normal branch.
+                        if (getattr(sess._publication_lease, "protected_v1", False)
+                                or sess.is_swapped or time.time() - sess.last_access <= self.idle_timeout_seconds
                                 or getattr(sess._publication_lease, "resource_borrows", 0)):
+                            return None
+                        del self._sessions[session_id]
+                else:
+                    if sess is not inconsistent_candidate:
+                        return None
+                    swap_pool = peek_swap_pool()
+                    swap_pool_ids = _try_swap_pool_session_ids(swap_pool)
+                    if swap_pool_ids is None:
+                        return None
+                    if not (sess.is_swapped and
+                            (session_id not in swap_pool_ids or sess.kv_cache is not None)):
+                        return None
+                    with sess._lease_lock if sess._lease_lock is not None else nullcontext():
+                        # Preserve the state-loss evidence and its owner. A
+                        # later request must fail or restore, never create an
+                        # apparently fresh KV session under the same lease.
+                        if getattr(sess._publication_lease, "protected_v1", False):
                             return None
                         del self._sessions[session_id]
                 old_kv, old_history, charge = sess.kv_cache, sess.token_ids, sess.retained_charge
@@ -513,8 +541,10 @@ class KVSessionManager:
         
         async with self._lock:
             for session_id, sess in self._sessions.items():
-                if sess.is_swapped:
-                    continue          # declared dormant, not abandoned
+                if sess.is_swapped or getattr(sess._publication_lease, "protected_v1", False):
+                    # Only a prefilter; the authoritative protected/borrowed
+                    # recheck remains inside _close_session under the lease lock.
+                    continue
                 idle_time = now - sess.last_access
                 if idle_time > self.idle_timeout_seconds:
                     to_close.append((sess, idle_time))
@@ -675,7 +705,7 @@ class KVSessionManager:
                 return 0
             orphaned = swap_pool_ids - session_ids
             inconsistent = {
-                sid for sid, sess in self._sessions.items()
+                sid: sess for sid, sess in self._sessions.items()
                 if (sess.is_swapped and sid not in swap_pool_ids)
                 or (sess.is_swapped and sess.kv_cache is not None)
             }
@@ -684,16 +714,25 @@ class KVSessionManager:
         # its reserved-byte/session counters; clearing ``is_swapped`` after a
         # missing mapping silently blesses lost KV as an empty cache.
         for sid in orphaned:
-            if swap_pool.release_session(sid):
+            # Do not release a mapping that was adopted after the snapshot.
+            async with self._session_operation(sid):
+                async with self._lock:
+                    if sid in self._sessions:
+                        continue
+                    current_ids = _try_swap_pool_session_ids(swap_pool)
+                    if current_ids is None or sid not in current_ids:
+                        continue
+                if swap_pool.release_session(sid):
+                    cleaned += 1
+                    logger.info("Cleaned orphaned swap: %s", sid[:12])
+        for sid, candidate in inconsistent.items():
+            closed = await self._close_session(sid, inconsistent_candidate=candidate)
+            if closed is not None:
                 cleaned += 1
-                logger.info("Cleaned orphaned swap: %s", sid[:12])
-        for sid in inconsistent:
-            await self.close_session(sid)
-            cleaned += 1
-            logger.error(
-                "Closed inconsistent KV session instead of continuing with lost state: %s",
-                sid[:12],
-            )
+                logger.error(
+                    "Closed inconsistent KV session instead of continuing with lost state: %s",
+                    sid[:12],
+                )
         return cleaned
 
     def _move_structure_to_device(self, data: Any, device: torch.device) -> Any:
@@ -783,6 +822,7 @@ class KVSessionManager:
         from djinn.server.host_swap_pool_v2 import get_swap_pool
         from djinn.server.gpu_serialization import gpu_execution_guard
         from djinn.server.owned_thread import run_owned_thread
+        from djinn.server.completion_safe_launch import await_uninterruptibly
         async with self._session_operation(session_id):
             async with self._lock:
                 sess = self._sessions.get(session_id)
@@ -792,24 +832,53 @@ class KVSessionManager:
             pool = get_swap_pool()
             swap_ttl = _swap_ttl_for(session_id)
             deadline_probe = _swap_deadline_probe_for(session_id)
+            park_token = object()
             def swap_and_fence():
-                try:
-                    return pool.allocate_and_swap(session_id, source, sess.gpu_id,
-                        ttl_seconds=swap_ttl, deadline_probe=deadline_probe)
-                finally:
-                    if sess.gpu_id >= 0 and torch.cuda.is_available():
+                def fence():
+                    if sess.gpu_id >= 0:
                         try:
                             torch.cuda.synchronize(sess.gpu_id)
                         except BaseException as error:
                             from djinn.server.completion_safe_launch import mark_gpu_completion_unknown
                             mark_gpu_completion_unknown(error, owners=(self, sess, pool, source))
+                # A device-wide join establishes that the prior owner finished
+                # producing source KV before the pool's dedicated D2H stream
+                # reads it. record_stream protects lifetime, not producer order.
+                # A known CUDA placement must not skip this merely because
+                # runtime device discovery later starts returning false.
+                fence()
+                try:
+                    return pool.allocate_and_swap(session_id, source, sess.gpu_id,
+                        ttl_seconds=swap_ttl, deadline_probe=deadline_probe,
+                        managed=True, park_token=park_token)
+                finally:
+                    fence()
             async with gpu_execution_guard(phase='kv_evict'):
                 actual_bytes, cancellation = await run_owned_thread(swap_and_fence)
-                async with self._lock:
-                    if actual_bytes > 0:
-                        sess.is_swapped = True
-                        self.stats['kv_bytes_pinned'] -= actual_bytes
-                        sess.kv_cache = None
+                if actual_bytes > 0:
+                    committed = False
+                    async def commit_park():
+                        nonlocal committed
+                        async with self._lock:
+                            def publish():
+                                old = (sess.is_swapped, sess.kv_cache, self.stats['kv_bytes_pinned'])
+                                try:
+                                    sess.is_swapped = True
+                                    self.stats['kv_bytes_pinned'] -= actual_bytes
+                                    sess.kv_cache = None
+                                except BaseException:
+                                    sess.is_swapped, sess.kv_cache, self.stats['kv_bytes_pinned'] = old
+                                    raise
+                            pool.commit_managed_park(session_id, actual_bytes, park_token, publish)
+                            committed = True
+                    try:
+                        # Once a copy has completed, publication or rollback
+                        # remains mandatory even under repeated cancellation.
+                        await await_uninterruptibly(commit_park())
+                    except BaseException:
+                        if not committed:
+                            pool.discard_managed_park(session_id, park_token)
+                        raise
             if cancellation is not None:
                 raise cancellation
             return actual_bytes
@@ -872,6 +941,10 @@ class KVSessionManager:
                         _validate_publication_owner(sess, publication_guard)
                     if sess is None or not sess.is_swapped:
                         return 0
+                    if sess.kv_cache is not None:
+                        raise RuntimeError(
+                            f"session {session_id} has conflicting resident and swapped KV"
+                        )
                     identity = self._publication_identity(sess, publication_guard)
             pool = get_swap_pool()
             async with gpu_execution_guard(phase="kv_restore"):
@@ -884,11 +957,15 @@ class KVSessionManager:
                 with controller.reservation(
                     phase="restore", required_bytes=restore_bytes, device=sess.gpu_id,
                 ):
+                    restore_token = pool.begin_managed_restore(session_id)
+                    committed = False
                     def restore_and_fence():
                         events = []
+                        restored = None
                         try:
                             restored = pool.restore_and_copy(
                                 session_id, sess.gpu_id, events, retain_mapping=True,
+                                restore_token=restore_token,
                             )
                             return restored
                         finally:
@@ -896,44 +973,65 @@ class KVSessionManager:
                                 if events:
                                     for event in events:
                                         event.synchronize()
-                                elif sess.gpu_id >= 0 and torch.cuda.is_available():
+                                elif sess.gpu_id >= 0:
                                     torch.cuda.synchronize(sess.gpu_id)
                             except BaseException as error:
                                 from djinn.server.completion_safe_launch import mark_gpu_completion_unknown
-                                mark_gpu_completion_unknown(error, owners=(self, sess, pool, events))
+                                # Explicitly retain the completed-or-partial
+                                # destination as well as the host mapping.
+                                # Do not rely on exception traceback frames to
+                                # keep its GPU allocations alive indefinitely.
+                                mark_gpu_completion_unknown(
+                                    error, owners=(self, sess, pool, events, restored, restore_token))
 
-                    restored, cancellation = await run_owned_thread(restore_and_fence)
-                    if restored is None:
-                        raise RuntimeError(
-                            f"KV restore failed for swapped session {session_id}: "
-                            "host mapping was retained but no GPU cache was produced"
-                        )
-                    if isinstance(restored, (tuple, list)):
-                        restored = _legacy_to_dynamic_cache(restored)
-                        if not hasattr(restored, "get_seq_length"):
-                            raise RuntimeError("KV reconstruction did not return a DynamicCache")
-                    size_bytes = self._estimate_size_bytes(restored)
-                    if publication_guard is not None and cancellation is not None:
-                        raise cancellation
-                    async with self._lock:
-                        with publication_guard() if publication_guard is not None else nullcontext():
-                            identity.validate(self, session_id, self._sessions.get(session_id),
-                                              sess.content_version,
-                                              getattr(publication_guard, 'lease', None),
-                                              getattr(getattr(publication_guard, 'lease', None), 'epoch', None))
-                            old_kv = sess.kv_cache
-                            sess.kv_cache = restored
-                            sess.had_authoritative_kv = True
-                            sess.is_swapped = False
-                            sess.bytes_used = size_bytes
-                            self.stats["kv_bytes_pinned"] += size_bytes
-                    # Retire host backing outside metadata/lease locks. This
-                    # session's operation gate excludes replacement/reuse here.
-                    pool.release_session(session_id)
-                    del old_kv
-                    if cancellation is not None:
-                        raise cancellation
-                    return size_bytes
+                    try:
+                        restored, cancellation = await run_owned_thread(restore_and_fence)
+                        if restored is None:
+                            raise RuntimeError(
+                                f"KV restore failed for swapped session {session_id}: "
+                                "host mapping was retained but no GPU cache was produced"
+                            )
+                        if isinstance(restored, (tuple, list)):
+                            restored = _legacy_to_dynamic_cache(restored)
+                            if not hasattr(restored, "get_seq_length"):
+                                raise RuntimeError("KV reconstruction did not return a DynamicCache")
+                        pool.validate_managed_restore(session_id, restore_token, restored)
+                        size_bytes = self._estimate_size_bytes(restored)
+                        if publication_guard is not None and cancellation is not None:
+                            raise cancellation
+                        async with self._lock:
+                            with publication_guard() if publication_guard is not None else nullcontext():
+                                identity.validate(self, session_id, self._sessions.get(session_id),
+                                                  sess.content_version,
+                                                  getattr(publication_guard, 'lease', None),
+                                                  getattr(getattr(publication_guard, 'lease', None), 'epoch', None))
+                                old_kv = sess.kv_cache
+                                def publish():
+                                    old = (sess.kv_cache, sess.had_authoritative_kv,
+                                           sess.is_swapped, sess.bytes_used, self.stats['kv_bytes_pinned'])
+                                    try:
+                                        sess.kv_cache = restored
+                                        sess.had_authoritative_kv = True
+                                        sess.is_swapped = False
+                                        sess.bytes_used = size_bytes
+                                        self.stats['kv_bytes_pinned'] += size_bytes
+                                    except BaseException:
+                                        (sess.kv_cache, sess.had_authoritative_kv, sess.is_swapped,
+                                         sess.bytes_used, self.stats['kv_bytes_pinned']) = old
+                                        raise
+                                mapping = pool.finish_managed_restore(session_id, restore_token, publish)
+                                committed = True
+                        # Drop the last host owner outside metadata/lease locks.
+                        mapping.cpu_data = None
+                        del mapping, old_kv
+                        if cancellation is not None:
+                            raise cancellation
+                        return size_bytes
+                    finally:
+                        if not committed:
+                            from djinn.server.completion_safe_launch import quarantine_if_completion_unknown
+                            if not quarantine_if_completion_unknown((pool, restore_token)):
+                                pool.abort_managed_restore(session_id, restore_token)
 
     def _copy_to_host(self, kv_gpu: Any, host_view: torch.Tensor, size_bytes: int) -> int:
         """

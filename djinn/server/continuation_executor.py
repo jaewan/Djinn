@@ -20,6 +20,10 @@ import transformers
 from .continuation_contract import SCHEMA, ContinuationError, validate_handle, validate_request
 
 
+class _PrefixBoundaryReached(Exception):
+    """Private control signal raised after the requested block has completed."""
+
+
 @dataclass(frozen=True)
 class TensorMember:
     state_id: str
@@ -79,8 +83,15 @@ class SuffixAdapter:
         if (getattr(model, 'model_parallel', False) or (self.ring is None and any(
                 p.device != self.device or p.dtype != self.dtype for p in model.parameters()))):
             raise ContinuationError('single-device, uniform-precision model required')
+        # Hash the complete serialized configuration on every operation.  The
+        # default diff form reconstructs two default configurations each time;
+        # the full form avoids that work and detects changes to all serialized
+        # fields, including fields omitted from a default-relative diff.  This
+        # is deliberately not cached by model identity: live config mutation
+        # must invalidate previously captured continuations.
         self.signature = (kind, type(model).__name__, len(self.blocks), str(self.dtype),
-                          str(self.device), hashlib.sha256(model.config.to_json_string().encode()).hexdigest())
+                          str(self.device), hashlib.sha256(
+                              model.config.to_json_string(use_diff=False).encode()).hexdigest())
         self.last_region = None
 
     def region_modules(self, cut=None):
@@ -143,6 +154,21 @@ class SuffixAdapter:
             raise ContinuationError("invalid positions")
         with self.region():
             return self.model(**inputs, use_cache=False, return_dict=True)
+
+    def validate_donor_prefix(self, inputs):
+        """Qualify the narrow contract before any checkpoint backing is created."""
+        from .continuation_prefix import validate
+        return validate(self, inputs)
+
+    def donor_prefix(self, inputs, cut):
+        """Run the qualified embedding and blocks through ``cut``.
+
+        The caller installs the ordinary capture hook and owns completion.
+        This is deliberately separate from a full Hugging Face forward and
+        does not run final normalization, projection, or later blocks.
+        """
+        from .continuation_prefix import execute
+        execute(self, inputs, cut)
 
     def suffix(self, cut, working, *, last_token_only=False):
         hidden = working["hidden"]
@@ -326,6 +352,9 @@ class ContinuationExecutor:
         cut, role = request["cut"], request["role"]
         if not 0 <= cut < len(adapter.blocks):
             raise ContinuationError("cut outside supported blocks")
+        handle_only = request.get('output') == 'handle_only'
+        use_prefix = adapter.validate_donor_prefix(inputs) if handle_only else False
+        stop_token = object()
         key = uuid.uuid4().hex
         versions, memo, tree = {}, {}, {"context": {}}
         byte_count = 0
@@ -358,6 +387,8 @@ class ContinuationExecutor:
             if hidden.ndim != 3 or hidden.shape[0] != 1:
                 raise ContinuationError("invalid checkpoint shape")
             tree["hidden"] = encode(hidden[:, -1:, :] if role == "donor" else hidden)
+            if use_prefix:
+                raise _PrefixBoundaryReached(stop_token)
 
         def context_hook(index):
             def observe(_module, args, kwargs):
@@ -373,7 +404,21 @@ class ContinuationExecutor:
                     for index in range(cut + 1, len(adapter.blocks)):
                         hooks.callback(adapter.blocks[index].register_forward_pre_hook(
                             context_hook(index), with_kwargs=True).remove)
-                output = adapter.forward(inputs)
+                if use_prefix:
+                    try:
+                        adapter.donor_prefix(inputs, cut)
+                    except _PrefixBoundaryReached as stop:
+                        if len(stop.args) != 1 or stop.args[0] is not stop_token:
+                            raise
+                    else:
+                        raise ContinuationError('qualified prefix did not stop at its boundary')
+                    output = None
+                else:
+                    output = adapter.forward(inputs)
+                    if handle_only:
+                        # Same public contract, full execution: useful for
+                        # rollback and a matched performance ablation.
+                        output = None
             if "hidden" not in tree or (role == "recipient" and set(tree["context"]) != set(range(cut + 1, len(adapter.blocks)))):
                 raise ContinuationError("incomplete checkpoint")
             self._records[key] = Record(owner, fingerprint, weakref.ref(adapter.model), adapter.signature,

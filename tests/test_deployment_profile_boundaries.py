@@ -167,6 +167,16 @@ def test_manifest_does_not_advertise_ingress_refused_chunking(monkeypatch):
         assert routes[opcode.name]['disposition'] != 'enabled'
 
 
+@pytest.mark.parametrize('setting,expected', [('0', 'full_forward'), ('1', 'prefix')])
+def test_manifest_advertises_frozen_donor_contract(setting, expected):
+    env = profile_environment('model-v1', DJINN_DONOR_PREFIX_ENABLED=setting)
+    profile = configured_profile(env)
+    assert profile.manifest()['continuation']['donor_execution'] == expected
+    env['DJINN_DONOR_PREFIX_ENABLED'] = '1' if setting == '0' else '0'
+    with pytest.raises(ValueError, match='configuration changed'):
+        profile.check_configuration(env)
+
+
 @pytest.mark.asyncio
 async def test_frozen_model_profile_cannot_silently_switch_to_legacy(monkeypatch):
     env = profile_environment('model-v1')

@@ -190,7 +190,10 @@ def test_the_park_supplies_a_live_deadline_probe(monkeypatch):
     def swap(sid, source, gpu_id, **kwargs):
         captured.update(kwargs)
         return 4
-    monkeypatch.setattr(pool_module, 'get_swap_pool', lambda: SimpleNamespace(allocate_and_swap=swap))
+    monkeypatch.setattr(pool_module, 'get_swap_pool', lambda: SimpleNamespace(
+        allocate_and_swap=swap,
+        commit_managed_park=lambda sid, size, token, publish: publish(),
+        discard_managed_park=lambda sid, token: None))
     manager = kv_module.KVSessionManager()
     manager._sessions['renewing'] = kv_module.KVSession('renewing', -1, torch.ones(1), bytes_used=4)
     manager.stats['kv_bytes_pinned'] = 4

@@ -17,7 +17,7 @@ def validate_request(value):
     op = value.get("op")
     fields = {
         "forward": {"schema", "op"},
-        "capture": {"schema", "op", "cut", "role"},
+        "capture": {"schema", "op", "cut", "role", "output"},
         "resume": {"schema", "op", "handle", "update", "donor"},
         "capture_heads": {"schema", "op", "role", "layers", "score_ids"},
         "resume_heads": {"schema", "op", "handle", "donor", "patches", "score_ids", "schedule"},
@@ -27,6 +27,8 @@ def validate_request(value):
     if op == "capture":
         if type(value.get("cut")) is not int or value.get("role") not in {"recipient", "donor"}:
             raise ContinuationError("capture needs integer cut and explicit role")
+        if "output" in value and (value["output"] != "handle_only" or value["role"] != "donor"):
+            raise ContinuationError("handle-only output requires an explicit donor capture")
     if op == "resume":
         if value.get("update") not in UPDATES:
             raise ContinuationError("unknown update")

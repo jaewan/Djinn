@@ -93,18 +93,40 @@ def test_actual_restore_sets_history_after_completion_and_reconstruction(monkeyp
                 calls.append('copy_complete')
 
         class Pool:
+            def begin_managed_restore(self, sid):
+                assert sid == state.session_id
+                return object()
+
             def get_swapped_size_bytes(self, sid):
                 assert sid == state.session_id
                 return size
 
-            def restore_and_copy(self, sid, gpu_id, events, *, retain_mapping=False):
+            def restore_and_copy(self, sid, gpu_id, events, *, retain_mapping=False, restore_token=None):
                 assert (sid, gpu_id) == (state.session_id, 0)
-                assert retain_mapping
+                assert retain_mapping and restore_token is not None
                 assert lock.locked()
                 assert state.had_authoritative_kv is False
                 calls.append('copy')
                 events.append(Event())
                 return cache
+
+            def validate_managed_restore(self, sid, token, restored):
+                assert sid and token is not None and restored is not None
+
+            def finish_managed_restore(self, sid, token, publish):
+                publish()
+                owner = self
+                class Mapping:
+                    @property
+                    def cpu_data(self):
+                        return True
+                    @cpu_data.setter
+                    def cpu_data(self, _value):
+                        owner.release_session(sid)
+                return Mapping()
+
+            def abort_managed_restore(self, sid, token):
+                raise AssertionError('successful restore must not abort')
 
             def release_session(self, sid):
                 assert sid == state.session_id
@@ -155,11 +177,15 @@ def test_actual_failed_restore_does_not_invent_or_erase_history(monkeypatch, had
         state = KVSession('failed-restore', 0, is_swapped=True, had_authoritative_kv=had_kv)
         manager._sessions[state.session_id] = state
         pool = SimpleNamespace(get_swapped_size_bytes=lambda sid: 384,
-                               restore_and_copy=lambda sid, gpu_id, events, **kwargs: None)
+                               restore_and_copy=lambda sid, gpu_id, events, **kwargs: None,
+                               begin_managed_restore=lambda sid: object(),
+                               abort_managed_restore=lambda sid, token: None)
         monkeypatch.setattr(host_swap_pool_v2, 'get_swap_pool', lambda: pool)
         lock = asyncio.Lock()
         monkeypatch.setattr(gpu_serialization, '_lock', lock)
         monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+        # The CPU fake models a known CUDA placement with a successful fallback fence.
+        monkeypatch.setattr(torch.cuda, 'synchronize', lambda _device: None)
         controller = gpu_reservation.GpuReservationController()
         monkeypatch.setattr(gpu_reservation, 'get_gpu_reservation_controller', lambda: controller)
 

@@ -100,6 +100,7 @@ def _host_pool(monkeypatch):
 def test_cancelled_kv_restore_owns_guard_and_host_until_commit(monkeypatch, close_during_restore):
     monkeypatch.setattr(gpu_serialization, "_lock", None)
     monkeypatch.setattr(gpu_serialization, "_owner_task", None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
     monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
     pool = _host_pool(monkeypatch)
     manager = KVSessionManager()
@@ -107,7 +108,8 @@ def test_cancelled_kv_restore_owns_guard_and_host_until_commit(monkeypatch, clos
                         is_swapped=True, had_authoritative_kv=True)
     manager._sessions["restore"] = session
     pool.swapped_sessions["restore"] = SwapMapping(
-        "restore", torch.tensor([42.0]), 4, 0, time.time(), "tensor")
+        "restore", torch.tensor([42.0]), 4, 0, time.time(), "tensor",
+        managed=True, park_token=object())
     pool.stats["current_swapped_mb"] = 4 / 1024**2
     monkeypatch.setattr("djinn.server.host_swap_pool_v2.get_swap_pool", lambda: pool)
     entered, release = threading.Event(), threading.Event()
@@ -117,7 +119,9 @@ def test_cancelled_kv_restore_owns_guard_and_host_until_commit(monkeypatch, clos
         assert release.wait(5)
         kwargs["device"] = "cpu"
         return real_empty(value, *args, **kwargs)
-    monkeypatch.setattr(torch, "empty_like", blocked_cpu_empty)
+    monkeypatch.setattr("djinn.server.host_swap_pool_v2._allocate_cuda_kv_tensor",
+                        lambda data, device: blocked_cpu_empty(data, device="cpu"))
+    monkeypatch.setattr("djinn.server.host_swap_pool_v2._require_restore_device", lambda *_args: None)
 
     async def scenario():
         task = asyncio.create_task(manager.restore_kv_from_host("restore"))
@@ -164,6 +168,7 @@ def test_cancelled_kv_restore_owns_guard_and_host_until_commit(monkeypatch, clos
 def test_cancelled_kv_evict_waits_for_fence_before_publication(monkeypatch):
     monkeypatch.setattr(gpu_serialization, "_lock", None)
     monkeypatch.setattr(gpu_serialization, "_owner_task", None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
     manager = KVSessionManager()
     source = torch.tensor([11.0])
     session = KVSession("evict", 0, kv_cache=source, bytes_used=4)
@@ -171,13 +176,17 @@ def test_cancelled_kv_evict_waits_for_fence_before_publication(monkeypatch):
     manager.stats["kv_bytes_pinned"] = 4
     entered, release = threading.Event(), threading.Event()
     mappings = {}
-    def swap(sid, value, device, ttl_seconds=None, deadline_probe=None):
+    def swap(sid, value, device, ttl_seconds=None, deadline_probe=None, *, managed=False, park_token=None):
+        assert managed and park_token is not None
         mappings[sid] = value.clone()
         entered.set()
         assert release.wait(5)  # Models the copy+fence completion boundary.
         return 4
     monkeypatch.setattr("djinn.server.host_swap_pool_v2.get_swap_pool",
-                        lambda: SimpleNamespace(allocate_and_swap=swap))
+                        lambda: SimpleNamespace(
+                            allocate_and_swap=swap,
+                            commit_managed_park=lambda sid, size, token, publish: publish(),
+                            discard_managed_park=lambda sid, token: None))
     async def scenario():
         task = asyncio.create_task(manager.evict_kv_to_host("evict"))
         try:
@@ -324,7 +333,9 @@ def test_host_reconstruction_failure_keeps_authoritative_mapping(monkeypatch):
         return real_empty(value, *args, **kwargs)
     def bad_reconstruction(_value):
         raise ValueError("fixture reconstruction failure")
-    monkeypatch.setattr(torch, "empty_like", cpu_empty)
+    monkeypatch.setattr("djinn.server.host_swap_pool_v2._allocate_cuda_kv_tensor",
+                        lambda data, device: cpu_empty(data, device="cpu"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
     monkeypatch.setattr("djinn.server.host_swap_pool_v2._legacy_to_dynamic_cache", bad_reconstruction)
     assert pool.restore_and_copy("cache") is None
     assert "cache" in pool.swapped_sessions

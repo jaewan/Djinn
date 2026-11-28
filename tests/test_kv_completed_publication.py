@@ -252,7 +252,12 @@ async def test_idle_sweep_preserves_exact_borrow_until_release(manager):
         assert manager.stats['cleanup_evictions'] == 1
         hold.release()
         await manager._cleanup_idle_sessions()
-        assert not manager._sessions and manager.stats['cleanup_evictions'] == 2
+        # A completed request does not end the protected session: its lease,
+        # rather than the short idle heuristic, owns retained state until close.
+        assert manager._sessions == {'long': session}
+        assert manager.stats['cleanup_evictions'] == 1
+        await manager.close_session('long')
+        assert not manager._sessions
     finally:
         hold.release()
         owners.close()

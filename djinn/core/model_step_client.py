@@ -1,0 +1,161 @@
+"""Explicit stop-and-wait client for the bounded semantic model-step route.
+
+The serialized request stays client-owned until a complete reply is observed.
+On a transport exception, ``retry`` resends the exact bytes and no other step
+can start. This is a same-worker protocol; it does not recover a lost worker.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from .model_execution_serializer import ModelExecutionSerializer
+from .secure_serializer import SecureSerializer
+from djinn.wire.transport.protocol import MessageType
+
+
+class ModelStepClientError(RuntimeError):
+    def __init__(self, message: str, *, code: Optional[str] = None, metrics=None):
+        self.code = code
+        self.metrics = metrics or {}
+        super().__init__(message)
+
+
+@dataclass
+class _PendingStep:
+    sequence: int
+    base_version: int
+    payload: bytes
+    requested_reduction: Optional[str] = None
+    unavailable_outcome: Optional[dict] = None
+
+
+class ModelStepClient:
+    def __init__(self, coordinator, session_id: str, epoch: int,
+                 worker_epoch: str, *, worker_id: Optional[str] = None):
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError('session_id is required')
+        if type(epoch) is not int or epoch < 0:
+            raise ValueError('epoch must be a non-negative integer')
+        if not isinstance(worker_epoch, str) or not worker_epoch:
+            raise ValueError('worker_epoch is required')
+        self.coordinator = coordinator
+        self.session_id = session_id
+        self.epoch = epoch
+        self.worker_epoch = worker_epoch
+        self.worker_id = worker_id
+        self.sequence = 1
+        self.version = 0
+        self._pending: Optional[_PendingStep] = None
+        self._lock = asyncio.Lock()
+
+    @classmethod
+    async def connect(cls, coordinator, session_id: str, epoch: int,
+                      *, worker_id: Optional[str] = None):
+        capabilities = await coordinator._query_remote_capabilities(worker_id)
+        profile = capabilities.get('deployment_profile') or {}
+        if (profile.get('model_step') or {}).get('schema') != 'djinn.model-step/1':
+            raise ModelStepClientError('worker does not advertise the model-step contract')
+        return cls(coordinator, session_id, epoch, capabilities.get('worker_process_epoch'),
+                   worker_id=worker_id)
+
+    @property
+    def has_pending_step(self):
+        return self._pending is not None
+
+    @property
+    def pending_reduction(self):
+        return self._pending.requested_reduction if self._pending is not None else None
+
+    async def execute(self, fingerprint: str, inputs: dict, *,
+                      phase: str, prompt_mode: str = 'delta', options=None,
+                      profile_id=None, qos_class=None, deadline_ms=None):
+        async with self._lock:
+            if self._pending is not None:
+                raise ModelStepClientError('an earlier step is unresolved; retry or explicitly acknowledge its outcome')
+            if phase not in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}:
+                raise ValueError('a supported semantic KV phase is required')
+            if prompt_mode not in {'delta', 'full'}:
+                raise ValueError('prompt_mode must be delta or full')
+            metadata = dict(options or {})
+            reserved = {'session_id', 'epoch', 'session_prompt', 'execution_phase',
+                        'model_step', 'capture_attempt', 'async_mode', 'execution_id', '_worker_id'}
+            if reserved.intersection(metadata):
+                raise ValueError('options may not override model-step authority fields')
+            metadata.update(session_id=self.session_id, epoch=self.epoch,
+                            session_prompt=prompt_mode, execution_phase=phase,
+                            model_step={'worker_epoch': self.worker_epoch,
+                                        'sequence': self.sequence,
+                                        'base_version': self.version,
+                                        'acknowledged': self.sequence - 1})
+            endpoint = self.coordinator.workers.resolve(self.worker_id)
+            if len(self.coordinator.workers.endpoints()) > 1 or endpoint.worker_id != 'default':
+                metadata['_worker_id'] = endpoint.worker_id
+            payload = ModelExecutionSerializer.serialize_execute_request(
+                fingerprint, inputs, profile_id=profile_id, qos_class=qos_class,
+                deadline_ms=deadline_ms, extra_metadata=metadata)
+            self._pending = _PendingStep(self.sequence, self.version, payload,
+                                         metadata.get('logits_reduction'))
+            return await self._send_pending()
+
+    async def retry(self):
+        async with self._lock:
+            if self._pending is None:
+                raise ModelStepClientError('there is no unresolved step to retry')
+            return await self._send_pending()
+
+    async def acknowledge_unavailable(self):
+        """Continue after explicitly accepting a committed missing output."""
+        async with self._lock:
+            pending = self._pending
+            if pending is None or pending.unavailable_outcome is None:
+                raise ModelStepClientError('there is no confirmed unavailable output to acknowledge')
+            self.version = pending.unavailable_outcome['version']
+            self.sequence = pending.sequence + 1
+            self._pending = None
+
+    async def _send_pending(self):
+        pending = self._pending
+        address = self.coordinator._address_for(self.worker_id)
+        from .coordinator import _configured_execution_budget
+        kind, body = await self.coordinator._send_tcp_request(
+            address, MessageType.EXECUTE_MODEL, pending.payload,
+            execution_timeout=_configured_execution_budget())
+        if kind == MessageType.ERROR:
+            error = SecureSerializer.deserialize_response(body)
+            raise ModelStepClientError(error.get('message', 'transport error'), code=error.get('code'))
+        if kind != MessageType.EXECUTE_MODEL:
+            raise ModelStepClientError('unexpected worker response type')
+        from djinn.wire.owned_response import OwnedModelResponse
+        if isinstance(body, OwnedModelResponse):
+            result, metrics, status, message = body.result, body.metrics, body.status, body.message
+        else:
+            result, metrics, status, message = ModelExecutionSerializer.deserialize_execute_response(body)
+        metrics = metrics or {}
+        outcome = metrics.get('model_step')
+        code = metrics.get('error_code')
+        if not isinstance(outcome, dict):
+            raise ModelStepClientError(message or 'step outcome is unknown', code=code, metrics=metrics)
+        expected = (self.worker_epoch, pending.sequence, pending.base_version)
+        observed = (outcome.get('worker_epoch'), outcome.get('sequence'), outcome.get('base_version'))
+        effect = outcome.get('effect')
+        version = outcome.get('version')
+        if (observed != expected or effect not in {'committed', 'not_committed'}
+                or type(version) is not int
+                or version != pending.base_version + (effect == 'committed')):
+            raise ModelStepClientError('worker returned an inconsistent step outcome', metrics=metrics)
+        if status == 'success':
+            if effect != 'committed':
+                raise ModelStepClientError('success did not commit a semantic step', metrics=metrics)
+            self.version, self.sequence = version, pending.sequence + 1
+            self._pending = None
+            return result, metrics
+        if effect == 'not_committed':
+            self.sequence = pending.sequence + 1
+            self._pending = None
+        else:
+            # A committed error may have consumed input without producing its
+            # promised answer. Require the caller to explicitly accept it.
+            pending.unavailable_outcome = dict(outcome)
+        raise ModelStepClientError(message or 'model step failed', code=code, metrics=metrics)

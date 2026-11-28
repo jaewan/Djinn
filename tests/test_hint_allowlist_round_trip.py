@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "OSDI_Evaluation"
                        / "resubmission_replay"))
@@ -27,12 +28,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "OSDI_Evaluation"
 from djinn.core.model_execution_serializer import ModelExecutionSerializer
 
 
-def _allowlisted_keys():
-    """Keys `deserialize_execute_request` is willing to carry to the worker."""
-    source = inspect.getsource(ModelExecutionSerializer.deserialize_execute_request)
-    body = source[source.index("extras = {"):]
-    body = body[:body.index("}")]
-    return set(re.findall(r"'([A-Za-z0-9_]+)':", body))
+def _round_tripped_keys(keys):
+    """Check actual wire behavior, including presence-sensitive fields."""
+    offered = {key: f"hint-{key}" for key in keys}
+    payload = ModelExecutionSerializer.serialize_execute_request(
+        "fp", {"input_ids": torch.tensor([[1]])}, extra_metadata=offered)
+    _, _, _, extras = ModelExecutionSerializer.deserialize_execute_request(payload)
+    return {key for key, value in offered.items() if extras.get(key) == value}
 
 
 def _arm_hint_keys():
@@ -55,7 +57,8 @@ CLIENT_SIDE = {
 
 
 def test_every_arm_hint_survives_the_allowlist():
-    missing = _arm_hint_keys() - _allowlisted_keys() - CLIENT_SIDE
+    offered = _arm_hint_keys() - CLIENT_SIDE
+    missing = offered - _round_tripped_keys(offered)
     assert not missing, (
         f"the arm sends {sorted(missing)} but the serializer's extras allowlist "
         "does not name them, so the worker will never see them -- the failure "
@@ -64,13 +67,13 @@ def test_every_arm_hint_survives_the_allowlist():
 
 def test_session_prompt_specifically_is_carried():
     """The third instance, pinned by name as well as by the rule above."""
-    assert "session_prompt" in _allowlisted_keys()
+    assert _round_tripped_keys({"session_prompt"}) == {"session_prompt"}
 
 
 def test_the_derivation_is_not_vacuous():
     """If either side stops being readable this test must fail, not pass."""
-    allow, arm = _allowlisted_keys(), _arm_hint_keys()
-    assert len(allow) > 8, f"allowlist parse looks wrong: {sorted(allow)}"
+    arm = _arm_hint_keys()
+    allow = _round_tripped_keys(arm - CLIENT_SIDE)
     assert {"session_id", "execution_phase"} <= arm, (
         f"arm hint parse looks wrong: {sorted(arm)}")
     assert {"session_id", "execution_phase"} <= allow

@@ -406,7 +406,8 @@ class HybridExecutor:
                                         inputs: Dict[str, torch.Tensor],
                                         session_id: Optional[str] = None,
                                         return_lazy: bool = True,
-                                        execution_phase: Optional[str] = None) -> Union[torch.Tensor, List]:
+                                        execution_phase: Optional[str] = None,
+                                        compact_last_logits: bool = False) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -442,6 +443,8 @@ class HybridExecutor:
         event = None
         event_recorded = False
         exec_stream = None
+        compact_host_lease = None
+        compact_original_length = None
         
         try:
             phase_enum = self._resolve_phase(execution_phase, inputs)
@@ -541,6 +544,7 @@ class HybridExecutor:
             activation_session = ActivationSession(gpu_model, activation_directives)
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
+                nonlocal compact_host_lease, compact_original_length
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
                     with activation_session, torch.no_grad():
@@ -607,7 +611,19 @@ class HybridExecutor:
                     if return_lazy:
                         prepared_output = self._skeletonize(execution_output, session_id)
                     else:
-                        prepared_output = self._materialize_to_cpu(execution_output)
+                        selected = (self._compact_logits_candidate(execution_output)
+                                    if compact_last_logits else None)
+                        if selected is None:
+                            prepared_output = self._materialize_to_cpu(execution_output)
+                        else:
+                            from djinn.backend.runtime.host_memory import get_host_memory_budget
+                            compact_original_length = int(selected.shape[1])
+                            nbytes = int(selected.shape[0] * selected.shape[2] * selected.element_size())
+                            compact_host_lease = get_host_memory_budget().reserve(
+                                'model_step', 'compact_model_output', nbytes)
+                            prepared_output = self._materialize_to_cpu(
+                                execution_output, compact_logits=selected)
+                            compact_host_lease.commit([prepared_output['logits']])
                     timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
 
                     if event:
@@ -676,6 +692,8 @@ class HybridExecutor:
             metrics._state_completion_event = event if event_recorded else None
             metrics._state_completion_device = (
                 exec_stream.device if exec_stream is not None else None)
+            metrics._compact_output_lease = compact_host_lease
+            metrics._compact_original_sequence_length = compact_original_length
 
             vmu_stats = self.vmu.get_stats()
             logger.info(
@@ -704,6 +722,9 @@ class HybridExecutor:
                 # The helper quarantines all launch owners; outer reservation
                 # and placement exits retain their charges. Do not reset VMU or
                 # abort captured state while issued GPU work is unjoined.
+                from .completion_safe_launch import quarantine_if_completion_unknown
+                if compact_host_lease is not None:
+                    quarantine_if_completion_unknown((compact_host_lease, execution_output, prepared_output))
                 logger.critical("GPU completion unknown; worker restart required", exc_info=True)
                 raise
             # Ordinary forward/generation can fail after enqueuing reads but
@@ -714,20 +735,41 @@ class HybridExecutor:
             # earlier placement or recovery from a CUDA synchronization error.
             if not completion_joined:
                 from .gpu_serialization import gpu_guard_owned_by_current_task
-                if exec_stream is not None and gpu_guard_owned_by_current_task():
-                    from .completion_safe_launch import join_inline_launch_error
-                    # Inline errors otherwise lack terminal-cleanup authority,
-                    # retaining traceback-owned tensors until cyclic GC. Join
-                    # the whole device (including auxiliary copy streams) while
-                    # admission/placement remain owned, just as off-loop does.
-                    device = exec_stream.device
-                    await join_inline_launch_error(
-                        e, lambda: torch.cuda.synchronize(device), cuda_device=device)
-                    completion_joined = True
-                elif event_recorded:
-                    event.synchronize()
-                elif exec_stream is not None:
-                    exec_stream.synchronize()
+                used_joined_helper = False
+                try:
+                    if exec_stream is not None and gpu_guard_owned_by_current_task():
+                        from .completion_safe_launch import join_inline_launch_error
+                        # Inline errors otherwise lack terminal-cleanup authority,
+                        # retaining traceback-owned tensors until cyclic GC. Join
+                        # the whole device (including auxiliary copy streams) while
+                        # admission/placement remain owned, just as off-loop does.
+                        device = exec_stream.device
+                        used_joined_helper = True
+                        await join_inline_launch_error(
+                            e, lambda: torch.cuda.synchronize(device), cuda_device=device)
+                        completion_joined = True
+                    elif event_recorded:
+                        event.synchronize()
+                    elif exec_stream is not None:
+                        exec_stream.synchronize()
+                except BaseException as fence_error:
+                    if compact_host_lease is not None:
+                        from .completion_safe_launch import (
+                            mark_gpu_completion_unknown, quarantine_if_completion_unknown)
+                        owners = (compact_host_lease, execution_output, prepared_output)
+                        if not quarantine_if_completion_unknown(owners):
+                            # The joined helper can propagate a later cancellation
+                            # only after completing its fence. Other fence errors
+                            # have unknown completion and retain their owners.
+                            if used_joined_helper and isinstance(fence_error, asyncio.CancelledError):
+                                compact_host_lease.release()
+                            else:
+                                mark_gpu_completion_unknown(fence_error, owners=owners)
+                    raise
+            if compact_host_lease is not None:
+                from .completion_safe_launch import quarantine_if_completion_unknown
+                if not quarantine_if_completion_unknown((compact_host_lease, execution_output, prepared_output)):
+                    compact_host_lease.release()
             if continuation_executor is not None:
                 if continuation_result and continuation_result.get('op') in {'capture', 'capture_heads'}:
                     continuation_executor.abort_capture(session_id, continuation_result['handle'])
@@ -977,7 +1019,27 @@ class HybridExecutor:
 
         return {key: _move(value) for key, value in inputs.items()}
 
-    def _materialize_to_cpu(self, output: Any) -> Any:
+    @staticmethod
+    def _compact_logits_candidate(output):
+        """Select only an unambiguous native mapping's dense final logits row."""
+        if not isinstance(output, dict):
+            return None
+        if type(output) is not dict and not type(output).__module__.startswith('transformers.'):
+            return None
+        logits = output.get('logits')
+        if (not torch.is_tensor(logits) or logits.layout != torch.strided
+                or logits.ndim != 3 or logits.shape[0] != 1
+                or logits.shape[1] <= 1 or logits.shape[2] <= 0
+                or not logits[:, -1:, :].is_contiguous()
+                or logits.is_conj() or logits.is_neg()
+                or any(key != 'logits' and value is logits for key, value in output.items())):
+            return None
+        from djinn.core.dtype_registry import resolve_torch_dtype
+        if resolve_torch_dtype(str(logits.dtype)) is None:
+            return None
+        return logits
+
+    def _materialize_to_cpu(self, output: Any, *, compact_logits=None) -> Any:
         def _to_cpu(t: torch.Tensor) -> torch.Tensor:
             if t.device.type == 'cpu':
                 # CPU model outputs can alias mutable parameters, inputs, or
@@ -997,7 +1059,8 @@ class HybridExecutor:
                 # moving it D2H here only to launch an unsynchronized H2D copy
                 # in KVSessionManager created a cross-stream correctness race.
                 k: v if k in ("past_key_values", "past_key_value", "pkv")
-                else HybridExecutor._materialize_to_cpu(self, v)
+                else (_to_cpu(v[:, -1:, :]) if compact_logits is not None and k == 'logits' and v is compact_logits
+                      else HybridExecutor._materialize_to_cpu(self, v))
                 for k, v in output.items()
             }
             if type(output) is dict:

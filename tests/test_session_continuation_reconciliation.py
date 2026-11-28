@@ -330,18 +330,6 @@ def test_the_prompt_mode_hint_reaches_the_bind(monkeypatch):
         server._normalize_qos_metadata({}, {"session_prompt": "whatever"})
 
 
-def test_the_call_sites_still_pass_what_reconciliation_needs():
-    """Syntactic pin: both halves are useless if either is dropped."""
-    import inspect
-
-    source = inspect.getsource(server_module.DjinnServer._execute_model_impl)
-    assert "prompt_mode=request.get('_session_prompt', 'delta')" in source, (
-        "the bind no longer learns what the client claims it is sending")
-    assert "absorbed_token_ids=self._absorbed_token_ids(" in source, (
-        "the session no longer records what its cache covers, so no later "
-        "continuation can be reconciled")
-
-
 # --- end to end: the control that would have caught the original defect -------
 
 @pytest.mark.asyncio
