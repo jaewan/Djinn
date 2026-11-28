@@ -258,6 +258,19 @@ class StatePublicationConflictForPark(RuntimeError):
         super().__init__(reason)
 
 
+def ticket_from_wire(value) -> KVParkTicket:
+    """Strictly decode a client-returned ticket; raises ValueError."""
+    fields = ('session_id', 'incarnation', 'lease_epoch', 'content_version', 'park_id')
+    if type(value) is not dict or set(value) != set(fields):
+        raise ValueError('kv_ticket must have exactly the ticket fields')
+    if not all(isinstance(value[k], str) and value[k] for k in ('session_id', 'incarnation', 'park_id')):
+        raise ValueError('invalid kv_ticket identity fields')
+    if type(value['content_version']) is not int or not (
+            value['lease_epoch'] is None or type(value['lease_epoch']) is int):
+        raise ValueError('invalid kv_ticket version fields')
+    return KVParkTicket(**{k: value[k] for k in fields})
+
+
 class StaleKVParkTicket(RuntimeError):
     """A delayed caller's ticket no longer names the live committed park."""
 
@@ -270,7 +283,21 @@ def _lease_epoch(sess):
     return getattr(sess._publication_lease, 'epoch', None)
 
 
-def _ticket_mismatch(sess, ticket, pool) -> Optional[str]:
+async def _pool_mapping_state(session_id):
+    """Pool snapshot taken off the event loop and outside manager metadata locks.
+
+    Callers hold the per-session operation gate, which serializes every manager
+    transition of this session's mapping; managed mappings are immune to the
+    pool's own reaper, so the snapshot stays valid until the gate is released.
+    """
+    from djinn.server.host_swap_pool_v2 import peek_swap_pool
+    pool = peek_swap_pool()
+    if pool is None or not hasattr(pool, 'mapping_state'):
+        return None
+    return await asyncio.to_thread(pool.mapping_state, session_id)
+
+
+def _ticket_mismatch(sess, ticket, pool_state) -> Optional[str]:
     """None when ticket names sess's live committed park; else the reason."""
     if sess is None:
         return 'session_absent'
@@ -289,8 +316,8 @@ def _ticket_mismatch(sess, ticket, pool) -> Optional[str]:
         with manager.lock:
             if manager.sessions.get(sess.session_id) is not lease or not lease.is_alive:
                 return 'lease_incarnation_changed'
-    committed = getattr(pool, 'committed_park_id', None)
-    if committed is None or committed(sess.session_id) != ticket.park_id:
+    if (pool_state is None or pool_state['pending'] or not pool_state['managed']
+            or pool_state['park_id'] != ticket.park_id):
         return 'pool_mapping_changed'
     return None
 
@@ -932,18 +959,11 @@ class KVSessionManager:
 
         It carries no lease, epoch or ticket, so it must not act on a session
         bound to a lease (a V1 incarnation, possibly a successor of the one that
-        went idle). Those park only through the epoch-checked owned phase.
-        Unbound legacy sessions keep placement-only semantics.
+        went idle). The binding check runs inside the per-session gate in the
+        same critical section that selects the park source, so a successor that
+        appears while the callback waits is refused, not parked.
         """
-        async with self._lock:
-            sess = self._sessions.get(session_id)
-            bound = sess is not None and sess._publication_lease is not None
-        if bound:
-            result = KVPlacementResult('refused', 'requires_epoch_bound_phase',
-                                       incarnation=sess.incarnation,
-                                       content_version=sess.content_version)
-        else:
-            result = await self.park_kv_to_host(session_id)
+        result = await self.park_kv_to_host(session_id, require_unbound=True)
         logger.debug('idle park %s: %s', session_id[:12], result.outcome)
         return result
 
@@ -957,29 +977,32 @@ class KVSessionManager:
         logger.debug('resume callback for %s left to on-demand restore', session_id[:12])
         return None
 
-    def _park_precheck(self, sess) -> Optional[KVPlacementResult]:
-        """Classify a session that needs no copy. Caller holds self._lock."""
-        from djinn.server.host_swap_pool_v2 import peek_swap_pool
+    def _park_precheck(self, sess, pool_state) -> Optional[KVPlacementResult]:
+        """Classify a session that needs no copy. Caller holds self._lock and gate."""
         if sess is None:
+            if pool_state is not None:
+                return KVPlacementResult('state_lost', 'unexpected_host_mapping')
             return KVPlacementResult('absent')
         info = dict(incarnation=sess.incarnation, content_version=sess.content_version)
         if sess.is_swapped:
             if sess.kv_cache is not None:
                 return KVPlacementResult('state_lost', 'conflicting_kv_authority', **info)
-            pool = peek_swap_pool()
-            committed = getattr(pool, 'committed_park_id', None) if pool is not None else None
             ticket = sess.park_ticket
-            if (ticket is not None and committed is not None
-                    and committed(sess.session_id) == ticket.park_id):
+            if (ticket is not None and pool_state is not None and not pool_state['pending']
+                    and pool_state['managed'] and pool_state['park_id'] == ticket.park_id):
                 return KVPlacementResult('already_parked', ticket=ticket, **info)
             return KVPlacementResult('state_lost', 'missing_committed_mapping', **info)
+        if pool_state is not None:
+            # The manager says resident or empty; a host mapping is a second authority.
+            return KVPlacementResult('state_lost', 'unexpected_host_mapping', **info)
         if sess.kv_cache is None:
             if sess.had_authoritative_kv:
                 return KVPlacementResult('state_lost', 'missing_authoritative_kv', **info)
             return KVPlacementResult('absent', **info)
         return None
 
-    async def park_kv_to_host(self, session_id: str, *, publication_guard=None) -> KVPlacementResult:
+    async def park_kv_to_host(self, session_id: str, *, publication_guard=None,
+                              require_unbound: bool = False) -> KVPlacementResult:
         """Park one session's KV and report a typed outcome with an exact ticket.
 
         With a publication guard, the park is bound to that exact lease and
@@ -997,6 +1020,7 @@ class KVSessionManager:
             GpuCompletionUnknown, assert_gpu_completion_known, await_uninterruptibly,
         )
         async with self._session_operation(session_id):
+            pool_state = await _pool_mapping_state(session_id)
             async with self._lock:
                 try:
                     with publication_guard() if publication_guard is not None else nullcontext():
@@ -1005,15 +1029,24 @@ class KVSessionManager:
                             _validate_publication_owner(sess, publication_guard)
                 except SessionLeaseInvalid as error:
                     return KVPlacementResult('stale', error.reason)
-                early = self._park_precheck(sess)
+                if require_unbound and sess is not None and sess._publication_lease is not None:
+                    return KVPlacementResult('refused', 'requires_epoch_bound_phase',
+                                             incarnation=sess.incarnation,
+                                             content_version=sess.content_version)
+                try:
+                    # Unknown device completion dominates any metadata answer:
+                    # quarantined owners may legitimately look inconsistent.
+                    assert_gpu_completion_known()
+                except GpuCompletionUnknown as error:
+                    return KVPlacementResult(
+                        'indeterminate', f'worker_completion_unknown: {error}',
+                        incarnation=sess.incarnation if sess else None,
+                        content_version=sess.content_version if sess else None)
+                early = self._park_precheck(sess, pool_state)
                 if early is not None:
                     return early
                 source, revision = sess.kv_cache, sess.content_version
             info = dict(incarnation=sess.incarnation, content_version=revision)
-            try:
-                assert_gpu_completion_known()
-            except GpuCompletionUnknown as error:
-                return KVPlacementResult('indeterminate', f'worker_completion_unknown: {error}', **info)
             pool = get_swap_pool()
             swap_ttl = _swap_ttl_for(session_id)
             deadline_probe = _swap_deadline_probe_for(session_id)
@@ -1119,19 +1152,36 @@ class KVSessionManager:
         the same order used for metadata/placement publication.
         """
         from djinn.server.host_swap_pool_v2 import peek_swap_pool
-        async with self._lock:
-            sess = self._sessions.get(session_id)
-            if sess is None:
-                return 'absent'
-            if sess.is_swapped:
-                if sess.kv_cache is not None:
-                    return 'unknown'
-                pool = peek_swap_pool()
-                return ('swapped' if pool is not None and pool.is_swapped(session_id)
-                        else 'missing')
+        async with self._session_operation(session_id):
+            pool = peek_swap_pool()
+            if pool is not None and hasattr(pool, 'mapping_state'):
+                # Never wait for the pool lock on the event loop (it is held
+                # for the duration of other sessions' copies).
+                state = await asyncio.to_thread(pool.mapping_state, session_id)
+                mapped = state is not None and not state['pending']
+            else:
+                mapped = pool is not None and pool.is_swapped(session_id)
+            async with self._lock:
+                return self._residency_locked(session_id, mapped)
+
+    def _residency_locked(self, session_id, mapped):
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            return 'absent'
+        if sess.is_swapped:
             if sess.kv_cache is not None:
-                return 'resident'
-            return 'missing' if sess.had_authoritative_kv else 'absent'
+                return 'unknown'
+            return 'swapped' if mapped else 'missing'
+        if sess.kv_cache is not None:
+            return 'resident'
+        return 'missing' if sess.had_authoritative_kv else 'absent'
+
+    async def check_park_ticket(self, session_id: str, ticket: KVParkTicket) -> Optional[str]:
+        """None if ticket names the live committed park; otherwise the stale reason."""
+        async with self._session_operation(session_id):
+            pool_state = await _pool_mapping_state(session_id)
+            async with self._lock:
+                return _ticket_mismatch(self._sessions.get(session_id), ticket, pool_state)
 
     async def restore_kv_from_host(self, session_id: str, *, publication_guard=None,
                                    expected_ticket: Optional[KVParkTicket] = None) -> int:
@@ -1148,19 +1198,21 @@ class KVSessionManager:
         and reopen of the same ID, repark, superseding update, lease rollover,
         a different manager/pool -- raises StaleKVParkTicket before any copy.
         """
-        from djinn.server.host_swap_pool_v2 import get_swap_pool, _legacy_to_dynamic_cache, peek_swap_pool
+        from djinn.server.host_swap_pool_v2 import get_swap_pool, _legacy_to_dynamic_cache
         from djinn.server.gpu_reservation import get_gpu_reservation_controller
         from djinn.server.gpu_serialization import gpu_execution_guard
         from djinn.server.owned_thread import run_owned_thread
 
         async with self._session_operation(session_id):
+            pool_state = (await _pool_mapping_state(session_id)
+                          if expected_ticket is not None else None)
             async with self._lock:
                 with publication_guard() if publication_guard is not None else nullcontext():
                     sess = self._sessions.get(session_id)
                     if sess is not None:
                         _validate_publication_owner(sess, publication_guard)
                     if expected_ticket is not None:
-                        mismatch = _ticket_mismatch(sess, expected_ticket, peek_swap_pool())
+                        mismatch = _ticket_mismatch(sess, expected_ticket, pool_state)
                         if mismatch is not None:
                             raise StaleKVParkTicket(session_id, mismatch)
                     if sess is None or not sess.is_swapped:

@@ -90,3 +90,28 @@ optional `refusal` dict on every zero return (`already_swapped`,
    quarantine tests must keep passing).
 5. Only then: fence-cost measurement (whole-manager, contended) and, separately
    enveloped, a bounded real-device qualification.
+
+## Review corrections (28 Nov, independent review)
+
+* Idle callback: the lease-bound refusal now runs inside the per-session gate in
+  the same critical section that selects the park source (`require_unbound`).
+  A successor that appears while the callback waits is refused.
+* Typed precheck consults a pool snapshot: a host mapping with no manager
+  authority (no session, empty session, resident session) is `state_lost /
+  unexpected_host_mapping`, never `absent`. Unknown device completion is
+  checked first and dominates.
+* Pool lookups in the precheck, ticket check and `phase_residency` run via
+  `asyncio.to_thread` inside the session gate and outside manager metadata
+  locks. **Residual (open):** `commit_managed_park` / `finish_managed_restore`
+  still take the pool lock on the event loop under the manager lock, and the
+  pool holds its lock for the whole copy. CPU witness: a 300 ms foreign copy
+  stalled a 10 ms heartbeat by ~304 ms
+  (`runtime_contract_20261128/commit-lock-witness.json`). Fix requires the pool to
+  reserve under lock, copy unlocked, publish under lock.
+* Legacy `AgentPhaseHandler` stops before persistent copies on `stale` as well
+  as `indeterminate` (it still carries no epoch guard of its own).
+* Public delayed-ticket round trip: owned COMPUTE accepts the IO_WAIT
+  `kv_ticket`; it is strictly decoded, must name this session/epoch, is checked
+  before any persistent restore (`STALE_PARK_TICKET`) and enforced again at the
+  KV restore commit. Without a ticket, COMPUTE keeps on-demand guarded restore.
+* Not established: worker-crash recovery; speculative prefetch remains disabled.

@@ -395,3 +395,42 @@ def test_owned_phase_passes_hold_bound_guard_to_typed_park(rig, monkeypatch):
     result = asyncio.run(handle_owned_phase(rig.server, request()))
     assert result['status'] == 'ok' and result['kv_action'] == 'already_parked'
     assert seen == [(True, 3)]
+
+
+def _ticket(**overrides):
+    value = dict(session_id='s', incarnation='inc', lease_epoch=3, content_version=1, park_id='p1')
+    value.update(overrides)
+    return value
+
+
+@pytest.mark.parametrize('stale', [None, 'park_changed'])
+def test_compute_ticket_is_checked_before_persistent_restore(rig, monkeypatch, stale):
+    seen = []
+    class KV:
+        async def check_park_ticket(self, sid, ticket):
+            seen.append(('check', ticket.park_id)); return stale
+        async def restore_kv_from_host(self, sid, *, publication_guard, expected_ticket=None):
+            seen.append(('restore', expected_ticket.park_id)); return 8
+        async def phase_residency(self, sid):
+            return 'resident'
+    monkeypatch.setattr('djinn.server.multi_tenant.kv_session_manager.get_kv_session_manager', lambda: KV())
+    result = asyncio.run(handle_owned_phase(rig.server, dict(session_id='s', epoch=3, phase='COMPUTE', kv_ticket=_ticket())))
+    if stale is None:
+        assert result['status'] == 'ok' and seen == [('check', 'p1'), ('restore', 'p1')]
+        assert rig.calls == ['restore']
+    else:
+        assert result['code'] == 'STALE_PARK_TICKET' and seen == [('check', 'p1')]
+        assert rig.calls == []  # no persistent restore on behalf of a stale ticket
+    assert not rig.manager.sessions['s'].resource_borrows
+
+
+@pytest.mark.parametrize('kw', [dict(phase='COMPUTE', kv_ticket={'park_id': 'x'}),
+                                dict(phase='COMPUTE', kv_ticket=_ticket(lease_epoch=2)),
+                                dict(phase='COMPUTE', kv_ticket=_ticket(session_id='other')),
+                                dict(phase='IO_WAIT', kv_ticket=_ticket())])
+def test_invalid_public_ticket_refused_before_admission(rig, kw):
+    params = dict(kw)
+    phase_name = params.pop('phase')
+    result = asyncio.run(handle_owned_phase(rig.server, dict(session_id='s', epoch=3,
+                                                             phase=phase_name, **params)))
+    assert result['code'] == 'INVALID_KV_TICKET' and rig.calls == []

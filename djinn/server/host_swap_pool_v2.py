@@ -813,6 +813,15 @@ class HostSwapPool:
             mapping.park_pending = False
             mapping.park_id = park_id
 
+    def mapping_state(self, session_id: str) -> Optional[dict]:
+        """Blocking snapshot of one mapping; call off the event loop."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if mapping is None:
+                return None
+            return {'pending': mapping.park_pending, 'managed': mapping.managed,
+                    'park_id': mapping.park_id, 'restoring': mapping.restore_token is not None}
+
     def committed_park_id(self, session_id: str) -> Optional[str]:
         """The committed managed park identity, or None if pending/absent/legacy."""
         with self._lock:

@@ -30,6 +30,15 @@ async def handle_owned_phase(server, request):
     if not isinstance(phase, str) or phase.upper() not in ("IO_WAIT", "COMPUTE"):
         return _error("INVALID_PHASE", "phase must be IO_WAIT or COMPUTE")
     phase = phase.upper()
+    ticket = None
+    if request.get("kv_ticket") is not None:
+        from .multi_tenant.kv_session_manager import ticket_from_wire
+        try:
+            ticket = ticket_from_wire(request["kv_ticket"])
+        except ValueError as exc:
+            return _error("INVALID_KV_TICKET", str(exc))
+        if phase != "COMPUTE" or ticket.session_id != sid or ticket.lease_epoch != epoch:
+            return _error("INVALID_KV_TICKET", "kv_ticket must name this session's COMPUTE epoch")
     manager = get_session_manager()
     try:
         deadline = server._v1_deadline(request)
@@ -61,7 +70,7 @@ async def handle_owned_phase(server, request):
         record = (hold.lease, asyncio.get_running_loop().create_future())
         owners[hold.request_id] = record
         hold.grant_started()
-        coroutine = _transition(sid, phase, hold)
+        coroutine = _transition(sid, phase, hold, ticket)
         try:
             task = asyncio.create_task(coroutine)
         except BaseException:
@@ -89,7 +98,7 @@ async def handle_owned_phase(server, request):
                 record[1].set_result(None)
 
 
-async def _transition(sid, phase, hold):
+async def _transition(sid, phase, hold, ticket=None):
     from .persistent_state_store import get_persistent_state_store
     from .multi_tenant.kv_session_manager import get_kv_session_manager
     from .gpu_serialization import gpu_execution_guard
@@ -127,6 +136,14 @@ async def _transition(sid, phase, hold):
                               else "STALE_EPOCH",
                               f"KV placement {placement.outcome}: {placement.reason}",
                               phase=phase, session_id=sid, progress=progress)
+        if ticket is not None and kv is not None:
+            # A delayed COMPUTE that names a park must not act on a successor:
+            # check before any persistent restore; restore re-checks at commit.
+            stale = await kv.check_park_ticket(sid, ticket)
+            if stale is not None:
+                progress["kv_action"] = "stale_park_ticket"
+                return _error("STALE_PARK_TICKET", f"KV park ticket is stale: {stale}",
+                              phase=phase, session_id=sid, progress=progress)
         hold.check()
         # This outer guard covers only the persistent mover: KV takes its own
         # guard and must never be called while this non-reentrant guard is held.
@@ -148,8 +165,9 @@ async def _transition(sid, phase, hold):
                 return _error("PHASE_TRANSITION_PARTIAL", "one or more state placements failed; completed placements remain authoritative", phase=phase, session_id=sid, progress=progress)
         hold.check()
         if phase == "COMPUTE" and kv is not None:
+            ticket_kwargs = {"expected_ticket": ticket} if ticket is not None else {}
             progress["kv_bytes"] = await kv.restore_kv_from_host(
-                sid, publication_guard=publication_guard)
+                sid, publication_guard=publication_guard, **ticket_kwargs)
         hold.check()
         residency = await kv.phase_residency(sid) if kv is not None else "absent"
         hold.check()

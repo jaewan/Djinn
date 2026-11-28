@@ -124,14 +124,18 @@ class AgentPhaseHandler(PhaseHandler):
                     'absent': 'no_kv_state', 'refused': 'retained',
                     'state_lost': 'state_lost', 'stale': 'stale_epoch',
                 }.get(placement.outcome, 'indeterminate')
-                if placement.outcome == 'indeterminate':
+                if placement.outcome in ('indeterminate', 'stale'):
+                    # Same rule as the owned V1 phase: no further state copies
+                    # into an unsafe worker or for a lost incarnation.
                     return {
-                        'status': 'error', 'code': 'KV_PARK_INDETERMINATE',
+                        'status': 'error',
+                        'code': ('KV_PARK_INDETERMINATE' if placement.outcome == 'indeterminate'
+                                 else 'STALE_EPOCH'),
                         'phase': 'IO_WAIT', 'session_id': session_id[:12],
                         'action': 'park_failed', 'kv_action': kv_action,
                         'kv_placement': kv_placement,
                         'persistent_state': {'outcome': 'not_attempted'},
-                        'message': 'KV placement completion is indeterminate',
+                        'message': f'KV placement {placement.outcome}: {placement.reason}',
                     }
                 
             persistent_result = await asyncio.to_thread(

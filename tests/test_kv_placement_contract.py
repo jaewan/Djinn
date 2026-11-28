@@ -390,3 +390,134 @@ def test_server_main_wires_ticket_safe_callbacks():
     assert 'register_idle_callback(kv_manager.idle_park_callback)' in text
     assert 'register_resume_callback(kv_manager.resume_restore_callback)' in text
     assert 'register_resume_callback(kv_manager.restore_kv_from_host)' not in text
+
+
+# -- Independent review witnesses (28 Nov) ---------------------------------------
+
+@pytest.mark.asyncio
+async def test_delayed_idle_callback_cannot_park_bound_successor(env):
+    """The binding decision is made inside the gate, not before waiting for it."""
+    env.add()  # unbound session that went idle
+    holding, release = asyncio.Event(), asyncio.Event()
+
+    async def occupy_gate():
+        async with env.manager._session_operation('s'):
+            holding.set()
+            await release.wait()
+
+    occupier = asyncio.create_task(occupy_gate())
+    await holding.wait()
+    callback = asyncio.create_task(env.manager.idle_park_callback('s'))
+    await asyncio.sleep(0.01)
+    # Same ID closed and reopened as a protected, lease-bound incarnation.
+    env.manager._sessions.pop('s')
+    successor = env.add(lease=env.lease(epoch=2))
+    source = successor.kv_cache
+    release.set()
+    await occupier
+    result = await callback
+    assert (result.outcome, result.reason) == ('refused', 'requires_epoch_bound_phase')
+    assert result.incarnation == successor.incarnation
+    assert successor.kv_cache is source and not successor.is_swapped
+    assert not env.pool.swapped_sessions
+
+
+@pytest.mark.asyncio
+async def test_host_mapping_without_manager_entry_is_state_lost_not_absent(env):
+    env.pool.swapped_sessions['ghost'] = env.pools.SwapMapping(
+        'ghost', _kv(), KV_BYTES, 0, time.time(), 'tuple', managed=True, park_id='p')
+    result = await env.manager.park_kv_to_host('ghost')
+    assert (result.outcome, result.reason) == ('state_lost', 'unexpected_host_mapping')
+
+
+@pytest.mark.asyncio
+async def test_empty_session_with_host_mapping_is_state_lost(env):
+    env.manager._sessions['s'] = env.module.KVSession('s', 0)
+    env.pool.swapped_sessions['s'] = env.pools.SwapMapping('s', _kv(), KV_BYTES, 0, time.time(), 'tuple')
+    result = await env.manager.park_kv_to_host('s')
+    assert (result.outcome, result.reason) == ('state_lost', 'unexpected_host_mapping')
+
+
+async def _max_heartbeat_gap(operation, hold_seconds, pool):
+    """Hold the pool lock in a thread while operation runs; return max loop gap."""
+    import threading
+    locked, done = threading.Event(), threading.Event()
+
+    def holder():
+        with pool._lock:
+            locked.set()
+            time.sleep(hold_seconds)
+        done.set()
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    await asyncio.to_thread(locked.wait)
+    gaps, last = [], time.monotonic()
+    task = asyncio.create_task(operation())
+    while not task.done():
+        await asyncio.sleep(0.01)
+        now = time.monotonic()
+        gaps.append(now - last)
+        last = now
+    result = await task
+    thread.join()
+    return max(gaps), result
+
+
+@pytest.mark.asyncio
+async def test_already_parked_check_does_not_block_event_loop_on_pool_lock(env):
+    env.add()
+    await env.manager.park_kv_to_host('s')
+    gap, result = await _max_heartbeat_gap(lambda: env.manager.park_kv_to_host('s'), 0.3, env.pool)
+    assert result.outcome == 'already_parked'
+    assert gap < 0.15, f'event loop stalled {gap:.3f}s behind the pool lock'
+
+
+@pytest.mark.asyncio
+async def test_phase_residency_does_not_block_event_loop_on_pool_lock(env):
+    env.add()
+    await env.manager.park_kv_to_host('s')
+    gap, residency = await _max_heartbeat_gap(lambda: env.manager.phase_residency('s'), 0.3, env.pool)
+    assert residency == 'swapped' and gap < 0.15
+
+
+@pytest.mark.asyncio
+async def test_check_park_ticket_matches_restore_semantics(env):
+    env.add()
+    ticket = (await env.manager.park_kv_to_host('s')).ticket
+    assert await env.manager.check_park_ticket('s', ticket) is None
+    await env.manager.restore_kv_from_host('s')
+    assert await env.manager.check_park_ticket('s', ticket) == 'not_parked'
+
+
+def test_ticket_wire_decoding_is_strict(env):
+    ticket = env.module.KVParkTicket('s', 'inc', 1, 2, 'park')
+    assert env.module.ticket_from_wire(ticket.as_dict()) == ticket
+    for bad in ({}, dict(ticket.as_dict(), extra=1), dict(ticket.as_dict(), park_id=''),
+                dict(ticket.as_dict(), content_version='2'), 'ticket'):
+        with pytest.raises(ValueError):
+            env.module.ticket_from_wire(bad)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome,code', [('stale', 'STALE_EPOCH'),
+                                          ('indeterminate', 'KV_PARK_INDETERMINATE')])
+async def test_legacy_handler_stops_before_persistent_park(monkeypatch, outcome, code):
+    from djinn.handlers.agent_handler import AgentPhaseHandler
+    from djinn.server import memory_metrics, persistent_state_store
+    from djinn.server.multi_tenant import kv_session_manager as module
+    calls = []
+
+    class KV:
+        async def park_kv_to_host(self, sid):
+            return module.KVPlacementResult(outcome, 'injected')
+
+    store = SimpleNamespace(renew_session_lease=lambda sid: True,
+                            park_session=lambda sid: calls.append('park') or {})
+    monkeypatch.setattr(module, 'get_kv_session_manager', lambda: KV())
+    monkeypatch.setattr(persistent_state_store, 'get_persistent_state_store', lambda: store)
+    monkeypatch.setattr(memory_metrics, 'get_metrics', lambda: SimpleNamespace(
+        record_semantic_signal=lambda *_: None))
+    response = await AgentPhaseHandler().on_phase_signal('s', 'IO_WAIT', {})
+    assert response['status'] == 'error' and response['code'] == code
+    assert response['persistent_state'] == {'outcome': 'not_attempted'} and calls == []
