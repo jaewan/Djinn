@@ -851,7 +851,7 @@ class KVSessionManager:
                     current_ids = _try_swap_pool_session_ids(swap_pool)
                     if current_ids is None or sid not in current_ids:
                         continue
-                if swap_pool.release_session(sid):
+                if swap_pool.release_idle_session(sid):
                     cleaned += 1
                     logger.info("Cleaned orphaned swap: %s", sid[:12])
         for sid, candidate in inconsistent.items():
@@ -1723,7 +1723,7 @@ async def cleanup_existing_kv_resources() -> int:
         return 0
     cleaned = 0
     for session_id in session_ids:
-        if swap_pool.release_session(session_id):
+        if swap_pool.release_idle_session(session_id):
             cleaned += 1
             logger.info("Cleaned orphaned swap: %s", session_id[:12])
     return cleaned

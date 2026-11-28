@@ -124,6 +124,9 @@ class SwapMapping:
     # Committed park identity minted by the manager inside commit_managed_park.
     # None while pending and for legacy (unmanaged) mappings.
     park_id: Optional[str] = None
+    # True while the pool is allocating/issuing the copy outside its lock.
+    # A staging entry is a reservation: no reader, reaper or release may touch it.
+    staging: bool = False
 
 
 def _note_refusal(refusal, reason, error=None):
@@ -533,7 +536,7 @@ class HostSwapPool:
         stale_sessions = [
             sid for sid, mapping in self.swapped_sessions.items()
             if (not mapping.managed and mapping.restore_token is None
-                and self._deadline_passed(mapping, now))
+                and not mapping.park_pending and self._deadline_passed(mapping, now))
         ]
         
         for sid in stale_sessions:
@@ -602,51 +605,51 @@ class HostSwapPool:
                          refusal: Optional[dict] = None) -> int:
         """
         Swap KV cache from GPU to pinned host memory.
-        
-        ✅ CRITICAL FIX: Preserve data structure (tuple, tensor, etc.) to avoid
-        losing metadata. Tuples are kept as-is to enable DynamicCache reconstruction.
-        
-        HARDENED: Enforces memory limits and gracefully degrades on errors.
-        
-        Args:
-            session_id: Session identifier
-            kv_cache_gpu: KV cache (tuple, tensor, or structure) on GPU
-            gpu_device: GPU device this is being swapped from
-            
-        Returns:
-            Bytes swapped, or 0 if rejected/failed (graceful degradation)
+
+        Three phases so the pool lock is never held across host allocation,
+        copy issue or a failure drain (other sessions' commits and restores
+        take this lock, some on the server event loop):
+
+        1. under the lock: limits, then a reserved in-flight placeholder
+           (``park_pending``, ``staging``, no ``cpu_data``) that every reader,
+           reaper and release path already treats as unavailable;
+        2. without the lock: pinned allocation and D2H issue on the swap stream;
+        3. under the lock: publish into the placeholder, or remove it.
+
+        Returns bytes swapped, or 0 if rejected/failed (graceful degradation;
+        ``refusal`` says why).
         """
         if type(managed) is not bool or managed != (park_token is not None):
             raise TypeError('managed KV park requires exactly one owner token')
+        from djinn.backend.runtime.host_memory import HostMemoryRejected
+
+        def refuse_failure(error):
+            self.stats["swap_errors"] += 1
+            logger.error(f"[CRITICAL] Failed to swap session {session_id[:12]}: {error}",
+                         exc_info=(type(error), error, error.__traceback__))
+            _record_transfer_metric("record_swap_failure")
+            _note_refusal(refusal, 'host_budget' if isinstance(error, HostMemoryRejected)
+                          else 'unsupported_layout' if isinstance(error, TypeError)
+                          else 'copy_failed', error)
+            return 0
+
+        # -- Phase 1: admission and reservation under the lock ----------------
+        host_lease = None
         with self._lock:
-            # Cleanup stale swaps first
             self._cleanup_stale_swaps()
-            
-            # Check 1: Already swapped?
             if session_id in self.swapped_sessions:
                 logger.debug(f"Session {session_id[:12]} already swapped, skipping")
                 _note_refusal(refusal, 'already_swapped')
                 return 0
-            
-            # Check 2: Session count limit (env-overridable; see __init__)
             if len(self.swapped_sessions) >= self.max_swapped_sessions:
                 self.stats["swap_rejections_count"] += 1
                 logger.warning(f"Swap rejected for {session_id[:12]}: "
                              f"session limit reached ({self.max_swapped_sessions})")
                 _note_refusal(refusal, 'session_limit')
-                return 0  # Graceful degradation: don't crash, just skip swap
-            
-            host_lease = None
-            mapping = None
-            staged_sources, staged_destinations = [], []
-            cuda_work_possible = False
-            publication_stats = None
+                return 0
             try:
-                # ✅ CRITICAL FIX: Keep structure, don't flatten
                 data_to_swap, data_type = self._prepare_for_swap(kv_cache_gpu)
                 _require_cuda_source(data_to_swap, gpu_device, self.swap_stream)
-                
-                # Calculate size based on structure
                 if isinstance(data_to_swap, torch.Tensor):
                     if data_to_swap.device.type != 'cuda':
                         logger.error(f"KV cache for {session_id[:12]} not on GPU: {data_to_swap.device}")
@@ -654,13 +657,11 @@ class HostSwapPool:
                         return 0
                     size_bytes = data_to_swap.numel() * data_to_swap.element_size()
                 elif isinstance(data_to_swap, (tuple, list)):
-                    # Sum up all tensors in the structure
                     size_bytes = 0
                     for item in data_to_swap:
                         if isinstance(item, torch.Tensor):
                             size_bytes += item.numel() * item.element_size()
                         elif isinstance(item, (tuple, list)):
-                            # Nested structure like ((k0, v0), (k1, v1), ...)
                             for sub_item in item:
                                 if isinstance(sub_item, torch.Tensor):
                                     size_bytes += sub_item.numel() * sub_item.element_size()
@@ -670,134 +671,117 @@ class HostSwapPool:
                     return 0
                 if size_bytes <= 0:
                     raise TypeError('empty KV cache cannot be parked')
-                
                 size_mb = size_bytes / (1024**2)
-                
-                # Check 3: Memory limit
-                new_total_mb = self.stats["current_swapped_mb"] + size_mb
+                # In-flight placeholders count toward the limit: they are reservations.
+                new_total_mb = self._reserved_mb() + size_mb
                 if new_total_mb > self.pool_size_gb * 1024:
                     self.stats["swap_rejections_memory"] += 1
                     logger.warning(f"Swap rejected for {session_id[:12]}: "
                                  f"would exceed limit ({new_total_mb:.1f}MB > {self.pool_size_gb*1024:.0f}MB)")
                     _note_refusal(refusal, 'memory_limit')
-                    return 0  # Graceful degradation
-                
-                logger.debug(f"Swapping {session_id[:12]}: size={size_mb:.1f}MB, type={data_type}")
-                
-                # ✅ Move structure to pinned CPU WITHOUT flattening
+                    return 0
                 host_lease = self._host_budget.reserve(
                     f'kv-swap:{session_id}', 'kv_swap', size_bytes)
                 for stream in (self.swap_stream, self.restore_stream):
                     if stream is not None:
                         host_lease.record_event(stream)
-                def move_to_cpu(data):
-                    nonlocal cuda_work_possible
-                    if isinstance(data, torch.Tensor):
-                        cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
-                        staged_sources.append(data)
-                        cpu_buf = _allocate_host_kv_tensor(data)
-                        staged_destinations.append(cpu_buf)
-                        cpu_buf.copy_(data, non_blocking=True)
-                        return cpu_buf
-                    elif isinstance(data, (tuple, list)):
-                        return type(data)(move_to_cpu(item) for item in data)
-                    else:
-                        return data
-                
-                # TIER 1 OPTIMIZATION: Use dedicated swap stream for async transfer
-                swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
-                if self.swap_stream:
-                    with torch.cuda.stream(self.swap_stream):
-                        cpu_data = move_to_cpu(data_to_swap)
-                        # Record completion ON the swap stream so the event
-                        # actually captures the async D2H copies above (a bare
-                        # record() would mark the default stream instead).
-                        if swap_event:
-                            swap_event.record(self.swap_stream)
-                    # WS-1d: the caller frees the GPU source KV cache as soon as
-                    # this returns (kv_session_manager sets sess.kv_cache=None).
-                    # Keep the source blocks reserved until the swap stream has
-                    # finished reading them, and order the caller's stream behind
-                    # the copy so a later free/reuse cannot race the D2H read.
-                    _record_source_stream(data_to_swap, self.swap_stream)
-                    if swap_event:
-                        torch.cuda.current_stream().wait_event(swap_event)
-                else:
-                    cpu_data = move_to_cpu(data_to_swap)
-                
-                # Step 5: Track the swap
-                host_lease.commit(_host_tensors(cpu_data))
-                mapping = SwapMapping(
-                    session_id=session_id,
-                    cpu_data=cpu_data,
-                    size_bytes=size_bytes,
-                    gpu_device=gpu_device,
-                    timestamp=time.time(),
-                    expires_at=self._expiry_for(ttl_seconds),
-                    deadline_probe=deadline_probe,
-                    data_type=data_type,
-                    completion_event=swap_event,
-                    host_lease=host_lease,
-                    managed=managed,
-                    park_pending=managed,
-                    park_token=park_token,
-                )
-                publication_stats = {name: self.stats[name] for name in (
-                    "swaps_performed", "total_swapped_bytes", "current_swapped_mb",
-                    "max_concurrent_swapped_mb")}
-                self.swapped_sessions[session_id] = mapping
-                
-                # Update stats
-                self.stats["swaps_performed"] += 1
-                self.stats["total_swapped_bytes"] += size_bytes
-                self.stats["current_swapped_mb"] = sum(
-                    m.size_bytes for m in self.swapped_sessions.values()
-                ) / (1024**2)
-                self.stats["max_concurrent_swapped_mb"] = max(
-                    self.stats["max_concurrent_swapped_mb"],
-                    self.stats["current_swapped_mb"]
-                )
-                
-                logger.info(
-                    f"✅ Evicted KV to host: session_id={session_id[:12]}, "
-                    f"size={size_mb:.1f}MB, type={data_type}, "
-                    f"total_swapped={self.stats['current_swapped_mb']:.1f}MB, "
-                    f"sessions={len(self.swapped_sessions)}"
-                )
-                
-                # Record success metric
-                _record_transfer_metric("record_swap_success")
-                
-                return size_bytes
-                
-            except BaseException as e:
-                owners = (self, kv_cache_gpu, staged_sources, staged_destinations,
-                          host_lease, mapping)
-                if cuda_work_possible:
-                    _drain_failed_transfer(gpu_device, owners)
-                # No other pool caller can observe the tentative mapping while
-                # this lock is held. Restore the prior state before returning a
-                # failure, including when bookkeeping itself raised.
-                if mapping is not None and self.swapped_sessions.get(session_id) is mapping:
-                    del self.swapped_sessions[session_id]
-                    if publication_stats is not None:
-                        self.stats.update(publication_stats)
+            except BaseException as error:
                 if host_lease is not None:
+                    host_lease.release()
+                if not isinstance(error, Exception):
+                    raise
+                return refuse_failure(error)
+            mapping = SwapMapping(
+                session_id=session_id, cpu_data=None, size_bytes=size_bytes,
+                gpu_device=gpu_device, timestamp=time.time(),
+                expires_at=self._expiry_for(ttl_seconds), deadline_probe=deadline_probe,
+                data_type=data_type, host_lease=host_lease, managed=managed,
+                park_pending=True, park_token=park_token, staging=True)
+            self.swapped_sessions[session_id] = mapping
+            self.stats["current_swapped_mb"] = self._reserved_mb()
+
+        # -- Phase 2: allocation and copy issue without the lock ---------------
+        staged_sources, staged_destinations = [], []
+        cuda_work_possible = False
+        try:
+            def move_to_cpu(data):
+                nonlocal cuda_work_possible
+                if isinstance(data, torch.Tensor):
+                    cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
+                    staged_sources.append(data)
+                    cpu_buf = _allocate_host_kv_tensor(data)
+                    staged_destinations.append(cpu_buf)
+                    cpu_buf.copy_(data, non_blocking=True)
+                    return cpu_buf
+                elif isinstance(data, (tuple, list)):
+                    return type(data)(move_to_cpu(item) for item in data)
+                return data
+
+            swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
+            if self.swap_stream:
+                with torch.cuda.stream(self.swap_stream):
+                    cpu_data = move_to_cpu(data_to_swap)
+                    # Record ON the swap stream so the event captures the D2H copies.
+                    if swap_event:
+                        swap_event.record(self.swap_stream)
+                # WS-1d: the caller frees the source as soon as it publishes; keep
+                # its blocks reserved until the swap stream has read them, and
+                # order the caller's stream behind the copy.
+                _record_source_stream(data_to_swap, self.swap_stream)
+                if swap_event:
+                    torch.cuda.current_stream().wait_event(swap_event)
+            else:
+                cpu_data = move_to_cpu(data_to_swap)
+            host_lease.commit(_host_tensors(cpu_data))
+            # Bookkeeping before publication shares the rollback path.
+            logger.info(
+                f"✅ Evicted KV to host: session_id={session_id[:12]}, "
+                f"size={size_mb:.1f}MB, type={data_type}")
+        except BaseException as error:
+            owners = (self, kv_cache_gpu, staged_sources, staged_destinations, host_lease, mapping)
+            drained = False
+            try:
+                if cuda_work_possible:
+                    # Device-wide drain must not run under the pool lock. If it
+                    # marks completion unknown it raises and the owners above,
+                    # including the host lease, stay quarantined (not released).
+                    _drain_failed_transfer(gpu_device, owners)
+                drained = True
+            finally:
+                with self._lock:
+                    if self.swapped_sessions.get(session_id) is mapping:
+                        del self.swapped_sessions[session_id]
+                    self.stats["current_swapped_mb"] = self._reserved_mb()
+                if drained:
                     try:
                         host_lease.release()
                     except BaseException as fence_error:
                         from .completion_safe_launch import mark_gpu_completion_unknown
                         mark_gpu_completion_unknown(fence_error, owners=owners)
-                if not isinstance(e, Exception):
-                    raise
-                self.stats["swap_errors"] += 1
-                logger.error(f"[CRITICAL] Failed to swap session {session_id[:12]}: {e}", exc_info=True)
-                _record_transfer_metric("record_swap_failure")
-                from djinn.backend.runtime.host_memory import HostMemoryRejected
-                _note_refusal(refusal, 'host_budget' if isinstance(e, HostMemoryRejected)
-                              else 'unsupported_layout' if isinstance(e, TypeError)
-                              else 'copy_failed', e)
-                return 0  # Graceful degradation instead of raising
+            if not isinstance(error, Exception):
+                raise
+            return refuse_failure(error)
+
+        # -- Phase 3: publication under the lock --------------------------------
+        with self._lock:
+            if self.swapped_sessions.get(session_id) is not mapping or not mapping.staging:
+                # Nothing may remove a staging placeholder; fail closed if one did.
+                raise RuntimeError('KV park placeholder changed during staging')
+            mapping.cpu_data = cpu_data
+            mapping.completion_event = swap_event
+            mapping.staging = False
+            mapping.park_pending = managed  # managed parks stay pending until commit
+            self.stats["swaps_performed"] += 1
+            self.stats["total_swapped_bytes"] += size_bytes
+            self.stats["current_swapped_mb"] = self._reserved_mb()
+            self.stats["max_concurrent_swapped_mb"] = max(
+                self.stats["max_concurrent_swapped_mb"], self.stats["current_swapped_mb"])
+        _record_transfer_metric("record_swap_success")
+        return size_bytes
+
+    def _reserved_mb(self) -> float:
+        """Committed plus in-flight host reservations. Caller holds the lock."""
+        return sum(m.size_bytes for m in self.swapped_sessions.values()) / (1024**2)
 
     def commit_managed_park(self, session_id: str, size_bytes: int, park_token, publish,
                             park_id: Optional[str] = None) -> None:
@@ -819,7 +803,8 @@ class HostSwapPool:
             mapping = self.swapped_sessions.get(session_id)
             if mapping is None:
                 return None
-            return {'pending': mapping.park_pending, 'managed': mapping.managed,
+            return {'pending': mapping.park_pending, 'staging': mapping.staging,
+                    'managed': mapping.managed,
                     'park_id': mapping.park_id, 'restoring': mapping.restore_token is not None}
 
     def committed_park_id(self, session_id: str) -> Optional[str]:
@@ -836,8 +821,9 @@ class HostSwapPool:
             mapping = self.swapped_sessions.get(session_id)
             if mapping is None:
                 return
-            if not mapping.managed or not mapping.park_pending or mapping.park_token is not park_token:
-                raise RuntimeError('cannot discard a committed KV park')
+            if (not mapping.managed or not mapping.park_pending or mapping.staging
+                    or mapping.park_token is not park_token):
+                raise RuntimeError('cannot discard a committed or staging KV park')
             del self.swapped_sessions[session_id]
             self.stats['current_swapped_mb'] = sum(
                 item.size_bytes for item in self.swapped_sessions.values()) / 1024**2
@@ -938,6 +924,9 @@ class HostSwapPool:
         Returns:
             Restored GPU data (tensor, tuple, list, or structure), or None if not swapped/failed
         """
+        # Phase 1 (lock): validate and pin. A managed restore is already pinned
+        # by its owner token; a legacy restore gets an internal pin so no
+        # release, reaper or concurrent restore can take the source mid-copy.
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
             if mapping is None:
@@ -950,110 +939,89 @@ class HostSwapPool:
             if ((mapping.restore_token is not None or mapping.managed)
                     and (restore_token is None or mapping.restore_token is not restore_token)):
                 raise RuntimeError('managed KV restore requires its active owner token')
-            
-            staged_destinations = []
-            cuda_work_possible = False
-            publication_stats = {name: self.stats[name] for name in (
-                "restores_performed", "current_swapped_mb")}
+            pin = None
+            if mapping.restore_token is None:
+                pin = mapping.restore_token = object()
+            source = mapping.cpu_data
+
+        # Phase 2 (no lock): device allocation and H2D issue.
+        staged_destinations = []
+        cuda_work_possible = False
+        try:
+            if mapping.gpu_device != gpu_device:
+                raise TypeError('KV restore device differs from the parked session device')
+            _require_stream_device(self.restore_stream, gpu_device)
+
+            def move_to_gpu(data):
+                nonlocal cuda_work_possible
+                if isinstance(data, torch.Tensor):
+                    # Allocation/copy may enqueue work even if it then raises.
+                    cuda_work_possible = True
+                    gpu_tensor = _allocate_cuda_kv_tensor(data, gpu_device)
+                    staged_destinations.append(gpu_tensor)
+                    gpu_tensor.copy_(data, non_blocking=True)
+                    return gpu_tensor
+                elif isinstance(data, (tuple, list)):
+                    return type(data)(move_to_gpu(item) for item in data)
+                return data
+
+            restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
+            if self.restore_stream:
+                with torch.cuda.stream(self.restore_stream):
+                    gpu_data = move_to_gpu(source)
+                    # Record ON the restore stream so the event captures the H2D copies.
+                    if restore_event:
+                        restore_event.record(self.restore_stream)
+                # WS-1d: order the compute stream behind the copy and keep the
+                # pinned source reserved on the restore stream until it is read.
+                _record_source_stream(source, self.restore_stream)
+                if restore_event:
+                    torch.cuda.current_stream().wait_event(restore_event)
+            else:
+                gpu_data = move_to_gpu(source)
+                if restore_event:
+                    restore_event.record(torch.cuda.current_stream())
+            if event_out is not None and restore_event is not None:
+                event_out.append(restore_event)
+            if mapping.data_type == "dynamic_cache":
+                # Reconstruction copies no data; compute is already ordered behind H2D.
+                gpu_data = _legacy_to_dynamic_cache(gpu_data)
+            logger.info(
+                f"✅ Restored KV from host: session_id={session_id[:12]}, "
+                f"size={mapping.size_bytes/1024**2:.1f}MB, type={mapping.data_type}")
+        except BaseException as e:
+            owners = (self, mapping, source, staged_destinations)
+            drained = False
             try:
-                if mapping.gpu_device != gpu_device:
-                    raise TypeError('KV restore device differs from the parked session device')
-                _require_stream_device(self.restore_stream, gpu_device)
-                # ✅ Move structure back to GPU WITHOUT flattening
-                def move_to_gpu(data):
-                    nonlocal cuda_work_possible
-                    if isinstance(data, torch.Tensor):
-                        # Allocation/copy may enqueue work even if it then raises.
-                        cuda_work_possible = True
-                        gpu_tensor = _allocate_cuda_kv_tensor(data, gpu_device)
-                        staged_destinations.append(gpu_tensor)
-                        gpu_tensor.copy_(data, non_blocking=True)
-                        return gpu_tensor
-                    elif isinstance(data, (tuple, list)):
-                        return type(data)(move_to_gpu(item) for item in data)
-                    else:
-                        return data
-                
-                # TIER 1 OPTIMIZATION: Use dedicated restore stream for async transfer
-                restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
-                if self.restore_stream:
-                    with torch.cuda.stream(self.restore_stream):
-                        gpu_data = move_to_gpu(mapping.cpu_data)
-                        # Record completion ON the restore stream so the event
-                        # actually captures the async H2D copies above (a bare
-                        # record() would mark the default stream instead).
-                        if restore_event:
-                            restore_event.record(self.restore_stream)
-                    # WS-1d: gpu_data is returned to the caller and consumed by
-                    # model.forward() on the default/compute stream. Block that
-                    # stream on the restore-stream copy so downstream kernels
-                    # never read half-copied KV tensors. The pinned source
-                    # (mapping.cpu_data) is freed below via del + return; keep it
-                    # reserved on the restore stream until the copy is done.
-                    _record_source_stream(mapping.cpu_data, self.restore_stream)
-                    if restore_event:
-                        torch.cuda.current_stream().wait_event(restore_event)
-                else:
-                    gpu_data = move_to_gpu(mapping.cpu_data)
-                    # No dedicated restore stream: the copies went to the current
-                    # stream. Still record the event there, so a caller waiting on
-                    # completion has the same narrow primitive available on this
-                    # path as on the restore-stream path above.
-                    if restore_event:
-                        restore_event.record(torch.cuda.current_stream())
-
-                if event_out is not None and restore_event is not None:
-                    event_out.append(restore_event)
-
-                size_bytes = mapping.size_bytes
-                data_type = mapping.data_type
-
-                # Rebuild a HuggingFace DynamicCache from the restored legacy
-                # tuple so model.forward() receives the same Cache type it
-                # produced. The compute stream has already been ordered behind
-                # the H2D copy above (wait_event), so referencing these tensors
-                # is safe; reconstruction copies no data.
-                if data_type == "dynamic_cache":
-                    gpu_data = _legacy_to_dynamic_cache(gpu_data)
-
-                # Manager transitions keep the authoritative host image until
-                # their completion fence and state publication both succeed.
-                # Standalone callers retain the historical consume-on-success
-                # behavior, but reconstruction failure must never consume it.
-                if not retain_mapping:
-                    del self.swapped_sessions[session_id]
-                
-                # Update stats
-                self.stats["restores_performed"] += 1
-                self.stats["current_swapped_mb"] = sum(
-                    m.size_bytes for m in self.swapped_sessions.values()
-                ) / (1024**2)
-                
-                logger.info(
-                    f"✅ Restored KV from host: session_id={session_id[:12]}, "
-                    f"size={size_bytes/1024**2:.1f}MB, type={mapping.data_type}, "
-                    f"total_swapped={self.stats['current_swapped_mb']:.1f}MB"
-                )
-                
-                # Record success metric
-                _record_transfer_metric("record_restore_success")
-                
-                return gpu_data
-                
-            except BaseException as e:
-                owners = (self, mapping, mapping.cpu_data, staged_destinations)
                 if cuda_work_possible:
+                    # Device-wide drain must not run under the pool lock.
                     _drain_failed_transfer(gpu_device, owners)
-                # Roll back a tentative consume before exposing the failure.
-                self.swapped_sessions[session_id] = mapping
-                self.stats.update(publication_stats)
-                if not isinstance(e, Exception):
-                    raise
-                self.stats["restore_errors"] += 1
-                logger.error(f"[CRITICAL] Failed to restore session {session_id[:12]}: {e}", exc_info=True)
-                _record_transfer_metric("record_restore_failure")
-                return None  # Graceful degradation
-    
+                drained = True
+            finally:
+                # On unknown completion keep the pin: the source may still be read.
+                with self._lock:
+                    if drained and pin is not None and mapping.restore_token is pin:
+                        mapping.restore_token = None
+            if not isinstance(e, Exception):
+                raise
+            self.stats["restore_errors"] += 1
+            logger.error(f"[CRITICAL] Failed to restore session {session_id[:12]}: {e}", exc_info=True)
+            _record_transfer_metric("record_restore_failure")
+            return None  # Graceful degradation; the host image is untouched
+
+        # Phase 3 (lock): unpin and, for standalone callers, consume.
+        with self._lock:
+            if self.swapped_sessions.get(session_id) is not mapping:
+                raise RuntimeError('KV restore source changed while pinned')
+            if pin is not None:
+                mapping.restore_token = None
+            if not retain_mapping:
+                del self.swapped_sessions[session_id]
+            self.stats["restores_performed"] += 1
+            self.stats["current_swapped_mb"] = self._reserved_mb()
+        _record_transfer_metric("record_restore_success")
+        return gpu_data
+
     def get_swapped_data(self, session_id: str) -> Optional[Any]:
         """Get the pinned CPU data for a swapped session (for inspection/testing)."""
         with self._lock:
@@ -1090,6 +1058,22 @@ class HostSwapPool:
         mapping.cpu_data = None
         return released
     
+    def release_idle_session(self, session_id: str) -> int:
+        """Release a quiescent mapping; 0 (not an error) while one is in flight.
+
+        For orphan reconciliation, which must never take a mapping that an
+        active park, staging copy or restore owns.
+        """
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if mapping is None or mapping.park_pending or mapping.restore_token is not None:
+                return 0
+            del self.swapped_sessions[session_id]
+            released = int(mapping.size_bytes)
+            self.stats["current_swapped_mb"] = self._reserved_mb()
+        mapping.cpu_data = None
+        return released
+
     def get_stats(self) -> Dict:
         """Get statistics about swap pool usage."""
         with self._lock:
@@ -1144,7 +1128,8 @@ class HostSwapPool:
             # Sort by timestamp (oldest first)
             sorted_sessions = sorted(
                 ((sid, mapping) for sid, mapping in self.swapped_sessions.items()
-                 if not mapping.managed and mapping.restore_token is None),
+                 if not mapping.managed and mapping.restore_token is None
+                 and not mapping.park_pending),
                 key=lambda x: x[1].timestamp
             )
             
