@@ -108,7 +108,7 @@ async def test_repeated_cancel_while_waiting_to_publish_still_commits_park(monke
             raise RuntimeError('test copy timeout')
         return 4
 
-    def commit(_sid, _size, _token, publish):
+    def commit(_sid, _size, _token, publish, park_id=None):
         decisions.append('commit')
         publish()
 

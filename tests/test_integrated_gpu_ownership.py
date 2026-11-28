@@ -176,7 +176,7 @@ def test_cancelled_kv_evict_waits_for_fence_before_publication(monkeypatch):
     manager.stats["kv_bytes_pinned"] = 4
     entered, release = threading.Event(), threading.Event()
     mappings = {}
-    def swap(sid, value, device, ttl_seconds=None, deadline_probe=None, *, managed=False, park_token=None):
+    def swap(sid, value, device, ttl_seconds=None, deadline_probe=None, *, managed=False, park_token=None, refusal=None):
         assert managed and park_token is not None
         mappings[sid] = value.clone()
         entered.set()
@@ -185,7 +185,7 @@ def test_cancelled_kv_evict_waits_for_fence_before_publication(monkeypatch):
     monkeypatch.setattr("djinn.server.host_swap_pool_v2.get_swap_pool",
                         lambda: SimpleNamespace(
                             allocate_and_swap=swap,
-                            commit_managed_park=lambda sid, size, token, publish: publish(),
+                            commit_managed_park=lambda sid, size, token, publish, park_id=None: publish(),
                             discard_managed_park=lambda sid, token: None))
     async def scenario():
         task = asyncio.create_task(manager.evict_kv_to_host("evict"))

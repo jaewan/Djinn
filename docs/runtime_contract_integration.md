@@ -1,0 +1,92 @@
+# Runtime-contract integration design (28 Nov 2026)
+
+Scope: reconcile the main tree's typed placement receipt / park ticket work
+(`Djinn_asplos`, branch `session/asplos-nnsight-defeater-20260818`, dirty) with
+the publication candidate's request ownership, staging, cancellation and
+device-fence code. This worktree (`integration/runtime-contract-20261128`) starts
+from `b9fc093` plus the verified candidate overlay (archive SHA-256 `092c468b…`)
+as commit `74ff5ac`. Neither source checkout is modified. Nothing here is a
+release or a performance claim.
+
+## What each branch already has
+
+| Concern | Main tree (`770692b` + dirty) | Candidate (`b9fc093` + overlay) |
+|---|---|---|
+| Typed park outcome | `KVParkResult(outcome, reason, moved_bytes, incarnation, content_version, park_id)`; outcomes `absent/moved/already_parked/refused/state_lost/indeterminate` | none: `evict_kv_to_host` returns an `int`; 0 is ambiguous |
+| Session epoch | `_lease_publication_guard(session_id, expected_epoch)` reads the global lease | `SessionPublicationGuard(manager, lease, epoch)` bound to an exact `SessionLease` object; reopen creates a new object with a strictly larger epoch |
+| KV incarnation | `KVSession.incarnation` uuid | `KVSession` object identity + `_publication_lease` binding |
+| Content version | `content_version` | `content_version`, bumped only by `update_kv` commit |
+| Committed park id | `park_id` minted at publish; `committed_park_matches` | none; `park_token` exists only while the copy is pending |
+| Pending copy ownership | `_finish_on_cancel`; `prepare/commit/discard_managed_park` | per-session operation gate, `run_owned_thread`, pool `park_token`/`restore_token`, completion-unknown quarantine of all owners, retained-charge release outside locks |
+| Phase handler | `djinn.phase-placement.v1` receipt; ticket-bound prefetch | owned V1 phase (`owned_phase.py`) under a request hold; legacy handler without prefetch |
+
+The candidate's copy ownership is stronger; the main tree's outcome and ticket
+model is stronger. The integration keeps the candidate's mechanics and adds the
+main tree's receipt/ticket semantics on top. Main-tree files are not copied.
+
+## Source authorities
+
+1. **Session incarnation and epoch: `SessionManager`.** The exact incarnation is
+   the `SessionLease` object; the epoch is `lease.epoch`. Both are captured once
+   as a `SessionPublicationGuard` and revalidated under `manager.lock` at every
+   publication. The KV manager never creates or renews a lease.
+2. **KV incarnation: the `KVSession` object**, bound at creation to the lease it
+   was published under (`_publication_lease`). A `uuid4` `incarnation` string is
+   added only for receipts and tickets; comparisons also require object identity.
+3. **Cache content version: `KVSession.content_version`**, advanced only by a
+   committed `update_kv`. Park/restore change residency, never the version.
+4. **Committed park identity: `park_id`**, minted by the manager inside the
+   pool's `commit_managed_park` critical section (pool lock → manager publish),
+   stored on both the `KVSession` and the `SwapMapping`. It is cleared by the
+   restore commit, by `update_kv` superseding a parked image, and by close.
+   A **park ticket** is `(session_id, kv incarnation, lease epoch, content_version,
+   park_id)`. A ticket is valid only while all five match the live session *and*
+   the pool mapping carries the same `park_id`.
+5. **Pending copies: the pool's `park_token`/`restore_token`**, serialized by the
+   per-session operation gate and joined by `run_owned_thread`. If completion is
+   unknown, source, destination, host lease and tokens are quarantined, never
+   released. This is unchanged.
+
+## Public outcome (`KVPlacementResult`)
+
+| Outcome | Meaning | Certifies |
+|---|---|---|
+| `absent` | no KV session and no prior authoritative KV | nothing to move; **not** capacity |
+| `moved` | this call committed a park; ticket returned | bytes now on host under `park_id` |
+| `already_parked` | committed park with matching pool mapping | existing ticket returned |
+| `refused` | source still authoritative on device (capacity, session limit, layout, copy failed with known completion, publication conflict) | KV remains resident |
+| `stale` | caller's lease/epoch or ticket no longer names the live incarnation | nothing done to the successor |
+| `state_lost` | manager says parked/authoritative but backing missing or conflicting | must not be reported as success |
+| `indeterminate` | device completion unknown; owners quarantined | nothing; worker unsafe |
+
+A zero `moved_bytes` never certifies absence or capacity: only the `outcome`
+does. Persistent-state outcomes remain separate (`failed_states`/`moved_states`);
+a phase response reports both components and never implies atomic rollback.
+
+The pool keeps its `int` return for compatibility but writes a reason into an
+optional `refusal` dict on every zero return (`already_swapped`,
+`session_limit`, `memory_limit`, `unsupported_type`, `copy_failed`).
+
+## Legacy entry points
+
+* `evict_kv_to_host(session_id) -> int` becomes a wrapper over the typed park.
+* The semantic idle/resume callbacks carry only a session ID. They are wired to
+  wrappers that **refuse** any KV session bound to a protected V1 lease (those
+  must use the owned phase with an epoch) and refuse a session whose bound lease
+  is no longer the live lease. Unbound legacy sessions keep placement-only
+  semantics; restore stays on demand.
+* Speculative prefetch stays disabled. Re-enabling it requires the ticket path
+  to pass the interleaving tests below and a bounded device qualification.
+
+## Increments and regression tests
+
+1. Typed park outcome + ticket mint (pool reason channel, `park_id` on mapping).
+   Tests: each outcome; zero bytes never `moved`/`absent` by accident; stale
+   epoch mid-copy → `stale` and the copy is discarded.
+2. Ticket-checked restore. Tests: close/reopen same ID, repark, update between
+   park and delayed restore, worker replacement (new manager) → stale, no action.
+3. Owned phase and legacy handler use the receipt; idle/resume wrappers.
+4. Cancellation/unknown-completion interleavings with the typed path (existing
+   quarantine tests must keep passing).
+5. Only then: fence-cost measurement (whole-manager, contended) and, separately
+   enveloped, a bounded real-device qualification.

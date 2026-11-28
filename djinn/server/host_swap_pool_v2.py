@@ -121,6 +121,17 @@ class SwapMapping:
     park_pending: bool = False
     park_token: Optional[Any] = None
     restore_token: Optional[Any] = None
+    # Committed park identity minted by the manager inside commit_managed_park.
+    # None while pending and for legacy (unmanaged) mappings.
+    park_id: Optional[str] = None
+
+
+def _note_refusal(refusal, reason, error=None):
+    """Record why allocate_and_swap returned 0; a zero alone is ambiguous."""
+    if refusal is not None:
+        refusal['reason'] = reason
+        if error is not None:
+            refusal['error'] = f'{type(error).__name__}: {error}'
 
 
 def _host_tensors(data):
@@ -587,7 +598,8 @@ class HostSwapPool:
                          gpu_device: int = 0,
                          ttl_seconds: Optional[float] = None,
                          deadline_probe: Optional[Any] = None, *,
-                         managed: bool = False, park_token: Optional[Any] = None) -> int:
+                         managed: bool = False, park_token: Optional[Any] = None,
+                         refusal: Optional[dict] = None) -> int:
         """
         Swap KV cache from GPU to pinned host memory.
         
@@ -613,6 +625,7 @@ class HostSwapPool:
             # Check 1: Already swapped?
             if session_id in self.swapped_sessions:
                 logger.debug(f"Session {session_id[:12]} already swapped, skipping")
+                _note_refusal(refusal, 'already_swapped')
                 return 0
             
             # Check 2: Session count limit (env-overridable; see __init__)
@@ -620,6 +633,7 @@ class HostSwapPool:
                 self.stats["swap_rejections_count"] += 1
                 logger.warning(f"Swap rejected for {session_id[:12]}: "
                              f"session limit reached ({self.max_swapped_sessions})")
+                _note_refusal(refusal, 'session_limit')
                 return 0  # Graceful degradation: don't crash, just skip swap
             
             host_lease = None
@@ -636,6 +650,7 @@ class HostSwapPool:
                 if isinstance(data_to_swap, torch.Tensor):
                     if data_to_swap.device.type != 'cuda':
                         logger.error(f"KV cache for {session_id[:12]} not on GPU: {data_to_swap.device}")
+                        _note_refusal(refusal, 'unsupported_device')
                         return 0
                     size_bytes = data_to_swap.numel() * data_to_swap.element_size()
                 elif isinstance(data_to_swap, (tuple, list)):
@@ -651,6 +666,7 @@ class HostSwapPool:
                                     size_bytes += sub_item.numel() * sub_item.element_size()
                 else:
                     logger.error(f"Unknown KV type for {session_id[:12]}: {type(data_to_swap)}")
+                    _note_refusal(refusal, 'unsupported_type')
                     return 0
                 if size_bytes <= 0:
                     raise TypeError('empty KV cache cannot be parked')
@@ -663,6 +679,7 @@ class HostSwapPool:
                     self.stats["swap_rejections_memory"] += 1
                     logger.warning(f"Swap rejected for {session_id[:12]}: "
                                  f"would exceed limit ({new_total_mb:.1f}MB > {self.pool_size_gb*1024:.0f}MB)")
+                    _note_refusal(refusal, 'memory_limit')
                     return 0  # Graceful degradation
                 
                 logger.debug(f"Swapping {session_id[:12]}: size={size_mb:.1f}MB, type={data_type}")
@@ -776,9 +793,14 @@ class HostSwapPool:
                 self.stats["swap_errors"] += 1
                 logger.error(f"[CRITICAL] Failed to swap session {session_id[:12]}: {e}", exc_info=True)
                 _record_transfer_metric("record_swap_failure")
+                from djinn.backend.runtime.host_memory import HostMemoryRejected
+                _note_refusal(refusal, 'host_budget' if isinstance(e, HostMemoryRejected)
+                              else 'unsupported_layout' if isinstance(e, TypeError)
+                              else 'copy_failed', e)
                 return 0  # Graceful degradation instead of raising
 
-    def commit_managed_park(self, session_id: str, size_bytes: int, park_token, publish) -> None:
+    def commit_managed_park(self, session_id: str, size_bytes: int, park_token, publish,
+                            park_id: Optional[str] = None) -> None:
         """Atomically publish manager state against the exact pending mapping."""
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
@@ -789,6 +811,15 @@ class HostSwapPool:
                 raise RuntimeError('managed KV park mapping changed before publication')
             publish()
             mapping.park_pending = False
+            mapping.park_id = park_id
+
+    def committed_park_id(self, session_id: str) -> Optional[str]:
+        """The committed managed park identity, or None if pending/absent/legacy."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if mapping is None or mapping.park_pending or not mapping.managed:
+                return None
+            return mapping.park_id
 
     def discard_managed_park(self, session_id: str, park_token) -> None:
         """Discard only an uncommitted managed mapping after a joined copy."""
