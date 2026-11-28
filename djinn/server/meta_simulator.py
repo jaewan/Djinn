@@ -46,6 +46,7 @@ import torch.nn as nn
 from typing import Dict, Optional, List, Tuple, Any
 from dataclasses import dataclass
 import hashlib
+import weakref
 from collections import OrderedDict
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,11 @@ class MetaSimulator:
         self.cache_size = cache_size
         # Use OrderedDict for LRU cache
         self.plan_cache: OrderedDict[str, MemoryPlan] = OrderedDict()
+        # Per-module fingerprint memo. The fingerprint is (type, parameter count),
+        # which a registered module does not change in place; recomputing it walked
+        # every parameter on every request (~0.23 ms for GPT-2/OPT-125M).
+        # Weak keys: the model cache, not this memo, owns module lifetime.
+        self._fingerprints: "weakref.WeakKeyDictionary[nn.Module, str]" = weakref.WeakKeyDictionary()
         self.cache_stats = {'hits': 0, 'misses': 0, 'evictions': 0}
         
         logger.info(f"✅ MetaSimulator initialized (cache_size={cache_size})")
@@ -175,7 +181,7 @@ class MetaSimulator:
         # Check cache
         if cache_key in self.plan_cache:
             self.cache_stats['hits'] += 1
-            logger.debug(f"Plan cache hit: {cache_key} (hits={self.cache_stats['hits']})")
+            logger.debug("Plan cache hit: %s (hits=%d)", cache_key, self.cache_stats['hits'])
             # Move to end for LRU ordering
             self.plan_cache.move_to_end(cache_key)
             return self.plan_cache[cache_key]
@@ -202,6 +208,19 @@ class MetaSimulator:
         return plan
     
     def _compute_fingerprint(self, model: nn.Module) -> str:
+        """Deterministic architecture fingerprint, memoized per module object."""
+        try:
+            return self._fingerprints[model]
+        except (KeyError, TypeError):
+            pass
+        fingerprint = self._fingerprint_uncached(model)
+        try:
+            self._fingerprints[model] = fingerprint
+        except TypeError:  # not weak-referenceable: stay correct, just uncached
+            pass
+        return fingerprint
+
+    def _fingerprint_uncached(self, model: nn.Module) -> str:
         """Compute deterministic fingerprint of model architecture."""
         # Simple fingerprint: hash of model type + param count
         model_type = type(model).__name__

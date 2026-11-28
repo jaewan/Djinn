@@ -1000,7 +1000,12 @@ class HybridExecutor:
             for buffer in gpu_model.buffers():
                 buffer.data = buffer.data.to(self.vmu.device)
             gpu_model = gpu_model.to(self.vmu.device)
-        gpu_model.eval()
+        # Registered models are put in eval mode by the model cache and no worker
+        # path switches them to training. A root-level train() is still caught
+        # here in O(1); the full recursive eval() (~0.3 ms per request) runs only
+        # then, or on every call with DJINN_EXECUTOR_FULL_EVAL=1.
+        if gpu_model.training or os.environ.get('DJINN_EXECUTOR_FULL_EVAL') == '1':
+            gpu_model.eval()
         return gpu_model
 
     def _move_inputs_to_gpu(self, inputs: Dict[str, Any]) -> Dict[str, Any]:

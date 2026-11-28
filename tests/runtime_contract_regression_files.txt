@@ -48,3 +48,4 @@ tests/test_nsdi_n1_runtime_contract.py
 tests/test_owner_resource_inventory.py
 tests/test_kv_placement_contract.py
 tests/test_pool_lock_release.py
+tests/test_hot_path_trims.py
