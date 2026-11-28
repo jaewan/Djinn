@@ -102,12 +102,21 @@ optional `refusal` dict on every zero return (`already_swapped`,
   checked first and dominates.
 * Pool lookups in the precheck, ticket check and `phase_residency` run via
   `asyncio.to_thread` inside the session gate and outside manager metadata
-  locks. **Residual (open):** `commit_managed_park` / `finish_managed_restore`
-  still take the pool lock on the event loop under the manager lock, and the
-  pool holds its lock for the whole copy. CPU witness: a 300 ms foreign copy
-  stalled a 10 ms heartbeat by ~304 ms
-  (`runtime_contract_20261128/commit-lock-witness.json`). Fix requires the pool to
-  reserve under lock, copy unlocked, publish under lock.
+  locks. **Former residual, fixed in `8d9c63b`:** commits take the pool lock
+  on the event loop under the manager lock, and the pool used to hold that lock
+  across pinned/device allocation, copy issue and failure drains (CPU witness:
+  a 300 ms foreign copy stalled a 10 ms heartbeat by ~304 ms,
+  `runtime_contract_20261128/commit-lock-witness-before-fix.json`). Now
+  `allocate_and_swap` and `restore_and_copy` reserve or pin under the lock,
+  allocate and issue copies without it, and publish or roll back under it. An
+  in-flight park is a `staging` placeholder (counted toward limits, invisible to
+  readers, immune to reapers/release); a legacy restore pins its source with an
+  internal token. On unknown completion the host lease (park) or pin (restore)
+  is retained. Orphan reconciliation uses `release_idle_session`, which skips
+  in-flight mappings. Witness after the fix: 10.6 ms, the heartbeat period
+  (`commit-lock-witness-after-fix.json`). Behaviour change: a concurrent legacy
+  `release_session` or second restore during a legacy restore now raises
+  instead of blocking; manager callers are serialized by the session gate.
 * Legacy `AgentPhaseHandler` stops before persistent copies on `stale` as well
   as `indeterminate` (it still carries no epoch guard of its own).
 * Public delayed-ticket round trip: owned COMPUTE accepts the IO_WAIT
