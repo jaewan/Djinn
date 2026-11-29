@@ -210,6 +210,8 @@ def test_failed_copy_returns_the_region(pool, monkeypatch):
 def _new_pool(monkeypatch, budget_bytes, env):
     from djinn.backend.runtime.host_memory import HostMemoryBudget
     from djinn.server import host_swap_pool_v2 as pools
+    for name in ('DJINN_KV_HOST_PREPIN_GB', 'DJINN_DEPLOYMENT_PROFILE'):
+        monkeypatch.delenv(name, raising=False)
     if env is None:
         monkeypatch.delenv('DJINN_KV_HOST_PREPIN', raising=False)
     else:
@@ -220,7 +222,7 @@ def _new_pool(monkeypatch, budget_bytes, env):
     return pools.HostSwapPool(pool_size_gb=64 / 1024**2, host_budget=HostMemoryBudget(budget_bytes))
 
 
-def test_slab_is_opt_in(monkeypatch):
+def test_slab_is_off_outside_model_v1_unless_requested(monkeypatch):
     assert _new_pool(monkeypatch, 1 << 22, None)._slab is None
     assert _new_pool(monkeypatch, 1 << 22, '0')._slab is None
     enabled = _new_pool(monkeypatch, 1 << 22, '1')
@@ -232,3 +234,35 @@ def test_slab_over_host_budget_is_reported_not_silent(monkeypatch):
     pool = _new_pool(monkeypatch, 1024, '1')
     assert pool._slab is None and 'HOST_PAYLOAD_LIMIT' in pool.slab_error
     assert pool._host_budget._total() == 0
+
+
+def test_prepin_request_resolution():
+    from djinn.server.host_swap_pool_v2 import prepin_request
+    gib, pool = 1024**3, 32 * 1024**3
+    assert prepin_request(pool, {}) == (0, False)
+    assert prepin_request(pool, {'DJINN_DEPLOYMENT_PROFILE': 'compatibility'}) == (0, False)
+    # Serving default: bounded, implicit (degrade-and-report, never refuse start).
+    assert prepin_request(pool, {'DJINN_DEPLOYMENT_PROFILE': 'model-v1'}) == (gib, False)
+    assert prepin_request(gib // 2, {'DJINN_DEPLOYMENT_PROFILE': 'model-v1'}) == (gib // 2, False)
+    # Explicit requests.
+    assert prepin_request(pool, {'DJINN_DEPLOYMENT_PROFILE': 'model-v1',
+                                 'DJINN_KV_HOST_PREPIN': '0'}) == (0, False)
+    assert prepin_request(pool, {'DJINN_KV_HOST_PREPIN': '1'}) == (pool, True)
+    assert prepin_request(pool, {'DJINN_KV_HOST_PREPIN_GB': '2'}) == (2 * gib, True)
+    assert prepin_request(gib, {'DJINN_KV_HOST_PREPIN_GB': '2'}) == (gib, True)
+    assert prepin_request(pool, {'DJINN_KV_HOST_PREPIN_GB': '0'}) == (0, False)
+    for bad in ({'DJINN_KV_HOST_PREPIN': 'yes'}, {'DJINN_KV_HOST_PREPIN_GB': '-1'},
+                {'DJINN_KV_HOST_PREPIN_GB': 'nan'}):
+        with pytest.raises(ValueError):
+            prepin_request(pool, bad)
+
+
+def test_model_v1_default_pins_a_bounded_slab(monkeypatch):
+    pool = _new_pool(monkeypatch, 1 << 22, None)
+    assert pool._slab is None
+    monkeypatch.setenv('DJINN_DEPLOYMENT_PROFILE', 'model-v1')
+    from djinn.server import host_swap_pool_v2 as pools
+    monkeypatch.setattr(pools, 'DEFAULT_MODEL_V1_PREPIN_GB', 16 / 1024**2)  # 16 KiB for the test
+    sized = pools.HostSwapPool(pool_size_gb=64 / 1024**2, host_budget=pool._host_budget.__class__(1 << 22))
+    assert sized._slab is not None and sized._slab.capacity == 16 * 1024
+    assert sized.slab_explicit is False

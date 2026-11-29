@@ -141,14 +141,23 @@ async def main():
         from .allocator_budget import install_from_environment
         evaluation_budget = install_from_environment(worker_child=True)
 
-    # A pre-pinned KV host slab is pinned when its pool is built; build it now
-    # so the first park does not pay for pinning the whole pool.
-    if os.environ.get('DJINN_KV_HOST_PREPIN') == '1':
-        from .host_swap_pool_v2 import get_swap_pool
+    # The pre-pinned KV host slab is pinned when its pool is built (model-v1
+    # default: min(1 GiB, pool); see host_swap_pool_v2.prepin_request). Build the
+    # pool now so the first park does not pay for pinning.
+    from .host_swap_pool_v2 import get_swap_pool, prepin_request
+    pool_gb = (args.host_swap_pool_gb if args.enable_semantic_scheduler else
+               float(os.environ.get("DJINN_KV_HOST_POOL_GB", args.host_swap_pool_gb)))
+    prepin_bytes, prepin_explicit = prepin_request(int(pool_gb * 1024**3))
+    if prepin_bytes > 0:
         prepin_pool = get_swap_pool(pool_size_gb=(args.host_swap_pool_gb
                                                   if args.enable_semantic_scheduler else None))
-        logger.info("   KV host slab: %s", 'enabled' if prepin_pool._slab is not None
-                    else f'UNAVAILABLE ({prepin_pool.slab_error})')
+        if prepin_pool._slab is None:
+            if prepin_explicit:
+                raise RuntimeError(f"KV_HOST_PREPIN_UNAVAILABLE: {prepin_pool.slab_error}")
+            logger.warning("   KV host slab unavailable (%s); parks use per-tensor pinned memory",
+                           prepin_pool.slab_error)
+        else:
+            logger.info("   KV host slab: %.0f MiB pre-pinned", prepin_pool._slab.capacity / 1024**2)
 
     # Ring buffer configuration
     if args.ring_buffer:

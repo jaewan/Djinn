@@ -82,6 +82,34 @@ MIN_SWAPPED_SESSION_MB = 16.0
 # this, or DJINN_KV_SWAP_MAX_AGE_SECONDS, to get an age limit back.
 MAX_SWAP_AGE_SECONDS: Optional[float] = None
 DEFAULT_KV_HOST_POOL_GB = 32.0  # default; see DJINN_KV_HOST_POOL_GB
+# model-v1 pre-pins at most this much of the KV host pool at startup (see
+# prepin_request); parks that do not fit fall back to per-tensor pinned memory.
+DEFAULT_MODEL_V1_PREPIN_GB = 1.0
+
+
+def prepin_request(pool_size_bytes: int, environ=None):
+    """(bytes to pre-pin, explicitly requested) for the KV host slab.
+
+    DJINN_KV_HOST_PREPIN_GB=x pins min(x GiB, pool); DJINN_KV_HOST_PREPIN=1 pins
+    the whole pool and =0 disables it. Unset, the model-v1 serving profile pins
+    min(1 GiB, pool) and other profiles pin nothing. An explicit request that
+    cannot be honoured must stop the worker; the implicit default only reports.
+    """
+    env = os.environ if environ is None else environ
+    size = env.get("DJINN_KV_HOST_PREPIN_GB")
+    flag = env.get("DJINN_KV_HOST_PREPIN")
+    if size is not None:
+        value = float(size)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("DJINN_KV_HOST_PREPIN_GB must be a finite non-negative GiB value")
+        return min(pool_size_bytes, int(value * 1024**3)), value > 0
+    if flag is not None:
+        if flag not in ("0", "1"):
+            raise ValueError("DJINN_KV_HOST_PREPIN must be 0 or 1")
+        return (pool_size_bytes if flag == "1" else 0), flag == "1"
+    if env.get("DJINN_DEPLOYMENT_PROFILE") == "model-v1":
+        return min(pool_size_bytes, int(DEFAULT_MODEL_V1_PREPIN_GB * 1024**3)), False
+    return 0, False
 
 
 @dataclass
@@ -454,10 +482,11 @@ class HostSwapPool:
         self._slab = None
         self._slab_lease = None
         self.slab_error = None
-        if os.environ.get("DJINN_KV_HOST_PREPIN") == "1" and torch.cuda.is_available():
+        self.slab_bytes_requested, self.slab_explicit = prepin_request(self.pool_size_bytes)
+        if self.slab_bytes_requested > 0 and torch.cuda.is_available():
             try:
                 from .pinned_kv_slab import PinnedKVSlab
-                slab = PinnedKVSlab(self.pool_size_bytes,
+                slab = PinnedKVSlab(self.slab_bytes_requested,
                                     streams=(self.swap_stream, self.restore_stream))
                 # Pinned for the worker's lifetime: charge it once, up front.
                 self._slab_lease = self._host_budget.retain(
@@ -1125,6 +1154,7 @@ class HostSwapPool:
             ) if self.pool_size_gb > 0 else 0
         stats["slab"] = self._slab.snapshot() if self._slab is not None else None
         stats["slab_error"] = self.slab_error
+        stats["slab_bytes_requested"] = self.slab_bytes_requested
         return stats
     
     def clear(self) -> None:
