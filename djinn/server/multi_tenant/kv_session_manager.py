@@ -597,8 +597,6 @@ class KVSessionManager:
     async def close_session(self, session_id: str) -> int:
         """Remove exact metadata, then retire its owners without the registry lock."""
         result = await self._close_session(session_id)
-        from djinn.server.gpu_reservation import get_gpu_reservation_controller
-        _note_admission(get_gpu_reservation_controller(), 'session_released', session_id)
         return result if result is not None else 0
 
     async def _close_session(self, session_id: str, *, idle_candidate=None,
@@ -655,6 +653,8 @@ class KVSessionManager:
                 sess.is_swapped = False
                 sess.park_ticket = None
                 sess.retained_charge = None
+                from djinn.server.gpu_reservation import get_gpu_reservation_controller
+                _note_admission(get_gpu_reservation_controller(), 'session_closed', session_id)
             swap_pool = peek_swap_pool()
             host_bytes = swap_pool.release_session(session_id) if swap_pool is not None else 0
             if charge is not None:
@@ -1407,10 +1407,9 @@ class KVSessionManager:
                 controller = get_gpu_reservation_controller()
                 device_bytes, context = (pool.restore_device_bytes(session_id)
                                          if hasattr(pool, 'restore_device_bytes') else (restore_bytes, 0))
-                # Admit a resume only if, with this session's KV back on the
-                # device, the largest next step among resident sessions (this
-                # one included) still fits: never resume into a turn that
-                # cannot finish (typed refusal; the session stays parked).
+                # Include the observed/predicted headroom for known sessions.
+                # This is a preflight estimate, not a guarantee that arbitrary
+                # future work will fit. A refusal leaves the session parked.
                 turn = getattr(controller, 'turn_workspace', None)
                 with controller.reservation(
                     phase="restore", required_bytes=0,

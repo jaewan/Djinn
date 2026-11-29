@@ -22,6 +22,7 @@ tests/test_kv_strided_layout.py
 tests/test_managed_park_reclamation.py
 tests/test_managed_restore_reclamation.py
 tests/test_model_step_client.py
+tests/test_matched_pilot_step.py
 tests/test_model_step_ledger.py
 tests/test_model_step_protocol.py
 tests/test_model_v1_semantic_retention.py
@@ -57,3 +58,5 @@ tests/test_pinned_kv_slab.py
 tests/test_text_allocator_fit.py
 tests/test_kv_append.py
 tests/test_admission_turns.py
+tests/test_realistic_repair_regressions.py
+tests/test_asplos_m0_structured_output.py

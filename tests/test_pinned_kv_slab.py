@@ -283,19 +283,43 @@ def test_store_empty_transition_matches_the_real_movers():
         store.empty_transition('nobody', 'release')
 
 
-def test_prefix_view_parks_densely_and_restores_with_capacity(pool, monkeypatch):
-    """KV append: a sequence-prefix view parks only its logical bytes."""
+def test_prefix_view_is_refused_without_allocating_or_changing_source(pool, monkeypatch):
+    """The transfer format cannot reconstruct an unqualified prefix layout."""
     from djinn.server import kv_append
     monkeypatch.setenv(kv_append.ENV, "4")
     p, s = pool.pool, pool.slab
-    monkeypatch.setattr(pool.pools, '_allocate_cuda_kv_tensor',
-                        lambda data, device: kv_append.allocate_prefix(tuple(data.shape), data.dtype, 'cpu'))
     source = tuple((kv_append._append(None, torch.full((1, 2, 4, 8), 1.0 + i)),
                     kv_append._append(None, torch.full((1, 2, 4, 8), -1.0 - i))) for i in range(2))
     assert all(kv_append.is_prefix_view(t) for layer in source for t in layer)
-    assert p.allocate_and_swap('pv', source, 0) == 4 * 256
-    host = [t for layer in p.swapped_sessions['pv'].cpu_data for t in layer]
-    assert all(t.is_contiguous() and t.untyped_storage().nbytes() == 256 for t in host)
-    restored = p.restore_and_copy('pv', 0)
-    for (k, v), (k0, v0) in zip(restored, source):
-        assert torch.equal(k, k0) and torch.equal(v, v0) and kv_append.prefix_capacity(k) == 8
+    snapshots = [[t.clone() for t in layer] for layer in source]
+    refusal = {}
+    assert p.allocate_and_swap('pv', source, 0, refusal=refusal) == 0
+    assert refusal['reason'] == 'unsupported_layout'
+    assert 'pv' not in p.swapped_sessions and s.snapshot()['in_use_bytes'] == 0
+    assert all(torch.equal(t, before) for layer, originals in zip(source, snapshots)
+               for t, before in zip(layer, originals))
+
+
+def test_strict_slab_exhaustion_refuses_without_fallback(pool, monkeypatch):
+    """The opt-in pool limit must not become an unbounded second pin path."""
+    monkeypatch.setenv('DJINN_KV_HOST_PREPIN_STRICT', '1')
+    monkeypatch.setattr(pool.pools, '_allocate_host_kv_tensor',
+                        lambda *_: pytest.fail('strict slab fell back to pinning'))
+    occupied = pool.slab.allocate(pool.slab.capacity)
+    before = pool.budget._total()
+    refusal = {}
+    assert pool.pool.allocate_and_swap('strict', _kv(), 0, refusal=refusal) == 0
+    assert refusal['reason'] == 'slab_exhausted'
+    assert 'strict' not in pool.pool.swapped_sessions and pool.budget._total() == before
+    del occupied
+
+
+def test_strict_slab_refuses_if_slab_is_unavailable(pool, monkeypatch):
+    monkeypatch.setenv('DJINN_KV_HOST_PREPIN_STRICT', '1')
+    monkeypatch.setattr(pool.pools, '_allocate_host_kv_tensor',
+                        lambda *_: pytest.fail('missing strict slab fell back to pinning'))
+    pool.pool._slab = None
+    refusal = {}
+    assert pool.pool.allocate_and_swap('strict', _kv(), 0, refusal=refusal) == 0
+    assert refusal['reason'] == 'slab_unavailable'
+    assert 'strict' not in pool.pool.swapped_sessions

@@ -15,9 +15,7 @@ def _transposed_pair():
 
 @pytest.mark.parametrize('append_chunk', ['0', '4'])
 def test_managed_park_restore_preserves_dense_noncontiguous_tensor_strides(monkeypatch, append_chunk):
-    """Without KV append the physical strides round-trip exactly; with it the
-    restored layer is a sequence-prefix view with reserved capacity holding the
-    same values, shape and dtype (validation compares the logical layout)."""
+    """Restore preserves strides even if the experimental append knob is set."""
     from djinn.backend.runtime.host_memory import HostMemoryBudget
     from djinn.server import host_swap_pool_v2 as pools
     from djinn.server import kv_append
@@ -57,12 +55,9 @@ def test_managed_park_restore_preserves_dense_noncontiguous_tensor_strides(monke
     for original, result in zip(source[0], restored[0]):
         assert torch.equal(original, result)
         assert result.shape == original.shape and result.dtype == original.dtype
-        if append_chunk == '0':
-            assert result.stride() == original.stride()
-            assert result.storage_offset() == original.storage_offset()
-            assert result.untyped_storage().nbytes() == original.untyped_storage().nbytes()
-        else:
-            assert kv_append.prefix_capacity(result) == original.shape[-2] + 4
+        assert result.stride() == original.stride()
+        assert result.storage_offset() == original.storage_offset()
+        assert result.untyped_storage().nbytes() == original.untyped_storage().nbytes()
     monkeypatch.setattr(pools, '_require_restore_device', lambda *_args: None)  # CPU doubles
     pool.validate_managed_restore('s', restored_token, pools._legacy_to_dynamic_cache(restored))
     pool.abort_managed_restore('s', restored_token)

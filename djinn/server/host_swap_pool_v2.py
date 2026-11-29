@@ -5,7 +5,7 @@ Purpose:
 - Provide pinned memory for KV cache eviction (swap-to-CPU)
 - Track which sessions are swapped
 - Enable fast restore with DMA transfers
-- ENFORCE memory limits to prevent OOM
+- Apply per-pool logical admission limits (not a host-wide physical pin cap)
 - GRACEFUL DEGRADATION on errors
 
 Architecture:
@@ -190,13 +190,9 @@ def _require_independent_kv_storage(data) -> None:
         storage = tensor.untyped_storage()
         from .kv_append import is_prefix_view
         if is_prefix_view(tensor):
-            # A sequence-prefix view of one dense [B,H,C,D] buffer (kv_append):
-            # its own storage, offset 0, a dense logical prefix. Park copies
-            # the prefix only; the reserved tail is never transferred.
-            if storage._cdata in seen:
-                raise TypeError('shared or aliased KV storage is not supported')
-            seen.add(storage._cdata)
-            continue
+            # The transfer image has no metadata to reconstruct a reserved
+            # tail or its original strides. Never silently change that layout.
+            raise TypeError('KV prefix storage layout is not supported for parking')
         if (not tensor.numel() or tensor.storage_offset() != 0
                 or storage.nbytes() != tensor.numel() * tensor.element_size()):
             raise TypeError('unsupported KV storage extent or offset')
@@ -219,27 +215,13 @@ def _require_independent_kv_storage(data) -> None:
 
 
 def _allocate_host_kv_tensor(data):
-    """Allocate the same physical layout in pinned host memory.
-
-    A sequence-prefix view (kv_append) is parked as a dense copy of its
-    logical prefix: the reserved tail is not host state.
-    """
-    from .kv_append import is_prefix_view
-    if is_prefix_view(data):
-        return torch.empty(data.shape, dtype=data.dtype, device='cpu', pin_memory=True)
+    """Allocate the same supported physical layout in pinned host memory."""
     return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
                                device='cpu', pin_memory=True)
 
 
 def _allocate_cuda_kv_tensor(data, gpu_device: int):
-    """Allocate the same physical layout on the session's device.
-
-    With KV append enabled a restored layer gets reserved capacity, so the first
-    step after a resume appends in place instead of growing (kv_append).
-    """
-    from .kv_append import allocate_prefix, enabled
-    if enabled() and data.ndim == 4:
-        return allocate_prefix(tuple(data.shape), data.dtype, f'cuda:{gpu_device}')
+    """Allocate the parked tensor's physical layout on the session's device."""
     return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
                                device=f'cuda:{gpu_device}')
 
@@ -524,8 +506,7 @@ class HostSwapPool:
                 logger.info("Pre-pinned KV host slab: %.1f MiB", slab.capacity / 1024**2)
             except Exception as error:  # reported, never silent
                 self.slab_error = f"{type(error).__name__}: {error}"
-                logger.error("Pre-pinned KV host slab unavailable; per-park pinned "
-                             "allocation remains in use: %s", self.slab_error)
+                logger.error("Pre-pinned KV host slab unavailable: %s", self.slab_error)
 
         # Track swapped sessions
         self.swapped_sessions: Dict[str, SwapMapping] = {}
@@ -544,6 +525,7 @@ class HostSwapPool:
             "stale_cleanups": 0,          # Cleaned up stale swaps
             "prepinned_parks": 0,         # parks served from the pre-pinned slab
             "prepin_fallbacks": 0,        # slab enabled but no region fitted
+            "prepin_strict_rejections": 0,
         }
         
         logger.info(
@@ -774,6 +756,14 @@ class HostSwapPool:
                     _note_refusal(refusal, 'memory_limit')
                     return 0
                 region, region_offsets = None, None
+                # Optional strict mode bounds this pool's own pinned KV images
+                # to the slab. It does not cap other pinned allocations in the
+                # process, CUDA libraries, or the rest of the host.
+                strict_slab = os.environ.get('DJINN_KV_HOST_PREPIN_STRICT', '0') == '1'
+                if strict_slab and self._slab is None:
+                    self.stats['prepin_strict_rejections'] += 1
+                    _note_refusal(refusal, 'slab_unavailable')
+                    return 0
                 if self._slab is not None:
                     from .pinned_kv_slab import region_layout
                     from .kv_append import is_prefix_view
@@ -782,6 +772,10 @@ class HostSwapPool:
                     region_offsets, region_bytes = region_layout(sources, region_dense)
                     region = self._slab.allocate(region_bytes)
                     if region is None:
+                        if strict_slab:
+                            self.stats['prepin_strict_rejections'] += 1
+                            _note_refusal(refusal, 'slab_exhausted')
+                            return 0
                         self.stats["prepin_fallbacks"] += 1
                 # A slab region is already charged by the slab lease; the park
                 # lease then only carries stream events and release ordering.
@@ -976,9 +970,7 @@ class HostSwapPool:
             try:
                 _require_independent_kv_storage(source)
                 _require_independent_kv_storage(result)
-                # Restored layers may carry reserved capacity (kv_append): compare
-                # the logical layout (shape, dtype), not physical strides.
-                if _kv_logical_signature(source) != _kv_logical_signature(result):
+                if _kv_layout_signature(source) != _kv_layout_signature(result):
                     raise RuntimeError('restored KV layout, shape or dtype differs from source')
                 _require_restore_device(result, mapping.gpu_device)
             except TypeError as error:
@@ -1142,8 +1134,7 @@ class HostSwapPool:
             return mapping is not None and not mapping.park_pending
 
     def restore_device_bytes(self, session_id: str) -> tuple:
-        """(device bytes a restore will hold incl. reserved capacity, KV length)."""
-        from .kv_append import chunk_tokens, enabled
+        """Device bytes and KV length for the preserved-layout restore."""
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
             data = None if mapping is None else mapping.cpu_data
@@ -1151,11 +1142,9 @@ class HostSwapPool:
             return 0, 0
         total, length = 0, 0
         for tensor in _host_tensors(data):
-            if enabled() and tensor.ndim == 4:
-                b, h, length, d = tensor.shape
-                total += b * h * (length + chunk_tokens()) * d * tensor.element_size()
-            else:
-                total += tensor.numel() * tensor.element_size()
+            if tensor.ndim == 4:
+                length = max(length, int(tensor.shape[-2]))
+            total += tensor.untyped_storage().nbytes()
         return total, int(length)
 
     def get_swapped_size_bytes(self, session_id: str) -> int:

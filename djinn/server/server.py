@@ -438,7 +438,7 @@ def _request_private_session_kv(cache_obj):
         raise TypeError(
             "session KV isolation supports legacy tuples and exact "
             "transformers==4.44.2 DynamicCache only")
-    from .kv_append import append_update, enabled as append_enabled, is_append_update
+    from .kv_append import is_append_update
     update_func = getattr(cache_obj.update, "__func__", None)
     if update_func is not DynamicCache.update and not is_append_update(update_func):
         raise TypeError("a modified DynamicCache update has no prefix-isolation contract")
@@ -463,11 +463,11 @@ def _request_private_session_kv(cache_obj):
     private.key_cache = list(keys)
     private.value_cache = list(values)
     private._seen_tokens = seen
-    if append_enabled():
-        # Append into reserved capacity beyond the authoritative length instead
-        # of torch.cat: no per-step copy of the shared prefix (see kv_append).
-        import types
-        private.update = types.MethodType(append_update, private)
+    # DynamicCache.update replaces its lists' entries with new tensors.  An
+    # instance-bound in-place append is unsafe here: tensor geometry alone
+    # proves neither exclusive backing nor the absence of another private
+    # candidate.  Keep the stock copy-on-write update until a session-scoped
+    # ownership proof and a single-writer lifetime cover the entire forward.
     return private
 
 
@@ -5609,6 +5609,7 @@ class DjinnServer:
     async def _execute_model_impl(self, request: Dict) -> Dict:
         """Internal implementation of model execution (non-blocking)."""
         executor_start = time.time()
+        provisional_controller = provisional_step = None
         try:
             fingerprint = request.get('fingerprint', '')
             inputs = request.get('inputs', {})
@@ -6003,7 +6004,7 @@ class DjinnServer:
                     self.response = response
 
             async def _run_forward():
-                nonlocal completed_kv_state
+                nonlocal completed_kv_state, provisional_controller, provisional_step
                 cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
                 if cohort is not None:
                     return cohort
@@ -6043,7 +6044,23 @@ class DjinnServer:
                         from .kv_append import growth_bytes as _kv_growth_bytes, kv_tokens as _kv_tokens
                         step_tokens = _input_token_count(inputs)
                         step_context = _kv_tokens(inputs.get('past_key_values'))
-                        step_growth = _kv_growth_bytes(inputs.get('past_key_values'), step_tokens)
+                        gen_params = inputs.get('_generation_params') or {}
+                        generation_steps = (gen_params.get('max_new_tokens', 50)
+                                            if isinstance(gen_params, dict) and gen_params else 1)
+                        ids = inputs.get('input_ids')
+                        batch_size = int(ids.shape[0]) if getattr(ids, 'ndim', 0) == 2 else 1
+                        step_growth = _kv_growth_bytes(inputs.get('past_key_values'), step_tokens,
+                                                       model=model, batch_size=batch_size,
+                                                       generation_steps=generation_steps)
+                        prefill_forecast = getattr(controller, 'next_prefill_tokens', None)
+                        next_tokens = (prefill_forecast(session_id, execution_phase, step_tokens)
+                                       if callable(prefill_forecast) else max(1, step_tokens))
+                        if (step_tokens and step_growth is None and v1_hold is not None
+                                and phase_alias in prefill_phases.union(decode_phases)
+                                and torch.cuda.is_available()):
+                            raise _HbmSafetyRejection(self._v1_error(
+                                'RESOURCE_EXHAUSTED',
+                                'KV allocation geometry is unknown for this stateful request'))
                         estimate = getattr(controller, 'workspace_estimate', None)
                         required_workspace = (estimate(execution_phase, step_tokens, step_context)
                                               if callable(estimate) and step_tokens
@@ -6063,7 +6080,16 @@ class DjinnServer:
                             # KV growth stays allocated: admit it as persistent so
                             # resident sessions keep room for their next step.
                             reservation_kwargs.update(persistent_bytes=step_growth,
-                                                      session_id=session_id)
+                                                      session_id=session_id,
+                                                      next_context=step_context + step_tokens
+                                                      + generation_steps - 1)
+                            next_kv = _kv_growth_bytes(
+                                inputs.get('past_key_values'),
+                                step_tokens + generation_steps - 1 + next_tokens,
+                                model=model, batch_size=batch_size)
+                            if next_kv is not None:
+                                reservation_kwargs['own_turn_workspace'] = (
+                                    required_workspace + next_kv)
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
                                 controller.reservation(**reservation_kwargs):
                             result, measured = await executor.execute_with_lazy_outputs(
@@ -6082,20 +6108,20 @@ class DjinnServer:
                         compact_host_output = getattr(measured, '_compact_output_lease', None)
                         if compact_host_output is not None:
                             request['_compact_host_output'] = compact_host_output
-                        measured_peak = int(max(0.0, measured.memory_peak_mb) * 1024**2)
+                        measured_peak = (int(max(0.0, measured.memory_peak_mb) * 1024**2)
+                                         if getattr(measured, '_allocator_telemetry_valid', False)
+                                         else None)
                         observe_shape = getattr(controller, 'observe_workspace_shape', None)
                         if callable(observe_shape) and step_tokens:
-                            # Learn the transient only: reserved KV growth (exact)
-                            # and the KV that stays allocated are not workspace.
-                            persistent_kv = step_growth or _kv_new_buffer_bytes(
-                                result, inputs.get('past_key_values'))
+                            # Preserve the full measured peak: subtracting a
+                            # forecast or final output bytes does not establish
+                            # which allocations were live at the measured peak.
+                            # This may double-count KV on subsequent admissions.
                             observe_shape(execution_phase, step_tokens, step_context,
-                                          measured_peak - persistent_kv)
-                            note = getattr(controller, 'note_session_step', None)
-                            if callable(note) and session_id:
-                                note(session_id, execution_phase, step_tokens, step_context + step_tokens)
+                                          measured_peak)
                         else:
-                            controller.observe_workspace(execution_phase, measured_peak)
+                            if measured_peak is not None:
+                                controller.observe_workspace(execution_phase, measured_peak)
                         # Only the audited native producer can issue this
                         # metadata-publication capability. Cohort/custom paths
                         # retain the joined transfer fallback for now.
@@ -6118,6 +6144,17 @@ class DjinnServer:
                                 completed_kv_state = CompletedState.capture(
                                     kv_publication_identity, produced_kv,
                                     owner=result, completion=proof, vmu=executor.vmu)
+                        begin_step = getattr(controller, 'begin_session_step', None)
+                        if (callable(begin_step) and session_id and kv_manager
+                                and phase_alias in prefill_phases.union(decode_phases)
+                                and getattr(measured, 'success', True)):
+                            produced_kv = self._extract_past_key_values(result)
+                            if produced_kv is not None:
+                                next_kv = _kv_growth_bytes(produced_kv, next_tokens)
+                                provisional_controller = controller
+                                provisional_step = begin_step(
+                                    session_id, execution_phase, step_tokens,
+                                    _kv_tokens(produced_kv), next_kv or 0)
                         return result, measured
                 except GpuReservationRejected as rejection:
                     raise _HbmSafetyRejection(rejection.response()) from rejection
@@ -6192,6 +6229,9 @@ class DjinnServer:
                             **({'retention_policy': self.tenant_resource_policy,
                                 'tenant_id': request.get('tenant_id', 'default')}
                                if v1_hold is not None else {}))
+                        if provisional_step is not None:
+                            provisional_controller.commit_session_step(provisional_step)
+                            provisional_step = None
                         logger.debug(f"✅ KV cache stored for session {session_id[:12]}")
                     except SessionLeaseInvalid:
                         raise
@@ -6341,6 +6381,8 @@ class DjinnServer:
                 'message': message
             }
         finally:
+            if provisional_step is not None:
+                provisional_controller.abort_session_step(provisional_step)
             if session_finalize and session_id and request.get('_v1_hold') is None:
                 try:
                     # uninterruptible-exempt: the close path identifies "the

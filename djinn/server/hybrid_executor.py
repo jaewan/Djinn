@@ -319,16 +319,16 @@ def _begin_cuda_allocator_window(device: int = 0) -> Optional[int]:
 
 def _end_cuda_allocator_window_mb(
     baseline_bytes: Optional[int], device: int = 0
-) -> float:
-    """Return peak bytes above the window baseline, expressed in MiB."""
+) -> Optional[float]:
+    """Return peak MiB above the baseline, or None if telemetry is unavailable."""
     if baseline_bytes is None:
-        return 0.0
+        return None
     try:
         from .cuda_memory_snapshot import allocator_counters
         peak_bytes = allocator_counters(device).peak_allocated
     except Exception as exc:
         logger.debug("CUDA allocator peak telemetry unavailable: %s", exc)
-        return 0.0
+        return None
     return max(0, peak_bytes - baseline_bytes) / 1024**2
 
 
@@ -677,7 +677,8 @@ class HybridExecutor:
             
             metrics = ExecutionMetrics(
                 duration_ms=duration_ms,
-                memory_peak_mb=allocator_transient_peak_mb,
+                memory_peak_mb=(allocator_transient_peak_mb
+                                if allocator_transient_peak_mb is not None else 0.0),
                 memory_persistent_mb=stats.get('persistent_allocated_bytes', 0) / 1024**2,
                 memory_volatile_mb=stats.get('volatile_allocated_bytes', 0) / 1024**2,
                 activations_count=self._count_activations(execution_output),
@@ -692,6 +693,7 @@ class HybridExecutor:
             # existing execution fence has already been joined above; exposing
             # it adds no event, synchronization or wire-visible metric.
             metrics._state_completion_event = event if event_recorded else None
+            metrics._allocator_telemetry_valid = allocator_transient_peak_mb is not None
             metrics._state_completion_device = (
                 exec_stream.device if exec_stream is not None else None)
             metrics._compact_output_lease = compact_host_lease

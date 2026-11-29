@@ -1,25 +1,9 @@
-"""Append session KV into reserved capacity instead of torch.cat copies.
+"""KV layout helpers and conservative preflight estimates.
 
-transformers 4.44.2's DynamicCache.update replaces every layer's key/value with a
-``torch.cat`` result. Djinn lends each request a private wrapper whose layer
-tensors are shared with the authoritative cache (so a failed or refused step
-leaves the session unchanged), which means the old tensors stay alive until the
-step is published: every decode step transiently holds a second full copy of
-the session's KV.
-
-Here a layer tensor may be a *sequence-prefix view*: a dense ``[B, H, C, D]``
-buffer, of which the logical tensor is ``[:, :, :L, :]`` (``C >= L``). A request's
-append writes its new tokens into ``[L:L+n]``, beyond the authoritative view, and
-returns the longer view ``[:L+n]``; nothing is copied, and the authoritative
-cache still sees exactly ``L`` tokens until the step is published. Only when the
-reserved capacity runs out is a larger buffer allocated (``L+n+chunk``), and that
-growth is the step's only transient; ``growth_bytes`` predicts it exactly so
-admission can reserve it.
-
-Safety relies on properties the runtime already enforces: one outstanding
-request per session (V1), the session operation gate serializing execution,
-park and restore, and buffers that belong to exactly one session. Only buffers
-this module allocated ever receive in-place writes beyond a tensor's length.
+The experimental append helpers below do not establish exclusive ownership and
+must not be installed on live request caches. Live requests use the stock
+copy-on-write DynamicCache update. Estimates cover known KV allocation geometry,
+not arbitrary forward workspace, allocator fragmentation or future requests.
 """
 import os
 from typing import Optional
@@ -60,7 +44,7 @@ def prefix_capacity(tensor: torch.Tensor) -> Optional[int]:
         return None
     if b > 1 and s0 != h * capacity * d:
         return None
-    # The storage must be exactly this one buffer: no sharing, no extra bytes.
+    # This checks extent only; it cannot prove that no other tensor aliases it.
     if tensor.untyped_storage().nbytes() != b * h * capacity * d * tensor.element_size():
         return None
     return capacity
@@ -101,7 +85,7 @@ def _append(current: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
 
 
 def append_update(self, key_states, value_states, layer_idx, cache_kwargs=None):
-    """Drop-in for DynamicCache.update on a request-private wrapper."""
+    """Experimental in-place update; callers must separately prove ownership."""
     if layer_idx == 0:
         self._seen_tokens += key_states.shape[-2]
     if len(self.key_cache) <= layer_idx:
@@ -120,33 +104,60 @@ def is_append_update(function) -> bool:
     return getattr(function, "__djinn_kv_append__", False) is True
 
 
-def growth_bytes(cache, new_tokens: int) -> int:
-    """Exact bytes a step appending ``new_tokens`` will newly allocate for KV.
+def growth_bytes(cache, new_tokens: int, *, model=None, batch_size: int = 1,
+                 generation_steps: int = 1) -> Optional[int]:
+    """Estimate additional KV allocations for the stock copy-on-write path.
 
-    Zero when every layer has reserved capacity. For a cache without layers
-    (first prefill) the new buffers are allocated by the forward and counted by
-    the caller's workspace observation instead; return 0 here.
+    Sum the full new KV image for each possible forward; this deliberately
+    overestimates a generation loop that releases intermediate images. Return
+    None for unknown geometry instead of presenting an unknown as zero. The
+    first-prefill estimate is configuration-based and does not certify an
+    arbitrary model's forward memory or the entire request will fit.
     """
-    if not enabled() or cache is None or new_tokens <= 0:
-        return 0
-    keys = getattr(cache, "key_cache", None)
-    values = getattr(cache, "value_cache", None)
-    if keys is None:
-        pairs = cache if isinstance(cache, (tuple, list)) else ()
-        tensors = [t for pair in pairs for t in pair]
+    if (type(new_tokens) is not int or new_tokens <= 0
+            or type(generation_steps) is not int or generation_steps <= 0
+            or type(batch_size) is not int or batch_size <= 0):
+        return None
+    tensors = _cache_tensors(cache)
+    if tensors:
+        if any(not torch.is_tensor(t) or t.ndim != 4 or t.shape[-2] <= 0
+               for t in tensors):
+            return None
+        lengths = {int(t.shape[-2]) for t in tensors}
+        if len(lengths) != 1:
+            return None
+        old_length = lengths.pop()
+        bytes_per_token = sum(int(t.shape[0]) * int(t.shape[1]) * int(t.shape[3])
+                              * t.element_size() for t in tensors)
     else:
-        tensors = list(keys) + list(values)
-    total = 0
-    for tensor in tensors:
-        if not torch.is_tensor(tensor) or tensor.ndim != 4:
-            continue
-        length = tensor.shape[-2]
-        capacity = prefix_capacity(tensor)
-        if capacity is not None and length + new_tokens <= capacity:
-            continue
-        b, h, _, d = tensor.shape
-        total += b * h * (length + new_tokens + chunk_tokens()) * d * tensor.element_size()
-    return total
+        if (cache is not None and not isinstance(cache, (tuple, list))
+                and not (getattr(cache, 'key_cache', None) == []
+                         and getattr(cache, 'value_cache', None) == [])):
+            return None
+        config = getattr(model, 'config', None)
+        layers = getattr(config, 'num_hidden_layers', getattr(config, 'n_layer', None))
+        heads = getattr(config, 'num_attention_heads', None)
+        kv_heads = getattr(config, 'num_key_value_heads', heads)
+        width = getattr(config, 'head_dim', None)
+        hidden = getattr(config, 'hidden_size', None)
+        if width is None and type(hidden) is int and type(heads) is int and heads > 0:
+            width = hidden // heads if hidden % heads == 0 else None
+        if any(type(x) is not int or x <= 0 for x in (layers, heads, kv_heads, width)):
+            return None
+        try:
+            dtype = next(model.parameters()).dtype
+            element_size = torch.empty((), dtype=dtype).element_size()
+        except (AttributeError, StopIteration, TypeError, RuntimeError):
+            return None
+        if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            return None
+        old_length = 0
+        bytes_per_token = 2 * layers * batch_size * kv_heads * width * element_size
+    # First forward consumes new_tokens; subsequent generation forwards consume
+    # one each. Count every output image even when intermediates may be freed.
+    total_lengths = (generation_steps * (old_length + new_tokens)
+                     + generation_steps * (generation_steps - 1) // 2)
+    return bytes_per_token * total_lengths
 
 
 def resident_bytes(cache) -> int:

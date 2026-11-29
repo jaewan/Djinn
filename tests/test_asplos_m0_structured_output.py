@@ -178,4 +178,4 @@ def test_cuda_allocator_window_is_best_effort(monkeypatch):
     baseline = hybrid_executor._begin_cuda_allocator_window()
 
     assert baseline is None
-    assert hybrid_executor._end_cuda_allocator_window_mb(baseline) == 0.0
+    assert hybrid_executor._end_cuda_allocator_window_mb(baseline) is None

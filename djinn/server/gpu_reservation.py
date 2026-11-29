@@ -126,15 +126,21 @@ class GpuReservationController:
             "decode": default_workspace,
             "unknown": default_workspace,
         }
-        # Shape-bucketed transient workspace: (phase, token bucket, context
-        # bucket) -> high-water of measured peak minus the step's persistent
-        # KV allocation. A 16-token delta is no longer charged a 2k prefill's
-        # workspace, and KV growth is reserved exactly, not learned.
+        # Shape-bucketed peak: (phase, token bucket, context bucket) -> high-water
+        # of the full measured forward peak. The peak includes KV and can overlap
+        # the separate KV estimate; retaining both is deliberately conservative.
         self._bucketed: Dict[tuple, int] = {}
         # Sessions whose KV is on the device: session -> (last prefill tokens,
         # context tokens). Persistent admissions keep room for the largest
         # next-step workspace among them (steps are serialized by the guard).
         self._resident_sessions: Dict[str, tuple] = {}
+        # Preserve learned request shape across a park without treating that
+        # parked session as a device resident.  Close forgets both entries.
+        self._session_shapes: Dict[str, tuple] = {}
+        self._session_next_kv: Dict[str, int] = {}
+        # Forward output may remain live while its KV publication awaits. Keep
+        # its headroom visible without committing the session's shape early.
+        self._pending_steps: Dict[object, tuple] = {}
         self._lock = threading.Lock()
         self._telemetry_local = threading.local()
         self._admitted = 0
@@ -199,9 +205,9 @@ class GpuReservationController:
             return self._workspace_highwater.get(key, self._workspace_highwater["unknown"])
 
     def observe_workspace_shape(self, phase: Optional[str], tokens: int, context: int,
-                                transient_bytes: int) -> None:
+                                transient_bytes: Optional[int]) -> None:
         key = self.normalize_phase(phase)
-        if key == "restore":
+        if key == "restore" or transient_bytes is None:
             return
         measured = max(0, int(transient_bytes))
         bucket = (key, self._bucket(tokens), self._bucket(context))
@@ -212,39 +218,99 @@ class GpuReservationController:
                 self._workspace_highwater[key] = measured
 
     def note_session_step(self, session_id: Optional[str], phase: Optional[str],
-                          tokens: int, context: int) -> None:
+                          tokens: int, context: int, next_kv_bytes: int = 0) -> None:
         """The session's KV is on the device after a step of this shape."""
         if not session_id:
             return
         with self._lock:
-            last_prefill = self._resident_sessions.get(session_id, (1, 0))[0]
+            last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
             if self.normalize_phase(phase) == "prefill":
                 last_prefill = max(1, int(tokens))
-            self._resident_sessions[session_id] = (last_prefill, int(context))
+            shape = (last_prefill, int(context))
+            self._session_shapes[session_id] = shape
+            self._resident_sessions[session_id] = shape
+            self._session_next_kv[session_id] = max(0, int(next_kv_bytes))
+
+    def next_prefill_tokens(self, session_id: Optional[str], phase: Optional[str],
+                            tokens: int) -> int:
+        """Forecast a repeat of the last observed prefill, not an upper bound."""
+        if self.normalize_phase(phase) == 'prefill' and tokens > 0:
+            return int(tokens)
+        with self._lock:
+            return self._session_shapes.get(session_id, (1, 0))[0]
+
+    def begin_session_step(self, session_id: str, phase: Optional[str], tokens: int,
+                           context: int, next_kv_bytes: int = 0):
+        """Account for live, uncommitted output without changing session state."""
+        token = object()
+        with self._lock:
+            last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
+            if self.normalize_phase(phase) == 'prefill':
+                last_prefill = max(1, int(tokens))
+            self._pending_steps[token] = (session_id, (last_prefill, int(context)),
+                                          max(0, int(next_kv_bytes)))
+        return token
+
+    def commit_session_step(self, token) -> bool:
+        with self._lock:
+            pending = self._pending_steps.pop(token, None)
+            if pending is None:
+                return False
+            session_id, shape, next_kv = pending
+            self._session_shapes[session_id] = shape
+            self._resident_sessions[session_id] = shape
+            self._session_next_kv[session_id] = next_kv
+            return True
+
+    def abort_session_step(self, token) -> None:
+        with self._lock:
+            self._pending_steps.pop(token, None)
 
     def note_session_resident(self, session_id: str, context: int) -> None:
         with self._lock:
-            last_prefill = self._resident_sessions.get(session_id, (1, 0))[0]
-            self._resident_sessions[session_id] = (last_prefill, int(context))
+            last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
+            shape = (last_prefill, int(context))
+            self._session_shapes[session_id] = shape
+            self._resident_sessions[session_id] = shape
 
     def session_released(self, session_id: Optional[str]) -> None:
-        """The session's KV left the device (parked or closed)."""
+        """The session's KV left the device; retain shape while parked."""
         if session_id:
             with self._lock:
                 self._resident_sessions.pop(session_id, None)
+                self._pending_steps = {t: s for t, s in self._pending_steps.items()
+                                       if s[0] != session_id}
+
+    def session_closed(self, session_id: Optional[str]) -> None:
+        """Forget both residency and shape for a retired session."""
+        if session_id:
+            with self._lock:
+                self._resident_sessions.pop(session_id, None)
+                self._session_shapes.pop(session_id, None)
+                self._session_next_kv.pop(session_id, None)
+                self._pending_steps = {t: s for t, s in self._pending_steps.items()
+                                       if s[0] != session_id}
+
+    def _shape_turn_workspace(self, prefill: int, context: int, next_kv: int) -> int:
+        return next_kv + max(self.workspace_estimate("decode", 1, context),
+                             self.workspace_estimate("prefill", prefill, context))
 
     def turn_workspace(self, session_id: Optional[str], context: Optional[int] = None) -> int:
         """Largest transient this session's next step may need."""
         with self._lock:
-            last_prefill, ctx = self._resident_sessions.get(session_id, (1, context or 0))
+            last_prefill, ctx = self._session_shapes.get(session_id, (1, context or 0))
+            next_kv = self._session_next_kv.get(session_id, 0)
         ctx = ctx if context is None else context
-        return max(self.workspace_estimate("decode", 1, ctx),
-                   self.workspace_estimate("prefill", last_prefill, ctx))
+        return self._shape_turn_workspace(last_prefill, ctx, next_kv)
 
     def max_active_turn_workspace(self, exclude: Optional[str] = None) -> int:
         with self._lock:
-            sessions = [(sid, v) for sid, v in self._resident_sessions.items() if sid != exclude]
-        return max((self.turn_workspace(sid, ctx) for sid, (_, ctx) in sessions), default=0)
+            sessions = [(shape, self._session_next_kv.get(sid, 0))
+                        for sid, shape in self._resident_sessions.items() if sid != exclude]
+            sessions.extend((shape, kv) for sid, shape, kv in self._pending_steps.values()
+                            if sid != exclude)
+        return max((self._shape_turn_workspace(prefill, ctx, kv)
+                    for (prefill, ctx), kv in sessions), default=0)
 
     def observe_workspace(self, phase: Optional[str], measured_bytes: int) -> None:
         key = self.normalize_phase(phase)
@@ -268,13 +334,14 @@ class GpuReservationController:
         persistent_bytes: int = 0,
         session_id: Optional[str] = None,
         own_turn_workspace: int = 0,
+        next_context: Optional[int] = None,
     ) -> Iterator[ReservationSample]:
         """Admit an operation needing ``required_bytes`` transient plus
         ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
 
-        A persistent admission must leave room for the margin plus the largest
-        next-step workspace among sessions already on the device (and this
-        session's own), so no admitted session is starved mid-turn.
+        A persistent admission also reserves estimated next-step headroom for
+        known sessions. These empirical estimates cannot guarantee future
+        progress for unobserved shapes, other allocators, or external workloads.
         """
         if required_bytes is None:
             required_bytes = self.workspace_bytes(phase)
@@ -283,6 +350,8 @@ class GpuReservationController:
         headroom = 0
         if persistent:
             headroom = max(int(own_turn_workspace), self.max_active_turn_workspace(exclude=session_id))
+            if session_id and next_context is not None:
+                headroom = max(headroom, self.turn_workspace(session_id, next_context))
 
         if not torch.cuda.is_available():
             sample = ReservationSample(phase, required, 0, 0)
@@ -322,7 +391,7 @@ class GpuReservationController:
                 self._interval_rejected += 1
                 raise GpuReservationRejected(
                     phase=phase,
-                    required_bytes=required + (headroom if persistent else 0),
+                    required_bytes=max(required, persistent + headroom),
                     free_bytes=int(free_bytes),
                     safety_margin_bytes=self.safety_margin_bytes,
                 )

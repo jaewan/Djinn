@@ -35,15 +35,16 @@ def test_append_within_capacity_writes_in_place_and_leaves_the_authoritative_vie
     assert torch.equal(longer, torch.cat([snapshot, new], dim=-2))
 
 
-def test_growth_allocates_once_and_is_predicted_exactly():
+def test_stock_cache_growth_counts_fresh_full_images():
     cache = DynamicCache()
     cache.key_cache = [kv_append._append(None, kv(5))]
     cache.value_cache = [kv_append._append(None, kv(5))]
-    assert kv_append.growth_bytes(cache, 4) == 0                    # fits in 5 + 4
-    predicted = kv_append.growth_bytes(cache, 5)                     # 10 > 9: grows
-    assert predicted == 2 * (1 * 2 * (5 + 5 + 4) * 3 * 4)
+    assert kv_append.growth_bytes(cache, 4) == 2 * (1 * 2 * (5 + 4) * 3 * 4)
+    predicted = kv_append.growth_bytes(cache, 5)
+    assert predicted == 2 * (1 * 2 * (5 + 5) * 3 * 4)
     grown = kv_append._append(cache.key_cache[0], kv(5, 3.0))
-    assert grown.untyped_storage().nbytes() == predicted // 2
+    # The experimental helper allocates slack; it is no longer the live path.
+    assert grown.untyped_storage().nbytes() == 1 * 2 * (5 + 5 + 4) * 3 * 4
     assert torch.equal(grown, torch.cat([kv(5), kv(5, 3.0)], dim=-2))
 
 
@@ -84,11 +85,12 @@ def test_private_wrapper_isolates_and_accepts_only_the_append_update():
         _request_private_session_kv(private)
 
 
-def test_pool_layout_checks_accept_prefix_views_but_not_shared_buffers():
+def test_pool_layout_checks_refuse_unqualified_prefix_views_and_shared_buffers():
     from djinn.server import host_swap_pool_v2 as pools
     layers = tuple((kv_append._append(None, kv(5, float(i))), kv_append._append(None, kv(5, -float(i))))
                    for i in range(3))
-    pools._require_independent_kv_storage(layers)
+    with pytest.raises(TypeError, match='prefix'):
+        pools._require_independent_kv_storage(layers)
     buffer = torch.zeros(1, 2, 9, 3)
     with pytest.raises(TypeError):
         pools._require_independent_kv_storage(((buffer[:, :, :5], buffer[:, :, :5]),))
