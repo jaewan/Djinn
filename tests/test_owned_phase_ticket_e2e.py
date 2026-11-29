@@ -6,8 +6,10 @@ guarded+ticket restore path (re-entrant lease lock), an epoch fence between park
 and resume, and an idempotent lost-reply COMPUTE retry.
 """
 import asyncio
+import gc
 import threading
 import time
+import weakref
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
@@ -162,3 +164,38 @@ def test_fence_after_publication_guard_cannot_reissue_for_new_epoch(rig, monkeyp
     current = phase(rig, 'IO_WAIT', epoch=4)['kv_placement']['ticket']
     assert current['lease_epoch'] == 4 and current['park_id'] == old['park_id']
     assert phase(rig, 'COMPUTE', epoch=4, kv_ticket=current)['kv_action'] == 'restored'
+
+
+@pytest.mark.asyncio
+async def test_park_releases_source_without_cyclic_collection(rig):
+    """A committed park must not retain source tensors through a helper cycle."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        refs = [weakref.ref(t) for layer in rig.session.kv_cache for t in layer]
+        result = await handle_owned_phase(rig.server, {'session_id': 's', 'epoch': 3, 'phase': 'IO_WAIT'})
+        assert result['status'] == 'ok' and result['kv_action'] == 'evicted'
+        await asyncio.sleep(0)
+        assert all(ref() is None for ref in refs), 'parked GPU source held until cyclic GC'
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_restored_tensors_release_on_close_without_cyclic_collection(rig):
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        parked = await handle_owned_phase(rig.server, {'session_id': 's', 'epoch': 3, 'phase': 'IO_WAIT'})
+        ticket = parked['kv_placement']['ticket']
+        restored = await handle_owned_phase(
+            rig.server, {'session_id': 's', 'epoch': 3, 'phase': 'COMPUTE', 'kv_ticket': ticket})
+        assert restored['status'] == 'ok' and restored['kv_action'] == 'restored'
+        refs = [weakref.ref(t) for layer in rig.session.kv_cache for t in layer]
+        await rig.kv.close_session('s')
+        await asyncio.sleep(0)
+        assert all(ref() is None for ref in refs), 'restored GPU destination held until cyclic GC'
+    finally:
+        if enabled:
+            gc.enable()

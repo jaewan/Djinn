@@ -193,6 +193,20 @@ def _allocate_cuda_kv_tensor(data, gpu_device: int):
                                device=f'cuda:{gpu_device}')
 
 
+def _map_kv_tensors(data, move_tensor):
+    """Map tensor leaves without a self-referential per-transfer closure.
+
+    Source and destination staging lists must live through completion/failure
+    handling, but a recursive local function can form a cycle that retains
+    those lists until an unrelated Python garbage collection.
+    """
+    if torch.is_tensor(data):
+        return move_tensor(data)
+    if isinstance(data, (tuple, list)):
+        return type(data)(_map_kv_tensors(item, move_tensor) for item in data)
+    return data
+
+
 def _require_restore_device(data, gpu_device: int) -> None:
     expected = torch.device('cuda', gpu_device)
     if any(tensor.device != expected for tensor in _host_tensors(data)):
@@ -704,23 +718,19 @@ class HostSwapPool:
         staged_sources, staged_destinations = [], []
         cuda_work_possible = False
         try:
-            def move_to_cpu(data):
+            def move_tensor_to_cpu(data):
                 nonlocal cuda_work_possible
-                if isinstance(data, torch.Tensor):
-                    cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
-                    staged_sources.append(data)
-                    cpu_buf = _allocate_host_kv_tensor(data)
-                    staged_destinations.append(cpu_buf)
-                    cpu_buf.copy_(data, non_blocking=True)
-                    return cpu_buf
-                elif isinstance(data, (tuple, list)):
-                    return type(data)(move_to_cpu(item) for item in data)
-                return data
+                cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
+                staged_sources.append(data)
+                cpu_buf = _allocate_host_kv_tensor(data)
+                staged_destinations.append(cpu_buf)
+                cpu_buf.copy_(data, non_blocking=True)
+                return cpu_buf
 
             swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
             if self.swap_stream:
                 with torch.cuda.stream(self.swap_stream):
-                    cpu_data = move_to_cpu(data_to_swap)
+                    cpu_data = _map_kv_tensors(data_to_swap, move_tensor_to_cpu)
                     # Record ON the swap stream so the event captures the D2H copies.
                     if swap_event:
                         swap_event.record(self.swap_stream)
@@ -731,7 +741,7 @@ class HostSwapPool:
                 if swap_event:
                     torch.cuda.current_stream().wait_event(swap_event)
             else:
-                cpu_data = move_to_cpu(data_to_swap)
+                cpu_data = _map_kv_tensors(data_to_swap, move_tensor_to_cpu)
             host_lease.commit(_host_tensors(cpu_data))
             # Bookkeeping before publication shares the rollback path.
             logger.info(
@@ -952,23 +962,19 @@ class HostSwapPool:
                 raise TypeError('KV restore device differs from the parked session device')
             _require_stream_device(self.restore_stream, gpu_device)
 
-            def move_to_gpu(data):
+            def move_tensor_to_gpu(data):
                 nonlocal cuda_work_possible
-                if isinstance(data, torch.Tensor):
-                    # Allocation/copy may enqueue work even if it then raises.
-                    cuda_work_possible = True
-                    gpu_tensor = _allocate_cuda_kv_tensor(data, gpu_device)
-                    staged_destinations.append(gpu_tensor)
-                    gpu_tensor.copy_(data, non_blocking=True)
-                    return gpu_tensor
-                elif isinstance(data, (tuple, list)):
-                    return type(data)(move_to_gpu(item) for item in data)
-                return data
+                # Allocation/copy may enqueue work even if it then raises.
+                cuda_work_possible = True
+                gpu_tensor = _allocate_cuda_kv_tensor(data, gpu_device)
+                staged_destinations.append(gpu_tensor)
+                gpu_tensor.copy_(data, non_blocking=True)
+                return gpu_tensor
 
             restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
             if self.restore_stream:
                 with torch.cuda.stream(self.restore_stream):
-                    gpu_data = move_to_gpu(source)
+                    gpu_data = _map_kv_tensors(source, move_tensor_to_gpu)
                     # Record ON the restore stream so the event captures the H2D copies.
                     if restore_event:
                         restore_event.record(self.restore_stream)
@@ -978,7 +984,7 @@ class HostSwapPool:
                 if restore_event:
                     torch.cuda.current_stream().wait_event(restore_event)
             else:
-                gpu_data = move_to_gpu(source)
+                gpu_data = _map_kv_tensors(source, move_tensor_to_gpu)
                 if restore_event:
                     restore_event.record(torch.cuda.current_stream())
             if event_out is not None and restore_event is not None:
