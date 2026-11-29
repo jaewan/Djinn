@@ -99,6 +99,9 @@ class KVSession:
     # park_id of the most recent park restored into this incarnation; lets a
     # lost-reply COMPUTE retry with the consumed ticket be recognised.
     last_restored_park_id: Optional[str] = field(default=None, compare=False)
+    # (park_id, outcome, reason) of the most recent background park; cleared
+    # by a later content update or by the commit of a different park.
+    background_park: Optional[tuple] = field(default=None, compare=False)
 
     def __post_init__(self):
         self.had_authoritative_kv = bool(self.had_authoritative_kv or self.kv_cache is not None)
@@ -209,6 +212,7 @@ def _validate_publication_owner(sess, publication_guard):
 PLACEMENT_OUTCOMES = frozenset({
     'absent', 'moved', 'already_parked', 'refused', 'stale', 'state_lost', 'indeterminate',
     'restored', 'already_resident',
+    'parking',  # background park started; the ticket names the park it will commit
 })
 
 
@@ -312,6 +316,17 @@ def _ticket_mismatch(sess, ticket, pool_state) -> Optional[str]:
     if sess.incarnation != ticket.incarnation:
         return 'kv_incarnation_changed'
     if sess.park_ticket is None:
+        background = sess.background_park
+        if (background is not None and background[0] == ticket.park_id
+                and background[1] == 'refused' and not sess.is_swapped
+                and sess.kv_cache is not None
+                and sess.content_version == ticket.content_version
+                and _lease_epoch(sess) == ticket.lease_epoch):
+            # The background park this ticket names was refused (the KV never
+            # left the device) and nothing has changed since. Only 'refused'
+            # certifies that: indeterminate, state_lost or a failure must
+            # surface as errors, never as a resident success.
+            return 'consumed'
         if (not sess.is_swapped and sess.kv_cache is not None
                 and sess.content_version == ticket.content_version
                 and _lease_epoch(sess) == ticket.lease_epoch
@@ -358,6 +373,7 @@ class KVSessionManager:
         self._sessions: Dict[str, KVSession] = {}
         self._lock = asyncio.Lock()
         self._operation_gates = {}
+        self._background_parks = set()
         self.idle_timeout_seconds = idle_timeout_seconds
         self.cleanup_interval_seconds = cleanup_interval_seconds
         self.stats = {
@@ -544,6 +560,7 @@ class KVSessionManager:
                         sess.is_swapped = False
                         sess.park_ticket = None
                         sess.last_restored_park_id = None
+                        sess.background_park = None
                         sess.bytes_used = new_bytes
                         sess.last_access = time.time()
                         sess.step_count += 1
@@ -1036,6 +1053,18 @@ class KVSessionManager:
         re-raises. Unknown device completion yields ``indeterminate`` with all
         owners quarantined by the fence path.
         """
+        async with self._session_operation(session_id):
+            return await self._park_under_gate(session_id, publication_guard=publication_guard,
+                                               require_unbound=require_unbound)
+
+    async def _park_under_gate(self, session_id: str, *, publication_guard=None,
+                               require_unbound: bool = False,
+                               park_id: Optional[str] = None) -> KVPlacementResult:
+        """park_kv_to_host's body; the caller holds this session's operation gate.
+
+        ``park_id`` pre-assigns the committed park identity (background parks
+        hand their ticket to the client before the copy starts).
+        """
         from djinn.server.host_swap_pool_v2 import get_swap_pool
         from djinn.server.gpu_serialization import gpu_execution_guard
         from djinn.server.owned_thread import run_owned_thread
@@ -1043,122 +1072,219 @@ class KVSessionManager:
         from djinn.server.completion_safe_launch import (
             GpuCompletionUnknown, assert_gpu_completion_known, await_uninterruptibly,
         )
-        async with self._session_operation(session_id):
-            pool_state = await _pool_mapping_state(session_id)
-            async with self._lock:
-                sess = self._sessions.get(session_id)
-                try:
-                    # Unknown device completion dominates every other answer,
-                    # including stale/refused: quarantined owners may look
-                    # inconsistent, and nothing may be decided about them.
-                    assert_gpu_completion_known()
-                except GpuCompletionUnknown as error:
-                    return KVPlacementResult(
-                        'indeterminate', f'worker_completion_unknown: {error}',
-                        incarnation=sess.incarnation if sess else None,
-                        content_version=sess.content_version if sess else None)
-                try:
-                    with publication_guard() if publication_guard is not None else nullcontext():
-                        sess = self._sessions.get(session_id)
-                        if sess is not None and publication_guard is not None:
-                            _validate_publication_owner(sess, publication_guard)
-                        if require_unbound and sess is not None and sess._publication_lease is not None:
-                            return KVPlacementResult('refused', 'requires_epoch_bound_phase',
-                                                     incarnation=sess.incarnation,
-                                                     content_version=sess.content_version)
-                        # A no-copy path can still publish a replacement ticket.
-                        # Keep that check and mutation inside the same guard as
-                        # the authority check; the source snapshot is likewise
-                        # selected while the captured lease/epoch is stable.
-                        early = self._park_precheck(sess, pool_state)
-                        if early is not None:
-                            return early
-                        source, revision = sess.kv_cache, sess.content_version
-                except SessionLeaseInvalid as error:
-                    return KVPlacementResult('stale', error.reason)
-            info = dict(incarnation=sess.incarnation, content_version=revision)
-            pool = get_swap_pool()
-            swap_ttl = _swap_ttl_for(session_id)
-            deadline_probe = _swap_deadline_probe_for(session_id)
-            park_token = object()
-            refusal = {}
-            def swap_and_fence():
-                def fence():
-                    if sess.gpu_id >= 0:
-                        try:
-                            torch.cuda.synchronize(sess.gpu_id)
-                        except BaseException as error:
-                            from djinn.server.completion_safe_launch import mark_gpu_completion_unknown
-                            mark_gpu_completion_unknown(error, owners=(self, sess, pool, source))
-                # A device-wide join establishes that the prior owner finished
-                # producing source KV before the pool's dedicated D2H stream
-                # reads it. record_stream protects lifetime, not producer order.
-                # A known CUDA placement must not skip this merely because
-                # runtime device discovery later starts returning false.
-                fence()
-                try:
-                    return pool.allocate_and_swap(session_id, source, sess.gpu_id,
-                        ttl_seconds=swap_ttl, deadline_probe=deadline_probe,
-                        managed=True, park_token=park_token, refusal=refusal)
-                finally:
-                    fence()
-            ticket, conflict = None, None
+        pool_state = await _pool_mapping_state(session_id)
+        async with self._lock:
+            sess = self._sessions.get(session_id)
             try:
-                async with gpu_execution_guard(phase='kv_evict'):
-                    actual_bytes, cancellation = await run_owned_thread(swap_and_fence)
-                    if actual_bytes > 0:
-                        committed = False
-                        async def commit_park():
-                            nonlocal committed, ticket
-                            async with self._lock:
-                                with publication_guard() if publication_guard is not None else nullcontext():
-                                    if (self._sessions.get(session_id) is not sess
-                                            or sess.content_version != revision
-                                            or sess.kv_cache is not source or sess.is_swapped):
-                                        raise StatePublicationConflictForPark('kv_source_changed')
-                                    if publication_guard is not None:
-                                        _validate_publication_owner(sess, publication_guard)
-                                    minted = KVParkTicket(session_id, sess.incarnation, _lease_epoch(sess),
-                                                          revision, uuid4().hex)
-                                    def publish():
-                                        old = (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                               self.stats['kv_bytes_pinned'])
-                                        try:
-                                            sess.is_swapped = True
-                                            self.stats['kv_bytes_pinned'] -= actual_bytes
-                                            sess.kv_cache = None
-                                            sess.park_ticket = minted
-                                        except BaseException:
-                                            (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                             self.stats['kv_bytes_pinned']) = old
-                                            raise
-                                    pool.commit_managed_park(session_id, actual_bytes, park_token,
-                                                             publish, park_id=minted.park_id)
-                                    ticket, committed = minted, True
-                        try:
-                            # Once a copy has completed, publication or rollback
-                            # remains mandatory even under repeated cancellation.
-                            await await_uninterruptibly(commit_park())
-                        except (SessionLeaseInvalid, StatePublicationConflictForPark) as error:
-                            conflict = error
-                        finally:
-                            if not committed:
-                                pool.discard_managed_park(session_id, park_token)
+                # Unknown device completion dominates every other answer,
+                # including stale/refused: quarantined owners may look
+                # inconsistent, and nothing may be decided about them.
+                assert_gpu_completion_known()
             except GpuCompletionUnknown as error:
-                return KVPlacementResult('indeterminate', f'completion_unknown: {error}', **info)
-            if cancellation is not None:
-                raise cancellation
-            if ticket is not None:
-                return KVPlacementResult('moved', moved_bytes=actual_bytes, ticket=ticket, **info)
-            if isinstance(conflict, SessionLeaseInvalid):
-                return KVPlacementResult('stale', conflict.reason, **info)
-            if conflict is not None:
-                return KVPlacementResult('refused', conflict.reason, **info)
-            reason = refusal.get('reason', 'unreported_zero_copy')
-            if reason == 'already_swapped':
-                # The manager says resident; a host mapping is a second authority.
-                return KVPlacementResult('state_lost', 'unexpected_host_mapping', **info)
-            return KVPlacementResult('refused', reason, **info)
+                return KVPlacementResult(
+                    'indeterminate', f'worker_completion_unknown: {error}',
+                    incarnation=sess.incarnation if sess else None,
+                    content_version=sess.content_version if sess else None)
+            try:
+                with publication_guard() if publication_guard is not None else nullcontext():
+                    sess = self._sessions.get(session_id)
+                    if sess is not None and publication_guard is not None:
+                        _validate_publication_owner(sess, publication_guard)
+                    if require_unbound and sess is not None and sess._publication_lease is not None:
+                        return KVPlacementResult('refused', 'requires_epoch_bound_phase',
+                                                 incarnation=sess.incarnation,
+                                                 content_version=sess.content_version)
+                    # A no-copy path can still publish a replacement ticket.
+                    # Keep that check and mutation inside the same guard as
+                    # the authority check; the source snapshot is likewise
+                    # selected while the captured lease/epoch is stable.
+                    early = self._park_precheck(sess, pool_state)
+                    if early is not None:
+                        return early
+                    source, revision = sess.kv_cache, sess.content_version
+            except SessionLeaseInvalid as error:
+                return KVPlacementResult('stale', error.reason)
+        info = dict(incarnation=sess.incarnation, content_version=revision)
+        pool = get_swap_pool()
+        swap_ttl = _swap_ttl_for(session_id)
+        deadline_probe = _swap_deadline_probe_for(session_id)
+        park_token = object()
+        refusal = {}
+        def swap_and_fence():
+            def fence():
+                if sess.gpu_id >= 0:
+                    try:
+                        torch.cuda.synchronize(sess.gpu_id)
+                    except BaseException as error:
+                        from djinn.server.completion_safe_launch import mark_gpu_completion_unknown
+                        mark_gpu_completion_unknown(error, owners=(self, sess, pool, source))
+            # A device-wide join establishes that the prior owner finished
+            # producing source KV before the pool's dedicated D2H stream
+            # reads it. record_stream protects lifetime, not producer order.
+            # A known CUDA placement must not skip this merely because
+            # runtime device discovery later starts returning false.
+            fence()
+            try:
+                return pool.allocate_and_swap(session_id, source, sess.gpu_id,
+                    ttl_seconds=swap_ttl, deadline_probe=deadline_probe,
+                    managed=True, park_token=park_token, refusal=refusal)
+            finally:
+                fence()
+        ticket, conflict = None, None
+        try:
+            async with gpu_execution_guard(phase='kv_evict'):
+                actual_bytes, cancellation = await run_owned_thread(swap_and_fence)
+                if actual_bytes > 0:
+                    committed = False
+                    async def commit_park():
+                        nonlocal committed, ticket
+                        async with self._lock:
+                            with publication_guard() if publication_guard is not None else nullcontext():
+                                if (self._sessions.get(session_id) is not sess
+                                        or sess.content_version != revision
+                                        or sess.kv_cache is not source or sess.is_swapped):
+                                    raise StatePublicationConflictForPark('kv_source_changed')
+                                if publication_guard is not None:
+                                    _validate_publication_owner(sess, publication_guard)
+                                minted = KVParkTicket(session_id, sess.incarnation, _lease_epoch(sess),
+                                                      revision, park_id or uuid4().hex)
+                                def publish():
+                                    old = (sess.is_swapped, sess.kv_cache, sess.park_ticket,
+                                           self.stats['kv_bytes_pinned'], sess.background_park)
+                                    try:
+                                        sess.is_swapped = True
+                                        self.stats['kv_bytes_pinned'] -= actual_bytes
+                                        sess.kv_cache = None
+                                        sess.park_ticket = minted
+                                        if (sess.background_park is not None
+                                                and sess.background_park[0] != minted.park_id):
+                                            # A newer park supersedes an older background record.
+                                            sess.background_park = None
+                                    except BaseException:
+                                        (sess.is_swapped, sess.kv_cache, sess.park_ticket,
+                                         self.stats['kv_bytes_pinned'], sess.background_park) = old
+                                        raise
+                                pool.commit_managed_park(session_id, actual_bytes, park_token,
+                                                         publish, park_id=minted.park_id)
+                                ticket, committed = minted, True
+                    try:
+                        # Once a copy has completed, publication or rollback
+                        # remains mandatory even under repeated cancellation.
+                        await await_uninterruptibly(commit_park())
+                    except (SessionLeaseInvalid, StatePublicationConflictForPark) as error:
+                        conflict = error
+                    finally:
+                        if not committed:
+                            pool.discard_managed_park(session_id, park_token)
+        except GpuCompletionUnknown as error:
+            return KVPlacementResult('indeterminate', f'completion_unknown: {error}', **info)
+        if cancellation is not None:
+            raise cancellation
+        if ticket is not None:
+            return KVPlacementResult('moved', moved_bytes=actual_bytes, ticket=ticket, **info)
+        if isinstance(conflict, SessionLeaseInvalid):
+            return KVPlacementResult('stale', conflict.reason, **info)
+        if conflict is not None:
+            return KVPlacementResult('refused', conflict.reason, **info)
+        reason = refusal.get('reason', 'unreported_zero_copy')
+        if reason == 'already_swapped':
+            # The manager says resident; a host mapping is a second authority.
+            return KVPlacementResult('state_lost', 'unexpected_host_mapping', **info)
+        return KVPlacementResult('refused', reason, **info)
+
+    async def begin_background_park(self, session_id: str, *, publication_guard):
+        """Start a park whose copy overlaps the caller's idle time.
+
+        Returns ``(result, task)``. A task takes this session's operation gate
+        before anything else and holds it until the park commits or rolls back,
+        so every later operation on the session (COMPUTE, a model step, close)
+        waits for it. Under the gate it mints the ticket the committed park will
+        carry (same incarnation, epoch, content version; pre-assigned park_id)
+        and the result is ``parking`` with that ticket. A session that is not an
+        unparked resident KV is handled exactly like park_kv_to_host and its
+        final result is returned with ``task=None``.
+
+        ``publication_guard`` must be lease-bound (it outlives the request): a
+        fence, reopen or close before commit makes the park ``stale`` and the
+        staged copy is discarded, leaving the KV resident and authoritative.
+        """
+        from djinn.server.session_manager import SessionLeaseInvalid
+        from djinn.server.completion_safe_launch import (
+            GpuCompletionUnknown, assert_gpu_completion_known,
+        )
+        ready = asyncio.get_running_loop().create_future()
+
+        async def run():
+            try:
+                async with self._session_operation(session_id):
+                    ticket, sess = None, None
+                    async with self._lock:
+                        sess = self._sessions.get(session_id)
+                        try:
+                            # A faulted worker never hands out a 'parking' ticket:
+                            # fall through to the synchronous body, which reports
+                            # 'indeterminate' exactly as park_kv_to_host does.
+                            assert_gpu_completion_known()
+                            with publication_guard():
+                                if (sess is not None and sess.kv_cache is not None
+                                        and not sess.is_swapped and sess.park_ticket is None):
+                                    _validate_publication_owner(sess, publication_guard)
+                                    ticket = KVParkTicket(session_id, sess.incarnation,
+                                                          _lease_epoch(sess), sess.content_version,
+                                                          uuid4().hex)
+                        except (SessionLeaseInvalid, GpuCompletionUnknown):
+                            ticket = None
+                    if ticket is None:
+                        result = await self._park_under_gate(session_id,
+                                                             publication_guard=publication_guard)
+                        ready.set_result((result, False))
+                        return result
+                    ready.set_result((KVPlacementResult(
+                        'parking', ticket=ticket, incarnation=ticket.incarnation,
+                        content_version=ticket.content_version), True))
+                    try:
+                        result = await self._park_under_gate(
+                            session_id, publication_guard=publication_guard,
+                            park_id=ticket.park_id)
+                    except asyncio.CancelledError:
+                        sess.background_park = (ticket.park_id, 'cancelled', 'worker_shutdown')
+                        raise
+                    except Exception as error:
+                        # The client already holds the ticket: record what
+                        # happened so its COMPUTE gets an explicit answer.
+                        try:
+                            assert_gpu_completion_known()
+                            outcome = 'failed'
+                        except GpuCompletionUnknown:
+                            outcome = 'indeterminate'
+                        sess.background_park = (ticket.park_id, outcome, repr(error)[:300])
+                        raise
+                    sess.background_park = (ticket.park_id, result.outcome, result.reason)
+                    return result
+            except BaseException as error:
+                if not ready.done():
+                    if isinstance(error, asyncio.CancelledError):
+                        ready.cancel()
+                    else:
+                        ready.set_exception(error)
+                raise
+
+        task = asyncio.create_task(run())
+        self._background_parks.add(task)
+
+        def finished(done):
+            self._background_parks.discard(done)
+            if not done.cancelled() and done.exception() is not None:
+                logger.error("Background KV park for %s failed: %r", session_id, done.exception())
+
+        task.add_done_callback(finished)
+        result, background = await asyncio.shield(ready)
+        return result, (task if background else None)
+
+    def background_park_outcome(self, session_id: str, park_id: str) -> Optional[tuple]:
+        sess = self._sessions.get(session_id)
+        record = getattr(sess, 'background_park', None)
+        return record if record is not None and record[0] == park_id else None
 
     def session_residency(self, session_id: str) -> str:
         """Where this session's KV is: 'resident', 'swapped', or 'absent'.
@@ -1183,6 +1309,11 @@ class KVSessionManager:
         """
         from djinn.server.host_swap_pool_v2 import peek_swap_pool
         async with self._session_operation(session_id):
+            async with self._lock:
+                sess = self._sessions.get(session_id)
+                if sess is None or not sess.is_swapped:
+                    # The pool mapping only matters for a swapped session.
+                    return self._residency_locked(session_id, False)
             pool = peek_swap_pool()
             if pool is not None and hasattr(pool, 'mapping_state'):
                 # Never wait for the pool lock on the event loop (it is held

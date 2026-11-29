@@ -4,6 +4,17 @@ A phase is an owned session mutation, not a hint to a detached scheduler. Copies
 already issued finish before the hold is released. Multi-layout transitions are
 not atomic: a completed placement stays authoritative if a later stage refuses;
 the response reports progress and a caller may retry the same desired phase.
+
+Exception, opt-in: IO_WAIT with ``kv_park="background"`` (sessions without
+persistent state) replies ``parking`` with the ticket the park will commit and
+lets the KV copy overlap the caller's idle time. Ownership does not leave the
+worker: the park holds the session's operation gate until it commits or rolls
+back (later COMPUTE/model steps/close wait for it), publishes only under a
+lease-bound guard (fence/reopen/close -> stale, KV stays resident), and is
+registered as a phase owner that CLOSE drains. ``parking`` does NOT mean the
+device memory has been reclaimed (``kv_memory="reclaim_pending"``); it is freed
+when the park commits. Once dispatched, a background park proceeds under its
+lease authority even if the request that started it is withdrawn.
 """
 from __future__ import annotations
 
@@ -30,6 +41,9 @@ async def handle_owned_phase(server, request):
     if not isinstance(phase, str) or phase.upper() not in ("IO_WAIT", "COMPUTE"):
         return _error("INVALID_PHASE", "phase must be IO_WAIT or COMPUTE")
     phase = phase.upper()
+    kv_park = request.get("kv_park", "sync")
+    if kv_park not in ("sync", "background") or (kv_park == "background" and phase != "IO_WAIT"):
+        return _error("INVALID_KV_PARK_MODE", "kv_park must be 'sync' or, for IO_WAIT, 'background'")
     ticket = None
     if request.get("kv_ticket") is not None:
         from .multi_tenant.kv_session_manager import ticket_from_wire
@@ -70,7 +84,7 @@ async def handle_owned_phase(server, request):
         record = (hold.lease, asyncio.get_running_loop().create_future())
         owners[hold.request_id] = record
         hold.grant_started()
-        coroutine = _transition(sid, phase, hold, ticket)
+        coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server)
         try:
             task = asyncio.create_task(coroutine)
         except BaseException:
@@ -98,7 +112,7 @@ async def handle_owned_phase(server, request):
                 record[1].set_result(None)
 
 
-async def _transition(sid, phase, hold, ticket=None):
+async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=None):
     from .persistent_state_store import get_persistent_state_store
     from .multi_tenant.kv_session_manager import get_kv_session_manager
     from .gpu_serialization import gpu_execution_guard
@@ -119,13 +133,70 @@ async def _transition(sid, phase, hold, ticket=None):
     publication_guard = lambda: hold.manager.request_publication_guard(hold)
     publication_guard.lease = hold.lease
     placement = None
+    presented = ticket  # the ticket as presented (``ticket`` may be consumed below)
     try:
         hold.check()
-        if phase == "IO_WAIT" and kv is not None:
+        from .completion_safe_launch import assert_gpu_completion_known
+        has_entries = getattr(store, "has_session_entries", None)
+        persistent_entries = has_entries(sid) if callable(has_entries) else True
+        # Lean: no persistent state AND a store that can report the empty
+        # transition. Skipping the mover also skips its GPU guard, which was
+        # this path's completion check, so lean paths assert it explicitly.
+        lean = not persistent_entries and callable(getattr(store, "empty_transition", None))
+        empty = None
+        background = kv_park == "background" and phase == "IO_WAIT" and kv is not None and lean
+        if background:
+            from .completion_safe_launch import GpuCompletionUnknown
+            try:
+                assert_gpu_completion_known()
+            except GpuCompletionUnknown:
+                # Same answer as a synchronous park on a faulted worker:
+                # KV_PARK_INDETERMINATE, never a 'parking' ticket.
+                background = False
+        if background:
+            empty = store.empty_transition(sid, "park_session")
+            background = empty is not None  # state appeared: use the synchronous path
+        if kv_park == "background":
+            progress["kv_park_mode"] = "background" if background else "sync_fallback"
+        if background:
+            from .session_manager import SessionPublicationGuard
+            lease_guard = SessionPublicationGuard(hold.manager, hold.lease, hold.epoch)
+            # Register the owner before the first await so a concurrent CLOSE
+            # can never snapshot owners without it.
+            owners = getattr(server, "_v1_phase_owners", None)
+            if owners is None:
+                owners = server._v1_phase_owners = {}
+            key, done = "kv-park:" + hold.request_id, asyncio.get_running_loop().create_future()
+            owners[key] = (hold.lease, done)
+
+            def joined(_task=None, key=key, done=done):
+                owners.pop(key, None)
+                if not done.done():
+                    done.set_result(None)
+
+            try:
+                placement, task = await kv.begin_background_park(sid, publication_guard=lease_guard)
+            except BaseException:
+                joined()
+                raise
+            progress["persistent_state"] = empty
+            if task is not None:
+                task.add_done_callback(joined)
+                progress.update(kv_bytes=0, kv_placement=placement.as_dict(),
+                                kv_action="parking", kv_residency="parking",
+                                kv_memory="reclaim_pending")
+                return dict(status="ok", phase=phase, session_id=sid, epoch=hold.epoch,
+                            action="parking", **progress)
+            joined()
+            # Not an unparked resident KV: handled exactly like a synchronous park.
+            progress["kv_bytes"] = placement.moved_bytes
+            progress["kv_placement"] = placement.as_dict()
+        if phase == "IO_WAIT" and kv is not None and not background:
             # Bound to this hold's exact lease and epoch at entry and commit.
             placement = await kv.park_kv_to_host(sid, publication_guard=publication_guard)
             progress["kv_bytes"] = placement.moved_bytes
             progress["kv_placement"] = placement.as_dict()
+        if placement is not None:
             if placement.outcome in ("indeterminate", "stale"):
                 # Never launch explicit-state copies into a worker whose device
                 # completion is unknown, or on behalf of a lost incarnation.
@@ -136,9 +207,11 @@ async def _transition(sid, phase, hold, ticket=None):
                               else "STALE_EPOCH",
                               f"KV placement {placement.outcome}: {placement.reason}",
                               phase=phase, session_id=sid, progress=progress)
-        if ticket is not None and kv is not None:
+        if ticket is not None and kv is not None and not lean:
             # A delayed COMPUTE that names a park must not act on a successor:
             # check before any persistent restore; restore re-checks at commit.
+            # Without persistent state the KV restore's own pre-copy check
+            # (below) is the first action, so this extra pool read is skipped.
             stale = await kv.check_park_ticket(sid, ticket)
             if stale == "consumed":
                 # Lost-reply retry of a COMPUTE that already restored this exact
@@ -151,29 +224,78 @@ async def _transition(sid, phase, hold, ticket=None):
                 return _error("STALE_PARK_TICKET", f"KV park ticket is stale: {stale}",
                               phase=phase, session_id=sid, progress=progress)
         hold.check()
-        # This outer guard covers only the persistent mover: KV takes its own
-        # guard and must never be called while this non-reentrant guard is held.
-        async with gpu_execution_guard(phase="owned_phase"):
-            hold.check()
-            if phase == "COMPUTE":
-                size = store.get_parked_size_bytes(sid)
-                with get_gpu_reservation_controller().reservation(
-                        phase="persistent_restore", required_bytes=size):
+        # IO_WAIT records its (empty) persistent park here, as the mover would.
+        # COMPUTE records its empty restore only after the KV restore accepted
+        # the ticket, so a stale ticket leaves no persistent trace at all.
+        if empty is None and lean and phase == "IO_WAIT":
+            assert_gpu_completion_known()
+            empty = store.empty_transition(sid, "park_session")
+        if empty is not None:
+            # No persistent state: same result, no mover thread, guard or sync.
+            progress["persistent_state"] = empty
+        elif not (lean and phase == "COMPUTE"):
+            # This outer guard covers only the persistent mover: KV takes its own
+            # guard and must never be called while this non-reentrant guard is held.
+            async with gpu_execution_guard(phase="owned_phase"):
+                hold.check()
+                if phase == "COMPUTE":
+                    size = store.get_parked_size_bytes(sid)
+                    with get_gpu_reservation_controller().reservation(
+                            phase="persistent_restore", required_bytes=size):
+                        result = await run_completion_safe(
+                            lambda: store.restore_session(sid), synchronize,
+                            cuda_device=cuda_device)
+                else:
                     result = await run_completion_safe(
-                        lambda: store.restore_session(sid), synchronize,
+                        lambda: store.park_session(sid), synchronize,
                         cuda_device=cuda_device)
-            else:
-                result = await run_completion_safe(
-                    lambda: store.park_session(sid), synchronize,
-                    cuda_device=cuda_device)
-            progress["persistent_state"] = result
-            if result["failed_states"]:
-                return _error("PHASE_TRANSITION_PARTIAL", "one or more state placements failed; completed placements remain authoritative", phase=phase, session_id=sid, progress=progress)
+                progress["persistent_state"] = result
+                if result["failed_states"]:
+                    return _error("PHASE_TRANSITION_PARTIAL", "one or more state placements failed; completed placements remain authoritative", phase=phase, session_id=sid, progress=progress)
         hold.check()
         if phase == "COMPUTE" and kv is not None:
+            from .multi_tenant.kv_session_manager import StaleKVParkTicket
             ticket_kwargs = {"expected_ticket": ticket} if ticket is not None else {}
-            progress["kv_bytes"] = await kv.restore_kv_from_host(
-                sid, publication_guard=publication_guard, **ticket_kwargs)
+            if lean:
+                assert_gpu_completion_known()
+            try:
+                progress["kv_bytes"] = await kv.restore_kv_from_host(
+                    sid, publication_guard=publication_guard, **ticket_kwargs)
+            except StaleKVParkTicket as stale:
+                # Reached only when the early check was skipped (no persistent
+                # state) or the park changed after it; nothing was copied.
+                reader = getattr(kv, "background_park_outcome", None)
+                record = reader(sid, presented.park_id) if callable(reader) and presented else None
+                if record is not None and record[1] not in ("moved", "refused"):
+                    # The background park this ticket names did not complete
+                    # cleanly: say so instead of calling the ticket stale.
+                    progress["kv_background_park"] = {"outcome": record[1], "reason": record[2]}
+                    progress["kv_action"] = "kv_state_unknown"
+                    return _error("KV_PARK_INDETERMINATE" if record[1] == "indeterminate"
+                                  else "KV_BACKGROUND_PARK_FAILED",
+                                  f"background KV park {record[1]}: {record[2]}",
+                                  phase=phase, session_id=sid, progress=progress)
+                if stale.reason != "consumed":
+                    progress["kv_action"] = "stale_park_ticket"
+                    return _error("STALE_PARK_TICKET", f"KV park ticket is stale: {stale.reason}",
+                                  phase=phase, session_id=sid, progress=progress)
+                progress["kv_ticket"] = "consumed"
+                progress["kv_bytes"] = 0
+        if lean and phase == "COMPUTE":
+            empty = store.empty_transition(sid, "restore_session")
+            if empty is None:
+                # State appeared after the check (not expected under V1's single
+                # outstanding request); refuse rather than skip the real mover.
+                return _error("PHASE_TRANSITION_PARTIAL",
+                              "persistent state appeared during a lean COMPUTE",
+                              phase=phase, session_id=sid, progress=progress)
+            progress["persistent_state"] = empty
+        reader = getattr(kv, "background_park_outcome", None)
+        if phase == "COMPUTE" and presented is not None and callable(reader):
+            # Read after the restore, which waited for any background park.
+            outcome = reader(sid, presented.park_id)
+            if outcome is not None:
+                progress["kv_background_park"] = {"outcome": outcome[1], "reason": outcome[2]}
         hold.check()
         residency = await kv.phase_residency(sid) if kv is not None else "absent"
         hold.check()
@@ -214,10 +336,14 @@ async def _transition(sid, phase, hold, ticket=None):
 async def drain_owned_phases(server, lease):
     """Join phase storage ownership before CLOSE touches KV or persistent state."""
     from .completion_safe_launch import assert_gpu_completion_known
-    completions = [done for owner, done in
-                   list(getattr(server, "_v1_phase_owners", {}).values())
-                   if owner is lease]
-    if completions:
+    while True:
+        # Re-snapshot: an owner (e.g. a background park) may register while
+        # earlier ones are being joined.
+        completions = [done for owner, done in
+                       list(getattr(server, "_v1_phase_owners", {}).values())
+                       if owner is lease and not done.done()]
+        if not completions:
+            break
         await asyncio.shield(asyncio.gather(*completions))
     # A completed handler may have quarantined its hold rather than freed it.
     # Never run storage cleanup on the strength of task completion alone.

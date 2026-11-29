@@ -1152,6 +1152,26 @@ class PersistentStateStore:
         self._record("restore_session", session_id)
         return result
 
+    def has_session_entries(self, session_id: str) -> bool:
+        with self._lock:
+            return any(entry.session_id == session_id for entry in self._entries.values())
+
+    def empty_transition(self, session_id: str, op: str) -> Optional[Dict[str, Any]]:
+        """Result of park_session/restore_session for a session with no entries.
+
+        None when the session has entries (the caller must run the real mover).
+        Identical result and history record to the mover's empty case, without
+        a worker thread, the GPU guard or a device-wide synchronize.
+        """
+        if op not in ("park_session", "restore_session"):
+            raise ValueError("empty transition must name park_session or restore_session")
+        if self.has_session_entries(session_id):
+            return None
+        result = self._transfer_result(session_id=session_id, moved_states=0, moved_bytes=0,
+                                       already_states=0, failures=[])
+        self._record(op, session_id)
+        return result
+
     def get_parked_size_bytes(self, session_id: str) -> int:
         """Return the exact bytes a complete restore would allocate on device.
 

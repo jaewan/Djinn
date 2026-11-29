@@ -266,3 +266,18 @@ def test_model_v1_default_pins_a_bounded_slab(monkeypatch):
     sized = pools.HostSwapPool(pool_size_gb=64 / 1024**2, host_budget=pool._host_budget.__class__(1 << 22))
     assert sized._slab is not None and sized._slab.capacity == 16 * 1024
     assert sized.slab_explicit is False
+
+
+def test_store_empty_transition_matches_the_real_movers():
+    from djinn.server.persistent_state_store import PersistentStateStore
+    store = PersistentStateStore(device="cpu")
+    history = []
+    store._record = lambda op, sid, **kw: history.append((op, sid))
+    for op, mover in (('park_session', store.park_session), ('restore_session', store.restore_session)):
+        expected = mover('nobody')
+        assert store.empty_transition('nobody', op) == expected
+    assert history == [('park_session', 'nobody')] * 2 + [('restore_session', 'nobody')] * 2
+    store.persist(state_id='x', session_id='someone', tensor=torch.ones(4))
+    assert store.has_session_entries('someone') and store.empty_transition('someone', 'park_session') is None
+    with pytest.raises(ValueError):
+        store.empty_transition('nobody', 'release')
