@@ -262,7 +262,11 @@ async def test_valid_ticket_restores_and_clears_ticket(env):
     restored = await env.manager.restore_kv_from_host('s', expected_ticket=ticket)
     assert restored == KV_BYTES and not sess.is_swapped and sess.park_ticket is None
     assert not env.pool.is_swapped('s')
-    # The consumed ticket is now stale; nothing is restored twice.
+    # The consumed ticket never restores twice; it is reported as 'consumed'
+    # (lost-reply retry) while the session is unchanged since that restore.
+    with pytest.raises(env.module.StaleKVParkTicket, match='consumed'):
+        await env.manager.restore_kv_from_host('s', expected_ticket=ticket)
+    sess.content_version += 1  # any committed change afterwards makes it plainly stale
     with pytest.raises(env.module.StaleKVParkTicket, match='not_parked'):
         await env.manager.restore_kv_from_host('s', expected_ticket=ticket)
 
@@ -487,7 +491,9 @@ async def test_check_park_ticket_matches_restore_semantics(env):
     ticket = (await env.manager.park_kv_to_host('s')).ticket
     assert await env.manager.check_park_ticket('s', ticket) is None
     await env.manager.restore_kv_from_host('s')
-    assert await env.manager.check_park_ticket('s', ticket) == 'not_parked'
+    assert await env.manager.check_park_ticket('s', ticket) == 'consumed'
+    await env.manager.park_kv_to_host('s')  # a new park supersedes the consumed one
+    assert await env.manager.check_park_ticket('s', ticket) == 'park_changed'
 
 
 def test_ticket_wire_decoding_is_strict(env):
