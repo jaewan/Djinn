@@ -599,11 +599,10 @@ class ModelCacheV23:
 
         _decision = _phase().phase("ring_decision")
         _decision.__enter__()
-        total_weight_bytes = sum(
-            w.numel() * w.element_size()
-            for w in state_dict.values()
-            if isinstance(w, torch.Tensor)
-        )
+        # Count tied aliases once, as Text placement does; summing state_dict
+        # entries double-counted tied heads and streamed models that fit.
+        from djinn.backend.runtime.unified_vmu import unique_tensor_bytes
+        total_weight_bytes = unique_tensor_bytes(state_dict)
         total_weight_gb = total_weight_bytes / (1024 ** 3)
 
         # How much room a resident placement can actually take.  Two questions

@@ -443,11 +443,8 @@ class RingBufferModelCache:
         # Estimate model size
         if self.ring_buffer is not None and fingerprint in self.ring_buffer._poisoned_model_ids:
             raise RuntimeError("RING_REGISTRATION_POISONED: worker restart required")
-        total_weight_bytes = sum(
-            w.numel() * w.element_size() 
-            for w in uncached_weights.values()
-            if isinstance(w, torch.Tensor)
-        )
+        from ..backend.runtime.unified_vmu import unique_tensor_bytes
+        total_weight_bytes = unique_tensor_bytes(uncached_weights)  # tied aliases once
         total_weight_gb = total_weight_bytes / (1024 ** 3)
         
         # Decide: ring buffer or standard cache?

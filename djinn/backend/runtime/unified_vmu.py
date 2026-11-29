@@ -118,6 +118,27 @@ class MemorySegment:
         raise NotImplementedError
 
 
+def unique_tensor_bytes(tensors) -> int:
+    """Bytes of the distinct tensors in a name->tensor mapping.
+
+    Tied parameters (e.g. an output head tied to the input embedding) appear
+    under several state_dict names but share one storage view; Text placement
+    stores them once (see TextSegment._plan_weight_layout, same identity key),
+    so size estimates must count them once too. Non-tensors are ignored.
+    """
+    seen, total = set(), 0
+    for tensor in tensors.values():
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        key = (str(tensor.device), tensor.untyped_storage().data_ptr(),
+               tensor.storage_offset(), tuple(tensor.shape),
+               tuple(tensor.stride()), tensor.dtype)
+        if key not in seen:
+            seen.add(key)
+            total += tensor.numel() * tensor.element_size()
+    return total
+
+
 class TextSegment(MemorySegment):
     """
     Text Segment: Shared model weights (OS analogy: shared libraries).

@@ -152,3 +152,38 @@ def test_allocator_ring_refuses_different_global_slab(monkeypatch):
                         lambda *a, **k: pytest.fail('ring attached to foreign slab'))
     assert not cache.register_model('first', torch.nn.Linear(4, 4, bias=False))
     assert cache.vmu.text_segment.current_offset == 0
+
+
+class _Tied(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = torch.nn.Embedding(16, 8)
+        self.head = torch.nn.Linear(8, 16, bias=False)
+        self.head.weight = self.embed.weight
+
+
+def test_unique_tensor_bytes_counts_tied_aliases_once_like_the_layout():
+    from djinn.backend.runtime.unified_vmu import unique_tensor_bytes
+    state = _Tied().state_dict()
+    assert set(state) == {'embed.weight', 'head.weight'}
+    _layout, _canonical, cursor, _align = TextSegment._plan_weight_layout(state)
+    assert unique_tensor_bytes(state) == cursor == 16 * 8 * 4
+    base = torch.arange(8.)
+    assert unique_tensor_bytes({'a': base[:4], 'b': base[4:], 'n': 3}) == 32
+
+
+def test_legacy_policy_sizes_tied_models_once(monkeypatch):
+    """Legacy streamed a tied model whose deduplicated image fit under the threshold."""
+    monkeypatch.delenv('DJINN_TEXT_FIT_POLICY', raising=False)
+    monkeypatch.setenv('GENIE_VMU_RING_THRESHOLD', '0.8')
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    image = 16 * 8 * 4                      # one copy of the tied matrix
+    available = int(image / 0.8 * 1.5)      # fits once, not twice (2x > 0.8 x available)
+    assert 2 * image > 0.8 * available >= image
+    monkeypatch.setattr('djinn.server.resilient_model_handler.live_text_available_bytes',
+                        lambda index: available)
+    vmu = VMU(available)
+    vmu.device = torch.device('cuda', 0)    # decision branch only; the Text double stays on CPU
+    cache = ModelCacheV23(vmu)
+    assert cache.register_model('tied', _Tied())
+    assert vmu.text_segment.current_offset == image
