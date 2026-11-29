@@ -149,7 +149,12 @@ def test_park_uses_one_slab_region_charged_once_and_restores_exactly(pool):
     host = p.swapped_sessions['a'].cpu_data
     tensors = [t for layer in host for t in layer]
     assert all(s.base_ptr <= t.data_ptr() < s.base_ptr + s.capacity for t in tensors)
-    assert len({t.untyped_storage()._cdata for t in tensors}) == 1
+    # One storage per tensor: the image passes the pool's own layout checks,
+    # which managed restore applies to the host source before commit.
+    assert len({t.untyped_storage()._cdata for t in tensors}) == len(tensors)
+    assert all(t.storage_offset() == 0 for t in tensors)
+    pool.pools._require_independent_kv_storage(host)
+    assert pool.pools._kv_layout_signature(host) == pool.pools._kv_layout_signature(source)
     assert budget._total() == charged                   # the park lease adds no bytes
     assert p.stats['prepinned_parks'] == 1 and p.stats['prepin_fallbacks'] == 0
     restored = p.restore_and_copy('a', 0)

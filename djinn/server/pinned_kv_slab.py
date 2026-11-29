@@ -8,11 +8,11 @@ each park one contiguous region.
 Lifetime is the safety property, and it is tracked by storage, not by caller
 discipline:
 
-* Each region is exposed through its OWN storage (``torch.frombuffer`` over a
-  ctypes window of the slab). Every tensor or view of the region keeps that
-  storage, and through it the window object, alive.
-* The region returns to the free list only after the window object is
-  collected, i.e. after the last tensor/view of the region is gone, and then
+* Each tensor in a region gets its OWN storage (``torch.frombuffer`` over a
+  ctypes window of its slice), so parked images pass the same independent-
+  storage checks as per-tensor allocations. Every view keeps its window alive.
+* The region returns to the free list only after the region object and every
+  tensor window are collected (the last view of the region is gone), and then
   only once CUDA events recorded at that moment on the pool's streams (and the
   device's current stream) have completed. This is the same protection
   PyTorch's caching host allocator gives a freed pinned block.
@@ -58,23 +58,58 @@ def region_layout(tensors: Sequence[torch.Tensor]) -> Tuple[List[int], int]:
     return offsets, cursor
 
 
+class _RegionRefs:
+    """Live owners of one region: the region object plus each tensor window.
+
+    Finalizers decrement it from any thread; the last one hands the region back
+    to the slab (which only appends to a deque, never takes the slab lock).
+    """
+
+    def __init__(self, slab, offset: int, nbytes: int):
+        self._lock = threading.Lock()
+        self._live = 1  # the SlabRegion itself
+        self._release = (slab._window_released, offset, nbytes)
+
+    def acquire(self) -> None:
+        with self._lock:
+            if self._live <= 0:
+                raise RuntimeError('slab region already released')
+            self._live += 1
+
+    def drop(self) -> None:
+        with self._lock:
+            self._live -= 1
+            last = self._live == 0
+        if last:
+            release, offset, nbytes = self._release
+            release(offset, nbytes)
+
+
 class SlabRegion:
-    """One park's window of the slab. Tensors created here keep it alive."""
+    """One park's window of the slab.
+
+    Every tensor gets its OWN storage (a ctypes window over its slice), so a
+    parked image looks exactly like independently allocated tensors to the
+    pool's layout checks: storage offset 0, storage bytes == tensor bytes, no
+    shared storage. The region returns to the slab only after this object and
+    every tensor window (and therefore every view of them) are gone.
+    """
 
     def __init__(self, slab, offset: int, nbytes: int):
         self.offset, self.nbytes = offset, nbytes
-        window = (ctypes.c_char * nbytes).from_address(slab.base_ptr + offset)
-        # Release is driven by the window's lifetime: the region storage below
-        # references it, and every tensor/view of the region references that
-        # storage. The finalizer holds only plain values (no cycle to the slab).
-        weakref.finalize(window, slab._window_released, offset, nbytes)
-        self._bytes = torch.frombuffer(window, dtype=torch.uint8)
+        self._base_ptr = slab.base_ptr + offset
+        self._refs = _RegionRefs(slab, offset, nbytes)
+        weakref.finalize(self, self._refs.drop)
 
     def tensor_like(self, source: torch.Tensor, offset: int) -> torch.Tensor:
         span = storage_span_bytes(source)
-        if offset < 0 or offset + span > self.nbytes or offset % source.element_size():
+        if (span <= 0 or offset < 0 or offset + span > self.nbytes
+                or offset % source.element_size()):
             raise ValueError('slab region layout does not fit the tensor')
-        flat = self._bytes[offset:offset + span].view(source.dtype)
+        window = (ctypes.c_char * span).from_address(self._base_ptr + offset)
+        self._refs.acquire()
+        weakref.finalize(window, self._refs.drop)
+        flat = torch.frombuffer(window, dtype=torch.uint8).view(source.dtype)
         return flat.as_strided(tuple(source.shape), tuple(source.stride()))
 
 

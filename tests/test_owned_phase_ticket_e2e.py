@@ -24,8 +24,8 @@ def _kv(value=1.0):
     return ((torch.full((1, 1, 2, 2), value), torch.full((1, 1, 2, 2), value)),)
 
 
-@pytest.fixture
-def rig(monkeypatch):
+@pytest.fixture(params=['per_tensor_host', 'prepinned_slab'])
+def rig(monkeypatch, request):
     from djinn.backend.runtime.host_memory import HostMemoryBudget
     from djinn.server import completion_safe_launch as completion, gpu_serialization as serial
     from djinn.server import host_swap_pool_v2 as pools
@@ -38,7 +38,13 @@ def rig(monkeypatch):
     monkeypatch.setattr(leases, 'get_session_manager', lambda: manager)
 
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
-    pool = pools.HostSwapPool(pool_size_gb=0.01, host_budget=HostMemoryBudget(1 << 20))
+    budget = HostMemoryBudget(1 << 22)
+    pool = pools.HostSwapPool(pool_size_gb=0.01, host_budget=budget)
+    if request.param == 'prepinned_slab':
+        # Same managed park/restore path, host image served from slab regions.
+        from djinn.server.pinned_kv_slab import PinnedKVSlab
+        slab = PinnedKVSlab(1 << 20, pin=False)
+        pool._slab, pool._slab_lease = slab, budget.retain('kv-host-slab', 'kv_host_slab', [slab._base])
     monkeypatch.setattr(pools, 'get_swap_pool', lambda: pool)
     monkeypatch.setattr(pools, '_global_swap_pool', pool)
     monkeypatch.setattr(pools, '_require_cuda_source', lambda *a: None)
