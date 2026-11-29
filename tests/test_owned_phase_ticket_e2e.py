@@ -24,8 +24,13 @@ def _kv(value=1.0):
     return ((torch.full((1, 1, 2, 2), value), torch.full((1, 1, 2, 2), value)),)
 
 
+@pytest.fixture(params=['mover_only_store', 'empty_store'])
+def store_mode(request):
+    return request.param
+
+
 @pytest.fixture(params=['per_tensor_host', 'prepinned_slab'])
-def rig(monkeypatch, request):
+def rig(monkeypatch, request, store_mode):
     from djinn.backend.runtime.host_memory import HostMemoryBudget
     from djinn.server import completion_safe_launch as completion, gpu_serialization as serial
     from djinn.server import host_swap_pool_v2 as pools
@@ -80,6 +85,10 @@ def rig(monkeypatch, request):
     store = SimpleNamespace(park_session=lambda sid: store_calls.append('park') or result,
                             restore_session=lambda sid: store_calls.append('restore') or result,
                             get_parked_size_bytes=lambda sid: 0)
+    if store_mode == 'empty_store':
+        # The real store's lean path: no entries, so no mover thread/guard/sync.
+        store.has_session_entries = lambda sid: False
+        store.empty_transition = lambda sid, op: store_calls.append('empty:' + op) or result
     monkeypatch.setattr('djinn.server.persistent_state_store._store', store)
     monkeypatch.setattr('djinn.server.persistent_state_store.get_persistent_state_store', lambda: store)
     server = SimpleNamespace(_v1_deadline=lambda req: time.monotonic() + 60)
@@ -205,3 +214,33 @@ async def test_restored_tensors_release_on_close_without_cyclic_collection(rig):
     finally:
         if enabled:
             gc.enable()
+
+
+def test_lean_compute_never_calls_the_persistent_movers(rig, store_mode):
+    ticket = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    assert phase(rig, 'COMPUTE', kv_ticket=ticket)['kv_action'] == 'restored'
+    if store_mode == 'empty_store':
+        assert rig.store_calls == ['empty:park_session', 'empty:restore_session']
+    else:
+        assert rig.store_calls == ['park', 'restore']
+
+
+def test_stale_ticket_moves_nothing_on_either_path(rig):
+    ticket = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    phase(rig, 'COMPUTE', kv_ticket=ticket)
+    phase(rig, 'IO_WAIT')                      # a newer park of the same session
+    before = list(rig.store_calls)
+    stale = phase(rig, 'COMPUTE', kv_ticket=ticket)
+    assert stale['status'] == 'error' and stale['code'] == 'STALE_PARK_TICKET'
+    assert rig.session.is_swapped               # the newer park is untouched
+    assert rig.store_calls == before            # no persistent action for a stale ticket
+
+
+def test_resident_residency_does_not_consult_the_pool(rig, monkeypatch):
+    calls = []
+    original = rig.pool.mapping_state
+    monkeypatch.setattr(rig.pool, 'mapping_state', lambda sid: calls.append(sid) or original(sid))
+    assert asyncio.run(rig.kv.phase_residency('s')) == 'resident' and calls == []
+    phase(rig, 'IO_WAIT')
+    calls.clear()
+    assert asyncio.run(rig.kv.phase_residency('s')) == 'swapped' and calls == ['s']

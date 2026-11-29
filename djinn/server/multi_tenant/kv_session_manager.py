@@ -1183,6 +1183,11 @@ class KVSessionManager:
         """
         from djinn.server.host_swap_pool_v2 import peek_swap_pool
         async with self._session_operation(session_id):
+            async with self._lock:
+                sess = self._sessions.get(session_id)
+                if sess is None or not sess.is_swapped:
+                    # The pool mapping only matters for a swapped session.
+                    return self._residency_locked(session_id, False)
             pool = peek_swap_pool()
             if pool is not None and hasattr(pool, 'mapping_state'):
                 # Never wait for the pool lock on the event loop (it is held

@@ -136,9 +136,13 @@ async def _transition(sid, phase, hold, ticket=None):
                               else "STALE_EPOCH",
                               f"KV placement {placement.outcome}: {placement.reason}",
                               phase=phase, session_id=sid, progress=progress)
-        if ticket is not None and kv is not None:
+        has_entries = getattr(store, "has_session_entries", None)
+        persistent_entries = has_entries(sid) if callable(has_entries) else True
+        if ticket is not None and kv is not None and persistent_entries:
             # A delayed COMPUTE that names a park must not act on a successor:
             # check before any persistent restore; restore re-checks at commit.
+            # Without persistent state the KV restore's own pre-copy check
+            # (below) is the first action, so this extra pool read is skipped.
             stale = await kv.check_park_ticket(sid, ticket)
             if stale == "consumed":
                 # Lost-reply retry of a COMPUTE that already restored this exact
@@ -151,29 +155,59 @@ async def _transition(sid, phase, hold, ticket=None):
                 return _error("STALE_PARK_TICKET", f"KV park ticket is stale: {stale}",
                               phase=phase, session_id=sid, progress=progress)
         hold.check()
-        # This outer guard covers only the persistent mover: KV takes its own
-        # guard and must never be called while this non-reentrant guard is held.
-        async with gpu_execution_guard(phase="owned_phase"):
-            hold.check()
-            if phase == "COMPUTE":
-                size = store.get_parked_size_bytes(sid)
-                with get_gpu_reservation_controller().reservation(
-                        phase="persistent_restore", required_bytes=size):
+        # IO_WAIT records its (empty) persistent park here, as the mover would.
+        # COMPUTE records its empty restore only after the KV restore accepted
+        # the ticket, so a stale ticket leaves no persistent trace at all.
+        lean = not persistent_entries and callable(getattr(store, "empty_transition", None))
+        empty = (store.empty_transition(sid, "park_session")
+                 if lean and phase == "IO_WAIT" else None)
+        if empty is not None:
+            # No persistent state: same result, no mover thread, guard or sync.
+            progress["persistent_state"] = empty
+        elif not (lean and phase == "COMPUTE"):
+            # This outer guard covers only the persistent mover: KV takes its own
+            # guard and must never be called while this non-reentrant guard is held.
+            async with gpu_execution_guard(phase="owned_phase"):
+                hold.check()
+                if phase == "COMPUTE":
+                    size = store.get_parked_size_bytes(sid)
+                    with get_gpu_reservation_controller().reservation(
+                            phase="persistent_restore", required_bytes=size):
+                        result = await run_completion_safe(
+                            lambda: store.restore_session(sid), synchronize,
+                            cuda_device=cuda_device)
+                else:
                     result = await run_completion_safe(
-                        lambda: store.restore_session(sid), synchronize,
+                        lambda: store.park_session(sid), synchronize,
                         cuda_device=cuda_device)
-            else:
-                result = await run_completion_safe(
-                    lambda: store.park_session(sid), synchronize,
-                    cuda_device=cuda_device)
-            progress["persistent_state"] = result
-            if result["failed_states"]:
-                return _error("PHASE_TRANSITION_PARTIAL", "one or more state placements failed; completed placements remain authoritative", phase=phase, session_id=sid, progress=progress)
+                progress["persistent_state"] = result
+                if result["failed_states"]:
+                    return _error("PHASE_TRANSITION_PARTIAL", "one or more state placements failed; completed placements remain authoritative", phase=phase, session_id=sid, progress=progress)
         hold.check()
         if phase == "COMPUTE" and kv is not None:
+            from .multi_tenant.kv_session_manager import StaleKVParkTicket
             ticket_kwargs = {"expected_ticket": ticket} if ticket is not None else {}
-            progress["kv_bytes"] = await kv.restore_kv_from_host(
-                sid, publication_guard=publication_guard, **ticket_kwargs)
+            try:
+                progress["kv_bytes"] = await kv.restore_kv_from_host(
+                    sid, publication_guard=publication_guard, **ticket_kwargs)
+            except StaleKVParkTicket as stale:
+                # Reached only when the early check was skipped (no persistent
+                # state) or the park changed after it; nothing was copied.
+                if stale.reason != "consumed":
+                    progress["kv_action"] = "stale_park_ticket"
+                    return _error("STALE_PARK_TICKET", f"KV park ticket is stale: {stale.reason}",
+                                  phase=phase, session_id=sid, progress=progress)
+                progress["kv_ticket"] = "consumed"
+                progress["kv_bytes"] = 0
+        if lean and phase == "COMPUTE":
+            empty = store.empty_transition(sid, "restore_session")
+            if empty is None:
+                # State appeared after the check (not expected under V1's single
+                # outstanding request); refuse rather than skip the real mover.
+                return _error("PHASE_TRANSITION_PARTIAL",
+                              "persistent state appeared during a lean COMPUTE",
+                              phase=phase, session_id=sid, progress=progress)
+            progress["persistent_state"] = empty
         hold.check()
         residency = await kv.phase_residency(sid) if kv is not None else "absent"
         hold.check()
