@@ -124,3 +124,42 @@ optional `refusal` dict on every zero return (`already_swapped`,
   before any persistent restore (`STALE_PARK_TICKET`) and enforced again at the
   KV restore commit. Without a ticket, COMPUTE keeps on-demand guarded restore.
 * Not established: worker-crash recovery; speculative prefetch remains disabled.
+
+## Red-team corrections (29 Nov)
+
+* **Epoch fence after a park:** `accept_epoch` advances the epoch on the same
+  lease object. An `already_parked` reply under the newer epoch now re-issues the
+  ticket for that epoch with the same `park_id` (pool mapping unchanged); the
+  old-epoch ticket no longer equals `sess.park_ticket` and is stale. Previously the
+  client could never obtain a usable ticket for that park.
+* **Lost-reply COMPUTE retry:** a ticket whose park was restored into the same
+  incarnation, content version and epoch, with nothing changed since, is
+  reported as `consumed`; the owned COMPUTE treats it as idempotent success
+  (`kv_action=already_resident`, `kv_ticket=consumed`). Any later commit or park
+  makes it `not_parked` / `park_changed`.
+* **Check order:** `park_kv_to_host` checks unknown device completion before
+  the guard and the unbound check, so a faulted worker always reports
+  `indeterminate`.
+* **Test gap closed:** `tests/test_owned_phase_ticket_e2e.py` drives owned
+  IO_WAIT -> ticket -> guarded COMPUTE with the real SessionManager,
+  KVSessionManager and HostSwapPool (the guarded+ticket restore re-enters the
+  session-manager RLock; the earlier fixture used a non-reentrant lock).
+
+Behaviour changes visible to existing callers (stated, not hidden):
+* A concurrent legacy `restore_and_copy`, `release_session` or `clear()` during a
+  legacy restore now raises instead of blocking (manager callers are serialized
+  by the session gate).
+* `current_swapped_mb` now includes in-flight staging reservations; it is a
+  reservation figure, not completed parks (`swaps_performed` counts completions).
+* Owned IO_WAIT with a full host pool now reports `PHASE_TRANSITION_PARTIAL`
+  (`park_refused`) instead of success with `no_resident_kv`; the legacy handler
+  returns `KV_PARK_REFUSED`. Both after persistent state was parked.
+* Semantic idle eviction is a no-op for lease-bound (V1) sessions by design;
+  the refusal is logged at debug level only.
+
+Open (documented, not fixed): pool `_cleanup_stale_swaps` runs reapers under
+the pool lock; `_reserved_mb()` is O(mappings) per call; each phase makes 2-3
+`to_thread` hops that can queue behind persistent-store work on the default
+executor; the eval() trim does not catch a submodule-only `.train()` and the
+fingerprint memo goes stale if parameters are added in place (no worker path
+does either today).
