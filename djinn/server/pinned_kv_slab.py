@@ -48,13 +48,17 @@ def storage_span_bytes(tensor: torch.Tensor) -> int:
     return (extent + 1) * tensor.element_size()
 
 
-def region_layout(tensors: Sequence[torch.Tensor]) -> Tuple[List[int], int]:
-    """Offsets for tensors packed in order, each aligned for its dtype."""
+def region_layout(tensors: Sequence[torch.Tensor], dense: Sequence[bool] = ()) -> Tuple[List[int], int]:
+    """Offsets for tensors packed in order, each aligned for its dtype.
+
+    ``dense[i]`` packs tensor i as a contiguous copy (its logical bytes only).
+    """
     offsets, cursor = [], 0
-    for tensor in tensors:
+    for index, tensor in enumerate(tensors):
         cursor = _align(cursor, max(64, tensor.element_size()))
         offsets.append(cursor)
-        cursor += storage_span_bytes(tensor)
+        compact = index < len(dense) and dense[index]
+        cursor += tensor.numel() * tensor.element_size() if compact else storage_span_bytes(tensor)
     return offsets, cursor
 
 
@@ -101,8 +105,8 @@ class SlabRegion:
         self._refs = _RegionRefs(slab, offset, nbytes)
         weakref.finalize(self, self._refs.drop)
 
-    def tensor_like(self, source: torch.Tensor, offset: int) -> torch.Tensor:
-        span = storage_span_bytes(source)
+    def tensor_like(self, source: torch.Tensor, offset: int, dense: bool = False) -> torch.Tensor:
+        span = source.numel() * source.element_size() if dense else storage_span_bytes(source)
         if (span <= 0 or offset < 0 or offset + span > self.nbytes
                 or offset % source.element_size()):
             raise ValueError('slab region layout does not fit the tensor')
@@ -110,6 +114,8 @@ class SlabRegion:
         self._refs.acquire()
         weakref.finalize(window, self._refs.drop)
         flat = torch.frombuffer(window, dtype=torch.uint8).view(source.dtype)
+        if dense:
+            return flat.view(tuple(source.shape))
         return flat.as_strided(tuple(source.shape), tuple(source.stride()))
 
 

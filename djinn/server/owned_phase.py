@@ -240,8 +240,11 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                 hold.check()
                 if phase == "COMPUTE":
                     size = store.get_parked_size_bytes(sid)
+                    # Restored persistent state stays allocated: admit it as
+                    # persistent so it keeps the ledger's guarantees intact.
                     with get_gpu_reservation_controller().reservation(
-                            phase="persistent_restore", required_bytes=size):
+                            phase="persistent_restore", required_bytes=0,
+                            persistent_bytes=size):
                         result = await run_completion_safe(
                             lambda: store.restore_session(sid), synchronize,
                             cuda_device=cuda_device)
@@ -258,9 +261,17 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
             ticket_kwargs = {"expected_ticket": ticket} if ticket is not None else {}
             if lean:
                 assert_gpu_completion_known()
+            from .gpu_reservation import GpuReservationRejected
             try:
                 progress["kv_bytes"] = await kv.restore_kv_from_host(
                     sid, publication_guard=publication_guard, **ticket_kwargs)
+            except GpuReservationRejected as refused:
+                # Refused before any copy: the session stays parked and its
+                # ticket stays valid; the client may retry the same COMPUTE.
+                progress["kv_action"] = "restore_refused_capacity"
+                progress["kv_residency"] = "swapped"
+                return _error("RESOURCE_EXHAUSTED", str(refused), phase=phase,
+                              session_id=sid, progress=progress)
             except StaleKVParkTicket as stale:
                 # Reached only when the early check was skipped (no persistent
                 # state) or the park changed after it; nothing was copied.
@@ -329,6 +340,12 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
         return dict(status="ok", phase=phase, session_id=sid, epoch=hold.epoch,
                     action="parked" if phase == "IO_WAIT" else "restored", **progress)
     except Exception as exc:
+        from .gpu_reservation import GpuReservationRejected
+        if isinstance(exc, GpuReservationRejected):
+            # Refused before allocation: typed and retryable; completed
+            # placements (if any) remain authoritative, as for any partial phase.
+            return _error("RESOURCE_EXHAUSTED", str(exc), phase=phase, session_id=sid,
+                          progress=progress)
         return _error("PHASE_TRANSITION_PARTIAL" if progress else "PHASE_TRANSITION_FAILED",
                       str(exc), phase=phase, session_id=sid, progress=progress)
 

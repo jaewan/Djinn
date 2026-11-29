@@ -13,9 +13,13 @@ def _transposed_pair():
     return ((key, value),)
 
 
-def test_managed_park_restore_preserves_dense_noncontiguous_tensor_strides(monkeypatch):
+@pytest.mark.parametrize('append_chunk', ['0', '4'])
+def test_managed_park_restore_preserves_dense_noncontiguous_tensor_strides(monkeypatch, append_chunk):
+    """Restore preserves strides even if the experimental append knob is set."""
     from djinn.backend.runtime.host_memory import HostMemoryBudget
     from djinn.server import host_swap_pool_v2 as pools
+    from djinn.server import kv_append
+    monkeypatch.setenv(kv_append.ENV, append_chunk)
 
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
     pool = pools.HostSwapPool(pool_size_gb=0.01, host_budget=HostMemoryBudget(1024 * 1024))
@@ -27,6 +31,7 @@ def test_managed_park_restore_preserves_dense_noncontiguous_tensor_strides(monke
 
     def host_empty(*args, **kwargs):
         kwargs.pop('pin_memory', None)
+        kwargs['device'] = 'cpu'
         return real_empty(*args, **kwargs)
 
     def cpu_empty_like(value, *args, **kwargs):
@@ -53,6 +58,8 @@ def test_managed_park_restore_preserves_dense_noncontiguous_tensor_strides(monke
         assert result.stride() == original.stride()
         assert result.storage_offset() == original.storage_offset()
         assert result.untyped_storage().nbytes() == original.untyped_storage().nbytes()
+    monkeypatch.setattr(pools, '_require_restore_device', lambda *_args: None)  # CPU doubles
+    pool.validate_managed_restore('s', restored_token, pools._legacy_to_dynamic_cache(restored))
     pool.abort_managed_restore('s', restored_token)
     pool.release_session('s')
 

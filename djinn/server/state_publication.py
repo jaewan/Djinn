@@ -110,7 +110,7 @@ def state_overlaps_vmu(value, vmu):
         return None
 
 
-def independently_owned_state(value, device, vmu=None):
+def independently_owned_state(value, device, vmu=None, overlap=Ellipsis):
     """Reject all known VMU segment aliases without touching tensor contents.
 
     CUDA requires a VMU inventory. CPU snapshots created by a store are owned
@@ -125,7 +125,10 @@ def independently_owned_state(value, device, vmu=None):
         if device.type == 'cuda' and vmu is None:
             return False
         if vmu is not None:
-            overlap = state_overlaps_vmu(value, vmu)
+            # A caller that has just computed the overlap for the same value
+            # and inventory may pass it instead of rescanning.
+            if overlap is Ellipsis:
+                overlap = state_overlaps_vmu(value, vmu)
             if overlap is True or (device.type == 'cuda' and overlap is None):
                 return False
         return True

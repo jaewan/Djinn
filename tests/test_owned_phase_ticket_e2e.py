@@ -489,3 +489,32 @@ def test_refused_ticket_is_stale_after_a_newer_park(rig, store_mode):
         late = await aphase(rig, 'COMPUTE', kv_ticket=refused['kv_placement']['ticket'])
         assert late['code'] == 'STALE_PARK_TICKET'
     asyncio.run(main())
+
+
+def test_capacity_refused_resume_keeps_the_park_and_its_ticket(rig, monkeypatch):
+    from contextlib import contextmanager
+    from djinn.server.gpu_reservation import GpuReservationRejected
+    attempts = []
+
+    class Controller:
+        def turn_workspace(self, session_id, context=None):
+            return 0
+
+        @contextmanager
+        def reservation(self, **kwargs):
+            if kwargs.get('phase') != 'restore':
+                yield
+                return
+            attempts.append(kwargs)
+            if len(attempts) == 1:
+                raise GpuReservationRejected(phase="restore", required_bytes=10, free_bytes=1,
+                                             safety_margin_bytes=0)
+            yield
+
+    monkeypatch.setattr('djinn.server.gpu_reservation.get_gpu_reservation_controller', lambda: Controller())
+    ticket = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    refused = phase(rig, 'COMPUTE', kv_ticket=ticket)
+    assert refused['code'] == 'RESOURCE_EXHAUSTED' and rig.session.is_swapped
+    assert attempts[0]['persistent_bytes'] > 0 and attempts[0]['session_id'] == 's'
+    retried = phase(rig, 'COMPUTE', kv_ticket=ticket)
+    assert retried['status'] == 'ok' and retried['kv_action'] == 'restored'

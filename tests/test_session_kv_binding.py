@@ -5,6 +5,18 @@ import torch
 from djinn.server.server import _bind_session_kv
 
 
+def _presents_without_copy(bound_cache, legacy):
+    """A legacy session tuple is presented as-is, or wrapped (no copy) in a
+    request-private DynamicCache carrying the append update."""
+    if bound_cache is legacy:
+        return True
+    from transformers.cache_utils import DynamicCache
+    return (type(bound_cache) is DynamicCache and len(bound_cache.key_cache) == len(legacy)
+            and all(bound_cache.key_cache[i] is pair[0] and bound_cache.value_cache[i] is pair[1]
+                    for i, pair in enumerate(legacy)))
+
+
+
 def session(**overrides):
     values = {
         "session_id": "session-a",
@@ -27,7 +39,7 @@ def test_multi_token_prefill_continuation_receives_authoritative_kv():
     assert error is None
     assert bound is not original
     assert bound["input_ids"] == original["input_ids"]
-    assert bound["past_key_values"] is cache
+    assert _presents_without_copy(bound["past_key_values"], cache)
 
 
 def test_fresh_prefill_without_history_does_not_invent_kv():

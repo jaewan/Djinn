@@ -286,6 +286,21 @@ class StaleKVParkTicket(RuntimeError):
         super().__init__(f'session {session_id}: stale KV park ticket ({reason})')
 
 
+def _note_admission(controller, method, *args, **kwargs):
+    """Best-effort admission-ledger update (controller doubles may lack it)."""
+    function = getattr(controller, method, None)
+    if callable(function):
+        try:
+            try:
+                function(*args, **kwargs)
+            except TypeError:
+                if not kwargs:
+                    raise
+                function(*args)               # a double without the keyword
+        except Exception:
+            logger.debug("admission ledger %s failed", method, exc_info=True)
+
+
 def _lease_epoch(sess):
     return getattr(sess._publication_lease, 'epoch', None)
 
@@ -507,7 +522,11 @@ class KVSessionManager:
             history = absorbed_token_ids
             cancellation = None
             if completed_state is not None:
-                completed_state.validate(identity, kv_cache, device)
+                # Cheap identity precheck before charging retention (no event
+                # query or signature walk); the full receipt validation runs
+                # once, under the metadata lock at commit (below).
+                if getattr(completed_state, 'payload', None) is not kv_cache:
+                    raise StatePublicationConflict('completion receipt does not cover this payload')
                 if torch.is_tensor(history) and history.device.type != 'cpu':
                     raise StatePublicationConflict('completed-state history must be CPU-owned')
                 kv_gpu = kv_cache
@@ -643,6 +662,8 @@ class KVSessionManager:
                 sess.is_swapped = False
                 sess.park_ticket = None
                 sess.retained_charge = None
+                from djinn.server.gpu_reservation import get_gpu_reservation_controller
+                _note_admission(get_gpu_reservation_controller(), 'session_closed', session_id)
             swap_pool = peek_swap_pool()
             host_bytes = swap_pool.release_session(session_id) if swap_pool is not None else 0
             if charge is not None:
@@ -944,8 +965,15 @@ class KVSessionManager:
         return data
 
     def _estimate_size_bytes(self, data: Any) -> int:
-        """Recursively estimate tensor memory usage in bytes."""
+        """Recursively estimate tensor memory usage in bytes.
+
+        A kv_append prefix view holds its whole buffer (reserved append
+        capacity included), so count the backing storage, not just its tokens.
+        """
         if isinstance(data, torch.Tensor):
+            from djinn.server.kv_append import is_prefix_view
+            if is_prefix_view(data):
+                return data.untyped_storage().nbytes()
             return data.element_size() * data.numel()
         if isinstance(data, (list, tuple)):
             return sum(self._estimate_size_bytes(elem) for elem in data)
@@ -1167,6 +1195,8 @@ class KVSessionManager:
                                 pool.commit_managed_park(session_id, actual_bytes, park_token,
                                                          publish, park_id=minted.park_id)
                                 ticket, committed = minted, True
+                                from djinn.server.gpu_reservation import get_gpu_reservation_controller
+                                _note_admission(get_gpu_reservation_controller(), 'session_released', session_id)
                     try:
                         # Once a copy has completed, publication or rollback
                         # remains mandatory even under repeated cancellation.
@@ -1391,7 +1421,23 @@ class KVSessionManager:
                         f"session {session_id} is marked swapped but has no host mapping"
                     )
                 controller = get_gpu_reservation_controller()
+                device_bytes, context = (pool.restore_device_bytes(session_id)
+                                         if hasattr(pool, 'restore_device_bytes') else (restore_bytes, 0))
+                # Include the observed/predicted headroom for known sessions.
+                # This is a preflight estimate, not a guarantee that arbitrary
+                # future work will fit. A refusal leaves the session parked.
+                turn = getattr(controller, 'turn_workspace', None)
+                turn_cost = getattr(controller, 'turn_reservation', None)
+                # A restore is admitted only with its next turn guaranteed
+                # (otherwise the restored session could not take that turn).
                 with controller.reservation(
+                    phase="restore", required_bytes=0,
+                    persistent_bytes=max(restore_bytes, device_bytes), device=sess.gpu_id,
+                    session_id=session_id,
+                    **({'next_turn': turn_cost(session_id, context), 'require_next': True}
+                       if callable(turn_cost) else
+                       {'own_turn_workspace': turn(session_id, context)}),
+                ) if callable(turn) else controller.reservation(
                     phase="restore", required_bytes=restore_bytes, device=sess.gpu_id,
                 ):
                     restore_token = pool.begin_managed_restore(session_id)
@@ -1465,6 +1511,8 @@ class KVSessionManager:
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
                                 committed = True
+                        _note_admission(controller, 'note_session_resident', session_id, context,
+                                        device=sess.gpu_id)
                         # Drop the last host owner outside metadata/lease locks.
                         mapping.cpu_data = None
                         del mapping, old_kv

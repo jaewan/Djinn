@@ -126,6 +126,44 @@ class GpuReservationController:
             "decode": default_workspace,
             "unknown": default_workspace,
         }
+        # Shape-bucketed peak: (phase, token bucket, context bucket) -> high-water
+        # of the full measured forward peak. The peak includes KV and can overlap
+        # the separate KV estimate; retaining both is deliberately conservative.
+        self._bucketed: Dict[tuple, int] = {}
+        # Sessions whose KV is on the device: session -> (last prefill tokens,
+        # context tokens). Persistent admissions keep room for the largest
+        # next-step workspace among them (steps are serialized by the guard).
+        self._resident_sessions: Dict[str, tuple] = {}
+        # Preserve learned request shape across a park without treating that
+        # parked session as a device resident.  Close forgets both entries.
+        self._session_shapes: Dict[str, tuple] = {}
+        self._session_next_kv: Dict[str, int] = {}
+        # Forward output may remain live while its KV publication awaits. Keep
+        # its headroom visible without committing the session's shape early.
+        self._pending_steps: Dict[object, tuple] = {}
+        # Next-turn forecast: lengths (tokens) of completed continuation turns
+        # (context growth between consecutive prefills, excluding the first
+        # turn), and the context at which the current turn started. Updated
+        # only when a step commits.
+        self._turn_history: Dict[str, list] = {}
+        self._turn_start: Dict[str, int] = {}
+        # Geometry floors for unseen step shapes, keyed by model; the maximum
+        # over registered models is used (conservative for multi-model workers).
+        self._workspace_floors: Dict[str, object] = {}
+        # Admission ledger: guaranteed residents -> reserved cost of their next
+        # turn, (transient, persistent growth). Invariant kept by every
+        # acquisition: free - margin >= max transient + sum of growth.
+        # Each entry: (T, G, kv_transient, turn_tokens): the turn's transient and
+        # growth, plus its KV-only transient and token size (consumption is
+        # judged on these, not on a workspace estimate that may have drifted).
+        self._guaranteed: Dict[str, tuple] = {}
+        self._session_next_growth: Dict[str, int] = {}
+        self._session_next_steps: Dict[str, int] = {}
+        self._last_prefill: Dict[str, int] = {}
+        # Re-reservations are queued (commit happens outside the GPU guard) and
+        # settled at the start of the next guarded reservation, when no other
+        # step is in flight.
+        self._rereserve: Dict[str, int] = {}
         self._lock = threading.Lock()
         self._telemetry_local = threading.local()
         self._admitted = 0
@@ -162,6 +200,357 @@ class GpuReservationController:
                 key, self._workspace_highwater["unknown"]
             )
 
+    @staticmethod
+    def _bucket(value) -> int:
+        value = max(1, int(value or 1))
+        return 1 << (value - 1).bit_length()
+
+    def register_workspace_floor(self, name: str, floor) -> None:
+        """Register ``floor(tokens, context) -> bytes or None`` for a model."""
+        with self._lock:
+            self._workspace_floors[str(name)] = floor
+
+    def workspace_floor(self, tokens: Optional[int], context: Optional[int]) -> Optional[int]:
+        """Largest registered geometry floor for this shape, or None if none applies."""
+        if tokens is None:
+            return None
+        with self._lock:
+            floors = list(self._workspace_floors.values())
+        values = []
+        for floor in floors:
+            try:
+                value = floor(int(tokens), int(context or 0))
+            except Exception:
+                value = None
+            if value is not None:
+                values.append(int(value))
+        return max(values) if values else None
+
+    def workspace_estimate(self, phase: Optional[str], tokens: Optional[int] = None,
+                           context: Optional[int] = None) -> int:
+        """Transient workspace for a step of this shape (bytes).
+
+        The exact observed bucket, else the tightest observed bucket that
+        dominates this shape (larger or equal in both dimensions), each raised
+        to the geometry floor when one applies. With no such observation: the
+        geometry floor if one applies, else the phase-wide high-water. The
+        high-water of smaller shapes is not a bound for a larger shape (eager
+        attention grows with tokens x context), and it grossly over-reserves a
+        small step on a long context; the floor scales with the shape.
+        """
+        key = self.normalize_phase(phase)
+        if tokens is None:
+            return self.workspace_bytes(phase)
+        floor = self.workspace_floor(tokens, context)
+        tb, cb = self._bucket(tokens), self._bucket(context)
+        with self._lock:
+            exact = self._bucketed.get((key, tb, cb))
+            if exact is not None:
+                return max(exact, floor or 0)
+            dominating = [v for (k, t, c), v in self._bucketed.items()
+                          if k == key and t >= tb and c >= cb]
+            if dominating:
+                return max(min(dominating), floor or 0)
+            if floor is not None:
+                return floor
+            return self._workspace_highwater.get(key, self._workspace_highwater["unknown"])
+
+    def observe_workspace_shape(self, phase: Optional[str], tokens: int, context: int,
+                                transient_bytes: Optional[int]) -> None:
+        key = self.normalize_phase(phase)
+        if key == "restore" or transient_bytes is None:
+            return
+        measured = max(0, int(transient_bytes))
+        bucket = (key, self._bucket(tokens), self._bucket(context))
+        with self._lock:
+            if measured > self._bucketed.get(bucket, -1):
+                self._bucketed[bucket] = measured
+            if measured > self._workspace_highwater.get(key, 0):
+                self._workspace_highwater[key] = measured
+
+    def note_session_step(self, session_id: Optional[str], phase: Optional[str],
+                          tokens: int, context: int, next_kv_bytes: int = 0) -> None:
+        """The session's KV is on the device after a step of this shape."""
+        if not session_id:
+            return
+        with self._lock:
+            last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
+            if self.normalize_phase(phase) == "prefill":
+                last_prefill = max(1, int(tokens))
+            shape = (last_prefill, int(context))
+            self._session_shapes[session_id] = shape
+            self._resident_sessions[session_id] = shape
+            self._session_next_kv[session_id] = max(0, int(next_kv_bytes))
+            self._session_next_growth[session_id] = max(0, int(next_kv_bytes))
+            if self.normalize_phase(phase) == 'prefill':
+                self._last_prefill[session_id] = max(1, int(tokens))
+            self._rereserve[session_id] = 0
+
+    def next_prefill_tokens(self, session_id: Optional[str], phase: Optional[str],
+                            tokens: int) -> int:
+        """Forecast a repeat of the last observed prefill, not an upper bound."""
+        if self.normalize_phase(phase) == 'prefill' and tokens > 0:
+            return int(tokens)
+        with self._lock:
+            return self._session_shapes.get(session_id, (1, 0))[0]
+
+    TURN_WINDOW = 8
+
+    def _turn_sample(self, session_id, phase, context) -> Optional[int]:
+        """Length of the turn that a prefill at ``context`` completes (caller holds lock)."""
+        if self.normalize_phase(phase) != 'prefill' or not context:
+            return None
+        start = self._turn_start.get(session_id)
+        if start is None or start <= 0 or context <= start:
+            return None                      # the first turn is not a continuation turn
+        return int(context) - int(start)
+
+    def next_turn_tokens(self, session_id: Optional[str], phase: Optional[str],
+                         tokens: int, context: int) -> int:
+        """Forecast the tokens a session's next turn adds (prefill delta + decodes).
+
+        The maximum over the last TURN_WINDOW completed continuation turns,
+        including the turn this step completes, floored by
+        DJINN_NEXT_TURN_TOKENS_DEFAULT when the deployment declares one. With
+        no continuation history: the declared size, else a repeat of the last
+        prefill (the conservative previous behaviour). A
+        forecast is not a bound: a larger turn is admitted or refused by its
+        own per-step check, never assumed to fit.
+        """
+        with self._lock:
+            window = list(self._turn_history.get(session_id, ()))
+            sample = self._turn_sample(session_id, phase, context)
+            last_prefill = self._last_prefill.get(session_id, 1)
+        if sample is not None:
+            window = (window + [sample])[-self.TURN_WINDOW:]
+        declared = None
+        try:
+            declared = max(1, int(os.environ.get('DJINN_NEXT_TURN_TOKENS_DEFAULT', '')))
+        except ValueError:
+            pass
+        if window:
+            # A declared turn size is a deployment promise: it floors the
+            # observed forecast, so a turn within it stays within reservation.
+            return max(max(window), declared or 0)
+        if declared:
+            return declared
+        if self.normalize_phase(phase) == 'prefill' and tokens > 0:
+            return int(tokens)
+        return int(last_prefill)
+
+    def _record_turn(self, session_id, phase, context) -> None:
+        """Commit-time update of the turn history (caller holds lock)."""
+        if self.normalize_phase(phase) != 'prefill':
+            return
+        sample = self._turn_sample(session_id, phase, context)
+        if sample is not None:
+            history = self._turn_history.setdefault(session_id, [])
+            history.append(sample)
+            del history[:-self.TURN_WINDOW]
+        self._turn_start[session_id] = int(context)
+
+    def begin_session_step(self, session_id: str, phase: Optional[str], tokens: int,
+                           context: int, next_kv_bytes: int = 0,
+                           next_tokens: Optional[int] = None, step_context: Optional[int] = None,
+                           next_growth_bytes: Optional[int] = None, device: int = 0,
+                           generation_steps: int = 1):
+        """Account for live, uncommitted output without changing session state.
+
+        ``context`` is the KV length after the step; ``step_context`` the length
+        before it (the turn boundary a prefill marks). ``next_tokens`` is the
+        forecast size of the session's next turn; the shape kept for headroom
+        is (next_tokens, context). Without it, the last prefill is repeated.
+        """
+        token = object()
+        with self._lock:
+            last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
+            if self.normalize_phase(phase) == 'prefill':
+                last_prefill = max(1, int(tokens))
+            forecast = max(1, int(next_tokens)) if next_tokens is not None else last_prefill
+            growth = (max(0, int(next_growth_bytes)) if next_growth_bytes is not None
+                      else max(0, int(next_kv_bytes)))
+            self._pending_steps[token] = (session_id, (forecast, int(context)),
+                                          max(0, int(next_kv_bytes)),
+                                          (phase, step_context), growth, device,
+                                          max(1, int(generation_steps)), int(tokens))
+        return token
+
+    def commit_session_step(self, token) -> bool:
+        with self._lock:
+            pending = self._pending_steps.pop(token, None)
+            if pending is None:
+                return False
+            session_id, shape, next_kv = pending[:3]
+            self._session_shapes[session_id] = shape
+            self._resident_sessions[session_id] = shape
+            self._session_next_kv[session_id] = next_kv
+            growth, device = (pending[4], pending[5]) if len(pending) > 5 else (next_kv, 0)
+            self._session_next_growth[session_id] = growth
+            if len(pending) > 7:
+                self._session_next_steps[session_id] = pending[6]
+            if len(pending) > 3:
+                phase, step_context = pending[3]
+                if self.normalize_phase(phase) == 'prefill' and len(pending) > 7:
+                    self._last_prefill[session_id] = max(1, pending[7])
+                if step_context is not None:
+                    self._record_turn(session_id, phase, step_context)
+            # Re-reserve against the post-step state at the next guarded entry.
+            self._rereserve[session_id] = device
+        return True
+
+    def abort_session_step(self, token) -> None:
+        with self._lock:
+            pending = self._pending_steps.pop(token, None)
+        if pending is not None:
+            self.drop_if_not_resident(pending[0])
+
+    def drop_if_not_resident(self, session_id: Optional[str]) -> None:
+        """Remove a guarantee whose session never became resident (no commit)."""
+        if session_id:
+            with self._lock:
+                if session_id not in self._resident_sessions:
+                    self._guaranteed.pop(session_id, None)
+                    self._rereserve.pop(session_id, None)
+
+    def note_session_resident(self, session_id: str, context: int, device: int = 0) -> None:
+        with self._lock:
+            last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
+            shape = (last_prefill, int(context))
+            self._session_shapes[session_id] = shape
+            self._resident_sessions[session_id] = shape
+            if session_id not in self._guaranteed:
+                self._rereserve[session_id] = device
+
+    def session_released(self, session_id: Optional[str]) -> None:
+        """The session's KV left the device; retain shape while parked."""
+        if session_id:
+            with self._lock:
+                self._resident_sessions.pop(session_id, None)
+                self._guaranteed.pop(session_id, None)
+                self._rereserve.pop(session_id, None)
+                self._pending_steps = {t: s for t, s in self._pending_steps.items()
+                                       if s[0] != session_id}
+                # Freed memory may let residents that lost their guarantee re-acquire.
+                for sid in self._resident_sessions:
+                    if sid not in self._guaranteed:
+                        self._rereserve.setdefault(sid, 0)
+
+    def session_closed(self, session_id: Optional[str]) -> None:
+        """Forget both residency and shape for a retired session."""
+        if session_id:
+            with self._lock:
+                self._resident_sessions.pop(session_id, None)
+                self._session_shapes.pop(session_id, None)
+                self._session_next_kv.pop(session_id, None)
+                self._session_next_growth.pop(session_id, None)
+                self._session_next_steps.pop(session_id, None)
+                self._last_prefill.pop(session_id, None)
+                self._rereserve.pop(session_id, None)
+                self._guaranteed.pop(session_id, None)
+                self._turn_history.pop(session_id, None)
+                self._turn_start.pop(session_id, None)
+                self._pending_steps = {t: s for t, s in self._pending_steps.items()
+                                       if s[0] != session_id}
+
+    def _shape_turn_workspace(self, prefill: int, context: int, next_kv: int) -> int:
+        return next_kv + max(self.workspace_estimate("decode", 1, context),
+                             self.workspace_estimate("prefill", prefill, context))
+
+    def turn_workspace(self, session_id: Optional[str], context: Optional[int] = None) -> int:
+        """Largest transient this session's next step may need."""
+        with self._lock:
+            last_prefill, ctx = self._session_shapes.get(session_id, (1, context or 0))
+            next_kv = self._session_next_kv.get(session_id, 0)
+        ctx = ctx if context is None else context
+        return self._shape_turn_workspace(last_prefill, ctx, next_kv)
+
+    def max_active_turn_workspace(self, exclude: Optional[str] = None) -> int:
+        with self._lock:
+            sessions = [(shape, self._session_next_kv.get(sid, 0))
+                        for sid, shape in self._resident_sessions.items() if sid != exclude]
+            sessions.extend((item[1], item[2]) for item in self._pending_steps.values()
+                            if item[0] != exclude)
+        return max((self._shape_turn_workspace(prefill, ctx, kv)
+                    for (prefill, ctx), kv in sessions), default=0)
+
+    def turn_reservation(self, session_id: Optional[str], context: Optional[int] = None) -> tuple:
+        """(T, G, kv_transient, turn_tokens) of this session's forecast next turn.
+
+        T: the turn's workspace plus any copy kept beside its source (next-turn
+        KV peak minus net growth); G: the net growth. The next-turn KV profile
+        was replayed with the session's generation steps by the server.
+        """
+        with self._lock:
+            forecast, ctx = self._session_shapes.get(session_id, (1, context or 0))
+            peak = self._session_next_kv.get(session_id, 0)
+            growth = self._session_next_growth.get(session_id, peak)
+            steps = self._session_next_steps.get(session_id, 1)
+        ctx = ctx if context is None else context
+        workspace = max(self.workspace_estimate("decode", 1, ctx),
+                        self.workspace_estimate("prefill", forecast, ctx))
+        kv_transient = max(0, peak - growth)
+        # Tokens a turn of this forecast appends: its prompt plus generation forwards.
+        return (workspace + kv_transient, max(0, growth), kv_transient,
+                int(forecast) + max(1, int(steps)) - 1)
+
+    def turn_cost(self, session_id: Optional[str], context: Optional[int] = None) -> tuple:
+        """(transient, persistent) cost of this session's forecast next turn."""
+        return self.turn_reservation(session_id, context)[:2]
+
+    def _ledger(self, exclude: Optional[str] = None) -> tuple:
+        """(max transient, sum of growth) over guaranteed residents except one."""
+        with self._lock:
+            costs = [cost for sid, cost in self._guaranteed.items() if sid != exclude]
+        return (max((c[0] for c in costs), default=0), sum(c[1] for c in costs))
+
+    def settle_reservations(self) -> None:
+        """Re-reserve queued sessions' next turns. Call with the GPU guard held."""
+        with self._lock:
+            queued, self._rereserve = self._rereserve, {}
+        for sid, device in queued.items():
+            self.reserve_next_turn(sid, device=device)
+
+    def guaranteed(self, session_id: Optional[str]) -> Optional[tuple]:
+        with self._lock:
+            return self._guaranteed.get(session_id)
+
+    def _free_bytes(self, device: int, reclaim: bool) -> Optional[int]:
+        if not torch.cuda.is_available():
+            return None
+        try:
+            if reclaim:
+                with torch.cuda.device(device):
+                    torch.cuda.empty_cache()
+            return int(torch.cuda.mem_get_info(device)[0])
+        except Exception:
+            return None
+
+    def reserve_next_turn(self, session_id: Optional[str], device: int = 0) -> bool:
+        """Acquire a guarantee for the session's next turn if the invariant allows.
+
+        Never refuses anything: a session that cannot be guaranteed simply
+        leaves the guaranteed set, and its next step is admitted as an
+        ordinary acquisition (typed refusal if it does not fit).
+        """
+        if not session_id:
+            return False
+        with self._lock:
+            resident = session_id in self._resident_sessions
+        if not resident:
+            return False
+        reservation = self.turn_reservation(session_id)
+        transient, growth = reservation[:2]
+        max_t, sum_g = self._ledger(exclude=session_id)
+        need = max(max_t, transient) + sum_g + growth + self.safety_margin_bytes
+        free = self._free_bytes(device, reclaim=False)
+        ok = free is None or free >= need
+        with self._lock:
+            if ok and session_id in self._resident_sessions:
+                self._guaranteed[session_id] = reservation
+            else:
+                self._guaranteed.pop(session_id, None)
+        return ok
+
     def observe_workspace(self, phase: Optional[str], measured_bytes: int) -> None:
         key = self.normalize_phase(phase)
         measured = max(0, int(measured_bytes))
@@ -181,18 +570,96 @@ class GpuReservationController:
         phase: str,
         required_bytes: Optional[int] = None,
         device: int = 0,
+        persistent_bytes: int = 0,
+        session_id: Optional[str] = None,
+        own_turn_workspace: int = 0,
+        next_context: Optional[int] = None,
+        next_turn: Optional[tuple] = None,
+        require_next: bool = False,
+        step_shape: Optional[tuple] = None,
     ) -> Iterator[ReservationSample]:
+        """Admit an operation needing ``required_bytes`` transient plus
+        ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
+
+        Admission ledger (banker-style). Guaranteed residents hold a reservation
+        (transient T, growth G) for their next turn, and every acquisition keeps
+        free - margin >= max T + sum G over them.
+        * A guaranteed session's step within its reservation is a consumption:
+          only its own physical fit is checked (the invariant already covers
+          it and keeps the others' guarantees).
+        * Any other step must fit; if it grows persistently, it must also keep
+          the invariant for the others after that growth.
+        * With ``require_next`` (a new session or a restore), the session's own
+          ``next_turn`` (T, G) must also fit the invariant; on success the
+          session becomes guaranteed.
+        ``own_turn_workspace`` (legacy) is read as a next turn of (value, 0)
+        with ``require_next``. Estimates are empirical: they cannot guarantee
+        progress for unobserved shapes, other allocators or external workloads.
+        """
         if required_bytes is None:
             required_bytes = self.workspace_bytes(phase)
-        required = max(0, int(required_bytes))
+        persistent = max(0, int(persistent_bytes))
+        transient = max(0, int(required_bytes))
+        required = transient + persistent
+        if next_turn is None and own_turn_workspace:
+            next_turn, require_next = (int(own_turn_workspace), 0), True
+        # The caller holds the GPU guard: no other step is in flight, so queued
+        # re-reservations see a settled post-step state.
+        self.settle_reservations()
+        own = self.guaranteed(session_id) if session_id else None
+        if own is not None and step_shape is not None and len(own) >= 4:
+            # Judge consumption on the KV profile and size the reservation was
+            # made for; workspace drift is covered by the physical fit check.
+            kv_transient, tokens = step_shape
+            consume = (persistent <= own[1] and int(kv_transient) <= own[2]
+                       and int(tokens) <= own[3])
+        else:
+            consume = own is not None and transient <= own[0] and persistent <= own[1]
+        headroom = 0
+        need_after = None                    # bytes that must remain after the growth
+        if not consume and (persistent or (require_next and next_turn is not None)):
+            # A step without persistent growth leaves the post-step state as it
+            # was (steps are serialized), so it only has to fit physically.
+            max_t, sum_g = self._ledger(exclude=session_id)
+            need_after = max_t + sum_g
+            if require_next and next_turn is not None:
+                t_next, g_next = (max(0, int(v)) for v in tuple(next_turn)[:2])
+                need_after = max(max_t, t_next) + sum_g + g_next
+            headroom = need_after
+
+        acquired = False
+        if require_next and next_turn is not None and session_id and not consume:
+            with self._lock:
+                acquired = session_id not in self._guaranteed
+
+        def guarantee():
+            if acquired:
+                values = [max(0, int(v)) for v in next_turn]
+                if len(values) < 4:            # legacy (T, G): no KV/size breakdown
+                    values = values[:2] + [values[0], 1 << 62]
+                with self._lock:
+                    self._guaranteed[session_id] = tuple(values)
 
         if not torch.cuda.is_available():
             sample = ReservationSample(phase, required, 0, 0)
-            yield sample
+            guarantee()
+            try:
+                yield sample
+            except BaseException:
+                if acquired:
+                    with self._lock:
+                        self._guaranteed.pop(session_id, None)
+                raise
             return
 
         free_bytes, _ = torch.cuda.mem_get_info(device)
-        if required + self.safety_margin_bytes > int(free_bytes):
+
+        def insufficient(free):
+            return (required + self.safety_margin_bytes > int(free)
+                    or (need_after is not None
+                        and int(free) - persistent - self.safety_margin_bytes < need_after))
+
+        if insufficient(free_bytes):
             # The live state may have been parked into PyTorch's unused cache.
             # Do not flush on ordinary requests and do not count fragmented,
             # graph-private or pending-stream blocks as available optimistically.
@@ -214,12 +681,12 @@ class GpuReservationController:
         )
         with self._lock:
             self._last_sample = sample
-            if required + self.safety_margin_bytes > int(free_bytes):
+            if insufficient(free_bytes):
                 self._rejected += 1
                 self._interval_rejected += 1
                 raise GpuReservationRejected(
                     phase=phase,
-                    required_bytes=required,
+                    required_bytes=max(required, persistent + headroom),
                     free_bytes=int(free_bytes),
                     safety_margin_bytes=self.safety_margin_bytes,
                 )
@@ -227,8 +694,14 @@ class GpuReservationController:
             self._interval_admitted += 1
             self._active += 1
             self._max_active = max(self._max_active, self._active)
+        guarantee()
         try:
             yield sample
+        except BaseException:
+            if acquired:
+                with self._lock:
+                    self._guaranteed.pop(session_id, None)
+            raise
         finally:
             from .completion_safe_launch import quarantine_if_completion_unknown
             completion_unknown = quarantine_if_completion_unknown((self, sample))

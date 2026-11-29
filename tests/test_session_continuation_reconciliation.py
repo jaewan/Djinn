@@ -21,6 +21,18 @@ import djinn.server.server as server_module
 from djinn.server.multi_tenant.kv_session_manager import kv_seq_length
 
 
+def _presents_without_copy(bound_cache, legacy):
+    """A legacy session tuple is presented as-is, or wrapped (no copy) in a
+    request-private DynamicCache carrying the append update."""
+    if bound_cache is legacy:
+        return True
+    from transformers.cache_utils import DynamicCache
+    return (type(bound_cache) is DynamicCache and len(bound_cache.key_cache) == len(legacy)
+            and all(bound_cache.key_cache[i] is pair[0] and bound_cache.value_cache[i] is pair[1]
+                    for i, pair in enumerate(legacy)))
+
+
+
 def _cache(seq_len, layers=2):
     """A legacy-format KV cache covering ``seq_len`` tokens."""
     return tuple((torch.zeros(1, 2, seq_len, 4), torch.zeros(1, 2, seq_len, 4))
@@ -60,7 +72,7 @@ def test_a_restated_prompt_is_trimmed_to_the_tokens_not_yet_cached():
     assert error is None
     assert bound["input_ids"].tolist() == [NEW], (
         "the already-cached prefix was fed to the model a second time")
-    assert bound["past_key_values"] is session.kv_cache
+    assert _presents_without_copy(bound["past_key_values"], session.kv_cache)
     assert bound["_djinn_trimmed_prefix"] == len(HISTORY)
 
 

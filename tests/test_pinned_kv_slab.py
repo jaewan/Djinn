@@ -186,11 +186,11 @@ def test_failed_copy_returns_the_region(pool, monkeypatch):
     original = slabs.SlabRegion.tensor_like
     calls = []
 
-    def failing(self, source, offset):
+    def failing(self, source, offset, **kwargs):
         calls.append(offset)
         if len(calls) == 3:
             raise RuntimeError('copy issue failed')
-        return original(self, source, offset)
+        return original(self, source, offset, **kwargs)
 
     monkeypatch.setattr(slabs.SlabRegion, 'tensor_like', failing)
     # pytest's log capture would retain the logged exc_info, whose traceback
@@ -281,3 +281,68 @@ def test_store_empty_transition_matches_the_real_movers():
     assert store.has_session_entries('someone') and store.empty_transition('someone', 'park_session') is None
     with pytest.raises(ValueError):
         store.empty_transition('nobody', 'release')
+
+
+def test_unowned_prefix_view_is_refused_without_allocating_or_changing_source(pool):
+    """The transfer format cannot reconstruct an unqualified prefix layout."""
+    from djinn.server import kv_append
+    buffers = [torch.full((1, 2, 6, 8), float(i)) for i in range(4)]
+    source = ((buffers[0][:, :, :4], buffers[1][:, :, :4]),
+              (buffers[2][:, :, :4], buffers[3][:, :, :4]))
+    assert all(kv_append.is_prefix_view(t) and not kv_append.is_owned(t)
+               for layer in source for t in layer)
+    snapshots = [b.clone() for b in buffers]
+    p, s = pool.pool, pool.slab
+    refusal = {}
+    assert p.allocate_and_swap('pv', source, 0, refusal=refusal) == 0
+    assert refusal['reason'] == 'unsupported_layout'
+    assert 'pv' not in p.swapped_sessions and s.snapshot()['in_use_bytes'] == 0
+    assert all(torch.equal(b, before) for b, before in zip(buffers, snapshots))
+
+
+def test_owned_prefix_view_parks_dense_and_restores_with_capacity(pool, monkeypatch):
+    from djinn.server import kv_append
+    monkeypatch.setenv(kv_append.ENV, "4")
+    monkeypatch.setattr(pool.pools, '_allocate_cuda_prefix_kv_tensor',
+                        lambda data, device: kv_append.allocate_prefix(
+                            tuple(data.shape), data.dtype, 'cpu'))
+    p, s = pool.pool, pool.slab
+    source = tuple((kv_append._append(None, torch.full((1, 2, 4, 8), 1.0 + i)),
+                    kv_append._append(None, torch.full((1, 2, 4, 8), -1.0 - i))) for i in range(2))
+    assert all(kv_append.is_owned(t) and kv_append.is_prefix_view(t)
+               for layer in source for t in layer)
+    assert p.allocate_and_swap('pv', source, 0) == 4 * 256
+    mapping = p.swapped_sessions['pv']
+    assert mapping.prefix_layout
+    host = [t for layer in mapping.cpu_data for t in layer]
+    assert all(t.is_contiguous() and t.untyped_storage().nbytes() == 256 for t in host)
+    assert s.snapshot()['in_use_bytes'] >= 4 * 256
+    restored = p.restore_and_copy('pv', 0)
+    for (k, v), (k0, v0) in zip(restored, source):
+        assert torch.equal(k, k0) and torch.equal(v, v0)
+        assert kv_append.writable_in_place(k) and kv_append.prefix_capacity(k) == 8
+
+
+def test_strict_slab_exhaustion_refuses_without_fallback(pool, monkeypatch):
+    """The opt-in pool limit must not become an unbounded second pin path."""
+    monkeypatch.setenv('DJINN_KV_HOST_PREPIN_STRICT', '1')
+    monkeypatch.setattr(pool.pools, '_allocate_host_kv_tensor',
+                        lambda *_: pytest.fail('strict slab fell back to pinning'))
+    occupied = pool.slab.allocate(pool.slab.capacity)
+    before = pool.budget._total()
+    refusal = {}
+    assert pool.pool.allocate_and_swap('strict', _kv(), 0, refusal=refusal) == 0
+    assert refusal['reason'] == 'slab_exhausted'
+    assert 'strict' not in pool.pool.swapped_sessions and pool.budget._total() == before
+    del occupied
+
+
+def test_strict_slab_refuses_if_slab_is_unavailable(pool, monkeypatch):
+    monkeypatch.setenv('DJINN_KV_HOST_PREPIN_STRICT', '1')
+    monkeypatch.setattr(pool.pools, '_allocate_host_kv_tensor',
+                        lambda *_: pytest.fail('missing strict slab fell back to pinning'))
+    pool.pool._slab = None
+    refusal = {}
+    assert pool.pool.allocate_and_swap('strict', _kv(), 0, refusal=refusal) == 0
+    assert refusal['reason'] == 'slab_unavailable'
+    assert 'strict' not in pool.pool.swapped_sessions
