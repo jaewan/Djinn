@@ -8,7 +8,7 @@ and resume, and an idempotent lost-reply COMPUTE retry.
 import asyncio
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -123,3 +123,42 @@ def test_epoch_fence_between_park_and_resume_reissues_ticket(rig):
     assert phase(rig, 'COMPUTE', epoch=4, kv_ticket=old)['code'] == 'INVALID_KV_TICKET'
     # ...and the re-issued one restores.
     assert phase(rig, 'COMPUTE', epoch=4, kv_ticket=new)['kv_action'] == 'restored'
+
+
+def test_fence_after_publication_guard_cannot_reissue_for_new_epoch(rig, monkeypatch):
+    """A resumed old phase cannot publish or return a successor's ticket."""
+    old = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    calls_before = list(rig.store_calls)
+    original_guard = rig.manager.request_publication_guard
+    failures = []
+
+    @contextmanager
+    def guard_with_fence_after_exit(hold):
+        with original_guard(hold):
+            yield
+
+        # Exactly the interleaving in which another manager user acquires the
+        # lock after this guard releases it, before the old task continues.
+        def advance():
+            try:
+                rig.manager.accept_epoch('s', 4)
+            except Exception as exc:
+                failures.append(exc)
+
+        thread = threading.Thread(target=advance)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive() and not failures
+
+    monkeypatch.setattr(rig.manager, 'request_publication_guard', guard_with_fence_after_exit)
+    result = phase(rig, 'IO_WAIT', epoch=3)
+    assert result['status'] == 'error'
+    assert result['progress']['kv_placement']['ticket'] == old
+    assert rig.session.park_ticket.as_dict() == old
+    assert rig.store_calls == calls_before
+
+    # The new owner can still explicitly reissue and use the same park.
+    monkeypatch.setattr(rig.manager, 'request_publication_guard', original_guard)
+    current = phase(rig, 'IO_WAIT', epoch=4)['kv_placement']['ticket']
+    assert current['lease_epoch'] == 4 and current['park_id'] == old['park_id']
+    assert phase(rig, 'COMPUTE', epoch=4, kv_ticket=current)['kv_action'] == 'restored'

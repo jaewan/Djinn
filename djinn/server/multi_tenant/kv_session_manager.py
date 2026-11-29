@@ -1007,10 +1007,10 @@ class KVSessionManager:
                 epoch = _lease_epoch(sess)
                 if ticket.lease_epoch != epoch:
                     # The lease was fenced to a newer epoch (same lease object)
-                    # after this park. The caller already passed the current
-                    # epoch's guard, so re-issue the ticket for that epoch: the
-                    # park_id (and pool mapping) is unchanged, and the old-epoch
-                    # ticket no longer equals sess.park_ticket, so it is stale.
+                    # after this park. A guarded caller holds its publication
+                    # guard across this reissue, so the epoch cannot change
+                    # between its authority check and this mutation. The
+                    # park_id and pool mapping are unchanged.
                     ticket = sess.park_ticket = KVParkTicket(
                         ticket.session_id, ticket.incarnation, epoch,
                         ticket.content_version, ticket.park_id)
@@ -1062,16 +1062,20 @@ class KVSessionManager:
                         sess = self._sessions.get(session_id)
                         if sess is not None and publication_guard is not None:
                             _validate_publication_owner(sess, publication_guard)
+                        if require_unbound and sess is not None and sess._publication_lease is not None:
+                            return KVPlacementResult('refused', 'requires_epoch_bound_phase',
+                                                     incarnation=sess.incarnation,
+                                                     content_version=sess.content_version)
+                        # A no-copy path can still publish a replacement ticket.
+                        # Keep that check and mutation inside the same guard as
+                        # the authority check; the source snapshot is likewise
+                        # selected while the captured lease/epoch is stable.
+                        early = self._park_precheck(sess, pool_state)
+                        if early is not None:
+                            return early
+                        source, revision = sess.kv_cache, sess.content_version
                 except SessionLeaseInvalid as error:
                     return KVPlacementResult('stale', error.reason)
-                if require_unbound and sess is not None and sess._publication_lease is not None:
-                    return KVPlacementResult('refused', 'requires_epoch_bound_phase',
-                                             incarnation=sess.incarnation,
-                                             content_version=sess.content_version)
-                early = self._park_precheck(sess, pool_state)
-                if early is not None:
-                    return early
-                source, revision = sess.kv_cache, sess.content_version
             info = dict(incarnation=sess.incarnation, content_version=revision)
             pool = get_swap_pool()
             swap_ttl = _swap_ttl_for(session_id)
