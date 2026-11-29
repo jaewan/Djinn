@@ -99,9 +99,8 @@ class KVSession:
     # park_id of the most recent park restored into this incarnation; lets a
     # lost-reply COMPUTE retry with the consumed ticket be recognised.
     last_restored_park_id: Optional[str] = field(default=None, compare=False)
-    # Background park: the ticket handed out before the copy, and the final
-    # (park_id, outcome, reason) of the most recent background park.
-    pending_park: Optional["KVParkTicket"] = field(default=None, compare=False)
+    # (park_id, outcome, reason) of the most recent background park; cleared
+    # by a later content update or by the commit of a different park.
     background_park: Optional[tuple] = field(default=None, compare=False)
 
     def __post_init__(self):
@@ -319,12 +318,14 @@ def _ticket_mismatch(sess, ticket, pool_state) -> Optional[str]:
     if sess.park_ticket is None:
         background = sess.background_park
         if (background is not None and background[0] == ticket.park_id
-                and background[1] != 'moved' and not sess.is_swapped
+                and background[1] == 'refused' and not sess.is_swapped
                 and sess.kv_cache is not None
                 and sess.content_version == ticket.content_version
                 and _lease_epoch(sess) == ticket.lease_epoch):
-            # The background park this ticket names never moved the KV, and
-            # nothing has changed since: the state is still resident.
+            # The background park this ticket names was refused (the KV never
+            # left the device) and nothing has changed since. Only 'refused'
+            # certifies that: indeterminate, state_lost or a failure must
+            # surface as errors, never as a resident success.
             return 'consumed'
         if (not sess.is_swapped and sess.kv_cache is not None
                 and sess.content_version == ticket.content_version
@@ -1149,15 +1150,19 @@ class KVSessionManager:
                                                       revision, park_id or uuid4().hex)
                                 def publish():
                                     old = (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                           self.stats['kv_bytes_pinned'])
+                                           self.stats['kv_bytes_pinned'], sess.background_park)
                                     try:
                                         sess.is_swapped = True
                                         self.stats['kv_bytes_pinned'] -= actual_bytes
                                         sess.kv_cache = None
                                         sess.park_ticket = minted
+                                        if (sess.background_park is not None
+                                                and sess.background_park[0] != minted.park_id):
+                                            # A newer park supersedes an older background record.
+                                            sess.background_park = None
                                     except BaseException:
                                         (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                         self.stats['kv_bytes_pinned']) = old
+                                         self.stats['kv_bytes_pinned'], sess.background_park) = old
                                         raise
                                 pool.commit_managed_park(session_id, actual_bytes, park_token,
                                                          publish, park_id=minted.park_id)
@@ -1204,6 +1209,9 @@ class KVSessionManager:
         staged copy is discarded, leaving the KV resident and authoritative.
         """
         from djinn.server.session_manager import SessionLeaseInvalid
+        from djinn.server.completion_safe_launch import (
+            GpuCompletionUnknown, assert_gpu_completion_known,
+        )
         ready = asyncio.get_running_loop().create_future()
 
         async def run():
@@ -1213,6 +1221,10 @@ class KVSessionManager:
                     async with self._lock:
                         sess = self._sessions.get(session_id)
                         try:
+                            # A faulted worker never hands out a 'parking' ticket:
+                            # fall through to the synchronous body, which reports
+                            # 'indeterminate' exactly as park_kv_to_host does.
+                            assert_gpu_completion_known()
                             with publication_guard():
                                 if (sess is not None and sess.kv_cache is not None
                                         and not sess.is_swapped and sess.park_ticket is None):
@@ -1220,8 +1232,7 @@ class KVSessionManager:
                                     ticket = KVParkTicket(session_id, sess.incarnation,
                                                           _lease_epoch(sess), sess.content_version,
                                                           uuid4().hex)
-                                    sess.pending_park = ticket
-                        except SessionLeaseInvalid:
+                        except (SessionLeaseInvalid, GpuCompletionUnknown):
                             ticket = None
                     if ticket is None:
                         result = await self._park_under_gate(session_id,
@@ -1235,9 +1246,19 @@ class KVSessionManager:
                         result = await self._park_under_gate(
                             session_id, publication_guard=publication_guard,
                             park_id=ticket.park_id)
-                    finally:
-                        if sess.pending_park is ticket:
-                            sess.pending_park = None
+                    except asyncio.CancelledError:
+                        sess.background_park = (ticket.park_id, 'cancelled', 'worker_shutdown')
+                        raise
+                    except Exception as error:
+                        # The client already holds the ticket: record what
+                        # happened so its COMPUTE gets an explicit answer.
+                        try:
+                            assert_gpu_completion_known()
+                            outcome = 'failed'
+                        except GpuCompletionUnknown:
+                            outcome = 'indeterminate'
+                        sess.background_park = (ticket.park_id, outcome, repr(error)[:300])
+                        raise
                     sess.background_park = (ticket.park_id, result.outcome, result.reason)
                     return result
             except BaseException as error:

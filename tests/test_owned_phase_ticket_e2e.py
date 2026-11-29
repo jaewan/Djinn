@@ -216,7 +216,7 @@ async def test_restored_tensors_release_on_close_without_cyclic_collection(rig):
             gc.enable()
 
 
-def test_lean_compute_never_calls_the_persistent_movers(rig, store_mode):
+def test_persistent_movers_run_only_without_the_lean_store(rig, store_mode):
     ticket = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
     assert phase(rig, 'COMPUTE', kv_ticket=ticket)['kv_action'] == 'restored'
     if store_mode == 'empty_store':
@@ -362,3 +362,130 @@ def test_background_mode_is_validated(rig):
     bad = phase(rig, 'COMPUTE', kv_park='background')
     assert bad['code'] == 'INVALID_KV_PARK_MODE'
     assert phase(rig, 'IO_WAIT', kv_park='later')['code'] == 'INVALID_KV_PARK_MODE'
+
+
+
+# -- review regressions (C1, C2, I1, I2, I3 and minor items) -------------------
+
+def _fault(monkeypatch):
+    from djinn.server import completion_safe_launch as completion
+    monkeypatch.setattr(completion, '_completion_fault', RuntimeError('fence failed'))
+
+
+def test_faulted_worker_never_hands_out_a_parking_ticket(rig, store_mode, monkeypatch):
+    _fault(monkeypatch)
+    reply = phase(rig, 'IO_WAIT', kv_park='background')
+    assert reply['status'] == 'error' and reply['code'] == 'KV_PARK_INDETERMINATE'
+    assert reply.get('kv_action') != 'parking'
+
+
+def test_fence_failure_during_background_copy_is_not_success(rig, store_mode, monkeypatch):
+    if store_mode != 'empty_store':
+        pytest.skip('background requires the lean store interface')
+
+    def failed_fence(*_):
+        raise RuntimeError('cuda fence failed')
+
+    async def main():
+        monkeypatch.setattr(torch.cuda, 'synchronize', failed_fence)
+        parked = await aphase(rig, 'IO_WAIT', kv_park='background')
+        assert parked['kv_action'] == 'parking'
+        await settle(rig)
+        assert rig.session.background_park[1] == 'indeterminate'
+        resumed = await aphase(rig, 'COMPUTE', kv_ticket=parked['kv_placement']['ticket'])
+        assert resumed['status'] == 'error'
+        assert resumed.get('kv_action') != 'already_resident' and resumed.get('kv_ticket') != 'consumed'
+    asyncio.run(main())
+
+
+def test_lean_compute_refuses_on_a_faulted_worker(rig, store_mode, monkeypatch):
+    _fault(monkeypatch)
+    reply = phase(rig, 'COMPUTE')
+    assert reply['status'] == 'error'  # identical refusal for both store shapes
+
+
+def test_failure_after_mint_is_reported_explicitly(rig, store_mode, monkeypatch):
+    if store_mode != 'empty_store':
+        pytest.skip('background requires the lean store interface')
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError('pool exploded')
+
+    monkeypatch.setattr(rig.pool, 'allocate_and_swap', boom)
+
+    async def main():
+        parked = await aphase(rig, 'IO_WAIT', kv_park='background')
+        await settle(rig)
+        assert rig.session.background_park[1] == 'failed' and rig.session.kv_cache is not None
+        resumed = await aphase(rig, 'COMPUTE', kv_ticket=parked['kv_placement']['ticket'])
+        assert resumed['code'] == 'KV_BACKGROUND_PARK_FAILED', resumed
+        assert resumed['progress']['kv_background_park']['outcome'] == 'failed'
+    asyncio.run(main())
+
+
+def test_state_lost_background_park_is_not_success(rig, store_mode, monkeypatch):
+    if store_mode != 'empty_store':
+        pytest.skip('background requires the lean store interface')
+    # A stray host mapping makes the gated park report state_lost.
+    from djinn.server import host_swap_pool_v2 as pools
+    rig.pool.swapped_sessions['s'] = pools.SwapMapping(
+        's', ((torch.zeros(1),),), 4, 0, time.time(), 'tuple')
+
+    async def main():
+        parked = await aphase(rig, 'IO_WAIT', kv_park='background')
+        await settle(rig)
+        assert rig.session.background_park[1] == 'state_lost'
+        resumed = await aphase(rig, 'COMPUTE', kv_ticket=parked['kv_placement']['ticket'])
+        assert resumed['status'] == 'error' and resumed.get('kv_ticket') != 'consumed'
+    asyncio.run(main())
+
+
+def test_close_started_before_the_background_task_waits_for_it(rig, store_mode, monkeypatch):
+    if store_mode != 'empty_store':
+        pytest.skip('background requires the lean store interface')
+    from djinn.server.owned_phase import drain_owned_phases
+    original = rig.pool.allocate_and_swap
+
+    def slow(*args, **kwargs):
+        time.sleep(0.2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(rig.pool, 'allocate_and_swap', slow)
+
+    async def main():
+        release = asyncio.Event()
+
+        async def holder():  # another operation holds the session gate
+            async with rig.kv._session_operation('s'):
+                await release.wait()
+
+        held = asyncio.create_task(holder())
+        await asyncio.sleep(0)
+        io_wait = asyncio.create_task(aphase(rig, 'IO_WAIT', kv_park='background'))
+        await asyncio.sleep(0.05)  # IO_WAIT is waiting for the gate
+        drain = asyncio.create_task(drain_owned_phases(rig.server, rig.lease))
+        await asyncio.sleep(0.01)
+        release.set()
+        await drain
+        assert not rig.kv._background_parks and rig.session.is_swapped
+        await io_wait
+        await held
+    asyncio.run(main())
+
+
+def test_refused_ticket_is_stale_after_a_newer_park(rig, store_mode):
+    if store_mode != 'empty_store':
+        pytest.skip('background requires the lean store interface')
+
+    async def main():
+        size = rig.pool.pool_size_gb
+        rig.pool.pool_size_gb = 1e-9
+        refused = await aphase(rig, 'IO_WAIT', kv_park='background')
+        await settle(rig)
+        assert rig.session.background_park[1] == 'refused'
+        rig.pool.pool_size_gb = size
+        newer = await aphase(rig, 'IO_WAIT')               # a newer park commits
+        await aphase(rig, 'COMPUTE', kv_ticket=newer['kv_placement']['ticket'])
+        late = await aphase(rig, 'COMPUTE', kv_ticket=refused['kv_placement']['ticket'])
+        assert late['code'] == 'STALE_PARK_TICKET'
+    asyncio.run(main())
