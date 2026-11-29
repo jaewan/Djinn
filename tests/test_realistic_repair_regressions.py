@@ -126,14 +126,26 @@ def test_persistent_growth_reserves_own_next_shape(monkeypatch):
             pass
 
 
-def test_stock_dynamic_cache_reserves_new_storage_even_with_spare_capacity():
-    original = cache(prefix(), prefix())
+def test_unowned_spare_capacity_reserves_new_storage():
+    # Spare capacity alone (an external buffer's prefix) never licenses a write.
+    key_buffer, value_buffer = torch.zeros(1, 1, 8, 2), torch.zeros(1, 1, 8, 2)
+    original = cache(key_buffer[:, :, :4], value_buffer[:, :, :4])
     candidate = _request_private_session_kv(original)
     estimated = kv_append.growth_bytes(candidate, 1)
-    before = candidate.key_cache[0].untyped_storage()._cdata
     key, value = update(candidate)
-    assert key.untyped_storage()._cdata != before
+    assert key.untyped_storage()._cdata != key_buffer.untyped_storage()._cdata
+    assert value.untyped_storage()._cdata != value_buffer.untyped_storage()._cdata
     assert estimated >= sum(t.untyped_storage().nbytes() for t in (key, value))
+
+
+def test_owned_proved_cache_appends_in_place_with_zero_forecast():
+    original = cache(prefix(), prefix())
+    candidate = _request_private_session_kv(original)
+    assert kv_append.growth_bytes(candidate, 1) == 0
+    before = candidate.key_cache[0].untyped_storage()._cdata
+    key, _ = update(candidate)
+    assert key.untyped_storage()._cdata == before
+    assert original.key_cache[0].shape[-2] == 4
 
 
 def test_fresh_llama_prefill_reserves_the_kv_that_will_be_created():
@@ -151,12 +163,24 @@ def test_fresh_llama_prefill_reserves_the_kv_that_will_be_created():
     assert actual > 0 and predicted >= actual
 
 
-def test_generation_budget_accounts_for_all_requested_forwards():
-    original = cache(prefix(), prefix())
+@pytest.mark.parametrize('owned', [True, False])
+def test_generation_budget_accounts_for_all_requested_forwards(owned):
+    if owned:
+        original = cache(prefix(), prefix())
+    else:
+        original = cache(torch.ones(1, 1, 4, 2), torch.ones(1, 1, 4, 2))
     candidate = _request_private_session_kv(original)
-    single = kv_append.growth_bytes(candidate, 1)
-    generated = kv_append.growth_bytes(candidate, 1, generation_steps=6)
-    assert single > 0 and generated >= 6 * single
+    forecast = kv_append.growth_bytes(candidate, 1, generation_steps=6)
+    held = list(original.key_cache + original.value_cache)   # pin storages: no id reuse
+    seen, allocated = {t.untyped_storage()._cdata for t in held}, 0
+    for _ in range(6):
+        for tensor in update(candidate):
+            storage = tensor.untyped_storage()
+            if storage._cdata not in seen:
+                seen.add(storage._cdata)
+                held.append(tensor)
+                allocated += storage.nbytes()
+    assert forecast == allocated > 0
 
 
 def test_pending_publication_reserves_headroom_but_failure_does_not_commit_shape():

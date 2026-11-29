@@ -30,6 +30,11 @@ def test_append_within_capacity_writes_in_place_and_leaves_the_authoritative_vie
     snapshot = authoritative.clone()
     new = kv(3, 2.0)
     longer = kv_append._append(authoritative, new)
+    # The extent has moved past the authoritative view: a second append to it
+    # must not overwrite ``longer``'s tokens.
+    other = kv_append._append(authoritative, kv(3, 4.0))
+    assert other.untyped_storage()._cdata != authoritative.untyped_storage()._cdata
+    assert torch.equal(longer[:, :, 5:], new)
     assert storages([longer]) == storages([authoritative])          # no new allocation
     assert authoritative.shape[-2] == 5 and torch.equal(authoritative, snapshot)
     assert torch.equal(longer, torch.cat([snapshot, new], dim=-2))

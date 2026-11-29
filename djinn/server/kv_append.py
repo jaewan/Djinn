@@ -1,11 +1,32 @@
-"""KV layout helpers and conservative preflight estimates.
+"""KV append into reserved capacity, with an ownership tag and a write extent.
 
-The experimental append helpers below do not establish exclusive ownership and
-must not be installed on live request caches. Live requests use the stock
-copy-on-write DynamicCache update. Estimates cover known KV allocation geometry,
-not arbitrary forward workspace, allocator fragmentation or future requests.
+transformers 4.44.2's DynamicCache.update replaces each layer with a torch.cat
+result. A request-private wrapper sharing the authoritative tensors therefore
+holds a second full copy of the session's KV on every decode step until the step
+is published. Appending into reserved capacity beyond the authoritative length
+avoids that copy, but geometry alone proves nothing. An append writes in place
+only when, atomically at write time,
+
+* the tensor is a view this module returned (an ownership tag shared by every
+  view of one buffer; an external slice, a copy or a foreign tensor has none),
+* the tokens fit the buffer's reserved capacity, and
+* the view's length equals the buffer's extent: the furthest position any view
+  has ever written. Positions beyond a view's length may then hold no one's
+  data, so no live cache (a published candidate, a second candidate, or an
+  aliased key/value view) can observe the write. The extent never shrinks, so
+  a buffer whose extension was abandoned is never written again in place.
+
+Otherwise the append copies into a fresh owned buffer (the stock torch.cat
+cost), whose extent is its own length, so the candidate's later appends qualify.
+The update is bound through a weak reference (no wrapper/tensor reference
+cycle). Writes go only to positions at or beyond the authoritative length, so a
+failed or refused step leaves the session unchanged. Estimates cover known KV
+allocation geometry, not arbitrary forward workspace, allocator fragmentation
+or future requests.
 """
 import os
+import threading
+import weakref
 from typing import Optional
 
 import torch
@@ -55,12 +76,55 @@ def is_prefix_view(tensor: torch.Tensor) -> bool:
     return capacity is not None and capacity > tensor.shape[-2]
 
 
+_OWNED = "_djinn_kv_append_buffer"
+
+
+class _BufferRecord:
+    """Shared by every view of one buffer this module allocated."""
+    __slots__ = ("extent", "__weakref__")
+
+    def __init__(self, extent: int):
+        self.extent = int(extent)  # furthest token position ever written
+
+
+_CLAIM = threading.Lock()
+
+
+def _tag(view: torch.Tensor, record: "_BufferRecord") -> torch.Tensor:
+    setattr(view, _OWNED, record)
+    return view
+
+
+def buffer_record(tensor) -> Optional[_BufferRecord]:
+    record = getattr(tensor, _OWNED, None)
+    return record if isinstance(record, _BufferRecord) else None
+
+
+def is_owned(tensor) -> bool:
+    """Allocated by this module (tag present) and still a valid prefix layout."""
+    return buffer_record(tensor) is not None and prefix_capacity(tensor) is not None
+
+
 def allocate_prefix(shape, dtype, device, slack: Optional[int] = None) -> torch.Tensor:
     """A [B,H,L,D] prefix view of a new dense buffer with ``slack`` spare tokens."""
     b, h, length, d = shape
     spare = chunk_tokens() if slack is None else max(0, slack)
     buffer = torch.empty((b, h, length + spare, d), dtype=dtype, device=device)
-    return buffer[:, :, :length, :]
+    return _tag(buffer[:, :, :length, :], _BufferRecord(length))
+
+
+def _claim(current: torch.Tensor, n: int) -> Optional[_BufferRecord]:
+    """Atomically extend ``current``'s buffer by ``n`` tokens if that is safe."""
+    record = buffer_record(current)
+    capacity = prefix_capacity(current)
+    if record is None or capacity is None:
+        return None
+    length = current.shape[-2]
+    with _CLAIM:
+        if record.extent != length or length + n > capacity:
+            return None
+        record.extent = length + n
+    return record
 
 
 def _append(current: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
@@ -70,13 +134,13 @@ def _append(current: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
         out.copy_(new)
         return out
     length = current.shape[-2]
-    capacity = prefix_capacity(current)
-    if capacity is not None and length + n <= capacity:
+    record = _claim(current, n)
+    if record is not None:
         tail = current.as_strided((current.shape[0], current.shape[1], n, current.shape[3]),
                                   current.stride(), length * current.stride(2))
         tail.copy_(new)
-        return current.as_strided((current.shape[0], current.shape[1], length + n, current.shape[3]),
-                                  current.stride(), 0)
+        return _tag(current.as_strided((current.shape[0], current.shape[1], length + n, current.shape[3]),
+                                       current.stride(), 0), record)
     grown = allocate_prefix((current.shape[0], current.shape[1], length + n, current.shape[3]),
                             current.dtype, current.device)
     grown[:, :, :length].copy_(current)
@@ -85,7 +149,7 @@ def _append(current: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
 
 
 def append_update(self, key_states, value_states, layer_idx, cache_kwargs=None):
-    """Experimental in-place update; callers must separately prove ownership."""
+    """DynamicCache.update into Djinn-owned buffers (see module docstring)."""
     if layer_idx == 0:
         self._seen_tokens += key_states.shape[-2]
     if len(self.key_cache) <= layer_idx:
@@ -100,8 +164,51 @@ def append_update(self, key_states, value_states, layer_idx, cache_kwargs=None):
 append_update.__djinn_kv_append__ = True
 
 
+class AppendUpdate:
+    """Instance-level DynamicCache.update bound by weak reference (no cycle)."""
+    __djinn_kv_append__ = True
+    __slots__ = ("_target", "__weakref__")
+
+    def __init__(self, cache):
+        self._target = weakref.ref(cache)
+
+    def target(self):
+        return self._target()
+
+    def __call__(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        cache = self._target()
+        if cache is None:
+            raise RuntimeError("KV append update outlived its cache")
+        return append_update(cache, key_states, value_states, layer_idx, cache_kwargs)
+
+
 def is_append_update(function) -> bool:
     return getattr(function, "__djinn_kv_append__", False) is True
+
+
+def bound_append(cache) -> bool:
+    """True if ``cache`` carries an AppendUpdate bound to itself."""
+    update = getattr(cache, "__dict__", {}).get("update")
+    return isinstance(update, AppendUpdate) and update.target() is cache
+
+
+def writable_in_place(tensor) -> bool:
+    """True if an append to ``tensor`` would currently go in place (no claim)."""
+    record = buffer_record(tensor)
+    return (record is not None and prefix_capacity(tensor) is not None
+            and record.extent == tensor.shape[-2])
+
+
+def lend(private) -> bool:
+    """Install the append update on the request-private wrapper ``private``.
+
+    Safety does not depend on anything checked here: every append re-checks
+    ownership, capacity and extent atomically. Returns False when disabled.
+    """
+    if not enabled():
+        return False
+    private.update = AppendUpdate(private)
+    return True
 
 
 def growth_bytes(cache, new_tokens: int, *, model=None, batch_size: int = 1,
@@ -118,6 +225,9 @@ def growth_bytes(cache, new_tokens: int, *, model=None, batch_size: int = 1,
             or type(generation_steps) is not int or generation_steps <= 0
             or type(batch_size) is not int or batch_size <= 0):
         return None
+    if bound_append(cache):
+        return _append_growth_bytes(cache, new_tokens, generation_steps,
+                                    model=model, batch_size=batch_size)
     tensors = _cache_tensors(cache)
     if tensors:
         if any(not torch.is_tensor(t) or t.ndim != 4 or t.shape[-2] <= 0
@@ -158,6 +268,81 @@ def growth_bytes(cache, new_tokens: int, *, model=None, batch_size: int = 1,
     total_lengths = (generation_steps * (old_length + new_tokens)
                      + generation_steps * (generation_steps - 1) // 2)
     return bytes_per_token * total_lengths
+
+
+def _model_bytes_per_token(model, batch_size):
+    config = getattr(model, 'config', None)
+    layers = getattr(config, 'num_hidden_layers', getattr(config, 'n_layer', None))
+    heads = getattr(config, 'num_attention_heads', None)
+    kv_heads = getattr(config, 'num_key_value_heads', heads)
+    width = getattr(config, 'head_dim', None)
+    hidden = getattr(config, 'hidden_size', None)
+    if width is None and type(hidden) is int and type(heads) is int and heads > 0:
+        width = hidden // heads if hidden % heads == 0 else None
+    if any(type(x) is not int or x <= 0 for x in (layers, heads, kv_heads, width)):
+        return None
+    try:
+        dtype = next(model.parameters()).dtype
+        element_size = torch.empty((), dtype=dtype).element_size()
+    except (AttributeError, StopIteration, TypeError, RuntimeError):
+        return None
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        return None
+    return 2 * layers * batch_size * kv_heads * width * element_size
+
+
+def _append_growth_bytes(cache, first_tokens: int, steps: int, *, model=None,
+                         batch_size: int = 1) -> Optional[int]:
+    """Exact bytes the append path allocates: simulate ``_append`` per tensor.
+
+    The first forward appends ``first_tokens``; each further generation step
+    appends one token. An append that does not fit allocates (length + n + chunk).
+    A fresh cache allocates (first_tokens + chunk) per tensor on its first append.
+    """
+    chunk = chunk_tokens()
+    appends = [first_tokens] + [1] * (steps - 1)
+    tensors = _cache_tensors(cache)
+    if not tensors:
+        per_token = _model_bytes_per_token(model, batch_size)
+        if per_token is None:
+            return None
+        length, capacity = first_tokens, first_tokens + chunk
+        total = per_token * capacity
+        for n in appends[1:]:
+            if length + n > capacity:
+                capacity = length + n + chunk
+                total += per_token * capacity
+            length += n
+        return total
+    # Replay the update order (each step: layer 0 key, value, layer 1 ...)
+    # against simulated extents, so aliased or stale views copy as they will.
+    keys, values = list(cache.key_cache), list(cache.value_cache)
+    order = [t for pair in zip(keys, values) for t in pair]
+    if any(not torch.is_tensor(t) or t.ndim != 4 for t in order):
+        return None
+    state, extents = [], {}
+    for tensor in order:
+        record = buffer_record(tensor)
+        capacity = prefix_capacity(tensor)
+        owned_view = record is not None and capacity is not None
+        if owned_view:
+            extents.setdefault(id(record), record.extent)
+        b, h, length, d = tensor.shape
+        state.append([length, capacity if owned_view else None,
+                      id(record) if owned_view else None, b * h * d * tensor.element_size()])
+    total = 0
+    for n in appends:
+        for item in state:
+            length, capacity, key, per_token = item
+            if (key is not None and extents[key] == length and length + n <= capacity):
+                extents[key] = length + n
+            else:
+                capacity = length + n + chunk
+                key = object()
+                extents[key] = length + n
+                total += per_token * capacity
+            item[:] = [length + n, capacity, key, per_token]
+    return total
 
 
 def resident_bytes(cache) -> int:

@@ -155,6 +155,9 @@ class SwapMapping:
     # True while the pool is allocating/issuing the copy outside its lock.
     # A staging entry is a reservation: no reader, reaper or release may touch it.
     staging: bool = False
+    # Parked from Djinn-owned KV prefix views (kv_append): the host image is a
+    # dense copy of the logical prefix, and restore re-reserves append capacity.
+    prefix_layout: bool = False
 
 
 def _note_refusal(refusal, reason, error=None):
@@ -173,7 +176,7 @@ def _host_tensors(data):
             yield from _host_tensors(item)
 
 
-def _require_independent_kv_storage(data) -> None:
+def _require_independent_kv_storage(data, owned_prefix: bool = False) -> None:
     """Fail closed when a copy would silently discard storage relationships.
 
     The current transfer format allocates each tensor independently. Until a
@@ -188,11 +191,18 @@ def _require_independent_kv_storage(data) -> None:
                 or tensor.is_conj() or tensor.is_neg()):
             raise TypeError('unsupported KV tensor storage layout')
         storage = tensor.untyped_storage()
-        from .kv_append import is_prefix_view
+        from .kv_append import is_owned, is_prefix_view
         if is_prefix_view(tensor):
-            # The transfer image has no metadata to reconstruct a reserved
-            # tail or its original strides. Never silently change that layout.
-            raise TypeError('KV prefix storage layout is not supported for parking')
+            # Only prefix views of buffers kv_append allocated (dense
+            # [B,H,C,D] backing, offset 0, ownership tag) have a known
+            # reconstruction: a dense image of the prefix, restored into a
+            # fresh owned buffer. Any other prefix view is refused.
+            if not (owned_prefix and is_owned(tensor)):
+                raise TypeError('KV prefix storage layout is not supported for parking')
+            if storage._cdata in seen:
+                raise TypeError('shared or aliased KV storage is not supported')
+            seen.add(storage._cdata)
+            continue
         if (not tensor.numel() or tensor.storage_offset() != 0
                 or storage.nbytes() != tensor.numel() * tensor.element_size()):
             raise TypeError('unsupported KV storage extent or offset')
@@ -215,7 +225,13 @@ def _require_independent_kv_storage(data) -> None:
 
 
 def _allocate_host_kv_tensor(data):
-    """Allocate the same supported physical layout in pinned host memory."""
+    """Allocate the same supported physical layout in pinned host memory.
+
+    An owned prefix view parks as a dense copy of its logical prefix.
+    """
+    from .kv_append import is_prefix_view
+    if is_prefix_view(data):
+        return torch.empty(data.shape, dtype=data.dtype, device='cpu', pin_memory=True)
     return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
                                device='cpu', pin_memory=True)
 
@@ -224,6 +240,17 @@ def _allocate_cuda_kv_tensor(data, gpu_device: int):
     """Allocate the parked tensor's physical layout on the session's device."""
     return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
                                device=f'cuda:{gpu_device}')
+
+
+def _allocate_cuda_prefix_kv_tensor(data, gpu_device: int):
+    """Restore a prefix-layout park into a fresh kv_append-owned buffer.
+
+    The buffer has append capacity and a write extent equal to its length.
+    """
+    if data.ndim != 4:
+        return _allocate_cuda_kv_tensor(data, gpu_device)
+    from .kv_append import allocate_prefix
+    return allocate_prefix(tuple(data.shape), data.dtype, f'cuda:{gpu_device}')
 
 
 def _map_kv_tensors(data, move_tensor):
@@ -244,6 +271,11 @@ def _require_restore_device(data, gpu_device: int) -> None:
     expected = torch.device('cuda', gpu_device)
     if any(tensor.device != expected for tensor in _host_tensors(data)):
         raise RuntimeError('restored KV is not entirely on the session CUDA device')
+
+
+def _has_prefix_views(data) -> bool:
+    from .kv_append import is_prefix_view
+    return any(is_prefix_view(tensor) for tensor in _host_tensors(data))
 
 
 def _kv_logical_signature(data):
@@ -642,14 +674,14 @@ class HostSwapPool:
         if isinstance(data, tuple):
             if not _full_history_pairs(data):
                 raise TypeError('unsupported legacy KV cache layout')
-            _require_independent_kv_storage(data)
+            _require_independent_kv_storage(data, owned_prefix=True)
             return data, "tuple"
         
         # If it's a list (also legacy format), keep it
         if isinstance(data, list):
             if not _full_history_pairs(data):
                 raise TypeError('unsupported legacy KV cache layout')
-            _require_independent_kv_storage(data)
+            _require_independent_kv_storage(data, owned_prefix=True)
             return data, "list"
         
         # If it's a single tensor, return it
@@ -666,7 +698,7 @@ class HostSwapPool:
             legacy = _supported_dynamic_cache(data)
             if legacy is None:
                 raise TypeError('unsupported KV cache class or incomplete history')
-            _require_independent_kv_storage(legacy)
+            _require_independent_kv_storage(legacy, owned_prefix=True)
             return legacy, "dynamic_cache"
 
         # For anything else, raise error to caller
@@ -795,7 +827,8 @@ class HostSwapPool:
                 gpu_device=gpu_device, timestamp=time.time(),
                 expires_at=self._expiry_for(ttl_seconds), deadline_probe=deadline_probe,
                 data_type=data_type, host_lease=host_lease, managed=managed,
-                park_pending=True, park_token=park_token, staging=True)
+                park_pending=True, park_token=park_token, staging=True,
+                prefix_layout=_has_prefix_views(data_to_swap))
             self.swapped_sessions[session_id] = mapping
             self.stats["current_swapped_mb"] = self._reserved_mb()
 
@@ -969,8 +1002,13 @@ class HostSwapPool:
                 raise RuntimeError('unsupported restored KV layout')
             try:
                 _require_independent_kv_storage(source)
-                _require_independent_kv_storage(result)
-                if _kv_layout_signature(source) != _kv_layout_signature(result):
+                _require_independent_kv_storage(result, owned_prefix=mapping.prefix_layout)
+                if mapping.prefix_layout:
+                    # Dense image restored into owned buffers with capacity:
+                    # same logical shape/dtype, physical strides differ by design.
+                    if _kv_logical_signature(source) != _kv_logical_signature(result):
+                        raise RuntimeError('restored KV shape or dtype differs from source')
+                elif _kv_layout_signature(source) != _kv_layout_signature(result):
                     raise RuntimeError('restored KV layout, shape or dtype differs from source')
                 _require_restore_device(result, mapping.gpu_device)
             except TypeError as error:
@@ -1057,7 +1095,9 @@ class HostSwapPool:
                 nonlocal cuda_work_possible
                 # Allocation/copy may enqueue work even if it then raises.
                 cuda_work_possible = True
-                gpu_tensor = _allocate_cuda_kv_tensor(data, gpu_device)
+                gpu_tensor = (_allocate_cuda_prefix_kv_tensor(data, gpu_device)
+                              if mapping.prefix_layout
+                              else _allocate_cuda_kv_tensor(data, gpu_device))
                 staged_destinations.append(gpu_tensor)
                 gpu_tensor.copy_(data, non_blocking=True)
                 return gpu_tensor
@@ -1138,14 +1178,24 @@ class HostSwapPool:
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
             data = None if mapping is None else mapping.cpu_data
+            prefix_layout = bool(mapping is not None and mapping.prefix_layout)
         if data is None:
             return 0, 0
-        total, length = 0, 0
+        from .kv_append import chunk_tokens
+        slack = chunk_tokens() if prefix_layout else 0
+        total, length, staging = 0, 0, 0
         for tensor in _host_tensors(data):
             if tensor.ndim == 4:
                 length = max(length, int(tensor.shape[-2]))
-            total += tensor.untyped_storage().nbytes()
-        return total, int(length)
+            if prefix_layout and tensor.ndim == 4:
+                b, h, n, d = tensor.shape
+                total += b * h * (n + slack) * d * tensor.element_size()
+                # A non-contiguous H2D destination stages through one dense
+                # device temporary of the tensor's logical size.
+                staging = max(staging, tensor.numel() * tensor.element_size())
+            else:
+                total += tensor.untyped_storage().nbytes()
+        return total + staging, int(length)
 
     def get_swapped_size_bytes(self, session_id: str) -> int:
         """Return the exact H2D allocation required to restore one session."""

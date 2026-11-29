@@ -405,7 +405,20 @@ def _kv_new_buffer_bytes(result, request_cache) -> int:
         return 0
 
 
-def _request_private_session_kv(cache_obj):
+def _workspace_from_peak(measured_peak, forecast_growth):
+    """Transient workspace to learn from a step that reserved KV separately.
+
+    Unknown telemetry stays unknown. ``learned + forecast == peak`` whenever
+    the forecast does not exceed the peak.
+    """
+    if measured_peak is None:
+        return None
+    if forecast_growth is None:
+        return measured_peak
+    return measured_peak - min(max(0, int(forecast_growth)), measured_peak)
+
+
+def _request_private_session_kv(cache_obj, lend_append: bool = True):
     """Fork supported cache metadata without copying its immutable prefix.
 
     Transformers 4.44.2 DynamicCache.update appends by replacing each layer's
@@ -438,9 +451,9 @@ def _request_private_session_kv(cache_obj):
         raise TypeError(
             "session KV isolation supports legacy tuples and exact "
             "transformers==4.44.2 DynamicCache only")
-    from .kv_append import is_append_update
+    from .kv_append import bound_append, lend
     update_func = getattr(cache_obj.update, "__func__", None)
-    if update_func is not DynamicCache.update and not is_append_update(update_func):
+    if update_func is not DynamicCache.update and not bound_append(cache_obj):
         raise TypeError("a modified DynamicCache update has no prefix-isolation contract")
     keys = getattr(cache_obj, "key_cache", None)
     values = getattr(cache_obj, "value_cache", None)
@@ -463,11 +476,13 @@ def _request_private_session_kv(cache_obj):
     private.key_cache = list(keys)
     private.value_cache = list(values)
     private._seen_tokens = seen
-    # DynamicCache.update replaces its lists' entries with new tensors.  An
-    # instance-bound in-place append is unsafe here: tensor geometry alone
-    # proves neither exclusive backing nor the absence of another private
-    # candidate.  Keep the stock copy-on-write update until a session-scoped
-    # ownership proof and a single-writer lifetime cover the entire forward.
+    # Append into Djinn-owned buffers (kv_append). Each append writes into
+    # reserved capacity only if, atomically at write time, the buffer is owned
+    # and no view has ever been extended past this one (its write extent);
+    # otherwise it copies into a fresh owned buffer (stock cost). The update is
+    # bound by weak reference, so there is no reference cycle.
+    if lend_append:
+        lend(private)
     return private
 
 
@@ -6113,12 +6128,14 @@ class DjinnServer:
                                          else None)
                         observe_shape = getattr(controller, 'observe_workspace_shape', None)
                         if callable(observe_shape) and step_tokens:
-                            # Preserve the full measured peak: subtracting a
-                            # forecast or final output bytes does not establish
-                            # which allocations were live at the measured peak.
-                            # This may double-count KV on subsequent admissions.
+                            # Admission reserves learned workspace plus this
+                            # step's forecast KV allocation (persistent). Learn
+                            # the peak minus that forecast, so a step of this
+                            # shape reserves exactly the observed peak again.
+                            # Whatever was live at the peak, the sum is covered;
+                            # learning the whole peak would count KV twice.
                             observe_shape(execution_phase, step_tokens, step_context,
-                                          measured_peak)
+                                          _workspace_from_peak(measured_peak, step_growth))
                         else:
                             if measured_peak is not None:
                                 controller.observe_workspace(execution_phase, measured_peak)
@@ -6185,7 +6202,7 @@ class DjinnServer:
                             # exact history, not merely report successful logits.
                             # The returned wrapper is only a validation probe;
                             # the completion receipt remains bound to kv_cache.
-                            _request_private_session_kv(kv_cache)
+                            _request_private_session_kv(kv_cache, lend_append=False)
                             covered = kv_seq_length(kv_cache)
                             pairs = (list(kv_cache) if type(kv_cache) is tuple else
                                      list(zip(kv_cache.key_cache, kv_cache.value_cache)))
