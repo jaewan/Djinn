@@ -27,3 +27,25 @@ def test_device_index_resolution(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 7)
     assert snap._index(None) == 7 and snap._index(2) == 2
     assert snap._index('cuda:3') == 3 and snap._index(torch.device('cuda')) == 7
+
+
+def test_unresolvable_device_falls_back_to_public_api(monkeypatch):
+    """CPU-only host: current_device() raises, the public API answers zeros."""
+    from djinn.server import cuda_memory_snapshot as snap
+
+    def no_device():
+        raise RuntimeError('no CUDA device')
+
+    monkeypatch.setattr(torch.cuda, 'current_device', no_device)
+    monkeypatch.setattr(torch.cuda, 'memory_allocated', lambda d: 0)
+    monkeypatch.setattr(torch.cuda, 'max_memory_allocated', lambda d: 0)
+    monkeypatch.setattr(torch.cuda, 'max_memory_reserved', lambda d: 0)
+    assert snap.allocator_counters() == (0, 0, 0)
+    assert snap.allocator_counters('cuda') == (0, 0, 0)
+
+
+def test_real_cpu_only_host_does_not_raise():
+    from djinn.server import cuda_memory_snapshot as snap
+    if torch.cuda.is_available():
+        return
+    assert snap.allocator_counters() == (0, 0, 0)

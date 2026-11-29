@@ -39,9 +39,10 @@ def allocator_counters(device=None) -> AllocatorCounters:
     otherwise falls back to the public (slower) API, so a torch layout change
     costs time, never correctness.
     """
-    index = _index(device)
     try:
-        stats = torch._C._cuda_memoryStats(index)
+        # Index resolution is inside the fallback: on a CPU-only host
+        # current_device() raises, while the public API reports zeros.
+        stats = torch._C._cuda_memoryStats(_index(device))
         allocated = stats["allocated_bytes"]["all"]
         reserved = stats["reserved_bytes"]["all"]
         return AllocatorCounters(int(allocated["current"]), int(allocated["peak"]),
@@ -49,4 +50,4 @@ def allocator_counters(device=None) -> AllocatorCounters:
     except Exception:
         # Layout drift, an unavailable raw binding or a CPU-only host: the public
         # API is the reference behaviour (and what tests substitute doubles for).
-        return _public(index)
+        return _public(device)
