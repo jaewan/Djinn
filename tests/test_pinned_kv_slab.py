@@ -163,6 +163,8 @@ def test_park_uses_one_slab_region_charged_once_and_restores_exactly(pool):
     del host, tensors, restored
     gc.collect()
     assert s.snapshot()['in_use_bytes'] == 0           # mapping gone -> region reclaimed
+    slab_stats = p.get_stats()['slab']
+    assert slab_stats['allocations'] == 1 and slab_stats['released'] == 1
     assert budget._total() == charged
 
 

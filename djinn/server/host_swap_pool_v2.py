@@ -1123,7 +1123,9 @@ class HostSwapPool:
             stats["pool_utilization_pct"] = (
                 self.stats["current_swapped_mb"] / (self.pool_size_gb * 1024) * 100
             ) if self.pool_size_gb > 0 else 0
-            return stats
+        stats["slab"] = self._slab.snapshot() if self._slab is not None else None
+        stats["slab_error"] = self.slab_error
+        return stats
     
     def clear(self) -> None:
         """Clear all swapped sessions (for testing/reset)."""
