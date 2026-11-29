@@ -163,3 +163,43 @@ the pool lock; `_reserved_mb()` is O(mappings) per call; each phase makes 2-3
 executor; the eval() trim does not catch a submodule-only `.train()` and the
 fingerprint memo goes stale if parameters are added in place (no worker path
 does either today).
+
+## Follow-up corrections and hot-path changes (29 Nov, later)
+
+* **Fence reissue inside the guard (e7ea6a2).** An already-parked IO_WAIT re-issued
+  its ticket outside the request's publication guard, so a request fenced
+  after its guard could return a successor epoch's ticket. The check, the
+  unbound refusal, the precheck and any reissue now run under one guard.
+* **Allocator snapshot fallback (6751c99).** Device resolution moved inside the
+  public-API fallback; CPU-only hosts no longer raise.
+* **Transfer-helper cycles (b97d0d8).** Recursive copy closures referenced
+  themselves, so a committed park kept its GPU source (and a restore its staging
+  destinations) alive until cyclic GC. A40: release at the park reply went from
+  GC-dependent (1 of 9 earlier pre-repair parks immediate) to 4/4.
+* **Legacy Text sizing (2f4653a).** The legacy fit estimate counted tied weights
+  twice (OPT-125m: 625 vs 477.8 MiB placed), streaming models that fit. Both
+  estimate sites now count distinct tensors once, keyed like the Text layout.
+  This changes legacy placement for tied models relative to earlier runs.
+* **Pre-pinned KV host slab (c136011, 21afe8c, 1420400, d79b980).** The KV host
+  pool can pin a slab once and serve each park from one region; each tensor gets
+  its own storage window (managed restore requires independent storage), and a
+  region is reused only after its last view is collected and events recorded on
+  the pool streams complete (it leaks rather than risk reuse otherwise). No
+  fitting region -> per-tensor pinned allocation. model-v1 pins min(1 GiB, pool)
+  by default; DJINN_KV_HOST_PREPIN_GB / DJINN_KV_HOST_PREPIN override it; an
+  explicit request that cannot be pinned stops the worker, the implicit default
+  reports slab_error and continues. A40: cold park ~21 -> ~4 ms; warm parks and
+  restores unchanged; region reuse verified.
+
+Still open: Djinn per-call overhead vs a purpose-built owner; slab
+fragmentation under mixed sizes is untested (first-fit regions; a fixed-block
+allocator is the likely next step); park is still synchronous with the
+client's IO_WAIT.
+
+Evaluation pointers (development experiments, one A40, scripted loopback):
+`OSDI_Evaluation/resubmission_continuation/pause_share_20261128/` in the main
+tree, notably `pressure_20261129` (8 paused OPT agents) and `chat_20261129`
+(8 multi-turn TinyLlama conversations). In both, parking at the application
+boundary admits the full fleet plus a peer within a predicted, repeated band of
+allocator caps where the same owner without parking cannot; Djinn matches a
+purpose-built native owner's capacity and costs ~25-45% more per call.
