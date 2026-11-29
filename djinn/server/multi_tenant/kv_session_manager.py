@@ -286,12 +286,17 @@ class StaleKVParkTicket(RuntimeError):
         super().__init__(f'session {session_id}: stale KV park ticket ({reason})')
 
 
-def _note_admission(controller, method, *args):
+def _note_admission(controller, method, *args, **kwargs):
     """Best-effort admission-ledger update (controller doubles may lack it)."""
     function = getattr(controller, method, None)
     if callable(function):
         try:
-            function(*args)
+            try:
+                function(*args, **kwargs)
+            except TypeError:
+                if not kwargs:
+                    raise
+                function(*args)               # a double without the keyword
         except Exception:
             logger.debug("admission ledger %s failed", method, exc_info=True)
 
@@ -517,8 +522,11 @@ class KVSessionManager:
             history = absorbed_token_ids
             cancellation = None
             if completed_state is not None:
-                # The receipt is validated once, under the metadata lock at
-                # commit (below); a stale receipt is refused there atomically.
+                # Cheap identity precheck before charging retention (no event
+                # query or signature walk); the full receipt validation runs
+                # once, under the metadata lock at commit (below).
+                if getattr(completed_state, 'payload', None) is not kv_cache:
+                    raise StatePublicationConflict('completion receipt does not cover this payload')
                 if torch.is_tensor(history) and history.device.type != 'cpu':
                     raise StatePublicationConflict('completed-state history must be CPU-owned')
                 kv_gpu = kv_cache
@@ -1419,7 +1427,7 @@ class KVSessionManager:
                 # This is a preflight estimate, not a guarantee that arbitrary
                 # future work will fit. A refusal leaves the session parked.
                 turn = getattr(controller, 'turn_workspace', None)
-                turn_cost = getattr(controller, 'turn_cost', None)
+                turn_cost = getattr(controller, 'turn_reservation', None)
                 # A restore is admitted only with its next turn guaranteed
                 # (otherwise the restored session could not take that turn).
                 with controller.reservation(
@@ -1503,7 +1511,8 @@ class KVSessionManager:
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
                                 committed = True
-                        _note_admission(controller, 'note_session_resident', session_id, context)
+                        _note_admission(controller, 'note_session_resident', session_id, context,
+                                        device=sess.gpu_id)
                         # Drop the last host owner outside metadata/lease locks.
                         mapping.cpu_data = None
                         del mapping, old_kv

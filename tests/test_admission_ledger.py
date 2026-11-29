@@ -102,6 +102,9 @@ class Sim:
             sid, "prefill", tokens, kv_append.kv_tokens(produced), nxt.peak,
             next_tokens=plan.next_tokens, step_context=plan.step_context,
             next_growth_bytes=max(0, nxt.persistent)))
+        # Commit happens outside the GPU guard; queued re-reservations settle at
+        # the next guarded entry (modelled here), when nothing is in flight.
+        self.c.settle_reservations()
         assert invariant_holds(self.c, self.device)
 
     def park(self, sid):
@@ -109,18 +112,20 @@ class Sim:
         self.device.free += sum(storages(cache).values())
         self.parked[sid] = cache
         self.c.session_released(sid)
+        self.c.settle_reservations()
         assert invariant_holds(self.c, self.device)
 
     def restore(self, sid):
         cache = self.parked[sid]
         size = sum(storages(cache).values())
-        cost = self.c.turn_cost(sid, kv_append.kv_tokens(cache))
+        cost = self.c.turn_reservation(sid, kv_append.kv_tokens(cache))
         with self.c.reservation(phase="restore", required_bytes=0, persistent_bytes=size,
                                 session_id=sid, next_turn=cost, require_next=True):
             pass
         self.device.free -= size
         self.cache[sid] = self.parked.pop(sid)
         self.c.note_session_resident(sid, kv_append.kv_tokens(cache))
+        self.c.settle_reservations()
         assert invariant_holds(self.c, self.device)
 
 
@@ -190,7 +195,7 @@ def test_a_turn_larger_than_its_forecast_is_an_ordinary_acquisition(env, monkeyp
     sim = Sim(controller(0), env, llama7b())
     sim.step("a", 2048)
     assert sim.c.guaranteed("a") is not None
-    t, g = sim.c.guaranteed("a")
+    t, g = sim.c.guaranteed("a")[:2]
     plan_inputs = {"input_ids": torch.zeros(1, 4096, dtype=torch.long),
                    "past_key_values": _request_private_session_kv(sim.cache["a"])}
     plan = _plan_step_admission(sim.c, sim.model, plan_inputs, "a", "prefill", "chat", 0)

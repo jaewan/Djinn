@@ -64,3 +64,5 @@ tests/test_kv_append_ownership.py
 tests/test_append_live.py
 tests/test_admission_ledger.py
 tests/test_copy2d.py
+tests/test_ledger_redteam_fixes.py
+tests/test_guard_fast_path.py

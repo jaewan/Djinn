@@ -240,8 +240,11 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                 hold.check()
                 if phase == "COMPUTE":
                     size = store.get_parked_size_bytes(sid)
+                    # Restored persistent state stays allocated: admit it as
+                    # persistent so it keeps the ledger's guarantees intact.
                     with get_gpu_reservation_controller().reservation(
-                            phase="persistent_restore", required_bytes=size):
+                            phase="persistent_restore", required_bytes=0,
+                            persistent_bytes=size):
                         result = await run_completion_safe(
                             lambda: store.restore_session(sid), synchronize,
                             cuda_device=cuda_device)

@@ -484,8 +484,13 @@ def turn_after(cache, new_tokens: int, next_tokens: int, *, model=None, batch_si
 
 
 def step_and_turn_after(cache, new_tokens: int, next_tokens: int, *, model=None,
-                        batch_size: int = 1, generation_steps: int = 1):
-    """(this request's KVGrowth, the next turn's KVGrowth) from one replay."""
+                        batch_size: int = 1, generation_steps: int = 1,
+                        next_steps: Optional[int] = None):
+    """(this request's KVGrowth, the next turn's KVGrowth) from one replay.
+
+    The next turn is replayed with ``next_steps`` generation forwards
+    (default: this request's), as the next request will run it.
+    """
     """KV profile of the turn after this request, from the pre-request ``cache``.
 
     Replays this request, publishes it (its buffers become the authoritative
@@ -508,7 +513,8 @@ def step_and_turn_after(cache, new_tokens: int, next_tokens: int, *, model=None,
             stored = (capacity if capacity is not None else length) * per_token
             item[:] = [length, capacity if append_path else None,
                        key if append_path else None, per_token, stored, False]
-    peak, live, first = _replay(state, extents, [next_tokens], enabled())
+    steps = generation_steps if next_steps is None else max(1, int(next_steps))
+    peak, live, first = _replay(state, extents, _appends(next_tokens, steps), enabled())
     released = sum(item[4] for item in state if item[5])
     return step, KVGrowth(peak, live - released, first)
 

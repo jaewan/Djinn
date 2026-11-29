@@ -10,11 +10,19 @@ needs no temporary.
 
 ``copy_2d(dst, src)`` returns True if it enqueued the copy, and False if the
 layout does not qualify or the driver is unavailable; callers then fall back to
-``dst.copy_(src, non_blocking=True)``. Stream ordering, record_stream and fences
-stay the caller's responsibility, exactly as for copy_. Disable with
-DJINN_KV_COPY2D=0.
+``dst.copy_(src, non_blocking=True)``. Disable with DJINN_KV_COPY2D=0.
+
+Contract (differs from copy_): the driver copy records NO event on a pinned
+host block, so PyTorch's caching host allocator does not know the block is in
+use. The caller must keep the host memory alive and unreused until the stream
+work completes. In the host swap pool this holds by construction: slab windows
+are reclaimed only after their own CUDA events, and non-slab images are held
+by a host lease whose release synchronizes the pool streams. Device-side
+lifetime (record_stream) and fences stay the caller's, as for copy_.
+Driver failures are counted in STATS and fall back; the first is logged.
 """
 import ctypes
+import logging
 import os
 import threading
 from typing import Optional, Tuple
@@ -40,6 +48,18 @@ class _Memcpy2D(ctypes.Structure):
 
 _driver = None
 _driver_lock = threading.Lock()
+logger = logging.getLogger(__name__)
+# Observability for the silent fallback: copies done, and fallbacks by reason.
+STATS = {"copies": 0, "fallback": {}}
+
+
+def _fallback(reason) -> bool:
+    with _driver_lock:
+        first = reason not in STATS["fallback"]
+        STATS["fallback"][reason] = STATS["fallback"].get(reason, 0) + 1
+    if first:
+        logger.warning("pitched KV copy fell back to copy_: %s", reason)
+    return False
 
 
 def _load_driver():
@@ -81,6 +101,8 @@ def descriptor(dst: torch.Tensor, src: torch.Tensor) -> Optional[_Memcpy2D]:
     if (dst.shape != src.shape or dst.dtype != src.dtype
             or {dst.device.type, src.device.type} not in ({"cpu", "cuda"}, {"cuda"})):
         return None
+    if dst.device.type == src.device.type == "cuda" and dst.device != src.device:
+        return None                      # one stream cannot order two devices
     src_rows, dst_rows = rows(src), rows(dst)
     if src_rows is None or dst_rows is None or src_rows[0] != dst_rows[0] or src_rows[2] != dst_rows[2]:
         return None
@@ -115,8 +137,16 @@ def copy_2d(dst: torch.Tensor, src: torch.Tensor) -> bool:
         return False
     fn = _load_driver()
     if fn is None:
-        return False
+        return _fallback("driver_unavailable")
     device = dst.device if dst.device.type == "cuda" else src.device
-    torch.cuda.set_device(device)        # the primary context is current on this thread
-    stream = torch.cuda.current_stream(device).cuda_stream
-    return fn(ctypes.byref(desc), ctypes.c_void_p(stream)) == 0
+    with torch.cuda.device(device):      # restores the caller's current device
+        stream = torch.cuda.current_stream(device)
+        # A runtime call on this stream binds the device's primary context to
+        # this thread (worker threads may not have made one yet).
+        stream.query()
+        result = fn(ctypes.byref(desc), ctypes.c_void_p(stream.cuda_stream))
+    if result != 0:
+        return _fallback(f"cuda_error_{result}")   # nothing was enqueued
+    with _driver_lock:
+        STATS["copies"] += 1
+    return True

@@ -468,13 +468,20 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
                               + (0 if step_kv is None else step_kv.transient),
                               persistent_bytes=0 if step_kv is None else max(0, step_kv.persistent),
                               device=device, session_id=session_id)
+    if step_kv is not None:
+        # What a guaranteed session's consumption is judged on: this request's
+        # KV-only transient and the tokens it appends.
+        reservation_kwargs['step_shape'] = (step_kv.transient,
+                                            step_tokens + generation_steps - 1)
     if step_kv is not None and callable(estimate) and session_id:
         # The session's next turn as it will run after this step is published.
         next_context = step_context + step_tokens + generation_steps - 1
         if after is not None:
+            workspace = max(estimate('decode', 1, next_context),
+                            estimate('prefill', next_tokens, next_context))
             reservation_kwargs['next_turn'] = (
-                estimate('prefill', next_tokens, next_context) + after.transient,
-                max(0, after.persistent))
+                workspace + after.transient, max(0, after.persistent),
+                after.transient, next_tokens + generation_steps - 1)
             # A new session is admitted only if its next turn is guaranteed too.
             reservation_kwargs['require_next'] = step_context == 0
     return _StepAdmission(step_tokens=step_tokens, step_context=step_context,
@@ -483,7 +490,7 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
                           reservation_kwargs=reservation_kwargs)
 
 
-def _next_turn_kv(produced_kv, next_tokens, model=None, batch_size=1):
+def _next_turn_kv(produced_kv, next_tokens, model=None, batch_size=1, generation_steps=1):
     """KV profile of the session's forecast next turn from its produced cache.
 
     The next forward receives a request-private wrapper with the append update
@@ -496,7 +503,8 @@ def _next_turn_kv(produced_kv, next_tokens, model=None, batch_size=1):
             probe = _request_private_session_kv(produced_kv)
         except (TypeError, ValueError, ImportError):
             probe = produced_kv
-    return growth_split(probe, max(1, int(next_tokens)), model=model, batch_size=batch_size)
+    return growth_split(probe, max(1, int(next_tokens)), model=model, batch_size=batch_size,
+                        generation_steps=max(1, int(generation_steps)))
 
 
 def _workspace_from_peak(measured_peak, forecast_growth):
@@ -6267,7 +6275,8 @@ class DjinnServer:
                                 # The next forward receives a private wrapper with
                                 # the append update (a legacy tuple included), so
                                 # replay it as such.
-                                next_kv = _next_turn_kv(produced_kv, next_tokens, model, batch_size)
+                                next_kv = _next_turn_kv(produced_kv, next_tokens, model, batch_size,
+                                                        plan.generation_steps)
                                 provisional_controller = controller
                                 provisional_step = begin_step(
                                     session_id, execution_phase, step_tokens,
@@ -6276,7 +6285,8 @@ class DjinnServer:
                                     next_tokens=next_tokens, step_context=step_context,
                                     next_growth_bytes=(None if next_kv is None
                                                        else max(0, next_kv.persistent)),
-                                    device=gpu_index)
+                                    device=gpu_index,
+                                    generation_steps=plan.generation_steps)
                         return result, measured
                 except GpuReservationRejected as rejection:
                     raise _HbmSafetyRejection(rejection.response()) from rejection
@@ -6505,6 +6515,14 @@ class DjinnServer:
         finally:
             if provisional_step is not None:
                 provisional_controller.abort_session_step(provisional_step)
+            if session_id:
+                # A guarantee granted at admission (new session) for a step that
+                # never committed must not stay in the ledger.
+                try:
+                    from .gpu_reservation import get_gpu_reservation_controller as _grc
+                    _grc().drop_if_not_resident(session_id)
+                except Exception:
+                    pass
             if session_finalize and session_id and request.get('_v1_hold') is None:
                 try:
                     # uninterruptible-exempt: the close path identifies "the

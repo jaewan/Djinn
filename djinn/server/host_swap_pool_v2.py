@@ -316,8 +316,11 @@ def _record_source_stream(data, stream) -> None:
     Pin every GPU tensor in ``data`` to ``stream`` via ``record_stream`` so the
     CUDA caching allocator will NOT hand the tensor's memory to another kernel
     once the owner drops its reference, until ``stream`` has finished the async
-    copy that still reads/writes that memory. CPU (pinned) tensors are handled
-    by PyTorch's CachingHostAllocator via the copy's stream and are skipped.
+    copy that still reads/writes that memory. CPU (pinned) tensors are skipped:
+    a copy_ records an event on its host block, but a pitched driver copy
+    (djinn.server.copy2d) does not; host images stay alive by construction (slab
+    regions reclaim after their own events; non-slab images are held by a host
+    lease whose release synchronizes the pool streams).
     """
     if isinstance(data, torch.Tensor):
         if data.is_cuda:
