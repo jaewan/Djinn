@@ -846,7 +846,10 @@ class HostSwapPool:
                 else:
                     cpu_buf = _allocate_host_kv_tensor(data)
                 staged_destinations.append(cpu_buf)
-                cpu_buf.copy_(data, non_blocking=True)
+                # A prefix view parks by one pitched copy (no device temporary).
+                from .copy2d import copy_2d
+                if not copy_2d(cpu_buf, data):
+                    cpu_buf.copy_(data, non_blocking=True)
                 return cpu_buf
 
             swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
@@ -1099,7 +1102,9 @@ class HostSwapPool:
                               if mapping.prefix_layout
                               else _allocate_cuda_kv_tensor(data, gpu_device))
                 staged_destinations.append(gpu_tensor)
-                gpu_tensor.copy_(data, non_blocking=True)
+                from .copy2d import copy_2d
+                if not copy_2d(gpu_tensor, data):
+                    gpu_tensor.copy_(data, non_blocking=True)
                 return gpu_tensor
 
             restore_event = torch.cuda.Event() if torch.cuda.is_available() else None

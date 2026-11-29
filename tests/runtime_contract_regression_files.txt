@@ -62,3 +62,5 @@ tests/test_realistic_repair_regressions.py
 tests/test_asplos_m0_structured_output.py
 tests/test_kv_append_ownership.py
 tests/test_append_live.py
+tests/test_admission_ledger.py
+tests/test_copy2d.py

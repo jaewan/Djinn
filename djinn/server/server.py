@@ -428,7 +428,7 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
       from the pre-step cache through this step, plus that turn's workspace,
       is this session's own_turn_workspace.
     """
-    from .kv_append import growth_split, kv_tokens
+    from .kv_append import kv_tokens
     past = inputs.get('past_key_values')
     step_tokens = _input_token_count(inputs)
     step_context = kv_tokens(past)
@@ -437,18 +437,21 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
                         if isinstance(gen_params, dict) and gen_params else 1)
     ids = inputs.get('input_ids')
     batch_size = int(ids.shape[0]) if getattr(ids, 'ndim', 0) == 2 else 1
-    step_kv = (growth_split(past, step_tokens, model=model, batch_size=batch_size,
-                            generation_steps=generation_steps)
-               if step_tokens else None)
+    turn_forecast = getattr(controller, 'next_turn_tokens', None)
+    next_tokens = (turn_forecast(session_id, execution_phase, step_tokens, step_context)
+                   if callable(turn_forecast) else max(1, step_tokens))
+    # One replay gives this request's KV profile and the next turn's.
+    from .kv_append import step_and_turn_after
+    both = (step_and_turn_after(past, step_tokens, next_tokens, model=model,
+                                batch_size=batch_size, generation_steps=generation_steps)
+            if step_tokens else None)
+    step_kv, after = (None, None) if both is None else both
     register_floor = getattr(controller, 'register_workspace_floor', None)
     if callable(register_floor) and fingerprint is not None:
         from .workspace_floor import eager_workspace_floor_fn
         floor_fn = eager_workspace_floor_fn(model)
         if floor_fn is not None:
             register_floor(fingerprint, floor_fn)
-    turn_forecast = getattr(controller, 'next_turn_tokens', None)
-    next_tokens = (turn_forecast(session_id, execution_phase, step_tokens, step_context)
-                   if callable(turn_forecast) else max(1, step_tokens))
     estimate = getattr(controller, 'workspace_estimate', None)
     required_workspace = (estimate(execution_phase, step_tokens, step_context)
                           if callable(estimate) and step_tokens
@@ -460,21 +463,20 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
             # A request-shaped lower bound prevents obvious full-logit
             # underestimates, but cannot prove the total forward fits.
             required_workspace = max(required_workspace, known_logits)
-    step_growth = None if step_kv is None else max(0, step_kv.persistent)
     reservation_kwargs = dict(phase=execution_phase or "unknown",
                               required_bytes=required_workspace
                               + (0 if step_kv is None else step_kv.transient),
-                              device=device)
-    if step_growth and callable(estimate):
+                              persistent_bytes=0 if step_kv is None else max(0, step_kv.persistent),
+                              device=device, session_id=session_id)
+    if step_kv is not None and callable(estimate) and session_id:
+        # The session's next turn as it will run after this step is published.
         next_context = step_context + step_tokens + generation_steps - 1
-        reservation_kwargs.update(persistent_bytes=step_growth, session_id=session_id,
-                                  next_context=next_context)
-        # Conservative: a regrow in this step is counted again in the replay.
-        next_kv = growth_split(past, step_tokens + generation_steps - 1 + next_tokens,
-                               model=model, batch_size=batch_size)
-        if next_kv is not None:
-            reservation_kwargs['own_turn_workspace'] = (
-                estimate('prefill', next_tokens, next_context) + next_kv.peak)
+        if after is not None:
+            reservation_kwargs['next_turn'] = (
+                estimate('prefill', next_tokens, next_context) + after.transient,
+                max(0, after.persistent))
+            # A new session is admitted only if its next turn is guaranteed too.
+            reservation_kwargs['require_next'] = step_context == 0
     return _StepAdmission(step_tokens=step_tokens, step_context=step_context,
                           generation_steps=generation_steps, batch_size=batch_size,
                           step_kv=step_kv, next_tokens=next_tokens,
@@ -6238,13 +6240,15 @@ class DjinnServer:
                                 and kv_publication_identity is not None
                                 and measured.success):
                             produced_kv = self._extract_past_key_values(result)
-                            if state_overlaps_vmu(produced_kv, executor.vmu) is True:
+                            vmu_overlap = state_overlaps_vmu(produced_kv, executor.vmu)
+                            if vmu_overlap is True:
                                 raise StatePublicationConflict(
                                     'KV output aliases VMU-managed storage; '
                                     'same-device placement cannot transfer its ownership')
                             target = torch.device('cpu' if kv_session.gpu_id < 0
                                                   else f'cuda:{kv_session.gpu_id}')
-                            if independently_owned_state(produced_kv, target, executor.vmu):
+                            if independently_owned_state(produced_kv, target, executor.vmu,
+                                                         overlap=vmu_overlap):
                                 if target.type == 'cpu':
                                     proof = StateCompletion.cpu()
                                 else:
@@ -6269,7 +6273,10 @@ class DjinnServer:
                                     session_id, execution_phase, step_tokens,
                                     _kv_tokens(produced_kv),
                                     0 if next_kv is None else next_kv.peak,
-                                    next_tokens=next_tokens, step_context=step_context)
+                                    next_tokens=next_tokens, step_context=step_context,
+                                    next_growth_bytes=(None if next_kv is None
+                                                       else max(0, next_kv.persistent)),
+                                    device=gpu_index)
                         return result, measured
                 except GpuReservationRejected as rejection:
                     raise _HbmSafetyRejection(rejection.response()) from rejection

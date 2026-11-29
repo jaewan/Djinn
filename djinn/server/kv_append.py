@@ -373,26 +373,16 @@ class KVGrowth:
         return f"KVGrowth(peak={self.peak}, persistent={self.persistent}, first={self.first})"
 
 
-def growth_split(cache, new_tokens: int, *, model=None, batch_size: int = 1,
-                 generation_steps: int = 1) -> Optional[KVGrowth]:
-    """Replay a request's KV updates exactly: in-place appends, regrowth, stock cat.
+def _replay_state(cache, model=None, batch_size: int = 1):
+    """Per-tensor replay state of ``cache``, or None for unknown geometry.
 
-    The first forward appends ``new_tokens``; each further generation forward
-    appends one. A cache carrying the bound append update follows ``_append``
-    (in place iff owned, at its write extent and within capacity; otherwise a
-    new owned buffer of length + n + chunk). Any other cache follows the stock
-    torch.cat path (a new image per forward). A buffer allocated by the request
-    and later superseded is freed at once; the authoritative originals are
-    released only at publication. Returns None for unknown geometry.
+    Each item: [length, capacity (None: no in-place), record key, per-token
+    bytes, original storage bytes, allocated-by-this-replay]. ``extents`` maps
+    record keys to write extents. An empty cache is one aggregate tensor.
     """
-    if (type(new_tokens) is not int or new_tokens <= 0
-            or type(generation_steps) is not int or generation_steps <= 0
-            or type(batch_size) is not int or batch_size <= 0):
-        return None
-    appends = [new_tokens] + [1] * (generation_steps - 1)
     append_path = bound_append(cache)
-    chunk = chunk_tokens() if append_path else 0
     tensors = _cache_tensors(cache)
+    extents = {}
     if not tensors:
         if cache is not None and not isinstance(cache, (tuple, list)) and not (
                 getattr(cache, 'key_cache', None) == [] and getattr(cache, 'value_cache', None) == []):
@@ -400,32 +390,31 @@ def growth_split(cache, new_tokens: int, *, model=None, batch_size: int = 1,
         per_token = _model_bytes_per_token(model, batch_size)
         if per_token is None:
             return None
-        # One aggregate tensor (all layers' K and V) starting empty.
-        state = [[0, None, None, per_token, 0, False]]
+        return [[0, None, None, per_token, 0, False]], extents, append_path
+    if isinstance(cache, (tuple, list)):
+        order = [t for pair in cache for t in pair]
     else:
-        if isinstance(cache, (tuple, list)):
-            order = [t for pair in cache for t in pair]
-        else:
-            order = [t for pair in zip(cache.key_cache, cache.value_cache) for t in pair]
-        if any(not torch.is_tensor(t) or t.ndim != 4 for t in order):
-            return None
-        state, extents = [], {}
-        for tensor in order:
-            b, h, length, d = tensor.shape
-            per_token = b * h * d * tensor.element_size()
-            record = buffer_record(tensor) if append_path else None
-            capacity = prefix_capacity(tensor) if record is not None else None
-            key = None
-            if record is not None and capacity is not None:
-                key = id(record)
-            orig = tensor.untyped_storage().nbytes()
-            # [length, capacity (None: no in-place), record key, per-token, original bytes, intermediate]
-            state.append([int(length), capacity, key, per_token, orig, False])
-    extents = {}
-    if tensors and append_path:
-        for tensor, item in zip(order, state):
-            if item[2] is not None:
-                extents.setdefault(item[2], buffer_record(tensor).extent)
+        order = [t for pair in zip(cache.key_cache, cache.value_cache) for t in pair]
+    if any(not torch.is_tensor(t) or t.ndim != 4 for t in order):
+        return None
+    state = []
+    for tensor in order:
+        b, h, length, d = tensor.shape
+        per_token = b * h * d * tensor.element_size()
+        record = buffer_record(tensor) if append_path else None
+        capacity = prefix_capacity(tensor) if record is not None else None
+        key = None
+        if record is not None and capacity is not None:
+            key = id(record)
+            extents.setdefault(key, record.extent)
+        state.append([int(length), capacity, key, per_token,
+                      tensor.untyped_storage().nbytes(), False])
+    return state, extents, append_path
+
+
+def _replay(state, extents, appends, append_path):
+    """Advance ``state`` through ``appends``; return (peak, live, first) bytes."""
+    chunk = chunk_tokens() if append_path else 0
     live = peak = first = 0
     for forward, n in enumerate(appends):
         for item in state:
@@ -450,8 +439,78 @@ def growth_split(cache, new_tokens: int, *, model=None, batch_size: int = 1,
         peak = max(peak, live)
         if forward == 0:
             first = live
-    released = sum(item[4] for item in state if item[5]) if tensors else 0
+    return peak, live, first
+
+
+def _appends(new_tokens, generation_steps):
+    return [new_tokens] + [1] * (generation_steps - 1)
+
+
+def _valid(new_tokens, generation_steps, batch_size):
+    return not (type(new_tokens) is not int or new_tokens <= 0
+                or type(generation_steps) is not int or generation_steps <= 0
+                or type(batch_size) is not int or batch_size <= 0)
+
+
+def growth_split(cache, new_tokens: int, *, model=None, batch_size: int = 1,
+                 generation_steps: int = 1) -> Optional[KVGrowth]:
+    """Replay a request's KV updates exactly: in-place appends, regrowth, stock cat.
+
+    The first forward appends ``new_tokens``; each further generation forward
+    appends one. A cache carrying the bound append update follows ``_append``
+    (in place iff owned, at its write extent and within capacity; otherwise a
+    new owned buffer of length + n + chunk). Any other cache follows the stock
+    torch.cat path (a new image per forward). A buffer allocated by the request
+    and later superseded is freed at once; the authoritative originals are
+    released only at publication. Returns None for unknown geometry.
+    """
+    if not _valid(new_tokens, generation_steps, batch_size):
+        return None
+    initial = _replay_state(cache, model, batch_size)
+    if initial is None:
+        return None
+    state, extents, append_path = initial
+    peak, live, first = _replay(state, extents, _appends(new_tokens, generation_steps),
+                                append_path)
+    released = sum(item[4] for item in state if item[5])
     return KVGrowth(peak, live - released, first)
+
+
+def turn_after(cache, new_tokens: int, next_tokens: int, *, model=None, batch_size: int = 1,
+               generation_steps: int = 1) -> Optional[KVGrowth]:
+    both = step_and_turn_after(cache, new_tokens, next_tokens, model=model,
+                               batch_size=batch_size, generation_steps=generation_steps)
+    return None if both is None else both[1]
+
+
+def step_and_turn_after(cache, new_tokens: int, next_tokens: int, *, model=None,
+                        batch_size: int = 1, generation_steps: int = 1):
+    """(this request's KVGrowth, the next turn's KVGrowth) from one replay."""
+    """KV profile of the turn after this request, from the pre-request ``cache``.
+
+    Replays this request, publishes it (its buffers become the authoritative
+    originals; buffers produced by the stock path carry no ownership), then
+    replays a ``next_tokens`` turn as the next request will run it: through a
+    private wrapper with the append update when appends are enabled.
+    """
+    if not _valid(new_tokens, generation_steps, batch_size) or not _valid(next_tokens, 1, batch_size):
+        return None
+    initial = _replay_state(cache, model, batch_size)
+    if initial is None:
+        return None
+    state, extents, append_path = initial
+    peak, live, first = _replay(state, extents, _appends(new_tokens, generation_steps),
+                                append_path)
+    step = KVGrowth(peak, live - sum(item[4] for item in state if item[5]), first)
+    for item in state:                       # publication
+        length, capacity, key, per_token, orig, intermediate = item
+        if intermediate:
+            stored = (capacity if capacity is not None else length) * per_token
+            item[:] = [length, capacity if append_path else None,
+                       key if append_path else None, per_token, stored, False]
+    peak, live, first = _replay(state, extents, [next_tokens], enabled())
+    released = sum(item[4] for item in state if item[5])
+    return step, KVGrowth(peak, live - released, first)
 
 
 def resident_bytes(cache) -> int:

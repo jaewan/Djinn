@@ -517,7 +517,8 @@ class KVSessionManager:
             history = absorbed_token_ids
             cancellation = None
             if completed_state is not None:
-                completed_state.validate(identity, kv_cache, device)
+                # The receipt is validated once, under the metadata lock at
+                # commit (below); a stale receipt is refused there atomically.
                 if torch.is_tensor(history) and history.device.type != 'cpu':
                     raise StatePublicationConflict('completed-state history must be CPU-owned')
                 kv_gpu = kv_cache
@@ -1418,11 +1419,16 @@ class KVSessionManager:
                 # This is a preflight estimate, not a guarantee that arbitrary
                 # future work will fit. A refusal leaves the session parked.
                 turn = getattr(controller, 'turn_workspace', None)
+                turn_cost = getattr(controller, 'turn_cost', None)
+                # A restore is admitted only with its next turn guaranteed
+                # (otherwise the restored session could not take that turn).
                 with controller.reservation(
                     phase="restore", required_bytes=0,
                     persistent_bytes=max(restore_bytes, device_bytes), device=sess.gpu_id,
                     session_id=session_id,
-                    own_turn_workspace=turn(session_id, context) if callable(turn) else 0,
+                    **({'next_turn': turn_cost(session_id, context), 'require_next': True}
+                       if callable(turn_cost) else
+                       {'own_turn_workspace': turn(session_id, context)}),
                 ) if callable(turn) else controller.reservation(
                     phase="restore", required_bytes=restore_bytes, device=sess.gpu_id,
                 ):

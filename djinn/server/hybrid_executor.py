@@ -649,7 +649,7 @@ class HybridExecutor:
                 await run_completion_safe(launch, complete, cuda_device=cuda_device)
             else:
                 launch()
-                if event:
+                if event and not event.query():
                     await loop.run_in_executor(None, event.synchronize)
             if event:
                 torch.cuda.current_stream().wait_event(event)

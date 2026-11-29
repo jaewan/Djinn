@@ -86,6 +86,13 @@ async def _acquire_with_deadline(lock: asyncio.Lock, timeout_seconds: float) -> 
     merely because some other task holds the lock. Uses APIs available on the
     package's older supported Python versions, not asyncio.timeout (3.11+).
     """
+    waiters = getattr(lock, '_waiters', None)
+    if not lock.locked() and (not waiters or all(w.cancelled() for w in waiters)):
+        # Uncontended: asyncio.Lock.acquire takes its non-suspending fast path
+        # (same condition), so there is no cancellation window to guard and no
+        # task to spawn. FIFO order is unaffected: nobody is waiting.
+        await lock.acquire()
+        return
     acquisition = asyncio.create_task(lock.acquire())
     try:
         done, _ = await asyncio.wait({acquisition}, timeout=timeout_seconds)

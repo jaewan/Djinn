@@ -119,10 +119,21 @@ def test_persistent_growth_reserves_own_next_shape(monkeypatch):
     controller.observe_workspace_shape("decode", 1, 2048, 600 * MIB)
     controller.observe_workspace_shape("prefill", 1, 2048, 50 * MIB)
     controller.note_session_step("s", "decode", 1, 1024)
+    assert controller.guaranteed("s") is not None
+    # Admission ledger (matched7b FIX_PLAN C): a step that fits is admitted
+    # even if it leaves this session's next turn unaffordable; the session
+    # then leaves the guaranteed set (a typed state) instead of being refused
+    # now for a speculative future turn. Its next step is an ordinary
+    # acquisition, refused (typed) if it does not fit.
+    with controller.reservation(phase="decode", required_bytes=50 * MIB,
+                                persistent_bytes=1000 * MIB,
+                                session_id="s", next_context=1025):
+        state["free"] -= 1000 * MIB
+    controller.note_session_step("s", "decode", 1, 2048)
+    assert controller.guaranteed("s") is None              # 1,050 - 1,000 margin < 600
     with pytest.raises(GpuReservationRejected):
-        with controller.reservation(phase="decode", required_bytes=50 * MIB,
-                                    persistent_bytes=1000 * MIB,
-                                    session_id="s", next_context=1025):
+        with controller.reservation(phase="decode", required_bytes=600 * MIB,
+                                    session_id="s"):
             pass
 
 

@@ -204,11 +204,14 @@ def test_turn_forecast_excludes_first_turn_and_uses_window_max(monkeypatch):
     assert c.next_turn_tokens("s", "prefill", 17, 2055) == 64
     c.commit_session_step(c.begin_session_step("s", "prefill", 17, 2072, 0,
                                                next_tokens=64, step_context=2055))
-    # Turn 3 starts at 2,079: the completed turn 2 added 24 tokens.
-    assert c.next_turn_tokens("s", "prefill", 17, 2079) == 24
+    # Turn 3 starts at 2,079: the completed turn 2 added 24 tokens; the declared
+    # 64 floors the forecast (a deployment promise), larger observed turns raise it.
+    assert c.next_turn_tokens("s", "prefill", 17, 2079) == 64
     c.commit_session_step(c.begin_session_step("s", "prefill", 17, 2096, 0,
-                                               next_tokens=24, step_context=2079))
+                                               next_tokens=64, step_context=2079))
     assert c._turn_history["s"] == [24]
+    assert c.next_turn_tokens("s", "prefill", 90, 2186) == 107     # 2,186 - 2,079
+    monkeypatch.delenv("DJINN_NEXT_TURN_TOKENS_DEFAULT")
     assert c.next_turn_tokens("s", "decode", 1, 2097) == 24
 
 
@@ -326,7 +329,8 @@ def run_step(controller, device, model, sid, cache, tokens, phase):
     nxt = _next_turn_kv(produced, plan.next_tokens, model)
     controller.commit_session_step(controller.begin_session_step(
         sid, phase, tokens, kv_append.kv_tokens(produced), nxt.peak,
-        next_tokens=plan.next_tokens, step_context=plan.step_context))
+        next_tokens=plan.next_tokens, step_context=plan.step_context,
+        next_growth_bytes=max(0, nxt.persistent)))
     return produced
 
 
