@@ -4,6 +4,14 @@ A phase is an owned session mutation, not a hint to a detached scheduler. Copies
 already issued finish before the hold is released. Multi-layout transitions are
 not atomic: a completed placement stays authoritative if a later stage refuses;
 the response reports progress and a caller may retry the same desired phase.
+
+Exception, opt-in: IO_WAIT with ``kv_park="background"`` (sessions without
+persistent state) replies ``parking`` with the ticket the park will commit and
+lets the KV copy overlap the caller's idle time. Ownership does not leave the
+worker: the park holds the session's operation gate until it commits or rolls
+back (later COMPUTE/model steps/close wait for it), publishes only under a
+lease-bound guard (fence/reopen/close -> stale, KV stays resident), and is
+registered as a phase owner that CLOSE drains.
 """
 from __future__ import annotations
 
@@ -30,6 +38,9 @@ async def handle_owned_phase(server, request):
     if not isinstance(phase, str) or phase.upper() not in ("IO_WAIT", "COMPUTE"):
         return _error("INVALID_PHASE", "phase must be IO_WAIT or COMPUTE")
     phase = phase.upper()
+    kv_park = request.get("kv_park", "sync")
+    if kv_park not in ("sync", "background") or (kv_park == "background" and phase != "IO_WAIT"):
+        return _error("INVALID_KV_PARK_MODE", "kv_park must be 'sync' or, for IO_WAIT, 'background'")
     ticket = None
     if request.get("kv_ticket") is not None:
         from .multi_tenant.kv_session_manager import ticket_from_wire
@@ -70,7 +81,7 @@ async def handle_owned_phase(server, request):
         record = (hold.lease, asyncio.get_running_loop().create_future())
         owners[hold.request_id] = record
         hold.grant_started()
-        coroutine = _transition(sid, phase, hold, ticket)
+        coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server)
         try:
             task = asyncio.create_task(coroutine)
         except BaseException:
@@ -98,7 +109,7 @@ async def handle_owned_phase(server, request):
                 record[1].set_result(None)
 
 
-async def _transition(sid, phase, hold, ticket=None):
+async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=None):
     from .persistent_state_store import get_persistent_state_store
     from .multi_tenant.kv_session_manager import get_kv_session_manager
     from .gpu_serialization import gpu_execution_guard
@@ -119,13 +130,49 @@ async def _transition(sid, phase, hold, ticket=None):
     publication_guard = lambda: hold.manager.request_publication_guard(hold)
     publication_guard.lease = hold.lease
     placement = None
+    presented = ticket  # the ticket as presented (``ticket`` may be consumed below)
     try:
         hold.check()
-        if phase == "IO_WAIT" and kv is not None:
+        has_entries = getattr(store, "has_session_entries", None)
+        persistent_entries = has_entries(sid) if callable(has_entries) else True
+        background = (kv_park == "background" and phase == "IO_WAIT" and kv is not None
+                      and not persistent_entries
+                      and callable(getattr(store, "empty_transition", None)))
+        if kv_park == "background":
+            progress["kv_park_mode"] = "background" if background else "sync_fallback"
+        if background:
+            from .session_manager import SessionPublicationGuard
+            lease_guard = SessionPublicationGuard(hold.manager, hold.lease, hold.epoch)
+            placement, task = await kv.begin_background_park(sid, publication_guard=lease_guard)
+            if task is not None:
+                owners = getattr(server, "_v1_phase_owners", None)
+                if owners is None:
+                    owners = server._v1_phase_owners = {}
+                key, done = "kv-park:" + placement.ticket.park_id, asyncio.get_running_loop().create_future()
+                owners[key] = (hold.lease, done)
+
+                def joined(_task, key=key, done=done):
+                    owners.pop(key, None)
+                    if not done.done():
+                        done.set_result(None)
+
+                task.add_done_callback(joined)
+                empty = store.empty_transition(sid, "park_session")
+                if empty is not None:
+                    progress["persistent_state"] = empty
+                progress.update(kv_bytes=0, kv_placement=placement.as_dict(),
+                                kv_action="parking", kv_residency="parking")
+                return dict(status="ok", phase=phase, session_id=sid, epoch=hold.epoch,
+                            action="parking", **progress)
+            # Not an unparked resident KV: handled exactly like a synchronous park.
+            progress["kv_bytes"] = placement.moved_bytes
+            progress["kv_placement"] = placement.as_dict()
+        if phase == "IO_WAIT" and kv is not None and not background:
             # Bound to this hold's exact lease and epoch at entry and commit.
             placement = await kv.park_kv_to_host(sid, publication_guard=publication_guard)
             progress["kv_bytes"] = placement.moved_bytes
             progress["kv_placement"] = placement.as_dict()
+        if placement is not None:
             if placement.outcome in ("indeterminate", "stale"):
                 # Never launch explicit-state copies into a worker whose device
                 # completion is unknown, or on behalf of a lost incarnation.
@@ -136,8 +183,6 @@ async def _transition(sid, phase, hold, ticket=None):
                               else "STALE_EPOCH",
                               f"KV placement {placement.outcome}: {placement.reason}",
                               phase=phase, session_id=sid, progress=progress)
-        has_entries = getattr(store, "has_session_entries", None)
-        persistent_entries = has_entries(sid) if callable(has_entries) else True
         if ticket is not None and kv is not None and persistent_entries:
             # A delayed COMPUTE that names a park must not act on a successor:
             # check before any persistent restore; restore re-checks at commit.
@@ -208,6 +253,12 @@ async def _transition(sid, phase, hold, ticket=None):
                               "persistent state appeared during a lean COMPUTE",
                               phase=phase, session_id=sid, progress=progress)
             progress["persistent_state"] = empty
+        reader = getattr(kv, "background_park_outcome", None)
+        if phase == "COMPUTE" and presented is not None and callable(reader):
+            # Read after the restore, which waited for any background park.
+            outcome = reader(sid, presented.park_id)
+            if outcome is not None:
+                progress["kv_background_park"] = {"outcome": outcome[1], "reason": outcome[2]}
         hold.check()
         residency = await kv.phase_residency(sid) if kv is not None else "absent"
         hold.check()
