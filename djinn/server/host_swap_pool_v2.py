@@ -450,6 +450,25 @@ class HostSwapPool:
             self.swap_stream = None
             self.restore_stream = None
         
+        # Optional pre-pinned slab for parked KV (see pinned_kv_slab.py).
+        self._slab = None
+        self._slab_lease = None
+        self.slab_error = None
+        if os.environ.get("DJINN_KV_HOST_PREPIN") == "1" and torch.cuda.is_available():
+            try:
+                from .pinned_kv_slab import PinnedKVSlab
+                slab = PinnedKVSlab(self.pool_size_bytes,
+                                    streams=(self.swap_stream, self.restore_stream))
+                # Pinned for the worker's lifetime: charge it once, up front.
+                self._slab_lease = self._host_budget.retain(
+                    'kv-host-slab', 'kv_host_slab', [slab._base])
+                self._slab = slab
+                logger.info("Pre-pinned KV host slab: %.1f MiB", slab.capacity / 1024**2)
+            except Exception as error:  # reported, never silent
+                self.slab_error = f"{type(error).__name__}: {error}"
+                logger.error("Pre-pinned KV host slab unavailable; per-park pinned "
+                             "allocation remains in use: %s", self.slab_error)
+
         # Track swapped sessions
         self.swapped_sessions: Dict[str, SwapMapping] = {}
         
@@ -465,6 +484,8 @@ class HostSwapPool:
             "swap_rejections_memory": 0,  # Rejected due to memory limit
             "swap_rejections_count": 0,   # Rejected due to session limit
             "stale_cleanups": 0,          # Cleaned up stale swaps
+            "prepinned_parks": 0,         # parks served from the pre-pinned slab
+            "prepin_fallbacks": 0,        # slab enabled but no region fitted
         }
         
         logger.info(
@@ -694,8 +715,17 @@ class HostSwapPool:
                                  f"would exceed limit ({new_total_mb:.1f}MB > {self.pool_size_gb*1024:.0f}MB)")
                     _note_refusal(refusal, 'memory_limit')
                     return 0
+                region, region_offsets = None, None
+                if self._slab is not None:
+                    from .pinned_kv_slab import region_layout
+                    region_offsets, region_bytes = region_layout(list(_host_tensors(data_to_swap)))
+                    region = self._slab.allocate(region_bytes)
+                    if region is None:
+                        self.stats["prepin_fallbacks"] += 1
+                # A slab region is already charged by the slab lease; the park
+                # lease then only carries stream events and release ordering.
                 host_lease = self._host_budget.reserve(
-                    f'kv-swap:{session_id}', 'kv_swap', size_bytes)
+                    f'kv-swap:{session_id}', 'kv_swap', 0 if region is not None else size_bytes)
                 for stream in (self.swap_stream, self.restore_stream):
                     if stream is not None:
                         host_lease.record_event(stream)
@@ -722,7 +752,10 @@ class HostSwapPool:
                 nonlocal cuda_work_possible
                 cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
                 staged_sources.append(data)
-                cpu_buf = _allocate_host_kv_tensor(data)
+                if region is not None:
+                    cpu_buf = region.tensor_like(data, region_offsets[len(staged_destinations)])
+                else:
+                    cpu_buf = _allocate_host_kv_tensor(data)
                 staged_destinations.append(cpu_buf)
                 cpu_buf.copy_(data, non_blocking=True)
                 return cpu_buf
@@ -742,7 +775,7 @@ class HostSwapPool:
                     torch.cuda.current_stream().wait_event(swap_event)
             else:
                 cpu_data = _map_kv_tensors(data_to_swap, move_tensor_to_cpu)
-            host_lease.commit(_host_tensors(cpu_data))
+            host_lease.commit(() if region is not None else _host_tensors(cpu_data))
             # Bookkeeping before publication shares the rollback path.
             logger.info(
                 f"✅ Evicted KV to host: session_id={session_id[:12]}, "
@@ -783,6 +816,8 @@ class HostSwapPool:
             mapping.park_pending = managed  # managed parks stay pending until commit
             self.stats["swaps_performed"] += 1
             self.stats["total_swapped_bytes"] += size_bytes
+            if region is not None:
+                self.stats["prepinned_parks"] += 1
             self.stats["current_swapped_mb"] = self._reserved_mb()
             self.stats["max_concurrent_swapped_mb"] = max(
                 self.stats["max_concurrent_swapped_mb"], self.stats["current_swapped_mb"])

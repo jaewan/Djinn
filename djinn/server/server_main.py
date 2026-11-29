@@ -140,7 +140,16 @@ async def main():
             or os.environ.get('DJINN_EVAL_ALLOCATOR_BUDGET_PATH') is not None):
         from .allocator_budget import install_from_environment
         evaluation_budget = install_from_environment(worker_child=True)
-    
+
+    # A pre-pinned KV host slab is pinned when its pool is built; build it now
+    # so the first park does not pay for pinning the whole pool.
+    if os.environ.get('DJINN_KV_HOST_PREPIN') == '1':
+        from .host_swap_pool_v2 import get_swap_pool
+        prepin_pool = get_swap_pool(pool_size_gb=(args.host_swap_pool_gb
+                                                  if args.enable_semantic_scheduler else None))
+        logger.info("   KV host slab: %s", 'enabled' if prepin_pool._slab is not None
+                    else f'UNAVAILABLE ({prepin_pool.slab_error})')
+
     # Ring buffer configuration
     if args.ring_buffer:
         logger.info(f"   Ring Buffer: ENABLED")

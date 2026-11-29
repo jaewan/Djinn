@@ -54,3 +54,4 @@ tests/test_cuda_memory_snapshot.py
 tests/test_evaluation_allocator_budget.py
 tests/test_gpu_reservation.py
 tests/test_owned_phase_ticket_e2e.py
+tests/test_pinned_kv_slab.py
