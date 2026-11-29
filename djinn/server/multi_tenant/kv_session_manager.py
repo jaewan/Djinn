@@ -956,8 +956,15 @@ class KVSessionManager:
         return data
 
     def _estimate_size_bytes(self, data: Any) -> int:
-        """Recursively estimate tensor memory usage in bytes."""
+        """Recursively estimate tensor memory usage in bytes.
+
+        A kv_append prefix view holds its whole buffer (reserved append
+        capacity included), so count the backing storage, not just its tokens.
+        """
         if isinstance(data, torch.Tensor):
+            from djinn.server.kv_append import is_prefix_view
+            if is_prefix_view(data):
+                return data.untyped_storage().nbytes()
             return data.element_size() * data.numel()
         if isinstance(data, (list, tuple)):
             return sum(self._estimate_size_bytes(elem) for elem in data)

@@ -25,6 +25,18 @@ from djinn.server.server import _bind_session_kv, _request_private_session_kv
 from djinn.server.session_manager import SessionLeaseInvalid
 
 
+def _presents_without_copy(bound_cache, legacy):
+    """A legacy session tuple is presented as-is, or wrapped (no copy) in a
+    request-private DynamicCache carrying the append update."""
+    if bound_cache is legacy:
+        return True
+    from transformers.cache_utils import DynamicCache
+    return (type(bound_cache) is DynamicCache and len(bound_cache.key_cache) == len(legacy)
+            and all(bound_cache.key_cache[i] is pair[0] and bound_cache.value_cache[i] is pair[1]
+                    for i, pair in enumerate(legacy)))
+
+
+
 @pytest.fixture
 def model(request):
     device = getattr(request, "param", "cpu")
@@ -210,7 +222,14 @@ def test_cohort_snapshot_accepts_the_private_wrapper_without_copying_prefix(mode
 def test_legacy_tensor_pair_tuples_keep_the_read_only_prefix_contract(state):
     legacy = state.kv_cache.to_legacy_cache()
     state.kv_cache = legacy
-    assert bind(state)["past_key_values"] is legacy
+    snapshot = [tuple(t.clone() for t in pair) for pair in legacy]
+    private = bind(state)["past_key_values"]
+    assert _presents_without_copy(private, legacy)
+    if private is not legacy:
+        # An append through the private wrapper never writes the tuple's tensors.
+        layer = legacy[0][0]
+        private.update(torch.ones_like(layer[:, :, :1]), torch.ones_like(layer[:, :, :1]), 0)
+    assert all(torch.equal(t, s) for pair, snap in zip(legacy, snapshot) for t, s in zip(pair, snap))
 
 
 @pytest.mark.parametrize("kind", ["opaque", "outer_list", "mutable_layer", "subclass"])

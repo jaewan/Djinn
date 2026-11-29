@@ -9,6 +9,18 @@ from djinn.server.multi_tenant.kv_session_manager import KVSession, KVSessionMan
 from djinn.server.server import _bind_session_kv
 
 
+def _presents_without_copy(bound_cache, legacy):
+    """A legacy session tuple is presented as-is, or wrapped (no copy) in a
+    request-private DynamicCache carrying the append update."""
+    if bound_cache is legacy:
+        return True
+    from transformers.cache_utils import DynamicCache
+    return (type(bound_cache) is DynamicCache and len(bound_cache.key_cache) == len(legacy)
+            and all(bound_cache.key_cache[i] is pair[0] and bound_cache.value_cache[i] is pair[1]
+                    for i, pair in enumerate(legacy)))
+
+
+
 def bind(state, restore=False):
     return _bind_session_kv({'input_ids': 'same prompt'}, state, restore_attempted=restore)
 
@@ -31,7 +43,7 @@ def test_initial_cache_history_survives_loss_even_at_low_step_count():
     cache = ((torch.zeros(1, 1, 3, 2), torch.zeros(1, 1, 3, 2)),)
     state = KVSession('initial', 0, kv_cache=cache)
     assert state.had_authoritative_kv is True
-    assert bind(state)[0]['past_key_values'] is cache
+    assert _presents_without_copy(bind(state)[0]['past_key_values'], cache)
     state.kv_cache = None
     state.step_count = 0
     assert bind(state)[1]['code'] == 'SESSION_STATE_LOST'

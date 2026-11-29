@@ -337,7 +337,7 @@ async def test_real_server_keeps_publication_pending_then_commits_or_aborts(monk
         await asyncio.wait_for(entered.wait(), 5)
         assert 'pending' not in controller._session_shapes
         assert len(controller._pending_steps) == 1
-        _, _, next_kv_bytes = next(iter(controller._pending_steps.values()))
+        next_kv_bytes = next(iter(controller._pending_steps.values()))[2]
         # A same-sized follow-up prefill copies a complete eight-token image.
         assert next_kv_bytes >= 2 * 1 * 2 * 8 * 4 * 4
         assert controller.max_active_turn_workspace() > 0

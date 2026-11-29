@@ -405,6 +405,98 @@ def _kv_new_buffer_bytes(result, request_cache) -> int:
         return 0
 
 
+class _StepAdmission:
+    __slots__ = ("step_tokens", "step_context", "generation_steps", "batch_size",
+                 "step_kv", "next_tokens", "reservation_kwargs")
+
+    def __init__(self, **values):
+        for key, value in values.items():
+            setattr(self, key, value)
+
+
+def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
+                         fingerprint=None, device=0) -> "_StepAdmission":
+    """Admission arithmetic for one model step (pure apart from floor registration).
+
+    * KV: an exact replay of this request's cache updates (kv_append.growth_split):
+      the coexisting copy of a regrow (or a stock torch.cat image) is transient
+      and goes into required_bytes; only the net persistent change is admitted
+      as persistent_bytes. An in-place append costs neither.
+    * Workspace: the controller's estimate for this shape, raised to the model's
+      geometry floor (eager attention) and to a generation logits floor.
+    * Next turn: the forecast turn length (controller.next_turn_tokens) replayed
+      from the pre-step cache through this step, plus that turn's workspace,
+      is this session's own_turn_workspace.
+    """
+    from .kv_append import growth_split, kv_tokens
+    past = inputs.get('past_key_values')
+    step_tokens = _input_token_count(inputs)
+    step_context = kv_tokens(past)
+    gen_params = inputs.get('_generation_params') or {}
+    generation_steps = (gen_params.get('max_new_tokens', 50)
+                        if isinstance(gen_params, dict) and gen_params else 1)
+    ids = inputs.get('input_ids')
+    batch_size = int(ids.shape[0]) if getattr(ids, 'ndim', 0) == 2 else 1
+    step_kv = (growth_split(past, step_tokens, model=model, batch_size=batch_size,
+                            generation_steps=generation_steps)
+               if step_tokens else None)
+    register_floor = getattr(controller, 'register_workspace_floor', None)
+    if callable(register_floor) and fingerprint is not None:
+        from .workspace_floor import eager_workspace_floor_fn
+        floor_fn = eager_workspace_floor_fn(model)
+        if floor_fn is not None:
+            register_floor(fingerprint, floor_fn)
+    turn_forecast = getattr(controller, 'next_turn_tokens', None)
+    next_tokens = (turn_forecast(session_id, execution_phase, step_tokens, step_context)
+                   if callable(turn_forecast) else max(1, step_tokens))
+    estimate = getattr(controller, 'workspace_estimate', None)
+    required_workspace = (estimate(execution_phase, step_tokens, step_context)
+                          if callable(estimate) and step_tokens
+                          else controller.workspace_bytes(execution_phase))
+    if inputs.get('_generation_params'):
+        from .generation_workspace import generation_workspace_floor
+        known_logits = generation_workspace_floor(model, inputs, inputs['_generation_params'])
+        if known_logits is not None:
+            # A request-shaped lower bound prevents obvious full-logit
+            # underestimates, but cannot prove the total forward fits.
+            required_workspace = max(required_workspace, known_logits)
+    step_growth = None if step_kv is None else max(0, step_kv.persistent)
+    reservation_kwargs = dict(phase=execution_phase or "unknown",
+                              required_bytes=required_workspace
+                              + (0 if step_kv is None else step_kv.transient),
+                              device=device)
+    if step_growth and callable(estimate):
+        next_context = step_context + step_tokens + generation_steps - 1
+        reservation_kwargs.update(persistent_bytes=step_growth, session_id=session_id,
+                                  next_context=next_context)
+        # Conservative: a regrow in this step is counted again in the replay.
+        next_kv = growth_split(past, step_tokens + generation_steps - 1 + next_tokens,
+                               model=model, batch_size=batch_size)
+        if next_kv is not None:
+            reservation_kwargs['own_turn_workspace'] = (
+                estimate('prefill', next_tokens, next_context) + next_kv.peak)
+    return _StepAdmission(step_tokens=step_tokens, step_context=step_context,
+                          generation_steps=generation_steps, batch_size=batch_size,
+                          step_kv=step_kv, next_tokens=next_tokens,
+                          reservation_kwargs=reservation_kwargs)
+
+
+def _next_turn_kv(produced_kv, next_tokens, model=None, batch_size=1):
+    """KV profile of the session's forecast next turn from its produced cache.
+
+    The next forward receives a request-private wrapper with the append update
+    (a legacy tuple included), so replay it as that wrapper.
+    """
+    from .kv_append import bound_append, growth_split
+    probe = produced_kv
+    if not bound_append(produced_kv):
+        try:
+            probe = _request_private_session_kv(produced_kv)
+        except (TypeError, ValueError, ImportError):
+            probe = produced_kv
+    return growth_split(probe, max(1, int(next_tokens)), model=model, batch_size=batch_size)
+
+
 def _workspace_from_peak(measured_peak, forecast_growth):
     """Transient workspace to learn from a step that reserved KV separately.
 
@@ -437,15 +529,44 @@ def _request_private_session_kv(cache_obj, lend_append: bool = True):
     unknown mutable state. Models that directly write legacy prefix tensors are
     outside this read-only-prefix contract as well.
     """
-    if type(cache_obj) is tuple:
-        if all(type(pair) is tuple and len(pair) == 2
-               and all(torch.is_tensor(tensor) for tensor in pair)
-               for pair in cache_obj):
-            return cache_obj
-        raise TypeError("legacy session KV requires immutable tensor-pair tuples")
-
     import transformers
     from transformers.cache_utils import DynamicCache
+    from .kv_append import enabled as append_enabled
+
+    if type(cache_obj) is tuple:
+        if not all(type(pair) is tuple and len(pair) == 2
+                   and all(torch.is_tensor(tensor) for tensor in pair)
+                   for pair in cache_obj):
+            raise TypeError("legacy session KV requires immutable tensor-pair tuples")
+        if (not lend_append or not append_enabled() or not cache_obj
+                or transformers.__version__ != "4.44.2"):
+            return cache_obj
+        # A first prefill without a cache returns a legacy tuple (4.44.2
+        # return_legacy_cache), so the session's KV starts as one. Present it
+        # to the forward as a request-private DynamicCache with the append
+        # update (no copy): its first append copies into owned buffers (the
+        # stock cost), and the published candidate is then a DynamicCache
+        # whose later appends can go in place. Fill the lists and the
+        # seen-token counter before installing the update.
+        keys = [pair[0] for pair in cache_obj]
+        values = [pair[1] for pair in cache_obj]
+        lengths = set()
+        for key, value in zip(keys, values):
+            if (key.ndim != 4 or value.shape != key.shape
+                    or value.device != key.device or value.dtype != key.dtype):
+                # Only a [B, H, L, D] key/value layout is wrapped; any other
+                # legacy tuple keeps the previous read-only pass-through.
+                return cache_obj
+            lengths.add(key.shape[-2])
+        if len(lengths) != 1:
+            return cache_obj
+        private = DynamicCache()
+        private.key_cache = keys
+        private.value_cache = values
+        private._seen_tokens = lengths.pop()
+        from .kv_append import lend
+        lend(private)
+        return private
 
     if transformers.__version__ != "4.44.2" or type(cache_obj) is not DynamicCache:
         raise TypeError(
@@ -4715,11 +4836,12 @@ class DjinnServer:
 
         if isinstance(execution_result, dict):
             logger.debug(f"dict result keys: {list(execution_result.keys())}")
-            kv = (
-                execution_result.get('past_key_values')
-                or execution_result.get('past_key_value')
-                or execution_result.get('pkv')
-            )
+            # An empty DynamicCache is falsy; select by presence, not truth.
+            kv = None
+            for name in ('past_key_values', 'past_key_value', 'pkv'):
+                if execution_result.get(name) is not None:
+                    kv = execution_result[name]
+                    break
             if kv is not None:
                 logger.info(f"✅ Extracted past_key_values from dict: type={type(kv)}, shape={getattr(kv, 'shape', 'N/A')}")
             return kv
@@ -6056,55 +6178,19 @@ class DjinnServer:
                         )
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
-                        from .kv_append import growth_bytes as _kv_growth_bytes, kv_tokens as _kv_tokens
-                        step_tokens = _input_token_count(inputs)
-                        step_context = _kv_tokens(inputs.get('past_key_values'))
-                        gen_params = inputs.get('_generation_params') or {}
-                        generation_steps = (gen_params.get('max_new_tokens', 50)
-                                            if isinstance(gen_params, dict) and gen_params else 1)
-                        ids = inputs.get('input_ids')
-                        batch_size = int(ids.shape[0]) if getattr(ids, 'ndim', 0) == 2 else 1
-                        step_growth = _kv_growth_bytes(inputs.get('past_key_values'), step_tokens,
-                                                       model=model, batch_size=batch_size,
-                                                       generation_steps=generation_steps)
-                        prefill_forecast = getattr(controller, 'next_prefill_tokens', None)
-                        next_tokens = (prefill_forecast(session_id, execution_phase, step_tokens)
-                                       if callable(prefill_forecast) else max(1, step_tokens))
-                        if (step_tokens and step_growth is None and v1_hold is not None
+                        from .kv_append import kv_tokens as _kv_tokens
+                        plan = _plan_step_admission(controller, model, inputs, session_id,
+                                                    execution_phase, fingerprint, gpu_index)
+                        step_tokens, step_context = plan.step_tokens, plan.step_context
+                        step_kv, next_tokens = plan.step_kv, plan.next_tokens
+                        batch_size = plan.batch_size
+                        if (step_tokens and step_kv is None and v1_hold is not None
                                 and phase_alias in prefill_phases.union(decode_phases)
                                 and torch.cuda.is_available()):
                             raise _HbmSafetyRejection(self._v1_error(
                                 'RESOURCE_EXHAUSTED',
                                 'KV allocation geometry is unknown for this stateful request'))
-                        estimate = getattr(controller, 'workspace_estimate', None)
-                        required_workspace = (estimate(execution_phase, step_tokens, step_context)
-                                              if callable(estimate) and step_tokens
-                                              else controller.workspace_bytes(execution_phase))
-                        if inputs.get('_generation_params'):
-                            from .generation_workspace import generation_workspace_floor
-                            known_logits = generation_workspace_floor(
-                                model, inputs, inputs['_generation_params'])
-                            if known_logits is not None:
-                                # A request-shaped lower bound prevents obvious
-                                # full-logit underestimates, but cannot prove the
-                                # total forward fits. Never lower old high-water.
-                                required_workspace = max(required_workspace, known_logits)
-                        reservation_kwargs = dict(phase=execution_phase or "unknown",
-                                                  required_bytes=required_workspace, device=gpu_index)
-                        if step_growth and callable(estimate):
-                            # KV growth stays allocated: admit it as persistent so
-                            # resident sessions keep room for their next step.
-                            reservation_kwargs.update(persistent_bytes=step_growth,
-                                                      session_id=session_id,
-                                                      next_context=step_context + step_tokens
-                                                      + generation_steps - 1)
-                            next_kv = _kv_growth_bytes(
-                                inputs.get('past_key_values'),
-                                step_tokens + generation_steps - 1 + next_tokens,
-                                model=model, batch_size=batch_size)
-                            if next_kv is not None:
-                                reservation_kwargs['own_turn_workspace'] = (
-                                    required_workspace + next_kv)
+                        reservation_kwargs = plan.reservation_kwargs
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
                                 controller.reservation(**reservation_kwargs):
                             result, measured = await executor.execute_with_lazy_outputs(
@@ -6134,8 +6220,14 @@ class DjinnServer:
                             # shape reserves exactly the observed peak again.
                             # Whatever was live at the peak, the sum is covered;
                             # learning the whole peak would count KV twice.
+                            # Subtract only the KV live after the first forward:
+                            # a regrow in a later generation forward may not be
+                            # live at the measured peak, and subtracting it could
+                            # learn too little workspace for this shape.
                             observe_shape(execution_phase, step_tokens, step_context,
-                                          _workspace_from_peak(measured_peak, step_growth))
+                                          _workspace_from_peak(
+                                              measured_peak,
+                                              None if step_kv is None else step_kv.first))
                         else:
                             if measured_peak is not None:
                                 controller.observe_workspace(execution_phase, measured_peak)
@@ -6167,11 +6259,17 @@ class DjinnServer:
                                 and getattr(measured, 'success', True)):
                             produced_kv = self._extract_past_key_values(result)
                             if produced_kv is not None:
-                                next_kv = _kv_growth_bytes(produced_kv, next_tokens)
+                                # The next turn's KV cost from the produced cache.
+                                # The next forward receives a private wrapper with
+                                # the append update (a legacy tuple included), so
+                                # replay it as such.
+                                next_kv = _next_turn_kv(produced_kv, next_tokens, model, batch_size)
                                 provisional_controller = controller
                                 provisional_step = begin_step(
                                     session_id, execution_phase, step_tokens,
-                                    _kv_tokens(produced_kv), next_kv or 0)
+                                    _kv_tokens(produced_kv),
+                                    0 if next_kv is None else next_kv.peak,
+                                    next_tokens=next_tokens, step_context=step_context)
                         return result, measured
                 except GpuReservationRejected as rejection:
                     raise _HbmSafetyRejection(rejection.response()) from rejection
