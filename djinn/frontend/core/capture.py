@@ -34,7 +34,7 @@ from typing import Optional
 
 from ...common.async_local import AsyncLocal
 from ...core.graph_interface import Graph
-from .graph_builder import get_global_builder
+from .graph_builder import GraphBuilder, get_global_builder
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +67,8 @@ class CaptureContext:
     """
 
     def __init__(self):
-        self.builder = get_global_builder()
+        self.builder = None
+        self.prev_builder = None
         self.prev_root = None
         self.prev_active = False
         self.captured_root = None  # Store the captured root on exit
@@ -77,6 +78,12 @@ class CaptureContext:
         # Initialize runtime when user enters capture context
         from ...backend.runtime.initialization import _ensure_async_init
         _ensure_async_init()
+
+        # Each capture owns its mutable root. ContextVar inheritance otherwise
+        # shares the same GraphBuilder object between sibling asyncio tasks.
+        self.prev_builder = get_global_builder()
+        self.builder = GraphBuilder()
+        GraphBuilder._thread_local.builder = self.builder
         
         # Signal to factory interceptor that we're in capture mode
         self.prev_active = getattr(_capture_context, 'active', False)
@@ -117,7 +124,7 @@ class CaptureContext:
             # This preserves the captured graph at the top level
             if self.prev_active:
                 # We're in a nested context, restore parent
-                self.builder.root_tensor = self.prev_root
+                GraphBuilder._thread_local.builder = self.prev_builder
             # else: We're at top level, keep the captured root for get_graph()
 
         except Exception as e:

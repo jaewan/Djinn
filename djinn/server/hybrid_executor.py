@@ -49,6 +49,7 @@ import logging
 import contextlib
 import asyncio
 import torch
+import os
 import torch.nn as nn
 from typing import Dict, Any, List, Optional, Tuple, Union
 import time
@@ -196,9 +197,39 @@ def run_generation_loop(model, gpu_inputs: Dict[str, Any],
     unfinished = torch.ones(input_ids.shape[0], dtype=torch.bool,
                             device=input_ids.device)
 
+    # Cooperative revocation. Without it a request's total deadline means
+    # nothing for the case that motivated it: a 70B generation blocks its thread
+    # for the whole run (the H1 incident measured 648.5 s), so no timer fires and
+    # no cancellation is delivered until it finishes on its own. Checking here
+    # makes the enforcement granularity one decode step instead of one request.
+    #
+    # The docstring above rejects per-token Python branches on CUDA tensors
+    # because they synchronise every step. That objection does not apply to this
+    # one: the callable inspects a monotonic clock and a flag, never device
+    # state, so it costs no sync. `stop_on_eos` already establishes that a
+    # conditional break is acceptable when it must decide to stop.
+    revocation_check = generation_params.get('_revocation_check')
+    reuse_request_kv = os.environ.get('DJINN_REQUEST_KV_REUSE', '0') == '1'
+    private_request_cache = None
+
     generated_ids = []
     model_output = None
     for _step in range(max_new_tokens):
+        if revocation_check is not None:
+            revoked = revocation_check()
+            if revoked:
+                # Stop issuing new work. Already-issued work is not abandoned:
+                # the caller still joins its terminal fence, because no CUDA
+                # kernel can be cancelled once launched.
+                stop_reason = str(revoked)
+                break
+        if _step == 0 and reuse_request_kv:
+            from .request_kv_reuse import prepare_request_kv
+            prepared = prepare_request_kv(model, past_key_values,
+                input_ids.shape[-1], max_new_tokens, stop_on_eos=stop_on_eos)
+            if prepared is not past_key_values:
+                private_request_cache = prepared
+                past_key_values = prepared
         model_output = model(input_ids=input_ids, past_key_values=past_key_values,
                              use_cache=True, return_dict=True)
         logits = model_output.logits[:, -1:, :]
@@ -248,6 +279,9 @@ def run_generation_loop(model, gpu_inputs: Dict[str, Any],
             "work here.", eos_position, generated_tokens.shape[-1])
 
     n_gen = int(generated_tokens.shape[-1]) if generated_tokens.numel() else 0
+    if private_request_cache is not None and past_key_values is private_request_cache:
+        from .request_kv_reuse import finish_request_kv
+        past_key_values = finish_request_kv(private_request_cache)
     return {
         'generated_ids': generated_tokens,
         'past_key_values': past_key_values,
@@ -274,7 +308,8 @@ def _begin_cuda_allocator_window(device: int = 0) -> Optional[int]:
     if not torch.cuda.is_available():
         return None
     try:
-        baseline = int(torch.cuda.memory_allocated(device))
+        from .cuda_memory_snapshot import allocator_counters
+        baseline = allocator_counters(device).allocated
         torch.cuda.reset_peak_memory_stats(device)
         return baseline
     except Exception as exc:
@@ -289,7 +324,8 @@ def _end_cuda_allocator_window_mb(
     if baseline_bytes is None:
         return 0.0
     try:
-        peak_bytes = int(torch.cuda.max_memory_allocated(device))
+        from .cuda_memory_snapshot import allocator_counters
+        peak_bytes = allocator_counters(device).peak_allocated
     except Exception as exc:
         logger.debug("CUDA allocator peak telemetry unavailable: %s", exc)
         return 0.0
@@ -353,9 +389,6 @@ class HybridExecutor:
         self.stream_compute = torch.cuda.Stream() if torch.cuda.is_available() else None
         self.stream_transfer = torch.cuda.Stream() if torch.cuda.is_available() else None
         
-        # Model cache: avoid moving models to GPU repeatedly
-        self.model_cache = {}  # {model_id: gpu_model}
-        
         total_gpu_mb = 24000
         if torch.cuda.is_available():
             try:
@@ -375,7 +408,8 @@ class HybridExecutor:
                                         inputs: Dict[str, torch.Tensor],
                                         session_id: Optional[str] = None,
                                         return_lazy: bool = True,
-                                        execution_phase: Optional[str] = None) -> Union[torch.Tensor, List]:
+                                        execution_phase: Optional[str] = None,
+                                        compact_last_logits: bool = False) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -396,6 +430,10 @@ class HybridExecutor:
         Returns:
             RemoteRefs (or skeletonized structure) if return_lazy=True, else concrete tensors
         """
+        from .completion_safe_launch import (
+            GpuCompletionUnknown, offloop_launch_requested, run_completion_safe)
+        offloop_launch = offloop_launch_requested(model, inputs, return_lazy=return_lazy)
+        completion_joined = False
         start_time = time.perf_counter()
         timing_breakdown = {}
         # The server serializes this region with its process-wide GPU guard.
@@ -407,6 +445,8 @@ class HybridExecutor:
         event = None
         event_recorded = False
         exec_stream = None
+        compact_host_lease = None
+        compact_original_length = None
         
         try:
             phase_enum = self._resolve_phase(execution_phase, inputs)
@@ -416,6 +456,11 @@ class HybridExecutor:
             prepared_inputs = dict(self._prepare_inputs_for_phase(phase_enum, inputs))
             continuation_request = prepared_inputs.pop('_continuation', None)
             continuation_fingerprint = prepared_inputs.pop('_continuation_fingerprint', None)
+            continuation_publication_guard = prepared_inputs.pop(
+                '_continuation_publication_guard', contextlib.nullcontext)
+            continuation_capture_observer = prepared_inputs.pop(
+                '_continuation_capture_observer', None)
+            continuation_request_hold = prepared_inputs.pop('_continuation_request_hold', None)
             if continuation_request is not None:
                 from .continuation_contract import validate_request
                 from .continuation_executor import get_continuation_executor
@@ -484,85 +529,140 @@ class HybridExecutor:
                 # is latent; it becomes live the moment inputs arrive in pinned
                 # wire buffers. Order it explicitly rather than rely on that.
                 exec_stream.wait_stream(torch.cuda.current_stream())
-            event = torch.cuda.Event() if torch.cuda.is_available() else None
+            # Completion follows this placement, not GPU visibility on the
+            # host. Ring parameters may remain on CPU, so the owned execution
+            # stream is authoritative; without one use the VMU placement.
+            if exec_stream is not None:
+                cuda_device = exec_stream.device
+            else:
+                placement = torch.device(getattr(self.vmu, 'device', 'cpu'))
+                cuda_device = placement if placement.type == 'cuda' else None
+            event = torch.cuda.Event() if cuda_device is not None else None
 
             execution_output = None
             # Hooks are installed for the duration of the model call and removed
             # on every exit path: a leaked hook would silently alter every later
             # request that reuses this cached model.
             activation_session = ActivationSession(gpu_model, activation_directives)
-            with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
-                exec_start = time.perf_counter()
-                with activation_session, torch.no_grad():
-                    # OSDI FIX: Support token-by-token generation with KV cache tracking
-                    # For semantic scheduler, we need KV caches to be extracted and stored
-                    generation_params = gpu_inputs.pop('_generation_params', None)
-                    if continuation_request is not None:
-                        if generation_params or activation_directives:
-                            from .continuation_contract import ContinuationError
-                            raise ContinuationError('mixed generation/activation directives')
-                        execution_output, continuation_result = continuation_executor.execute(
-                            gpu_model, gpu_inputs, owner=session_id,
-                            fingerprint=continuation_fingerprint, request=continuation_request)
-                    elif generation_params and hasattr(gpu_model, 'generate'):
-                        # ✅ FIXED: Use forward loop instead of generate() to capture KV cache
-                        logger.info(f"🎯 Using token-by-token forward loop with params: {generation_params}")
-                        
-                        from .generation_projection import run_generation_with_projection
-                        execution_output = run_generation_with_projection(
-                            gpu_model, gpu_inputs, generation_params)
+            def launch():
+                nonlocal execution_output, continuation_result, prepared_output, event_recorded
+                nonlocal compact_host_lease, compact_original_length
+                with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
+                    exec_start = time.perf_counter()
+                    with activation_session, torch.no_grad():
+                        # OSDI FIX: Support token-by-token generation with KV cache tracking
+                        # For semantic scheduler, we need KV caches to be extracted and stored
+                        generation_params = gpu_inputs.pop('_generation_params', None)
+                        if continuation_request is not None:
+                            if generation_params or activation_directives:
+                                from .continuation_contract import ContinuationError
+                                raise ContinuationError('mixed generation/activation directives')
+                            execution_output, continuation_result = continuation_executor.execute(
+                                gpu_model, gpu_inputs, owner=session_id,
+                                fingerprint=continuation_fingerprint, request=continuation_request,
+                                defer_completion=True, request_hold=continuation_request_hold)
+                            if (continuation_capture_observer is not None
+                                    and continuation_result.get('op') == 'capture'):
+                                continuation_capture_observer(continuation_result['handle'])
+                        elif generation_params and hasattr(gpu_model, 'generate'):
+                            # ✅ FIXED: Use forward loop instead of generate() to capture KV cache
+                            logger.info(f"🎯 Using token-by-token forward loop with params: {generation_params}")
+
+                            from .generation_projection import run_generation_with_projection
+                            execution_output = run_generation_with_projection(
+                                gpu_model, gpu_inputs, generation_params)
+                        else:
+                            # Standard forward pass
+                            execution_output = gpu_model(**gpu_inputs)
+                    timing_breakdown['execution'] = (time.perf_counter() - exec_start) * 1000
+
+                    # TIER 3 OPTIMIZATION: Skip SRG analysis for decode phase (expensive and unnecessary)
+                    # Decode is a simple single-token operation with predictable memory pattern
+                    from djinn.core.types import ExecutionPhase
+                    if phase_enum == ExecutionPhase.LLM_DECODE:
+                        timing_breakdown['srg_analysis'] = 0.0
+                        logger.debug("Skipped SRG analysis for decode phase (optimization)")
                     else:
-                        # Standard forward pass
-                        execution_output = gpu_model(**gpu_inputs)
-                timing_breakdown['execution'] = (time.perf_counter() - exec_start) * 1000
+                        # ✅ Phase 3: Extract and analyze SRG for lifetime-based eviction (prefill only)
+                        try:
+                            from djinn.frontend.core.srg_view import build_srg_view
+                            srg_start = time.perf_counter()
+                            srg_nodes = build_srg_view(execution_output, max_nodes=1000)
 
-                # TIER 3 OPTIMIZATION: Skip SRG analysis for decode phase (expensive and unnecessary)
-                # Decode is a simple single-token operation with predictable memory pattern
-                from djinn.core.types import ExecutionPhase
-                if phase_enum == ExecutionPhase.LLM_DECODE:
-                    timing_breakdown['srg_analysis'] = 0.0
-                    logger.debug("Skipped SRG analysis for decode phase (optimization)")
-                else:
-                    # ✅ Phase 3: Extract and analyze SRG for lifetime-based eviction (prefill only)
-                    try:
-                        from djinn.frontend.core.srg_view import build_srg_view
-                        srg_start = time.perf_counter()
-                        srg_nodes = build_srg_view(execution_output, max_nodes=1000)
-                        
-                        # Analyze tensor lifetimes for eviction priority
-                        if self.phase_executor and self.phase_executor.lifetime_evictor and srg_nodes:
-                            # Build edges from DAG
-                            srg_edges = []
-                            for node in srg_nodes:
-                                node_id = node.get('id')
-                                for inp_id in node.get('input_ids', []):
-                                    srg_edges.append({
-                                        'source_id': inp_id,
-                                        'target_id': node_id,
-                                        'tensor_id': f"{inp_id}_{node_id}"
-                                    })
-                            
-                            self.phase_executor.lifetime_evictor.analyze_graph_lifetimes(srg_nodes, srg_edges)
-                            logger.debug(f"SRG lifetime analysis complete for {len(srg_nodes)} nodes")
-                        
-                        timing_breakdown['srg_analysis'] = (time.perf_counter() - srg_start) * 1000
-                    except Exception as e:
-                        logger.debug(f"SRG analysis error (non-critical): {e}")
+                            # Analyze tensor lifetimes for eviction priority
+                            if self.phase_executor and self.phase_executor.lifetime_evictor and srg_nodes:
+                                # Build edges from DAG
+                                srg_edges = []
+                                for node in srg_nodes:
+                                    node_id = node.get('id')
+                                    for inp_id in node.get('input_ids', []):
+                                        srg_edges.append({
+                                            'source_id': inp_id,
+                                            'target_id': node_id,
+                                            'tensor_id': f"{inp_id}_{node_id}"
+                                        })
 
-                skel_start = time.perf_counter()
-                if return_lazy:
-                    prepared_output = self._skeletonize(execution_output, session_id)
-                else:
-                    prepared_output = self._materialize_to_cpu(execution_output)
-                timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
+                                self.phase_executor.lifetime_evictor.analyze_graph_lifetimes(srg_nodes, srg_edges)
+                                logger.debug(f"SRG lifetime analysis complete for {len(srg_nodes)} nodes")
 
+                            timing_breakdown['srg_analysis'] = (time.perf_counter() - srg_start) * 1000
+                        except Exception as e:
+                            logger.debug(f"SRG analysis error (non-critical): {e}")
+
+                    skel_start = time.perf_counter()
+                    if return_lazy:
+                        prepared_output = self._skeletonize(execution_output, session_id)
+                    else:
+                        selected = (self._compact_logits_candidate(execution_output)
+                                    if compact_last_logits else None)
+                        if selected is None:
+                            prepared_output = self._materialize_to_cpu(execution_output)
+                        else:
+                            from djinn.backend.runtime.host_memory import get_host_memory_budget
+                            compact_original_length = int(selected.shape[1])
+                            nbytes = int(selected.shape[0] * selected.shape[2] * selected.element_size())
+                            compact_host_lease = get_host_memory_budget().reserve(
+                                'model_step', 'compact_model_output', nbytes)
+                            prepared_output = self._materialize_to_cpu(
+                                execution_output, compact_logits=selected)
+                            compact_host_lease.commit([prepared_output['logits']])
+                    timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
+
+                    if event:
+                        event.record(exec_stream)
+                        event_recorded = True
+
+            prepared_output = None
+            if offloop_launch:
+                # CUDA device/current stream are thread-local. The worker enters
+                # the captured device; launch enters this long-lived stream.
+
+                def complete():
+                    nonlocal completion_joined
+                    if cuda_device is not None:
+                        # Ring hooks issue H2D on auxiliary streams. Join the
+                        # whole selected device after success OR partial launch,
+                        # so abandoned lookahead copies are also terminal.
+                        torch.cuda.synchronize(cuda_device)
+                    completion_joined = True
+
+                await run_completion_safe(launch, complete, cuda_device=cuda_device)
+            else:
+                launch()
                 if event:
-                    event.record(exec_stream)
-                    event_recorded = True
-
+                    await loop.run_in_executor(None, event.synchronize)
             if event:
-                await loop.run_in_executor(None, event.synchronize)
                 torch.cuda.current_stream().wait_event(event)
+
+            if (continuation_executor is not None and continuation_result
+                    and continuation_result.get('op') in {'capture', 'capture_heads'}):
+                from .state_publication import StateCompletion
+                proof = (StateCompletion.from_event(event, event.device)
+                         if event is not None else StateCompletion.cpu())
+                with continuation_publication_guard():
+                    continuation_executor.finalize_capture(
+                        session_id, continuation_result['handle'], proof,
+                        request_hold=continuation_request_hold)
 
             cleanup_start = time.perf_counter()
             with self.vmu.lock:
@@ -588,6 +688,14 @@ class HybridExecutor:
                 activation_captures=activation_session.captures or None,
                 continuation=continuation_result,
             )
+            # Private producer proof for worker-side state publication. The
+            # existing execution fence has already been joined above; exposing
+            # it adds no event, synchronization or wire-visible metric.
+            metrics._state_completion_event = event if event_recorded else None
+            metrics._state_completion_device = (
+                exec_stream.device if exec_stream is not None else None)
+            metrics._compact_output_lease = compact_host_lease
+            metrics._compact_original_sequence_length = compact_original_length
 
             vmu_stats = self.vmu.get_stats()
             logger.info(
@@ -612,16 +720,58 @@ class HybridExecutor:
             return prepared_output, metrics
         
         except BaseException as e:
+            if isinstance(e, GpuCompletionUnknown):
+                # The helper quarantines all launch owners; outer reservation
+                # and placement exits retain their charges. Do not reset VMU or
+                # abort captured state while issued GPU work is unjoined.
+                from .completion_safe_launch import quarantine_if_completion_unknown
+                if compact_host_lease is not None:
+                    quarantine_if_completion_unknown((compact_host_lease, execution_output, prepared_output))
+                logger.critical("GPU completion unknown; worker restart required", exc_info=True)
+                raise
             # Ordinary forward/generation can fail after enqueuing reads but
             # before a block post-hook records slot completion. Finish issued
             # work before the caller releases the GPU guard: next-request
             # prefetch uses a different stream and may overwrite that slot.
             # This covers the selected execution stream, not failures during
             # earlier placement or recovery from a CUDA synchronization error.
-            if event_recorded:
-                event.synchronize()
-            elif exec_stream is not None:
-                exec_stream.synchronize()
+            if not completion_joined:
+                from .gpu_serialization import gpu_guard_owned_by_current_task
+                used_joined_helper = False
+                try:
+                    if exec_stream is not None and gpu_guard_owned_by_current_task():
+                        from .completion_safe_launch import join_inline_launch_error
+                        # Inline errors otherwise lack terminal-cleanup authority,
+                        # retaining traceback-owned tensors until cyclic GC. Join
+                        # the whole device (including auxiliary copy streams) while
+                        # admission/placement remain owned, just as off-loop does.
+                        device = exec_stream.device
+                        used_joined_helper = True
+                        await join_inline_launch_error(
+                            e, lambda: torch.cuda.synchronize(device), cuda_device=device)
+                        completion_joined = True
+                    elif event_recorded:
+                        event.synchronize()
+                    elif exec_stream is not None:
+                        exec_stream.synchronize()
+                except BaseException as fence_error:
+                    if compact_host_lease is not None:
+                        from .completion_safe_launch import (
+                            mark_gpu_completion_unknown, quarantine_if_completion_unknown)
+                        owners = (compact_host_lease, execution_output, prepared_output)
+                        if not quarantine_if_completion_unknown(owners):
+                            # The joined helper can propagate a later cancellation
+                            # only after completing its fence. Other fence errors
+                            # have unknown completion and retain their owners.
+                            if used_joined_helper and isinstance(fence_error, asyncio.CancelledError):
+                                compact_host_lease.release()
+                            else:
+                                mark_gpu_completion_unknown(fence_error, owners=owners)
+                    raise
+            if compact_host_lease is not None:
+                from .completion_safe_launch import quarantine_if_completion_unknown
+                if not quarantine_if_completion_unknown((compact_host_lease, execution_output, prepared_output)):
+                    compact_host_lease.release()
             if continuation_executor is not None:
                 if continuation_result and continuation_result.get('op') in {'capture', 'capture_heads'}:
                     continuation_executor.abort_capture(session_id, continuation_result['handle'])
@@ -814,11 +964,14 @@ class HybridExecutor:
             return 0
     
     def _ensure_model_on_gpu(self, model: nn.Module) -> nn.Module:
+        """Prepare the borrowed model's current placement without retaining it.
+
+        The model cache owns registration and retirement. A module can survive
+        a placement change, so its Python identity is not a placement lease and
+        cannot authorize an executor-side cache hit.
+        """
         if not torch.cuda.is_available():
             return model
-        model_id = id(model)
-        if model_id in self.model_cache:
-            return self.model_cache[model_id]
         gpu_model = model
         # A ring-streamed model must NOT be moved wholesale to the device: its
         # parameters are deliberately left on the host and are bound to ring
@@ -839,9 +992,9 @@ class HybridExecutor:
                 if buffer.device.type != 'cuda':
                     buffer.data = buffer.data.to(self.vmu.device)
             gpu_model.eval()
-            self.model_cache[model_id] = gpu_model
             return gpu_model
-        model_device = next(model.parameters()).device if list(model.parameters()) else None
+        first_parameter = next(model.parameters(), None)
+        model_device = first_parameter.device if first_parameter is not None else None
         if model_device is None or model_device.type != 'cuda':
             logger.info(f"Moving model from {model_device} to {self.vmu.device}...")
             for param in gpu_model.parameters():
@@ -849,8 +1002,12 @@ class HybridExecutor:
             for buffer in gpu_model.buffers():
                 buffer.data = buffer.data.to(self.vmu.device)
             gpu_model = gpu_model.to(self.vmu.device)
-        gpu_model.eval()
-        self.model_cache[model_id] = gpu_model
+        # Registered models are put in eval mode by the model cache and no worker
+        # path switches them to training. A root-level train() is still caught
+        # here in O(1); the full recursive eval() (~0.3 ms per request) runs only
+        # then, or on every call with DJINN_EXECUTOR_FULL_EVAL=1.
+        if gpu_model.training or os.environ.get('DJINN_EXECUTOR_FULL_EVAL') == '1':
+            gpu_model.eval()
         return gpu_model
 
     def _move_inputs_to_gpu(self, inputs: Dict[str, Any]) -> Dict[str, Any]:
@@ -869,13 +1026,35 @@ class HybridExecutor:
 
         return {key: _move(value) for key, value in inputs.items()}
 
-    def _materialize_to_cpu(self, output: Any) -> Any:
-        if not torch.cuda.is_available():
-            return output
+    @staticmethod
+    def _compact_logits_candidate(output):
+        """Select only an unambiguous native mapping's dense final logits row."""
+        if not isinstance(output, dict):
+            return None
+        if type(output) is not dict and not type(output).__module__.startswith('transformers.'):
+            return None
+        logits = output.get('logits')
+        if (not torch.is_tensor(logits) or logits.layout != torch.strided
+                or logits.ndim != 3 or logits.shape[0] != 1
+                or logits.shape[1] <= 1 or logits.shape[2] <= 0
+                or not logits[:, -1:, :].is_contiguous()
+                or logits.is_conj() or logits.is_neg()
+                or any(key != 'logits' and value is logits for key, value in output.items())):
+            return None
+        from djinn.core.dtype_registry import resolve_torch_dtype
+        if resolve_torch_dtype(str(logits.dtype)) is None:
+            return None
+        return logits
 
+    def _materialize_to_cpu(self, output: Any, *, compact_logits=None) -> Any:
         def _to_cpu(t: torch.Tensor) -> torch.Tensor:
             if t.device.type == 'cpu':
-                return t
+                # CPU model outputs can alias mutable parameters, inputs, or
+                # reusable scratch. Delivery owns a snapshot through the final
+                # socket write; keeping a borrowed tensor alive is insufficient.
+                return t.detach().clone()
+            # A device-to-host conversion already creates independent backing.
+            # execute_with_lazy_outputs joins the completion event before return.
             return t.to('cpu', non_blocking=True)
 
         if isinstance(output, torch.Tensor):
@@ -887,7 +1066,8 @@ class HybridExecutor:
                 # moving it D2H here only to launch an unsynchronized H2D copy
                 # in KVSessionManager created a cross-stream correctness race.
                 k: v if k in ("past_key_values", "past_key_value", "pkv")
-                else HybridExecutor._materialize_to_cpu(self, v)
+                else (_to_cpu(v[:, -1:, :]) if compact_logits is not None and k == 'logits' and v is compact_logits
+                      else HybridExecutor._materialize_to_cpu(self, v))
                 for k, v in output.items()
             }
             if type(output) is dict:
@@ -909,6 +1089,8 @@ class HybridExecutor:
             converted = [
                 HybridExecutor._materialize_to_cpu(self, v) for v in output
             ]
+            if isinstance(output, tuple) and hasattr(output, '_fields'):
+                return type(output)(*converted)
             return type(output)(converted)
         return output
     
@@ -1008,41 +1190,6 @@ class HybridExecutor:
                 pass
         return None
 
-    def _extract_kv_from_model(self, model: nn.Module) -> Optional[Any]:
-        """
-        Extract KV cache from model internals after generation.
-        
-        HuggingFace LLMs store KV cache in various ways:
-        - model.past_key_values (if explicitly stored)
-        - model.cache (for newer HF versions with DynamicCache)
-        - model._cache (private attribute)
-        """
-        try:
-            # Try public attributes first
-            if hasattr(model, 'past_key_values') and model.past_key_values is not None:
-                return model.past_key_values
-            if hasattr(model, 'cache') and model.cache is not None:
-                return model.cache
-            if hasattr(model, '_cache') and model._cache is not None:
-                return model._cache
-            
-            # Try model.decoder or similar (for encoder-decoder models)
-            if hasattr(model, 'decoder'):
-                decoder = model.decoder
-                if hasattr(decoder, 'cache') and decoder.cache is not None:
-                    return decoder.cache
-            
-            # Try model.model (HF models wrap actual model in .model)
-            if hasattr(model, 'model'):
-                inner_model = model.model
-                if hasattr(inner_model, 'cache') and inner_model.cache is not None:
-                    return inner_model.cache
-                if hasattr(inner_model, 'past_key_values'):
-                    return inner_model.past_key_values
-        except Exception as e:
-            logger.debug(f"Failed to extract KV cache from model: {e}")
-        
-        return None
 
     def _prepare_inputs_for_phase(self, phase: Optional[ExecutionPhase], inputs: Dict[str, Any]) -> Dict[str, Any]:
         # ``past_key_values`` makes a request incremental, but it does not imply

@@ -197,7 +197,7 @@ def _qwen2_projection_scope(model, generation_params: Mapping[str, Any]) -> Iter
             del model.__dict__[_CONTEXT_ATTRIBUTE]
 
 
-def run_generation_with_projection(
+def _run_generation_with_projection_impl(
     model,
     gpu_inputs: Dict[str, Any],
     generation_params: Mapping[str, Any],
@@ -212,3 +212,9 @@ def run_generation_with_projection(
         diagnostics = asdict(run.stats)
     result["generation_projection"] = diagnostics
     return result
+
+
+def run_generation_with_projection(model, gpu_inputs, generation_params):
+    from .qwen2_native_gqa import native_gqa_scope
+    with native_gqa_scope(model):
+        return _run_generation_with_projection_impl(model, gpu_inputs, generation_params)

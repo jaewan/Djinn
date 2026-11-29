@@ -21,7 +21,7 @@ SCHEMA = "djinn-source-preview/1"
 ROOTS = {"djinn", "tests", "scripts", "docs", "experiments", "OSDI_Evaluation", "Evaluation",
          "state_census", "requirements", ".github"}
 ROOT_FILES = {".gitignore", ".gitattributes", "pyproject.toml", "requirements.txt", "LICENSE", "LICENSE.md"}
-SUFFIXES = {".py", ".md", ".json", ".toml", ".yaml", ".yml", ".sh", ".txt", ".csv", ".svg", ".patch"}
+SUFFIXES = {".py", ".md", ".json", ".toml", ".yaml", ".yml", ".sh", ".txt", ".csv", ".svg", ".patch", ".sha256"}
 EXCLUDED = {"artifacts", "executed_source", "__pycache__", ".git", ".claude", ".pytest_cache",
             "run_logs", "oracle_runs", "results", "node_modules", "OSDI_Paper"}
 MAX_SOURCE_BYTES = 10 * 1024**2
@@ -34,6 +34,12 @@ SECRET_PATTERNS = (
 )
 ENTRYPOINTS = (
     "djinn.server.server", "djinn.server.continuation_executor", "djinn.server.model_turnover",
+    "djinn.server.server_main",
+    "djinn.frontend.core.remote_tensor_rpc", "djinn.frontend.core.remote_tensor_plan",
+    "djinn.server.remote_tensor_runtime", "djinn.server.remote_tensor_groups",
+    "djinn.server.remote_region_executor",
+    "OSDI_Evaluation.transformer_full.qualify",
+    "OSDI_Evaluation.transformer_full.audit_qualification",
     "OSDI_Evaluation.capacity_rebase.djinn_public_arm",
     "OSDI_Evaluation.resubmission_replay.whitebox_13b_actual.run",
     "OSDI_Evaluation.resubmission_replay.whitebox_13b_timing.run",

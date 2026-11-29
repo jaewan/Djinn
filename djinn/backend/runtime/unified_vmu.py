@@ -118,6 +118,27 @@ class MemorySegment:
         raise NotImplementedError
 
 
+def unique_tensor_bytes(tensors) -> int:
+    """Bytes of the distinct tensors in a name->tensor mapping.
+
+    Tied parameters (e.g. an output head tied to the input embedding) appear
+    under several state_dict names but share one storage view; Text placement
+    stores them once (see TextSegment._plan_weight_layout, same identity key),
+    so size estimates must count them once too. Non-tensors are ignored.
+    """
+    seen, total = set(), 0
+    for tensor in tensors.values():
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        key = (str(tensor.device), tensor.untyped_storage().data_ptr(),
+               tensor.storage_offset(), tuple(tensor.shape),
+               tuple(tensor.stride()), tensor.dtype)
+        if key not in seen:
+            seen.add(key)
+            total += tensor.numel() * tensor.element_size()
+    return total
+
+
 class TextSegment(MemorySegment):
     """
     Text Segment: Shared model weights (OS analogy: shared libraries).
@@ -128,9 +149,11 @@ class TextSegment(MemorySegment):
     - Loaded once, accessed by all users running that model
     """
 
-    def __init__(self, capacity: int, device: torch.device):
+    def __init__(self, capacity: int, device: torch.device, *, lazy_backing: bool = False):
         super().__init__("Text", capacity, device)
-        self.buffer = torch.zeros(capacity, dtype=torch.uint8, device=device)
+        self.buffer = None if lazy_backing else torch.zeros(
+            capacity, dtype=torch.uint8, device=device
+        )
         self.allocated_size = 0
         self.current_offset = 0  # Current allocation offset (bump pointer)
         # Bytes carved off the TAIL of the slab and handed to another owner
@@ -152,144 +175,132 @@ class TextSegment(MemorySegment):
         self.model_weights: Dict[str, Dict[str, any]] = {}  # model_id -> weight metadata
         self.loaded_models: Dict[str, torch.nn.Module] = {}  # model_id -> loaded model
         self.usage_count: Dict[str, int] = {}  # model_id -> reference count
+        self._registration_fence_error = None
+
+    @staticmethod
+    def _plan_weight_layout(state_dict):
+        """Pure layout shared by fit prediction and actual Text placement."""
+        def align(value, boundary):
+            return ((value + boundary - 1) // boundary) * boundary
+
+        layout, canonical, offsets = {}, {}, {}
+        cursor, max_alignment = 0, 1
+        for name, tensor in state_dict.items():
+            if not isinstance(name, str) or not isinstance(tensor, torch.Tensor):
+                raise TypeError("Text weights require string names and tensors")
+            if (tensor.layout != torch.strided or tensor.is_quantized
+                    or tensor.device.type not in {"cpu", "cuda"}):
+                raise ValueError(f"unsupported Text tensor layout/device for {name!r}")
+            size = tensor.numel() * tensor.element_size()
+            boundary = tensor.element_size()
+            max_alignment = max(max_alignment, boundary)
+            key = (str(tensor.device), tensor.untyped_storage().data_ptr(),
+                   tensor.storage_offset(), tuple(tensor.shape),
+                   tuple(tensor.stride()), tensor.dtype)
+            if key in offsets:
+                offset = offsets[key]
+            else:
+                offset = align(cursor, boundary)
+                offsets[key], canonical[key] = offset, name
+                cursor = offset + size
+            layout[name] = (tensor, key, offset, size)
+
+        return layout, canonical, cursor, max_alignment
+
+    def model_fit(self, model_id: str, state_dict: Dict[str, torch.Tensor]) -> Dict:
+        """Snapshot exact bump-allocator fit; does not reserve or reclaim bytes.
+
+        Revalidation in load_model_weights remains authoritative after a racing
+        registration/tail reservation. This reports Text fit, never workspace fit.
+        """
+        _layout, _canonical, size, alignment = self._plan_weight_layout(state_dict)
+        with self.lock:
+            if self._registration_fence_error is not None:
+                raise RuntimeError("Text segment refused after an uncompleted registration fence") from self._registration_fence_error
+            reused = model_id in self.loaded_models
+            base = ((self.current_offset + alignment - 1) // alignment) * alignment
+            required = 0 if reused else base + size - self.current_offset
+            available = max(0, self.usable_capacity - self.current_offset)
+            return dict(fits=reused or required <= available, reused=reused,
+                        required_bytes=required, available_bytes=available,
+                        current_offset=self.current_offset, usable_capacity=self.usable_capacity)
 
     def load_model_weights(self, model_id: str, state_dict: Dict[str, torch.Tensor]) -> bool:
-        """
-        Load model weights into the Text Segment.
+        """Publish a fully copied, aligned Text image as one transaction.
 
-        Args:
-            model_id: Unique model identifier
-            state_dict: Model state dictionary
-
-        Returns:
-            True if loaded successfully, False if already loaded
+        Layout and capacity are validated before any copy. The bump pointer and
+        public model maps change only on success. A failed CUDA copy is drained
+        before releasing the allocator lock so its unpublished bytes cannot race
+        the next allocation. Published regions remain bump-only on unload.
         """
+        layout, canonical, cursor, max_alignment = self._plan_weight_layout(state_dict)
+
         with self.lock:
+            if self._registration_fence_error is not None:
+                raise RuntimeError("Text segment refused after an uncompleted registration fence") from self._registration_fence_error
             if model_id in self.loaded_models:
                 self.usage_count[model_id] += 1
-                logger.debug(f"Model {model_id} already loaded, refcount: {self.usage_count[model_id]}")
                 return False
+            base_offset = ((self.current_offset + max_alignment - 1) // max_alignment) * max_alignment
+            end_offset = base_offset + cursor
+            if end_offset > self.usable_capacity:
+                raise RuntimeError(
+                    f"Text Segment out of memory: {end_offset} > {self.usable_capacity} "
+                    "including dtype alignment padding"
+                )
+            weight_buffer = self._ensure_buffer_locked()[base_offset:end_offset]
+            param_views, param_metadata = {}, {}
+            # Construct every typed view before copying even the first tensor.
+            for name, (tensor, key, offset, size) in layout.items():
+                param_views[name] = weight_buffer[offset:offset + size].view(tensor.dtype).view(tensor.shape)
+                metadata = dict(offset=offset, bytes=size, shape=list(tensor.shape), dtype=str(tensor.dtype))
+                if canonical[key] != name:
+                    metadata['tied_to'] = canonical[key]
+                param_metadata[name] = metadata
 
-            # Tied-weight dedup: a tied parameter (e.g. distilgpt2 wte == lm_head)
-            # is one Parameter object appearing under multiple state_dict keys, so
-            # sizing per-key stores its bytes twice (~31% of the Text footprint for
-            # distilgpt2). Key each tensor by its underlying storage identity and
-            # count each distinct storage once. Sharing happens ONLY when the bytes
-            # are provably identical, so correctness is preserved by construction.
-            # (Mirrors how WeightNameRegistry._detect_tied_weights collapses
-            # aliases.) stride() is part of the key: the alias is bound as a
-            # contiguous view (weight_buffer[...].view(shape) below), so two
-            # entries sharing storage/offset/shape/dtype but differing in stride
-            # (e.g. a tensor and a transposed view) must NOT collapse to one
-            # contiguous copy -- that would reorder the aliased tensor's elements.
-            def _storage_key(t):
-                st = t.untyped_storage()
-                return (st.data_ptr(), t.storage_offset(), tuple(t.shape),
-                        tuple(t.stride()), t.dtype)
-
-            canonical_for_storage = {}
-            for _name, _t in state_dict.items():
-                canonical_for_storage.setdefault(_storage_key(_t), _name)
-            unique_names = set(canonical_for_storage.values())
-            total_bytes = sum(
-                state_dict[n].numel() * state_dict[n].element_size()
-                for n in unique_names
-            )
-
-            if total_bytes > self.capacity:
-                raise RuntimeError(f"Model {model_id} requires {total_bytes} bytes, exceeds Text Segment capacity")
-
-            logger.info(f"Allocating {total_bytes / 1024**2:.1f}MB in Text Segment for model {model_id}")
-
-            base_offset = self.allocate(total_bytes, torch.uint8, f"{model_id}_weights")
-
-        # Create weight buffer view (outside lock to avoid deadlock)
-        if base_offset + total_bytes > self.buffer.shape[0]:
-            raise RuntimeError(f"Allocation exceeds buffer size: {base_offset + total_bytes} > {self.buffer.shape[0]}")
-        weight_buffer = self.slab[base_offset:base_offset + total_bytes]
-
-        current_offset = 0
-        param_views = {}
-        param_metadata = {}
-        # Maps a storage identity to the slab offset its (canonical) copy occupies,
-        # so tied aliases bind a view over the same region instead of a 2nd copy.
-        offset_for_storage = {}
-
-        # Guard on THIS segment's own device, not global CUDA availability: a
-        # CPU-device segment (e.g. every CPU-only unit test, or a real
-        # CPU-fallback deployment) has no CUDA stream to create even on a
-        # machine where torch.cuda.is_available() is True for OTHER devices.
-        copy_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
-
-        for param_name, tensor in state_dict.items():
-            param_bytes = tensor.numel() * tensor.element_size()
-
-            # Tied alias: reuse the canonical copy's region; do not allocate or
-            # advance current_offset. Both names end up as views over one copy.
-            key = _storage_key(tensor)
-            prior_offset = offset_for_storage.get(key)
-            if prior_offset is not None:
-                shared_view = weight_buffer[prior_offset:prior_offset + param_bytes]
-                param_views[param_name] = shared_view.view(tensor.dtype).view(tensor.shape)
-                param_metadata[param_name] = {
-                    'offset': prior_offset,
-                    'bytes': param_bytes,
-                    'shape': list(tensor.shape),
-                    'dtype': str(tensor.dtype),
-                    'tied_to': canonical_for_storage[key],
-                }
-                continue
-
-            param_view = weight_buffer[current_offset:current_offset + param_bytes]
-            param_views[param_name] = param_view.view(tensor.dtype).view(tensor.shape)
-
-            # Copy weights into VMU using pinned memory + async stream when available
-            tensor_cpu = tensor.detach().contiguous()
-            if tensor_cpu.device.type != 'cpu':
-                tensor_cpu = tensor_cpu.to('cpu')
-            if hasattr(tensor_cpu, 'pin_memory') and not getattr(tensor_cpu, 'is_pinned', lambda: False)():
-                try:
-                    tensor_cpu = tensor_cpu.pin_memory()
-                except RuntimeError:
-                    pass
-
-            target = param_views[param_name]
+            copy_stream = torch.cuda.Stream(device=self.device) if self.device.type == "cuda" else None
             if copy_stream is not None:
-                with torch.cuda.stream(copy_stream):
-                    target.copy_(tensor_cpu, non_blocking=True)
-            else:
-                target.copy_(tensor_cpu.to(self.device))
+                copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+            try:
+                with torch.no_grad():
+                    for name, (tensor, key, _offset, _size) in layout.items():
+                        if canonical[key] != name:
+                            continue
+                        source = tensor.detach().contiguous()
+                        if copy_stream is not None:
+                            if source.device.type != 'cpu':
+                                source = source.to('cpu')
+                            if not source.is_pinned():
+                                source = source.pin_memory()
+                            with torch.cuda.stream(copy_stream):
+                                param_views[name].copy_(source, non_blocking=True)
+                        else:
+                            param_views[name].copy_(source.to(self.device))
+            finally:
+                # Publication can be consumed on another host thread/stream.
+                # Cold registration pays one completion fence, never a per-weight
+                # fence, and failures cannot release a still-writing region.
+                if copy_stream is not None:
+                    try:
+                        copy_stream.synchronize()
+                    except BaseException as error:
+                        # Completion is unknown. Never reuse this slab region.
+                        self._registration_fence_error = error
+                        raise
 
-            param_metadata[param_name] = {
-                'offset': current_offset,
-                'bytes': param_bytes,
-                'shape': list(tensor.shape),
-                'dtype': str(tensor.dtype)
-            }
-
-            # Record this canonical copy's region so tied aliases can reuse it.
-            offset_for_storage[key] = current_offset
-            current_offset += param_bytes
-
-        if copy_stream is not None:
-            torch.cuda.current_stream(self.device).wait_stream(copy_stream)
-
-        with self.lock:
+            consumed_bytes = end_offset - self.current_offset
+            self.current_offset = end_offset
+            self.allocated_size = max(self.allocated_size, end_offset)
             self.loaded_models[model_id] = {
-                'weight_buffer': weight_buffer,
-                'param_views': param_views,
-                'param_metadata': param_metadata,
-                'base_offset': base_offset,
-                'total_bytes': total_bytes
+                'weight_buffer': weight_buffer, 'param_views': param_views,
+                'param_metadata': param_metadata, 'base_offset': base_offset,
+                'total_bytes': cursor, 'allocated_bytes': consumed_bytes,
             }
             self.usage_count[model_id] = 1
             self.model_weights[model_id] = {
-                'state_dict_keys': list(state_dict.keys()),
-                'total_bytes': total_bytes,
-                'tensor_count': len(state_dict)
+                'state_dict_keys': list(state_dict), 'total_bytes': cursor,
+                'allocated_bytes': consumed_bytes, 'tensor_count': len(state_dict),
             }
-
-            logger.info(f"✅ Model {model_id} loaded into Text Segment: {total_bytes / 1024**2:.1f}MB")
             return True
 
     def get_model(self, model_id: str) -> Optional[torch.nn.Module]:
@@ -327,7 +338,20 @@ class TextSegment(MemorySegment):
 
     @property
     def slab(self):
-        """Get the slab buffer."""
+        """Get the slab buffer, materializing demand-allocated backing."""
+        with self.lock:
+            return self._ensure_buffer_locked()
+
+    def _ensure_buffer_locked(self):
+        """Materialize Text backing while the segment lock is held."""
+        if self.buffer is None:
+            self.buffer = torch.zeros(
+                self.capacity, dtype=torch.uint8, device=self.device
+            )
+            logger.info(
+                "Lazy allocated Text Segment buffer: %.1f MB on %s",
+                self.capacity / 1024**2, self.device,
+            )
         return self.buffer
 
     @property
@@ -348,8 +372,7 @@ class TextSegment(MemorySegment):
         with self.lock:
             if size_bytes <= 0:
                 raise ValueError("tail reservation must be positive")
-            if self.buffer is None:
-                self.buffer = torch.zeros(self.capacity, dtype=torch.uint8, device=self.device)
+            self._ensure_buffer_locked()
             available = self.usable_capacity - self.current_offset
             if size_bytes > available:
                 raise RuntimeError(
@@ -398,10 +421,7 @@ class TextSegment(MemorySegment):
             Offset in slab
         """
         # Lazy buffer allocation
-        if self.buffer is None:
-            # Allocate buffer on demand
-            self.buffer = torch.zeros(self.capacity, dtype=torch.uint8, device=self.device)
-            logger.info(f"✅ Lazy allocated Text Segment buffer: {self.capacity / 1024**2:.1f}MB on {self.device}")
+        self._ensure_buffer_locked()
 
         # Align allocation
         aligned_size = self._align_size(size_bytes, dtype)
@@ -431,6 +451,8 @@ class TextSegment(MemorySegment):
             return {
                 'segment_name': self.name,
                 'capacity_bytes': self.capacity,
+                'backing_bytes': (0 if self.buffer is None
+                                  else self.buffer.untyped_storage().nbytes()),
                 'loaded_bytes': total_loaded_bytes,
                 'free_bytes': self.capacity - owned_bytes,
                 'owned_bytes': owned_bytes,
@@ -565,9 +587,17 @@ class DataSegment(MemorySegment):
         corruption (a racecheck/synccheck hazard). We therefore issue a GPU
         synchronization *before* the arena becomes reusable, while still holding
         ``self.lock`` so no concurrent ``reserve_arena`` can grab the region
-        during the drain. If a per-session CUDA stream is supplied we drain just
-        that stream; otherwise we fall back to a device-wide barrier.
+        during the drain.
+
+        ``stream`` is refused rather than honoured: session work spans several
+        streams (compute, transfer, per-request exec, ring-hook auxiliary), so
+        draining any single one would let the others run into an arena that is
+        about to be reusable. See ``UnifiedVMU.free_session_data``.
         """
+        if stream is not None:
+            raise ValueError(
+                "free_session only supports a device-wide barrier; session work "
+                "is not confined to one stream")
         with self.lock:
             if session_id not in self.sessions:
                 return False
@@ -578,10 +608,7 @@ class DataSegment(MemorySegment):
             # on a machine where torch.cuda.is_available() is True for OTHER
             # devices; torch.cuda.synchronize(cpu_device) raises ValueError.
             if self.device.type == "cuda":
-                if stream is not None:
-                    stream.synchronize()
-                else:
-                    torch.cuda.synchronize(self.device)
+                torch.cuda.synchronize(self.device)
 
             arena = self.sessions.pop(session_id, None)
             if arena is None:
@@ -856,15 +883,15 @@ class UnifiedVMU:
         data_capacity = int(safe_capacity * data_ratio)
         stack_capacity = int(safe_capacity * stack_ratio)
 
-        # Explicit pre-check: the Text slab is allocated eagerly (TextSegment's
-        # torch.zeros); Data/Stack lazily. On a shared GPU where safe_capacity was
-        # derived from mem_get_info, report a shortfall up front with a clear
-        # message instead of dying inside torch.zeros with an opaque CUDA OOM.
+        # Validate the aggregate declared segment capacity against current
+        # driver headroom. Text is eager in the default profile and demand
+        # allocated when configured; Data and Stack are demand allocated. This
+        # check prevents either policy from advertising an impossible VMU.
         required_bytes = text_capacity + data_capacity + stack_capacity
         if required_bytes > free_memory:
             raise RuntimeError(
-                f"VMU will not fit on cuda:{device_id}: needs "
-                f"{required_bytes / 1024**3:.1f} GB for its Text/Data/Stack slabs "
+                f"VMU will not fit on cuda:{device_id}: declares "
+                f"{required_bytes / 1024**3:.1f} GB across Text/Data/Stack "
                 f"but only {free_memory / 1024**3:.1f} GB is free "
                 f"(total={total_memory / 1024**3:.1f} GB, held by other "
                 f"allocations={reserved / 1024**3:.1f} GB)."
@@ -901,7 +928,14 @@ class UnifiedVMU:
         try:
             # Note: Ring buffer is handled via RingBufferModelCache in server-side caching
             # VMU always uses standard TextSegment; ring buffer wraps it at model cache level
-            self.text_segment = TextSegment(text_capacity, self.device)
+            # Keep the legacy construction shape for the default profile; a
+            # few integrations replace TextSegment with a two-argument factory.
+            if config.lazy_text_backing:
+                self.text_segment = TextSegment(
+                    text_capacity, self.device, lazy_backing=True
+                )
+            else:
+                self.text_segment = TextSegment(text_capacity, self.device)
             self.data_segment = DataSegment(data_capacity, self.device)
             self.stack_segment = StackSegment(stack_capacity, self.device)
             logger.info("✅ All Segmented VMU initialized successfully")
@@ -958,11 +992,11 @@ class UnifiedVMU:
     # Host (pinned) tier
     # ------------------------------------------------------------------
     def register_host_pool(self, name: str, nbytes: int) -> None:
-        """Declare a pinned-host allocation against the VMU's host tier.
+        """Declare a configured host-pool capacity, not allocated memory.
 
         Registration is declarative: the VMU does not own or allocate host
-        memory, it accounts for it so that device and host budgets are visible
-        in one place. Re-registering the same name replaces its size.
+        memory. Actual participating payload reservations are reported by the
+        shared host_memory ledger. Re-registering replaces the declared capacity.
         """
         if nbytes < 0:
             raise ValueError("host pool size must be non-negative")
@@ -980,6 +1014,7 @@ class UnifiedVMU:
 
     @property
     def host_reserved_bytes(self) -> int:
+        """Compatibility sum of declared pool capacities; not live backing."""
         with self._host_lock:
             return sum(self._host_pools.values())
 
@@ -1029,17 +1064,60 @@ class UnifiedVMU:
         """Get a view of session data from the Data Segment."""
         return self.data_segment.get_session_view(session_id, offset, size, dtype)
 
-    def free_session_data(self, session_id: str, stream: Optional["torch.cuda.Stream"] = None) -> bool:
+    def protect_session_data(self, session_id: str, authority: object) -> None:
+        """Require the exact lifetime authority for a protected arena release."""
+        protected = getattr(self, "_protected_session_data", None)
+        if protected is None:
+            protected = self._protected_session_data = {}
+        current = protected.get(session_id)
+        if current is not None and current is not authority:
+            raise RuntimeError("session arena already has a different lifetime authority")
+        protected[session_id] = authority
+
+    def free_session_data(
+        self, session_id: str, stream: Optional["torch.cuda.Stream"] = None,
+        *, authority: object = None,
+    ) -> bool:
         """Free all data for a session.
 
-        WS-1c/M9: forwards an optional per-session CUDA stream to
-        ``DataSegment.free_session`` so in-flight kernels are drained before the
-        arena is reclaimed. With ``stream=None`` a device-wide synchronize is
-        used as the conservative barrier. Callers on the lease-expiry/recovery
-        path (SessionManager.kill_session) rely on this barrier to prevent
-        cross-session arena reuse corruption.
+        A device-wide synchronize is the barrier, and ``stream`` is refused.
+
+        WS-1c/M9 originally offered a per-session stream so only that stream
+        need drain. That is unsound in this runtime: work touching a session
+        arena is issued on several streams -- ``stream_compute`` and
+        ``stream_transfer``, a per-request ``exec_stream``, and ring weight
+        hooks that issue H2D on auxiliary streams -- and no session owns a
+        single one of them. Draining one stream would leave the others running
+        into an arena about to be handed to its next owner, which is the H1
+        hazard. ``hybrid_executor`` reached the same conclusion independently
+        and joins the whole device in its own terminal fence.
+
+        No caller has ever passed ``stream``. The parameter is kept so that
+        passing it fails loudly rather than being silently ignored, because the
+        failure it invites -- someone "optimizing" the device barrier into a
+        stream barrier -- reintroduces cross-session corruption that testing is
+        unlikely to catch.
+
+        The barrier is also not by itself sufficient. It fences work already
+        issued; nothing stops a still-live request from issuing more after it
+        returns. Preventing that is the lifetime authority's job: this call is
+        reached only once every exact resource borrow has been released, and
+        ``authority`` proves the caller is the coordinator that established it.
         """
-        return self.data_segment.free_session(session_id, stream=stream)
+        if stream is not None:
+            raise ValueError(
+                "free_session_data does not accept a per-session stream: session "
+                "work spans compute, transfer, per-request and ring-hook streams, "
+                "so only a device-wide barrier is sound here")
+        protected = getattr(self, "_protected_session_data", {})
+        expected = protected.get(session_id)
+        if expected is not None and authority is not expected:
+            raise RuntimeError(
+                "REQUEST_LIFETIME_ARENA_PROTECTED: exact cleanup authority required")
+        freed = self.data_segment.free_session(session_id)
+        if expected is not None:
+            protected.pop(session_id, None)
+        return freed
 
     # Stack Slab API
     def allocate_volatile(self, size_bytes: int, name: str = "") -> Tuple[int, torch.Tensor]:
@@ -1156,54 +1234,6 @@ class UnifiedVMU:
             logger.debug(f"✅ DMA transfer complete: {total_size} bytes to {segment.name} Segment")
             return target_offset
     
-    # ✅ PHASE 2 COMPLETE: Legacy methods removed
-    # All callsites migrated to new API:
-    # - malloc_persistent() → allocate_session_data()
-    # - malloc_volatile() → allocate_volatile()
-        new_offset = aligned_start + size
-        
-        if new_offset >= self.slab_capacity:
-            used_persistent = self.persistent_watermark / 1024**3
-            used_volatile = (self.current_offset - self.persistent_watermark) / 1024**3
-            available = self.slab_capacity / 1024**3
-            raise RuntimeError(
-                f"Volatile memory exhausted: "
-                f"requested {size / 1024**3:.2f}GB, "
-                f"used (persistent={used_persistent:.2f}GB, volatile={used_volatile:.2f}GB) / "
-                f"available={available:.2f}GB"
-            )
-        
-        # Update offset
-        self.current_offset = new_offset
-        
-        # Track allocation
-        alloc_id = self.allocation_counter
-        self.allocation_counter += 1
-        self.allocations[alloc_id] = AllocationProfile(
-            start_offset=aligned_start,
-            size_bytes=size,
-            dtype=dtype,
-            persistent=False,
-            name=name
-        )
-        
-        # Update stats
-        self.stats['volatile_allocated_bytes'] = (
-            self.current_offset - self.persistent_watermark
-        )
-        self.stats['allocation_count'] += 1
-        self.stats['max_current_offset'] = max(
-            self.stats['max_current_offset'],
-            self.current_offset
-        )
-        
-        logger.debug(
-            f"Volatile allocation: {name} @ {aligned_start / 1024**2:.1f}MB, "
-            f"size={size / 1024**2:.1f}MB, offset={self.current_offset / 1024**2:.1f}MB"
-        )
-        
-        return aligned_start
-    
     def reset_volatile(self) -> None:
         """
         LEGACY API: Reset Stack Slab (backward compatibility).
@@ -1214,118 +1244,18 @@ class UnifiedVMU:
         logger.warning("⚠️  reset_volatile() is deprecated. Use reset_stack() instead.")
         self.reset_stack()
 
-    def _recv_exact(self, sock: socket.socket, buf) -> None:
-        """
-        Reliable TCP read helper that handles partial receives.
-
-        Args:
-            sock: TCP socket to read from
-            buf: Buffer to read into (must be writable)
-
-        Raises:
-            ConnectionError: If connection is closed during read
-        """
-        view = memoryview(buf)
-        while len(view) > 0:
-            n = sock.recv_into(view)
-            if n == 0:
-                raise ConnectionError("Unexpected EOF during DMA read")
-            view = view[n:]
-
     def write_from_socket(self, sock: socket.socket, total_size: int,
-                         is_persistent: bool = False) -> int:
+                          is_persistent: bool = False) -> int:
+        """Refuse the obsolete flat-slab API before reading or allocating.
+
+        Segmented VMU has no global slab watermark. Use write_to_segment with
+        an explicit segment and, for session data, the exact session owner.
         """
-        Reads network data -> CPU staging -> GPU slab with DMA synchronization.
+        raise NotImplementedError(
+            "Flat-slab write_from_socket is unsupported by segmented VMU; "
+            "use write_to_segment with an explicit segment and session owner"
+        )
 
-        Implements the v2.3.15 DMA pipeline:
-        1. Pre-flight OOM check
-        2. Chunked DMA with proper synchronization
-        3. Memory barrier to prevent data corruption
-
-        Args:
-            sock: TCP socket to read from
-            total_size: Total bytes to transfer
-            is_persistent: Whether this is persistent allocation (moves watermark)
-
-        Returns:
-            GPU offset where data was written
-
-        Raises:
-            MemoryError: If allocation would exceed slab capacity
-        """
-        with self.lock:
-            # 1. Pre-Flight OOM Check
-            base_ptr = self.persistent_watermark if is_persistent else self.current_offset
-
-            # Align start address to 256-byte boundary
-            gpu_start = (base_ptr + self.alignment - 1) & ~(self.alignment - 1)
-
-            if gpu_start + total_size > self.slab_capacity:
-                used = self.persistent_watermark / 1024**3
-                available = self.slab_capacity / 1024**3
-                requested = total_size / 1024**3
-                raise MemoryError(
-                    f"Slab OOM during DMA: "
-                    f"requested {requested:.2f}GB, "
-                    f"used {used:.2f}GB / available {available:.2f}GB"
-                )
-
-            # 2. Chunked DMA Pipeline
-            bytes_received = 0
-            chunk_cap = self.staging_size  # 32MB chunks
-
-            # Get CUDA stream for synchronization
-            stream = torch.cuda.current_stream(device=self.device)
-
-            # Check if staging buffer is pinned
-            is_pinned = self.staging.is_pinned() if hasattr(self.staging, 'is_pinned') else False
-            if not is_pinned:
-                logger.warning("⚠️  Using non-pinned staging buffer - DMA may be slower")
-
-            logger.debug(f"Starting DMA transfer: {total_size} bytes to GPU offset {gpu_start}")
-
-            while bytes_received < total_size:
-                chunk_size = min(total_size - bytes_received, chunk_cap)
-
-                # A. Read into Pinned CPU Buffer
-                cpu_view = self.staging[:chunk_size]
-                self._recv_exact(sock, cpu_view)
-
-                # B. Async DMA Copy to GPU
-                gpu_slice_start = gpu_start + bytes_received
-                gpu_slice_end = gpu_slice_start + chunk_size
-                gpu_dest = self.buffer[gpu_slice_start:gpu_slice_end]
-
-                # Non-blocking copy (async DMA)
-                gpu_dest.copy_(cpu_view, non_blocking=True)
-
-                # C. CRITICAL: Synchronize to prevent CPU overwriting buffer
-                # before GPU finishes reading previous chunk
-                stream.synchronize()
-
-                bytes_received += chunk_size
-
-                logger.debug(f"DMA chunk: {chunk_size} bytes, total {bytes_received}/{total_size}")
-
-            # 3. Update Pointers
-            new_end = gpu_start + total_size
-            if is_persistent:
-                self.persistent_watermark = new_end
-                self.current_offset = new_end
-            else:
-                self.current_offset = new_end
-
-            # 4. Update statistics
-            alloc_size_mb = total_size / 1024**2
-            if is_persistent:
-                self.stats['persistent_allocated_bytes'] += total_size
-                logger.debug(f"Persistent DMA allocation: {alloc_size_mb:.1f}MB at offset {gpu_start}")
-            else:
-                self.stats['volatile_allocated_bytes'] += total_size
-                logger.debug(f"Volatile DMA allocation: {alloc_size_mb:.1f}MB at offset {gpu_start}")
-
-            return gpu_start
-    
     def get_segment_view(self, segment: MemorySegment, offset: int, size: int, dtype: torch.dtype) -> torch.Tensor:
         """
         Get a view of a segment buffer at specified offset.
@@ -1409,6 +1339,11 @@ class UnifiedVMU:
 _global_vmus: Dict[int, UnifiedVMU] = {}
 
 
+def peek_vmu(device_id: int = 0) -> Optional[UnifiedVMU]:
+    """Observe an existing owner without constructing slabs or CUDA state."""
+    return _global_vmus.get(device_id)
+
+
 def get_vmu(device_id: int = 0) -> UnifiedVMU:
     """Get or create segmented VMU for specified device."""
     if device_id not in _global_vmus:
@@ -1420,4 +1355,3 @@ def reset_vmu(device_id: int = 0) -> None:
     """Reset VMU Stack Slab for specified device."""
     if device_id in _global_vmus:
         _global_vmus[device_id].reset_stack()
-

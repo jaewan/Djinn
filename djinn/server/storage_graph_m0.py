@@ -32,7 +32,8 @@ from djinn.core.continuation_bundle import (
     validate_continuation,
 )
 from djinn.core.transition_registry import TransitionRegistry
-from djinn.frontend.core.operator_identity import identity_from_callable
+from djinn.core.operator_semantics import schema_argument_values as _schema_argument_values
+from djinn.core.operator_identity import identity_from_callable
 from djinn.server.persistent_state_store import PersistentStateStore
 from djinn.server.registered_transition import (
     continuation_state_values,
@@ -180,19 +181,6 @@ def _tensor_leaves(value: Any) -> list[torch.Tensor]:
     return [leaf for leaf in leaves if torch.is_tensor(leaf)]
 
 
-def _schema_argument_values(schema: Any, args: Sequence[Any], kwargs: Mapping[str, Any]):
-    positional = iter(args)
-    for argument in schema.arguments:
-        if argument.name in kwargs:
-            value = kwargs[argument.name]
-        elif not argument.kwarg_only:
-            try:
-                value = next(positional)
-            except StopIteration:
-                continue
-        else:
-            continue
-        yield argument, value
 
 
 class _EffectRecorder(TorchDispatchMode):

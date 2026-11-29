@@ -30,6 +30,7 @@ def fake_lane(tmp_path, monkeypatch, lane="switching", role="reference"):
 @pytest.mark.parametrize("lane,role", [
     ("switching", "reference"), ("switching", "baseline"), ("switching", "public"),
     ("forward", "reference"), ("forward", "native"), ("forward", "public"),
+    ("retirement", "reference"), ("retirement", "baseline"), ("retirement", "public"),
 ])
 def test_known_routes_only(tmp_path, monkeypatch, lane, role):
     spec, path, command, protocol, imports = fake_lane(tmp_path, monkeypatch, lane, role)

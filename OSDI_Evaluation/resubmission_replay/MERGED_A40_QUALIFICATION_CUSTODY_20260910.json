@@ -1,0 +1,16 @@
+{
+  "schema": "merged-a40-local-custody/1",
+  "directory": "/home/anna_yoon/Djinn_h100_integration_20260910/artifacts/integration_a40_20260910",
+  "manifest_sha256": "73636565e551ad1e38540d63325ef080bfd88362b528eda371fb2eb868501ce5",
+  "files": 3283,
+  "bytes": 23968265157,
+  "verified": true,
+  "independent_backup": false,
+  "tested_head": "623df4c8eb9ce690a1fd15c20cddbc4394cb72a3",
+  "cut10_checks": 32,
+  "five_cut_checks": 136,
+  "actual13b_functional_qualified": true,
+  "retirement_modes_qualified": false,
+  "performance_comparison": false,
+  "note": "Original local captures plus copied CPU XML. Paths are not portable; model weights are not included. Historical H100 captures are not covered."
+}

@@ -12,6 +12,9 @@ This provides the "single source of truth" for computation graphs in Djinn.
 import torch
 from typing import Optional, Any
 import logging
+import asyncio
+import threading
+import weakref
 
 from ...common.async_local import AsyncLocal
 from ...core.graph_interface import Graph, LazyDAGAdapter
@@ -60,6 +63,12 @@ class GraphBuilder:
         # FX operates at module level, Djinn needs operation-level capture
         # FX fails on ~80% of real ML models due to dynamic control flow
         self.root_tensor: Optional[LazyTensor] = None
+        self._owner_thread = threading.get_ident()
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None
+        self._owner_task = weakref.ref(task) if task is not None else None
 
     def build_from_model(self, model: torch.nn.Module, *args) -> Graph:
         """
@@ -184,8 +193,14 @@ class GraphBuilder:
 
 
 def get_global_builder() -> GraphBuilder:
-    """Get thread-local graph builder."""
-    if not hasattr(GraphBuilder._thread_local, 'builder'):
+    """Get a builder owned by this task, never an inherited mutable builder."""
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    builder = GraphBuilder._thread_local.get('builder')
+    if (builder is None or builder._owner_thread != threading.get_ident()
+            or (builder._owner_task() if builder._owner_task else None) is not task):
         GraphBuilder._thread_local.builder = GraphBuilder()
     return GraphBuilder._thread_local.builder
 

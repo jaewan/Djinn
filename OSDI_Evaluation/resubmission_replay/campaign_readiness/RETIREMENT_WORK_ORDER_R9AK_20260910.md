@@ -1,8 +1,20 @@
 # R9-AK — proposed bounded immutable-weight retirement comparison
 
-Status: PLANNING ONLY, 2026-09-10. Main reviews/selects implementation after
-R9-AJ closes. Writing this order authorizes no runtime implementation, GPU run,
-scope mutation, default change, publication campaign or new novelty gate.
+Opening status preserved: PLANNING ONLY, 2026-09-10. R9-AJ has since closed.
+Main selection2026-09-10: the owner requests disjoint local work while the remote
+H100 agent completes response delivery. Main selects this bounded implementation,
+focused CPU gates and, after source/reader acceptance, the six-role A40 diagnostic
+below. No production-default change, publication campaign or new novelty gate.
+Local branch: `work/retirement-a40-20260910`, starting`0502763`. Do not integrate
+the remote work until its owner hands off the finished source and evidence.
+
+Collision boundary: no edits to coordinator/server request delivery, transports,
+serializers/codecs, output materialization, white-box baselines or H100 profiles.
+Runtime work is restricted to the resident-source seam in`weight_hooks.py`,
+`ring_buffer_model_cache.py` and`model_cache_v23.py`, with its default inactive.
+Main has approved the cache-owned provider interface after following the existing
+permit/fence/detach/reclaim flow. Runtime/image, producer and independent-reader
+agents own disjoint files; main owns protocol/guard, source freeze and acquisition.
 Preserve the original evaluation priority and the capable native comparator.
 No H100/na1 work, downloads, environment changes or full200 repetition is selected.
 

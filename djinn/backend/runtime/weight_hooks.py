@@ -25,6 +25,7 @@ Usage:
 """
 
 import logging
+import time
 import weakref
 from contextlib import contextmanager
 import torch
@@ -53,8 +54,44 @@ def _refuse_retired_ring_forward(module, inputs):
     )
 
 
+def _refuse_failed_ring_forward(module, inputs):
+    raise RuntimeError(
+        "RING_REGISTRATION_POISONED: attachment failed; backing remains owned "
+        "and worker restart is required"
+    )
+
+
+def _refuse_failed_ring_call(*args, **kwargs):
+    """Permanent failure fallback when a module cannot accept a new hook."""
+    _refuse_failed_ring_forward(None, None)
+
+
+def _refuse_failed_retirement_forward(module, inputs):
+    raise RuntimeError(
+        "RING_MODEL_RETIRED: retirement failed; backing remains owned and "
+        "worker restart is required"
+    )
+
+
+def _refuse_failed_retirement_call(*args, **kwargs):
+    _refuse_failed_retirement_forward(None, None)
+
+
 class PrefetchLookaheadError(ValueError):
     """DJINN_PREFETCH_LOOKAHEAD asks for a depth the slot pool cannot serve."""
+
+
+class RingCoverageError(RuntimeError):
+    """The registration cannot be given complete, hook-bound weight coverage.
+
+    Raised BEFORE any model binding is mutated. Partial coverage used to be a
+    warning: unresolvable blocks were skipped, ``hooks_installed`` was set
+    anyway and the caller then advertised ``streaming_active``, so a model with
+    no block hooks at all reported streaming and silently executed on whatever
+    its parameters still pointed at. Supporting an arbitrary module topology is
+    not required here; refusing one that this mechanism cannot actually cover
+    is.
+    """
 
 
 def _prefetch_lookahead(num_slots: int) -> int:
@@ -141,6 +178,14 @@ class RingBufferHookManager:
         self._region = None
         self._export_guard_handles = []
         self._retired = False
+        self._retirement_mutation_started = False
+        # True once install_hooks has begun changing model/ring state (export
+        # guards, ownership publication, resident rebinding). Before that point
+        # a failed attachment is provably detached and can be rolled back; after
+        # it, the caller must poison rather than claim a clean ring.
+        self.mutation_started = False
+        # block_idx -> module name, resolved by the pre-mutation coverage check.
+        self._block_module_names: Dict[int, str] = {}
         
         # Create weight name registry for unified naming
         self.registry = WeightNameRegistry(model)
@@ -200,15 +245,24 @@ class RingBufferHookManager:
                 f"cannot install ring hooks for {self.model_id!r}: it is not "
                 f"registered with this ring buffer"
             )
+        poison = getattr(self.ring_buffer, '_poisoned_model_ids', {}).get(self.model_id)
+        if poison is not None:
+            raise RuntimeError(
+                f"RING_REGISTRATION_POISONED: refusing to bind {self.model_id!r} "
+                f"({poison})"
+            )
+        # Resolve EVERY binding this registration needs before touching one of
+        # them. An unsupported topology must be refused while the model is still
+        # exactly as the caller handed it over, so a refusal costs nothing and
+        # needs no rollback.
+        self._preflight_coverage(registration)
         if registration.blocks:
             if self.streamer is None:
                 raise RingPrefetchError("streamed registration requires a streamer")
             _prefetch_lookahead(len(registration.streaming_slots))
-            for module in self.model.modules():
-                if not getattr(module, '_djinn_ring_export_guard', False):
-                    handle = module.register_state_dict_pre_hook(_refuse_streamed_state_dict)
-                    self._export_guard_handles.append((module, handle))
-                    module._djinn_ring_export_guard = True
+            reserved = self.streamer.prepare_staging(registration)
+            if reserved:
+                logger.info("Reserved %d bytes of bounded pinned staging", reserved)
         # Bind BEFORE the fits-resident early return. `_register_fully_resident`
         # copies every tensor into the ring and, exactly like the fractional
         # path, never repoints the model's parameters -- so an all-resident
@@ -218,18 +272,43 @@ class RingBufferHookManager:
         # since attach_ring_streaming marks the model either way, the executor
         # then skipped placement too. That combination fails in the forward with
         # the same device mismatch that streamed models hit.
-        bound = self._bind_resident_params()
-        # Keep binding ownership even after remove_hooks(): removing callbacks
-        # does not detach the module's parameter views. Retirement must refuse a
-        # second manager for the same registration, not reclaim beneath it.
-        owners = getattr(self.ring_buffer, '_bound_hook_managers', None)
-        if owners is None:
-            owners = self.ring_buffer._bound_hook_managers = {}
-        owners.setdefault(self.model_id, weakref.WeakSet()).add(self)
-        models = getattr(self.ring_buffer, '_bound_ring_models', None)
-        if models is None:
-            models = self.ring_buffer._bound_ring_models = {}
-        models.setdefault(self.model_id, weakref.WeakSet()).add(self.model)
+        with self.ring_buffer.lock:
+            from djinn.backend.runtime.ring_buffer import ModelState
+            if self.ring_buffer.registrations.get(self.model_id) is not registration:
+                raise RuntimeError("RING_BINDING_STALE: registration changed before binding")
+            # Past this point export guards, ownership records and parameter
+            # rebinding change observable state; a failure is no longer provably
+            # detached.
+            if registration.state != ModelState.RESIDENT:
+                raise RuntimeError(
+                    "RING_BINDING_NOT_RESIDENT: restore the registration before binding"
+                )
+            host_bindings = self._prepare_streamed_host_bindings(registration)
+            self.mutation_started = True
+            if registration.blocks:
+                for module in self.model.modules():
+                    if not getattr(module, '_djinn_ring_export_guard', False):
+                        handle = module.register_state_dict_pre_hook(_refuse_streamed_state_dict)
+                        self._export_guard_handles.append((module, handle))
+                        module._djinn_ring_export_guard = True
+            # Publish ownership before binding, under the same lock used by
+            # relocation. Even a partially failed binding can leave live views.
+            # Removing hooks does not detach those views or relinquish ownership.
+            owners = getattr(self.ring_buffer, '_bound_hook_managers', None)
+            if owners is None:
+                owners = self.ring_buffer._bound_hook_managers = {}
+            owners.setdefault(self.model_id, weakref.WeakSet()).add(self)
+            models = getattr(self.ring_buffer, '_bound_ring_models', None)
+            if models is None:
+                models = self.ring_buffer._bound_ring_models = {}
+            models.setdefault(self.model_id, weakref.WeakSet()).add(self.model)
+            bound = self._bind_resident_params()
+            # Pinned copies, normalized bounded slices and pooled immutable
+            # sources can all differ from the newly loaded module's storage.
+            # Hand every standalone streamed object to its managed host owner
+            # before READY, while resident tied objects stay on the ring.
+            for tensor, source in host_bindings:
+                tensor.data = source
 
         if not registration.blocks:
             logger.info(
@@ -240,12 +319,214 @@ class RingBufferHookManager:
             self.streaming_active = False
             self.hooks_installed = True
             return
-        # Validate the configured lookahead before any forward, so a bad
-        # override fails at install rather than inside a pre-hook.
-        _prefetch_lookahead(len(registration.streaming_slots))
         logger.info("Bound %d resident tensors to their ring views", bound)
         self._install_block_hooks()
         self.streaming_active = True
+
+    def refuse_failed_attachment(self):
+        """Contain every module, even when one hook API fails; retries finish gaps.
+
+        Attachment poison requires worker restart, so replacing a failed
+        module's forward is permanent. This fallback is deliberately confined
+        to failed attachment, not ordinary reversible retirement.
+        """
+        self._refuse_failed_execution(
+            _refuse_failed_ring_forward, _refuse_failed_ring_call,
+            '_djinn_ring_attachment_refused')
+
+    def _refuse_failed_execution(self, pre_hook, failed_call, marker):
+        """Shared permanent containment for failed attachment or retirement."""
+        self.streaming_active = False
+        guards = getattr(self.model, '_djinn_ring_failed_guards', None)
+        if guards is None:
+            guards = self.model._djinn_ring_failed_guards = []
+        errors = []
+        for module in self.model.modules():
+            if getattr(module, marker, False):
+                continue
+            try:
+                try:
+                    handle = module.register_forward_pre_hook(pre_hook, prepend=True)
+                except Exception:
+                    # The API that failed during installation can fail again
+                    # during containment. Keep traversing the remaining owners.
+                    module.forward = failed_call
+                else:
+                    guards.append(handle)
+                setattr(module, marker, True)
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise RuntimeError('RING_REFUSAL_INCOMPLETE: module containment failed') from errors[0]
+
+    def _assert_registration_not_poisoned(self):
+        # Callers serialize GPU use. Existing execution hooks must refuse even
+        # if installing an additional failure guard was itself unsuccessful.
+        if getattr(self.model, '_djinn_ring_turnover_failed', False):
+            _refuse_failed_retirement_forward(None, None)
+        source = getattr(self.model, '_djinn_immutable_host_source', None)
+        if source is not None:
+            source.assert_usable()
+        if self.model_id in self.ring_buffer._poisoned_model_ids:
+            _refuse_failed_ring_forward(None, None)
+
+    @staticmethod
+    def _block_module_name(block) -> Optional[str]:
+        """Name of the module whose forward must fire before this block reads.
+
+        Prefers the `.layers.N` parent so the pre-hook precedes every submodule
+        (pre-LN layouts run a LayerNorm before the first state_dict weight);
+        falls back to the owning module of the first parameter. Returns None
+        when the block's parameters have no owning module at all -- a
+        root-level parameter has nothing to hook.
+        """
+        for param_name in block.param_names:
+            if '.layers.' in param_name:
+                head, tail = param_name.split('.layers.', 1)
+                idx = tail.split('.', 1)[0]
+                if idx.isdigit():
+                    return f"{head}.layers.{idx}"
+        for param_name in block.param_names:
+            parts = param_name.split('.')
+            if len(parts) > 1:
+                return '.'.join(parts[:-1])
+        return None
+
+    def _preflight_coverage(self, registration) -> None:
+        """Prove complete coverage is achievable, before any binding changes.
+
+        Checks, for the whole registration and without mutating anything:
+
+        * every allocation has a matching parameter/buffer of the same dtype,
+          shape and byte length, including streamed bindings deferred to forward;
+        * every streamed block resolves to a real module that can carry its
+          pre/post hooks, and no two blocks claim the same module (one handle
+          per block is stored per block name, and a shared module would make
+          block order ambiguous).
+
+        Raises RingCoverageError listing every problem found. This establishes
+        that the named model/mode contract is coverable; it does not prove that
+        an arbitrary dynamic forward visits the blocks in registration order.
+        """
+        problems: List[str] = []
+
+        tensors = dict(self.model.named_parameters(remove_duplicate=False))
+        tensors.update(dict(self.model.named_buffers(remove_duplicate=False)))
+        for name, allocation in registration.layer_allocations.items():
+            placement = 'resident' if allocation.is_resident else 'streamed'
+            tensor = tensors.get(name)
+            if tensor is None:
+                problems.append(
+                    f"{placement} allocation {name!r} has no matching parameter or buffer"
+                )
+                continue
+            if tensor.dtype != allocation.dtype:
+                problems.append(
+                    f"{placement} tensor {name!r} is {tensor.dtype} but its "
+                    f"allocation is {allocation.dtype}"
+                )
+            if tuple(tensor.shape) != tuple(allocation.shape):
+                problems.append(
+                    f"{placement} tensor {name!r} has shape {tuple(tensor.shape)} "
+                    f"but its allocation is {tuple(allocation.shape)}"
+                )
+            nbytes = tensor.numel() * tensor.element_size()
+            if nbytes != allocation.size_bytes:
+                problems.append(
+                    f"{placement} tensor {name!r} has {nbytes} bytes "
+                    f"but its allocation has {allocation.size_bytes}"
+                )
+
+        claimed: Dict[str, int] = {}
+        for block in registration.blocks:
+            module_name = self._block_module_name(block)
+            if module_name is None:
+                problems.append(
+                    f"block {block.block_name!r} has no module to hook: its "
+                    f"parameters {list(block.param_names)[:4]} are root-level, "
+                    f"which this streaming mechanism does not support"
+                )
+                continue
+            module = self._get_module_by_name(self.model, module_name)
+            if module is None:
+                problems.append(
+                    f"block {block.block_name!r} names module {module_name!r}, "
+                    f"which does not exist on this model"
+                )
+                continue
+            if not isinstance(module, nn.Module):
+                problems.append(
+                    f"block {block.block_name!r} resolves {module_name!r} to a "
+                    f"{type(module).__name__}, which cannot carry forward hooks"
+                )
+                continue
+            if module_name in claimed:
+                problems.append(
+                    f"blocks {claimed[module_name]} and {block.block_idx} both "
+                    f"resolve to module {module_name!r}; block order would be "
+                    f"ambiguous and one hook handle would be overwritten"
+                )
+                continue
+            claimed[module_name] = block.block_idx
+            missing = [n for n in block.param_names if n not in tensors]
+            if missing:
+                problems.append(
+                    f"block {block.block_name!r} names parameters absent from "
+                    f"the model: {missing[:4]}"
+                )
+            self._block_module_names[block.block_idx] = module_name
+
+        if problems:
+            self._block_module_names.clear()
+            raise RingCoverageError(
+                f"RING_COVERAGE_UNSUPPORTED: {self.model_id!r} cannot be given "
+                f"complete ring coverage ({len(registration.blocks)} blocks, "
+                f"{sum(1 for b in registration.blocks if not b.is_resident)} "
+                f"streamed); refusing before any binding is changed. "
+                + "; ".join(problems)
+            )
+
+    def _prepare_streamed_host_bindings(self, registration):
+        """Validate zero-copy CPU views before any module binding is changed.
+
+        A shared Parameter can have several streamed names, or a resident and
+        streamed name. Bind each standalone object once; resident aliases are
+        restored by the existing per-block hook and must remain resident here.
+        """
+        tensors = dict(self.model.named_parameters(remove_duplicate=False))
+        tensors.update(dict(self.model.named_buffers(remove_duplicate=False)))
+        resident_objects = {id(tensors[name]) for name, allocation in
+                            registration.layer_allocations.items() if allocation.is_resident}
+        blocks = {name: block for block in registration.blocks for name in block.param_names}
+        bindings, seen = [], set()
+        for name, allocation in registration.layer_allocations.items():
+            if allocation.is_resident:
+                continue
+            try:
+                block = blocks[name]
+                source = block.host_sources.get(name)
+                if source is not None:
+                    if (source.device.type != 'cpu' or not source.is_contiguous()
+                            or source.dtype != allocation.dtype
+                            or source.numel() * source.element_size() != allocation.size_bytes):
+                        raise ValueError('invalid bounded source geometry')
+                    source = source.view(allocation.shape)
+                else:
+                    host = block.host_buffer
+                    start, end = block.param_offsets[name]
+                    if (host is None or host.device.type != 'cpu' or host.dtype != torch.uint8
+                            or not host.is_contiguous() or host.numel() != block.total_bytes
+                            or not 0 <= start <= end <= host.numel()
+                            or end - start != allocation.size_bytes):
+                        raise ValueError('invalid packed source span')
+                    source = host[start:end].view(allocation.dtype).view(allocation.shape)
+            except (AttributeError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+                raise RuntimeError(f'RING_HOST_BINDING_INVALID: {name}: {exc}') from exc
+            tensor = tensors[name]
+            if id(tensor) not in resident_objects and id(tensor) not in seen:
+                bindings.append((tensor, source))
+                seen.add(id(tensor))
+        return bindings
 
     def _bind_resident_params(self) -> int:
         """Point every resident tensor at its fixed ring view. One-time, O(1) each.
@@ -297,7 +578,7 @@ class RingBufferHookManager:
         blocks_hooked = 0
         
         for block in registration.blocks:
-            # Attach the pre-hook to the block's PARENT layer module (e.g.
+            # The hook goes on the block's PARENT layer module (e.g.
             # `model.decoder.layers.5` / `model.layers.5`) rather than the module
             # of the first parameter in state_dict order. The pre-hook must fire
             # before ANY sub-module of the block executes so it can rebind every
@@ -307,32 +588,22 @@ class RingBufferHookManager:
             # hooking the first-param module would let that LayerNorm read a
             # [1]-element placeholder and crash. The layer-parent hook fires
             # first for both pre-LN (OPT) and post-LN (Llama) layouts.
-            first_module_name = None
-            for param_name in block.param_names:
-                if '.layers.' in param_name:
-                    head, tail = param_name.split('.layers.', 1)
-                    idx = tail.split('.', 1)[0]
-                    if idx.isdigit():
-                        first_module_name = f"{head}.layers.{idx}"
-                        break
-            # Fallback: module of the first param (non-layer blocks, e.g. an
-            # embedding-only block that has no `.layers.N` parent).
-            if first_module_name is None:
-                for param_name in block.param_names:
-                    parts = param_name.split('.')
-                    if len(parts) > 1:
-                        first_module_name = '.'.join(parts[:-1])
-                        break
-
-            if first_module_name is None:
-                logger.warning(f"Could not find module for block {block.block_name}")
-                continue
-            
-            # Get the module
-            module = self._get_module_by_name(self.model, first_module_name)
+            #
+            # _preflight_coverage resolved and validated every one of these
+            # before the first binding changed. A miss here is a logic error,
+            # not a block to skip: skipping is what let a model report streaming
+            # with no block hooks installed.
+            first_module_name = self._block_module_names.get(block.block_idx)
+            module = (
+                None if first_module_name is None
+                else self._get_module_by_name(self.model, first_module_name)
+            )
             if module is None:
-                logger.warning(f"Could not find module: {first_module_name}")
-                continue
+                raise RingCoverageError(
+                    f"RING_COVERAGE_UNSUPPORTED: block {block.block_name!r} of "
+                    f"{self.model_id!r} has no resolved module at install time "
+                    f"(resolved name {first_module_name!r})"
+                )
             
             # Create block-level hook
             hook_fn = self._create_block_pre_hook(block.block_idx)
@@ -351,6 +622,11 @@ class RingBufferHookManager:
             
             blocks_hooked += 1
         
+        if blocks_hooked != len(registration.blocks):
+            raise RingCoverageError(
+                f"RING_COVERAGE_UNSUPPORTED: hooked {blocks_hooked} of "
+                f"{len(registration.blocks)} blocks for {self.model_id!r}"
+            )
         self.hooks_installed = True
         logger.info(f"✅ Installed block-level hooks on {blocks_hooked}/{len(registration.blocks)} blocks")
         
@@ -364,6 +640,7 @@ class RingBufferHookManager:
         begin_pass preserves slot.done_event, so reuse still waits for reads
         from the previous forward. No device-wide synchronization is added.
         """
+        self._assert_registration_not_poisoned()
         if self._region is not None:
             if self._region['kind'] != 'full' or self._region['root_seen']:
                 raise RingPrefetchError('unexpected full forward inside declared region')
@@ -387,6 +664,7 @@ class RingBufferHookManager:
         Region callers must execute the complete declared order or fail closed.
         This changes real pass setup, slot assignment, lookahead and binding.
         """
+        self._assert_registration_not_poisoned()
         if self._region is not None or kind not in {'full', 'suffix'}:
             raise RingPrefetchError('nested or unknown execution region')
         registration = self.ring_buffer.registrations[self.model_id]
@@ -473,7 +751,84 @@ class RingBufferHookManager:
         self.hooks_installed = False
         logger.info("✅ Removed all hooks")
 
-    def _retire_quiescent_to_host(self):
+    def _retire_quiescent_to_host(self, *, resident_sources=None):
+        """Reserve new host copies and retain sources through the transition."""
+        from .host_memory import get_host_memory_budget
+        registration = self.ring_buffer.registrations[self.model_id]
+        tensors = dict(self.model.named_parameters(remove_duplicate=False))
+        tensors.update(dict(self.model.named_buffers(remove_duplicate=False)))
+        immutable = getattr(self.model, '_djinn_immutable_host_source', None)
+        validation_ms = 0.0
+        if immutable is not None:
+            if resident_sources is not None:
+                raise RuntimeError('RING_RETIREMENT_HOST: competing immutable source authorities')
+            started = time.perf_counter()
+            immutable.validate(verify_bytes=True)
+            if immutable.content_digest != registration.content_digest:
+                raise RuntimeError('RING_RETIREMENT_HOST: immutable source content identity differs')
+            validation_ms = (time.perf_counter() - started) * 1000.0
+
+        existing = []
+        for block in registration.blocks:
+            if not block.is_resident:
+                if block.host_sources:
+                    existing.extend(block.host_sources.values())
+                elif block.host_buffer is not None:
+                    existing.append(block.host_buffer)
+        if immutable is not None:
+            existing.extend(immutable.tensors.values())
+        if resident_sources is not None:
+            existing.extend(resident_sources.sources.values())
+        # Logical copy size is a conservative prospective upper bound; commit
+        # below charges the complete unique storages that were actually made.
+        new_bytes = sum(t.numel() * t.element_size() for name, t in tensors.items()
+                        if name not in registration.layer_allocations or (
+                            registration.layer_allocations[name].is_resident
+                            and resident_sources is None and immutable is None))
+        budget = get_host_memory_budget()
+        source_lease = budget.retain(
+            f'retirement-sources:{id(self)}', 'retirement_sources', existing)
+        try:
+            lease = budget.reserve(f'retirement:{id(self)}', 'retired_weights', new_bytes)
+        except BaseException:
+            source_lease.release()
+            raise
+        committed = False
+        prepared = []
+        def commit_prepared():
+            nonlocal committed
+            lease.commit(source for _, source in prepared)
+            committed = True
+        try:
+            receipt = self._retire_quiescent_to_host_impl(
+                resident_sources=resident_sources, immutable_source=immutable,
+                prepared=prepared, before_detach=commit_prepared)
+        except BaseException:
+            mutated = (self._retirement_mutation_started or
+                       bool(resident_sources is not None and resident_sources.write_started))
+            if mutated:
+                # Keep both backing and reservations if any partial write or
+                # binding may survive. Recovery remains a worker restart.
+                retained = getattr(self.model, '_djinn_failed_retirement_host_leases', None)
+                if retained is None:
+                    retained = self.model._djinn_failed_retirement_host_leases = []
+                retained.extend((source_lease, lease))
+            else:
+                lease.release()
+                source_lease.release()
+            raise
+        assert committed
+        source_lease.release()  # The committed destination lease owns these now.
+        old = getattr(self.model, '_djinn_retirement_host_lease', None)
+        self.model._djinn_retirement_host_lease = lease
+        if old is not None:
+            old.release()
+        receipt['new_host_copy_reservation_bytes'] = new_bytes
+        receipt['immutable_source_validation_ms'] = validation_ms
+        return receipt
+
+    def _retire_quiescent_to_host_impl(self, *, resident_sources=None,
+                                     immutable_source=None, prepared=None, before_detach=None):
         """Detach this registration after the cache's live permit and CUDA fence.
 
         Internal bounded replay operation, not an independent quiescence proof.
@@ -496,9 +851,22 @@ class RingBufferHookManager:
         tensors.update(dict(self.model.named_buffers(remove_duplicate=False)))
         if set(registration.layer_allocations) - set(tensors):
             raise RuntimeError('RING_RETIREMENT_BINDINGS: registered tensor is missing')
+        if resident_sources is not None:
+            # Internal, default-inactive experiment seam. Preflight ALL retained
+            # destinations before the first write to authoritative host storage.
+            # The provider is held by the cache, not this replaceable manager.
+            resident_sources.preflight(self, tensors)
         blocks_by_name = {name: block for block in registration.blocks for name in block.param_names}
-        prepared, object_views, alias_views = [], {}, {}
+        if prepared is None:
+            prepared = []
+        object_views, alias_views = {}, {}
+        # Retirement's cost is dominated by page-locking the host destination,
+        # not by the device copy, and the two are indistinguishable in the
+        # single elapsed number the service reports. Accumulate them apart.
+        import time as _time
+        host_alloc_ns = device_copy_ns = 0
         resident_d2h_bytes = auxiliary_d2h_bytes = 0
+        immutable_resident_source_bytes = resident_d2h_avoided_bytes = 0
         ring_storage = self.ring_buffer.buffer.untyped_storage()._cdata
         for name, tensor in tensors.items():
             allocation = registration.layer_allocations.get(name)
@@ -511,14 +879,25 @@ class RingBufferHookManager:
                     raise RuntimeError('RING_RETIREMENT_ALIAS: non-exact alias is unsupported')
             elif allocation is not None and not allocation.is_resident:
                 block = blocks_by_name.get(name)
-                host = getattr(block, 'host_buffer', None)
-                span = getattr(block, 'param_offsets', {}).get(name)
-                if (host is None or host.dtype != torch.uint8 or host.device.type != 'cpu'
-                        or not host.is_contiguous() or host.numel() != block.total_bytes
-                        or span is None or span[0] < 0 or span[1] > host.numel()
-                        or span[1] - span[0] != allocation.size_bytes):
-                    raise RuntimeError('RING_RETIREMENT_HOST: streamed authoritative backing is invalid')
-                source = host[span[0]:span[1]].view(allocation.dtype).view(allocation.shape)
+                slice_source = getattr(block, 'host_sources', {}).get(name)
+                if slice_source is not None:
+                    # Bounded host backing keeps the checkpoint's own slice,
+                    # which is at least as authoritative as a concatenated copy
+                    # of it.
+                    if (slice_source.device.type != 'cpu'
+                            or slice_source.numel() * slice_source.element_size()
+                            != allocation.size_bytes):
+                        raise RuntimeError('RING_RETIREMENT_HOST: streamed authoritative backing is invalid')
+                    source = slice_source.view(allocation.dtype).view(allocation.shape)
+                else:
+                    host = getattr(block, 'host_buffer', None)
+                    span = getattr(block, 'param_offsets', {}).get(name)
+                    if (host is None or host.dtype != torch.uint8 or host.device.type != 'cpu'
+                            or not host.is_contiguous() or host.numel() != block.total_bytes
+                            or span is None or span[0] < 0 or span[1] > host.numel()
+                            or span[1] - span[0] != allocation.size_bytes):
+                        raise RuntimeError('RING_RETIREMENT_HOST: streamed authoritative backing is invalid')
+                    source = host[span[0]:span[1]].view(allocation.dtype).view(allocation.shape)
             elif allocation is not None:
                 start, end = allocation.offset, allocation.end_offset()
                 if start < 0 or end > self.ring_buffer.buffer.numel():
@@ -527,10 +906,30 @@ class RingBufferHookManager:
                 # Preserve pinned host backing for a subsequent H2D reload.
                 # A distinct destination also matters on CPU: .cpu() would keep
                 # a ring alias alive and make A silently become B on reuse.
-                source = torch.empty(view.shape, dtype=view.dtype, device='cpu',
-                                     pin_memory=view.is_cuda)
-                source.copy_(view)
-                resident_d2h_bytes += allocation.size_bytes if view.is_cuda else 0
+                if immutable_source is not None:
+                    source = immutable_source.tensors.get(name)
+                    if (source is None or source.device.type != 'cpu'
+                            or source.dtype != allocation.dtype
+                            or tuple(source.shape) != tuple(allocation.shape)):
+                        raise RuntimeError('RING_RETIREMENT_HOST: immutable resident geometry differs')
+                    immutable_resident_source_bytes += allocation.size_bytes
+                    resident_d2h_avoided_bytes += allocation.size_bytes if view.is_cuda else 0
+                elif resident_sources is None:
+                    _t0 = _time.monotonic_ns()
+                    source = torch.empty(view.shape, dtype=view.dtype, device='cpu',
+                                         pin_memory=view.is_cuda)
+                    _t1 = _time.monotonic_ns()
+                    source.copy_(view)
+                    device_copy_ns += _time.monotonic_ns() - _t1
+                    host_alloc_ns += _t1 - _t0
+                    resident_d2h_bytes += allocation.size_bytes if view.is_cuda else 0
+                else:
+                    source = resident_sources.sources[name]
+                    if resident_sources.copy_back:
+                        resident_sources.begin_write()
+                        source.copy_(view)
+                        resident_sources.copied(allocation.size_bytes)
+                        resident_d2h_bytes += allocation.size_bytes if view.is_cuda else 0
             else:
                 # Non-persistent buffers were never in the weight registration.
                 if tensor.device.type == 'meta':
@@ -545,9 +944,18 @@ class RingBufferHookManager:
 
         # A retained Python reference must not execute stale host/ring weights.
         # Guard submodules too, since suffix execution can bypass model.forward.
-        guards = [module.register_forward_pre_hook(_refuse_retired_ring_forward, prepend=True)
-                  for module in self.model.modules()]
-        self.model._djinn_ring_retired_guards = guards
+        if before_detach is not None:
+            before_detach()
+        if resident_sources is not None:
+            resident_sources.begin_detach()
+        # The first installed guard already changes execution. Record both
+        # mutation and every handle immediately, including a partial traversal.
+        # A failure here is permanently contained by the cache, not retryable.
+        self._retirement_mutation_started = True
+        guards = self.model._djinn_ring_retired_guards = []
+        for module in self.model.modules():
+            guards.append(module.register_forward_pre_hook(
+                _refuse_retired_ring_forward, prepend=True))
         self.model._djinn_ring_retired = True
         self.remove_hooks()
         with torch.no_grad():
@@ -562,14 +970,41 @@ class RingBufferHookManager:
         self.streaming_active = False
         self._retired = True
         self.model._djinn_ring_streaming = None
-        return {
+        receipt = {
             'tensor_names': len(prepared),
             'unique_tensor_objects': len(object_views),
+            'host_destination_alloc_ns': host_alloc_ns,
+            'device_copy_ns': device_copy_ns,
             'resident_d2h_bytes': resident_d2h_bytes,
             'auxiliary_d2h_bytes': auxiliary_d2h_bytes,
+            'immutable_resident_source_bytes': immutable_resident_source_bytes,
+            'resident_d2h_avoided_bytes': resident_d2h_avoided_bytes,
             'host_detached': all(t.device.type == 'cpu' and t.untyped_storage()._cdata != ring_storage
                                  for t, _ in prepared),
         }
+        if resident_sources is not None:
+            receipt['retirement_image'] = resident_sources.receipt()
+        return receipt
+
+    def _poison_retained_retirement(self):
+        """Fail closed after partial retained writes or execution-guard mutation.
+
+        A disposable new host allocation could previously fail before detachment
+        without changing authority. An opt-in retained destination cannot, and
+        even reuse-only retirement can fail after its first guard install. Keep
+        ring registration/backing alive; no rollback, reuse, or release occurs.
+        Public execution checks the failure marker; root and submodule guards
+        also refuse direct execution when failure precedes ordinary detachment.
+        """
+        self.model._djinn_ring_turnover_failed = True
+        try:
+            self._refuse_failed_execution(
+                _refuse_failed_retirement_forward, _refuse_failed_retirement_call,
+                '_djinn_ring_retirement_refused')
+        except BaseException:
+            # The original transition error remains the reported failure.
+            # The permanent owner marker also refuses public cache lookup.
+            logger.exception("Failed to contain retirement for %s", self.model_id)
     
     def _create_block_pre_hook(self, block_idx: int) -> Callable:
         """
@@ -581,6 +1016,7 @@ class RingBufferHookManager:
         3. Triggers prefetch of block_idx + 2 (2-ahead pipelining)
         """
         def pre_hook(module, inputs):
+            self._assert_registration_not_poisoned()
             registration = self.ring_buffer.registrations.get(self.model_id)
             if not registration:
                 raise RingPrefetchError(f"model {self.model_id!r} is no longer registered")

@@ -1,5 +1,11 @@
 # R9-AC: bounded original forward-overhead readiness
 
+September 22 replay revision: schema /2 explicitly uses model-v1, V1 ownership
+and serialized execution. Each fresh request owner uses epoch 1 for execution
+and close. The evaluator accepts the current owned response receiver without
+re-decoding/copying its payload. Historical /1 captures remain attached to their
+captured evaluator. Model, inputs, numerical equality and endpoint are unchanged.
+
 This is a new configured-resident GPT-2/A40 readiness point for the original
 forward-overhead axis, not the old H100 result or a 1,000-call campaign.
 `protocol.py` freezes the complete 128-token vector, pinned GPT-2 revision,

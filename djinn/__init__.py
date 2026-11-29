@@ -1,124 +1,64 @@
-"""
-Djinn: Semantic Disaggregated Execution Framework
+"""Djinn public APIs for managed tensor execution and compatibility interception.
 
-INITIALIZATION DESIGN (Senior Engineer):
-==========================================
+Explicit managed sessions keep client Python decisions local while admitted tensor
+operations and backing live on workers. Set DJINN_IMPORT_MODE=managed before the
+first import to preserve native Torch factories and conversion methods.
 
-This library implements async-first, eager initialization that triggers on first
-Djinn API call. The design philosophy prioritizes:
+The default compatibility mode retains historical factory/device interception;
+enable_compatibility() enables it explicitly and idempotently. Import does not
+contact a worker or run shape-cache warmup. init()/init_async() configure the
+separate legacy runtime and are not needed for explicit RemoteTensorSession.
 
-1. TRANSPARENCY: Works out of the box without explicit calls
-2. EARLY DETECTION: Initializes when user first touches Djinn code
-3. NON-BLOCKING: Initialization happens concurrently, doesn't block operations
-4. MEASURABLE: Explicit init() API allows users to measure init cost separately
-5. ONCE-ONLY: Guarantee of single initialization across all threads/async tasks
-
-INITIALIZATION FLOW:
-====================
-
-Path 1: Explicit Initialization (Recommended for Benchmarking)
-  import djinn
-  result = genie.init(server_address='localhost:5556')  ← User controls timing
-  # Now benchmarking doesn't include init time
-  model = model.to('remote_accelerator:0')  ← Already initialized
-
-Path 2: Implicit/Auto-Initialization (Works automatically)
-  import djinn
-  model = model.to('remote_accelerator:0')  ← Triggers auto-init
-  #  _ensure_async_init() called from FactoryInterceptor
-  #  Initialization happens in background
-  x = model(inputs)  ← Operation may wait for init to complete
-
-INITIALIZATION TRIGGERS:
-========================
-
-Early triggers (non-blocking):
-  1. torch.randn(device='remote_accelerator:0')  → FactoryInterceptor
-  2. model.to('remote_accelerator:0')            → FactoryInterceptor  
-  3. with genie.capture():                       → CaptureContext.__enter__
-  
-Late triggers (blocking):
-  4. LazyTensor operation (x @ y)                → __torch_dispatch__
-  5. Graph execution (.materialize())            → materialize()
-  6. Thread pool access (get_thread_pool())      → getter function
-  7. Explicit call (genie.init())                → public API
-
-ASYNC-FIRST DESIGN:
-===================
-
-Key insight: Use asyncio.create_task() to start init in background
-- Returns immediately (non-blocking)
-- Initialization happens concurrently
-- Operations wait if they need resources before init completes
-- No busy-spinning or polling
-
-Thread Safety:
-- Double-check locking pattern in _ensure_async_init()
-- Once-only guarantee via initialization_task tracking
-- Thread-local storage for event loop detection
-- Background thread created if no event loop exists
-
-BENCHMARK RECOMMENDATIONS:
-==========================
-
-For publication-quality benchmarks:
-
-  from benchmarks.comprehensive_evaluation import ComprehensiveEvaluation
-  
-  # PHASE 1: Measure just init cost
-  import djinn
-  import time
-  
-  start = time.perf_counter()
-  result = genie.init(server_address='localhost:5556')
-  init_time = (time.perf_counter() - start) * 1000
-  print(f"Initialization: {init_time:.1f}ms")
-  
-  # PHASE 2: Measure workload (init already done)
-  eval = ComprehensiveEvaluation(use_real_models=True, spawn_server=True)
-  await eval.run_all(num_runs=10, num_warmup=3)
-
-This separates initialization cost from workload cost for honest measurement.
+Managed tensor, model and compatibility routes have distinct supported contracts.
+See README.md and docs/CONSOLIDATED_PROFILES_20260922.md. Cache diagnostics are
+process-local; execute_model does not enable reusable graph/block compilation.
 """
 
 import logging
+import os
+import threading
 from typing import Optional
 logger = logging.getLogger(__name__)
 
 # Version
 __version__ = "0.2.0"
 
-# Core interception setup
-def _initialize():
-    """Initialize Djinn interception layer."""
-    try:
-        # Step 1: Python-only mode (C++ backend not required)
-        logger.info("Djinn initialized in Python-only mode (optimal performance)")
+_compatibility_lock = threading.RLock()
+_compatibility_enabled = False
 
-        # Step 2: Wrap factory functions (REQUIRED)
+
+def enable_compatibility():
+    """Enable historical Torch interception once in this process.
+
+    Set DJINN_IMPORT_MODE=managed before importing Djinn to use explicit managed
+    sessions without changing Torch factories or device conversion methods.
+    The default preserves historical import-time interception. Enabling it later
+    is explicit and does not contact a worker or warm a shape cache.
+    """
+    global _compatibility_enabled
+    with _compatibility_lock:
+        if _compatibility_enabled:
+            return
         from .frontend.core.factory_interceptor import wrap_factories
-        wrap_factories()
-
-        # Step 3: Setup remote accelerator device support
         from .core.device_compatibility import setup as setup_device_support
-        setup_device_support()
-
-        # Step 4: Initialize graph builder
         from .frontend.core.graph_builder import initialize_global_builder
+
+        wrap_factories()
+        setup_device_support()
         initialize_global_builder()
+        _compatibility_enabled = True
 
-        # Step 5: Warm up shape inference cache (performance optimization)
-        from .core.warmup import _warmup_shape_inference
-        _warmup_shape_inference()
 
-        logger.info("Djinn initialized successfully")
+def _initialize():
+    """Compatibility alias for existing private initialization callers."""
+    enable_compatibility()
 
-    except Exception as e:
-        logger.error(f"Djinn initialization failed: {e}")
-        raise
 
-# Initialize on import
-_initialize()
+_import_mode = os.environ.get("DJINN_IMPORT_MODE", "compatibility")
+if _import_mode not in ("compatibility", "managed"):
+    raise ValueError("DJINN_IMPORT_MODE must be compatibility or managed")
+if _import_mode == "compatibility":
+    enable_compatibility()
 
 # Public API - fail-closed error types
 from .errors import (
@@ -171,6 +111,12 @@ from .frontend.core.capture import capture, get_graph, is_capturing
 # building and caching are client-side work on the remote materialization path,
 # so a pure client must be able to reach them without the server package.
 _LAZY_EXPORTS = {
+    'RemoteTensorSession': '.frontend.core.remote_tensor_rpc',
+    'RemoteTensorPlan': '.frontend.core.remote_tensor_plan',
+    'ModelStepClient': '.core.model_step_client',
+    'ModelStepClientError': '.core.model_step_client',
+    'ContinuationCaptureClient': '.core.continuation_capture_client',
+    'ContinuationCaptureError': '.core.continuation_capture_client',
     'SubgraphBuilder': '.frontend.graph.subgraph_builder',
     'RemoteSubgraph': '.frontend.graph.subgraph_builder',
     'SmartSubgraphBuilder': '.frontend.graph.smart_subgraph_builder',
@@ -217,6 +163,50 @@ from .backend.runtime.initialization import (
 
 # Public API - Phase 3 (Semantic Hints)
 from .core.semantic_hints import session, SemanticHints, Priority, get_current_hints
+
+
+def retry_model_step(session_id: str, epoch: int):
+    """Recover the last unresolved notebook/model call on the same worker.
+
+    A transport exception leaves the original request pending. This resends its
+    exact bytes, and reconstructs the same supported Hugging Face output shape.
+    Worker loss or an expired reply remains an explicit error.
+    """
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+
+    async def recover():
+        from .core.enhanced_model_manager import get_model_manager
+        from .frontend.core.model_loader_interceptor import _restore_structured_output
+        from .frontend.core.response_contract import verify_response
+        manager = get_model_manager()
+        requested = manager.pending_model_step_reduction(session_id, epoch)
+        result, metrics = await manager.retry_model_step(session_id, epoch)
+        verify_response(metrics, requested)
+        return _restore_structured_output(result, metrics)
+
+    return run_coroutine_blocking(recover())
+
+
+def acknowledge_model_step_unavailable(session_id: str, epoch: int) -> None:
+    """Accept a confirmed committed step whose output cannot be recovered."""
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+
+    async def acknowledge():
+        from .core.enhanced_model_manager import get_model_manager
+        await get_model_manager().acknowledge_model_step_unavailable(session_id, epoch)
+
+    run_coroutine_blocking(acknowledge())
+
+
+def forget_model_step_session(session_id: str, epoch: int) -> None:
+    """Drop resolved client bookkeeping after closing a model session."""
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+
+    async def forget():
+        from .core.enhanced_model_manager import get_model_manager
+        await get_model_manager().forget_model_step_session(session_id, epoch)
+
+    run_coroutine_blocking(forget())
 
 
 def fence_session(session_id: str, epoch: int) -> int:
@@ -322,6 +312,65 @@ async def signal_phase_async(
     return bool(await get_coordinator().send_signal_phase(
         session_id, phase_name, estimated_resume_ms, epoch, worker_id=worker_id,
     ))
+
+def signal_phase_detail(
+    phase_name: str,
+    session_id: Optional[str] = None,
+    estimated_resume_ms: Optional[int] = None,
+    epoch: Optional[int] = None,
+) -> dict:
+    """Signal a phase and return the worker's full answer, not just success.
+
+    `signal_phase` answers "did the transition complete". That is not the same
+    question as "was this session's KV still there", and a caller measuring
+    whether dormant state survives non-residency needs the second one: a COMPUTE
+    that succeeds on a session whose KV was dropped returns True exactly like
+    one that restored 1 GB from host.
+
+    The response carries `kv_action`, which distinguishes them:
+      restored             -- came back from host
+      already_resident     -- never left the device
+      no_kv_state          -- the session had no KV to resume onto
+      swapped_not_restored -- parked, and the restore did not happen
+      kv_state_unknown     -- the manager could not say
+    """
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        raise RuntimeError(
+            "djinn.signal_phase_detail() cannot provide a completion acknowledgement "
+            "inside a running event loop; use 'await djinn.signal_phase_detail_async(...)'"
+        )
+    from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
+    return run_coroutine_blocking(signal_phase_detail_async(
+        phase_name, session_id=session_id,
+        estimated_resume_ms=estimated_resume_ms, epoch=epoch,
+    ))
+
+
+async def signal_phase_detail_async(
+    phase_name: str,
+    session_id: Optional[str] = None,
+    estimated_resume_ms: Optional[int] = None,
+    epoch: Optional[int] = None,
+    worker_id: Optional[str] = None,
+) -> dict:
+    """Signal a phase and return the worker's response dict. See signal_phase_detail."""
+    hints = get_current_hints()
+    if hints and getattr(hints, 'session_id', None):
+        session_id = hints.session_id
+        if epoch is None:
+            epoch = getattr(hints, 'epoch', None)
+    if not session_id:
+        from .core.persistent_state import current_session_id
+        session_id = current_session_id()
+    return await get_coordinator().send_signal_phase_detail(
+        session_id, phase_name, estimated_resume_ms, epoch, worker_id=worker_id,
+    )
+
 
 # Convenience wrapper for synchronous code
 def init(
@@ -440,115 +489,45 @@ def schedule(graph=None, profile=None):
 # PHASE 1: GRAPH CACHING API
 # ============================================================================
 
-def execute_model(model, inputs, use_cache=True, use_blocks=True, **kwargs):
+def execute_model(model, inputs, use_cache=False, use_blocks=False, **kwargs):
+    """Invoke a model once, preserving its own local or remote forward route.
+
+    This convenience API performs no graph capture, compilation, device moves,
+    or execution fallback. Reusable legacy graphs and block compilation are
+    explicitly unsupported; their previous defaults claimed mechanisms that
+    were not implemented. Ordinary models run locally. A configured remote
+    runtime requires a DjinnModelWrapper so it cannot silently execute locally.
     """
-    Execute model with graph caching and block compilation.
+    if use_cache or use_blocks:
+        raise NotImplementedError(
+            "execute_model does not support cached graphs or block compilation; "
+            "pass use_cache=False and use_blocks=False for direct invocation."
+        )
+    from .backend.runtime.initialization import _runtime_state
+    from .frontend.core.model_loader_interceptor import DjinnModelWrapper
+    from .config import get_config
 
-    Phase 1 (Graph Caching): Eliminate repeated graph capture (450ms)
-    Phase 2 (Block Compilation): Reduce RPC calls from 1500 to 15 (285ms)
-
-    Args:
-        model: PyTorch model
-        inputs: Input tensor(s)
-        use_cache: Whether to use graph cache (default: True)
-        use_blocks: Whether to compile to blocks (default: True)
-        **kwargs: Additional execution options
-
-    Returns:
-        Model output (same as direct model call)
-
-    Performance:
-        Cold start (first run):    ~550ms (capture + compile + execute)
-        Warm with cache+blocks:    ~40ms (14x faster!)
-
-    Example:
-        >>> model = GPT2LMHeadModel.from_pretrained('gpt2')
-        >>> inputs = torch.randint(0, 50257, (8, 128))
-        >>>
-        >>> # First execution (cold)
-        >>> output = djinn.execute_model(model, inputs)  # 550ms
-        >>>
-        >>> # Subsequent executions (warm with caching + blocks)
-        >>> output = djinn.execute_model(model, inputs)  # 40ms
-
-    Notes:
-        - Requires input shape to be constant for cache hits
-        - After fine-tuning, call invalidate_model_cache(model)
-        - Cache automatically evicts LRU entries when full (default 100 models)
-    """
-    from .server.graph_cache import get_graph_cache
-    from .server.block_compiler import get_block_compiler
-
-    cache = get_graph_cache()
-    
-    # Phase 1: Get or capture graph (handles caching internally)
-    graph = cache.get_or_capture(
-        model, 
-        inputs, 
-        force_recapture=not use_cache
+    remote_configured = bool(
+        _runtime_state.coordinator or _runtime_state.server_address
+        or get_config().network.remote_server_address
     )
-    
-    # Phase 2: Compile to blocks (100x RPC reduction)
-    if use_blocks:
-        try:
-            compiler = get_block_compiler()
-            blocks = compiler.compile_model(model, inputs)
-            
-            if blocks:
-                # Execute blocks instead of full graph
-                from .server.block_compiler import BlockExecutor
-                executor = BlockExecutor()
-                
-                # Prepare input dict
-                if isinstance(inputs, torch.Tensor):
-                    input_dict = {blocks[0].input_names[0]: inputs}
-                else:
-                    input_dict = {blocks[0].input_names[0]: inputs}
-                
-                # Execute blocks and return final output
-                outputs = executor.execute_blocks(blocks, input_dict)
-                
-                # Return final output tensor
-                return list(outputs.values())[-1]
-        
-        except Exception as e:
-            logger.debug(f"Block compilation failed: {e}, falling back to graph execution")
-            # Fall through to standard execution
-
-    # Fallback: Execute full graph or direct model call
-    try:
-        # Try to use graph executor if available
-        from .server.executor import SimpleExecutor
-        executor = SimpleExecutor()
-        return executor.execute_graph(graph, inputs)
-    except Exception:
-        # Fallback: Direct model call (works without full Djinn setup)
-        if isinstance(inputs, (list, tuple)):
-            return model(*inputs)
-        else:
-            return model(inputs)
+    if remote_configured and not isinstance(model, DjinnModelWrapper):
+        raise RemoteExecutionError(
+            "execute_model received an ordinary model with a configured remote "
+            "runtime. Use the registered-model API or a DjinnModelWrapper; "
+            "local execution is not an implicit fallback."
+        )
+    # Calling the module (rather than its saved original forward) preserves the
+    # existing ghost-model remote interceptor, forward hooks, and native errors.
+    args = tuple(inputs) if isinstance(inputs, (list, tuple)) else (inputs,)
+    return model(*args, **kwargs)
 
 
 def invalidate_model_cache(model):
-    """
-    Invalidate cached graph for model.
+    """Invalidate the local compatibility diagnostic cache for a model.
 
-    Use after:
-    - Fine-tuning (model parameters changed)
-    - Model architecture modification
-    - Manual cache refresh
-
-    Args:
-        model: PyTorch model to invalidate
-
-    Example:
-        >>> model = load_model('gpt2')
-        >>> djinn.execute_model(model, inputs)  # Cache miss, captures
-        >>> djinn.execute_model(model, inputs)  # Cache hit
-        >>>
-        >>> fine_tune(model)  # Modify parameters
-        >>> djinn.invalidate_model_cache(model)  # Clear cache
-        >>> djinn.execute_model(model, inputs)  # Cache miss, recaptures
+    This does not control a remote worker's model cache. ``execute_model`` uses
+    direct invocation; reusable legacy graph capture remains unsupported.
     """
     from .server.graph_cache import get_graph_cache
 
@@ -558,24 +537,10 @@ def invalidate_model_cache(model):
 
 
 def get_graph_cache_stats():
-    """
-    Get current graph cache statistics.
+    """Return local compatibility-cache diagnostics.
 
-    Returns:
-        Dictionary with cache statistics:
-        - entries: Number of cached graphs
-        - max_entries: Maximum cache size
-        - hits: Number of cache hits
-        - misses: Number of cache misses
-        - hit_rate: Cache hit rate (0-1)
-        - evictions: Number of evicted entries
-        - invalidations: Number of manual invalidations
-        - total_time_saved_ms: Total time saved by caching
-
-    Example:
-        >>> stats = djinn.get_graph_cache_stats()
-        >>> print(f"Hit rate: {stats['hit_rate']:.1%}")
-        >>> print(f"Time saved: {stats['total_time_saved_ms']/1000:.1f}s")
+    These counters do not describe a remote worker and do not enable reusable
+    captured execution. See execute_model for the direct-invocation contract.
     """
     from .server.graph_cache import get_graph_cache
 
@@ -584,7 +549,7 @@ def get_graph_cache_stats():
 
 
 def print_graph_cache_stats():
-    """Print human-readable graph cache statistics."""
+    """Print local compatibility-cache diagnostics."""
     from .server.graph_cache import get_graph_cache
 
     cache = get_graph_cache()
@@ -592,7 +557,7 @@ def print_graph_cache_stats():
 
 
 def clear_graph_cache():
-    """Clear all cached graphs."""
+    """Clear the local compatibility cache; remote workers are unaffected."""
     from .server.graph_cache import get_graph_cache
 
     cache = get_graph_cache()
@@ -605,34 +570,20 @@ def clear_graph_cache():
 # ============================================================================
 
 def compile_model_to_blocks(model, sample_input):
+    """Reject the legacy module-bound compiler outside its research harness.
+
+    That prototype does not provide managed-region binding, ownership or
+    publication guarantees. Use RemoteTensorPlan for admitted remote regions.
     """
-    Compile model to TorchScript blocks for coarse-grained execution.
-
-    Reduces RPC calls from 1500 to 15 (100x) by batching operations
-    into TorchScript blocks at module boundaries.
-
-    Args:
-        model: PyTorch model to compile
-        sample_input: Sample input tensor for shape inference
-
-    Returns:
-        List of ExecutableBlock objects ready for execution
-
-    Example:
-        >>> model = GPT2LMHeadModel.from_pretrained('gpt2')
-        >>> inputs = torch.randint(0, 50257, (8, 128))
-        >>> blocks = djinn.compile_model_to_blocks(model, inputs)
-        >>> print(f"Compiled to {len(blocks)} blocks")
-    """
-    from .server.block_compiler import get_block_compiler
-
-    compiler = get_block_compiler()
-    return compiler.compile_model(model, sample_input)
+    raise NotImplementedError(
+        "Legacy module-bound block compilation is experimental and is not a "
+        "supported public execution path; use RemoteTensorPlan for admitted regions."
+    )
 
 
 def get_block_compilation_stats():
     """Get statistics from last block compilation."""
-    from .server.block_compiler import get_block_compiler
+    from .server.optimizations.block_compiler import get_block_compiler
 
     compiler = get_block_compiler()
     return {
@@ -652,7 +603,7 @@ def profile_block_execution(block_id, execution_time_ms, torchscript_module=None
     """
     Record block execution for TensorRT optimization profiling.
 
-    After 100 executions, block will be auto-compiled to TensorRT for 2-3x speedup.
+    Records diagnostic samples only; it does not enable automatic compilation.
 
     Args:
         block_id: Identifier of the block being executed
@@ -666,39 +617,22 @@ def profile_block_execution(block_id, execution_time_ms, torchscript_module=None
         >>> elapsed_ms = (time.perf_counter() - start) * 1000
         >>> djinn.profile_block_execution(block_id, elapsed_ms, block_module)
     """
-    from .server.tensorrt_compiler import get_tensorrt_compiler
+    from .server.optimizations.tensorrt_compiler import get_tensorrt_compiler
 
     compiler = get_tensorrt_compiler()
     compiler.record_execution(block_id, execution_time_ms, torchscript_module)
 
 
 def try_tensorrt_compilation(block_id, torchscript_module, sample_input, use_fp16=True):
+    """Reject unqualified conversion and model-ID-only executable reuse.
+
+    The legacy prototype may retain model bindings or change precision, and
+    does not implement the managed-region authority/completion contract.
     """
-    Attempt lazy TensorRT compilation of a block.
-
-    Automatically triggered after 100 executions (profiling threshold).
-    Can also be called manually for immediate optimization.
-
-    Args:
-        block_id: Block identifier
-        torchscript_module: TorchScript module to compile
-        sample_input: Sample input for compilation
-        use_fp16: Enable FP16 optimization (2-3x speedup, default: True)
-
-    Returns:
-        Compiled TensorRT module or None if compilation failed
-
-    Example:
-        >>> from djinn.server.tensorrt_compiler import get_tensorrt_compiler
-        >>> compiler = get_tensorrt_compiler()
-        >>> compiler.register_block(1, "attention_block")
-        >>> # After sufficient executions...
-        >>> compiled = djinn.try_tensorrt_compilation(1, ts_module, sample, use_fp16=True)
-    """
-    from .server.tensorrt_compiler import get_tensorrt_compiler
-
-    compiler = get_tensorrt_compiler()
-    return compiler.try_compile_tensorrt(block_id, torchscript_module, sample_input, use_fp16)
+    raise NotImplementedError(
+        "Legacy TensorRT compilation is experimental and is not a supported "
+        "public execution path; profiling helpers remain diagnostic only."
+    )
 
 
 def get_tensorrt_stats():
@@ -722,7 +656,7 @@ def get_tensorrt_stats():
         >>> print(f"Compiled {stats['blocks_compiled']}/{stats['total_blocks']} blocks")
         >>> print(f"Success rate: {stats['success_rate']:.1%}")
     """
-    from .server.tensorrt_compiler import get_tensorrt_compiler
+    from .server.optimizations.tensorrt_compiler import get_tensorrt_compiler
 
     compiler = get_tensorrt_compiler()
     return compiler.get_stats()
@@ -739,7 +673,7 @@ def register_block_for_optimization(block_id, block_name):
     Example:
         >>> djinn.register_block_for_optimization(1, "transformer_attention")
     """
-    from .server.tensorrt_compiler import get_tensorrt_compiler
+    from .server.optimizations.tensorrt_compiler import get_tensorrt_compiler
 
     compiler = get_tensorrt_compiler()
     compiler.register_block(block_id, block_name)
@@ -762,7 +696,7 @@ def get_optimization_hint(block_id):
         >>> if hint.get('use_tensorrt'):
         ...     use_compiled_version()
     """
-    from .server.tensorrt_compiler import get_tensorrt_compiler, AdaptiveOptimizer
+    from .server.optimizations.tensorrt_compiler import get_tensorrt_compiler, AdaptiveOptimizer
 
     compiler = get_tensorrt_compiler()
     optimizer = AdaptiveOptimizer(compiler)
@@ -776,6 +710,16 @@ from .config import get_config as _get_config
 config = _get_config()
 
 __all__ = [
+    # Managed framework route; resolve lazily without importing worker code.
+    'RemoteTensorSession',
+    'RemoteTensorPlan',
+    'ModelStepClient',
+    'ModelStepClientError',
+    'ContinuationCaptureClient',
+    'ContinuationCaptureError',
+    'retry_model_step',
+    'acknowledge_model_step_unavailable',
+    'forget_model_step_session',
     # Phase 1 (Core)
     'LazyTensor',
     'capture',
@@ -853,7 +797,9 @@ __all__ = [
     'SemanticHints',                 # ✅ Semantic hints dataclass
     'Priority',                      # ✅ Priority enum
     'get_current_hints',             # ✅ Get current semantic hints from context
-    'signal_phase',                  # ✅ Signal agent phase transitions (IO_WAIT, COMPUTE)
+    'signal_phase',
+    'signal_phase_detail_async',
+    'signal_phase_detail',                  # ✅ Signal agent phase transitions (IO_WAIT, COMPUTE)
     'signal_phase_async',            # ✅ Await completed phase transitions in async apps
 
     # Phase 3
@@ -861,19 +807,20 @@ __all__ = [
     'AnnotatedGraph',
 
     # Phase 1: Graph Caching Optimization
-    'execute_model',                 # ✅ Execute with caching (2.6x warm speedup)
+    'execute_model',                 # Direct invocation; no graph-cache reuse
+    'enable_compatibility',          # Explicit historical Torch interception
     'invalidate_model_cache',        # ✅ Invalidate after fine-tuning
     'get_graph_cache_stats',         # ✅ Monitor cache performance
     'print_graph_cache_stats',       # ✅ Human-readable stats
     'clear_graph_cache',             # ✅ Manual cache clear
 
     # Phase 2: Block Compilation
-    'compile_model_to_blocks',       # ✅ Compile to TorchScript blocks (100x RPC)
+    'compile_model_to_blocks',       # Explicit refusal for the research prototype
     'get_block_compilation_stats',   # ✅ Block compilation statistics
 
     # Phase 4: TensorRT Optimization
     'profile_block_execution',       # ✅ Record execution for TRT profiling
-    'try_tensorrt_compilation',      # ✅ Lazy TRT compilation
+    'try_tensorrt_compilation',      # Explicit refusal for unqualified conversion
     'get_tensorrt_stats',            # ✅ TRT compilation statistics
     'register_block_for_optimization', # ✅ Register block for tracking
     'get_optimization_hint',         # ✅ Adaptive optimization decisions

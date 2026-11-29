@@ -9,6 +9,7 @@ from functools import lru_cache
 import time
 
 from ...common.async_local import AsyncLocal
+from .legacy_contract import check_operation, UnsupportedLegacyTensorError
 logger = logging.getLogger(__name__)
 
 # Import interception control for cleaner recursion handling
@@ -603,6 +604,8 @@ class LazyTensor(torch.Tensor):
         if kwargs is None:
             kwargs = {}
         
+        check_operation(operation, inputs, kwargs)
+
         with disable_interception(InterceptionContext.CONSTRUCTION):
             # Infer shape/dtype if not provided
             if shape is None:
@@ -731,6 +734,7 @@ class LazyTensor(torch.Tensor):
         object.__setattr__(self, '_inputs', inputs)
         object.__setattr__(self, '_kwargs', kwargs or {})
         object.__setattr__(self, '_tensor_id', id(self))
+        object.__setattr__(self, '_layout_meta', extra_kwargs.get('layout_meta'))
 
         # ✅ PHASE 6B: Store inferred shape
         # Try to infer the output shape without materialization
@@ -845,6 +849,7 @@ class LazyTensor(torch.Tensor):
         is a LazyTensor. We should ALWAYS intercept unless explicitly disabled.
         """
         kwargs = kwargs or {}
+        check_operation(func, args, kwargs)
         
         # Check if interception should be disabled
         if not should_intercept():
@@ -866,7 +871,9 @@ class LazyTensor(torch.Tensor):
                 if len(args) > 0:
                     arg = args[0]
                     if type(arg).__name__ == 'LazyTensor':
-                        return arg  # Return the LazyTensor as-is
+                        return cls('aten::detach', [arg], {}, shape=arg.shape,
+                                   dtype=arg.dtype, device=arg.original_device,
+                                   layout_meta=arg._layout_tensor())
                     # For regular tensors, just return the tensor as-is (no detach needed)
                     # This is safe because we don't track gradients in LazyTensor
                     return arg
@@ -978,28 +985,10 @@ class LazyTensor(torch.Tensor):
 
                 # If mixing LazyTensor with concrete tensors, materialize and execute normally
                 if lazy_count > 0 and concrete_tensor_count > 0:
-                    # Materialize all LazyTensor arguments
-                    materialized_args = []
-                    target_device = None
-
-                    for arg in args:
-                        if type(arg).__name__ == 'LazyTensor':
-                            materialized = arg.materialize()
-                            # If we haven't determined target device yet, use this tensor's device
-                            if target_device is None and isinstance(materialized, torch.Tensor):
-                                target_device = materialized.device
-                            materialized_args.append(materialized)
-                        else:
-                            materialized_args.append(arg)
-
-                    # Move all tensors to the same device if needed
-                    if target_device is not None:
-                        for i, arg in enumerate(materialized_args):
-                            if isinstance(arg, torch.Tensor) and arg.device != target_device:
-                                materialized_args[i] = arg.to(target_device)
-
-                    result = func(*materialized_args, **kwargs)
-                    return result
+                    with disable_interception(InterceptionContext.MATERIALIZATION):
+                        materialized_args = [arg.materialize() if isinstance(arg, LazyTensor) else arg
+                                             for arg in args]
+                        return func(*materialized_args, **kwargs)
 
             # ✅ Week 3-4: Check for tuple operations FIRST (before automatic dispatch)
             # This ensures LazyTuple is created for split/chunk/unbind
@@ -1115,93 +1104,34 @@ class LazyTensor(torch.Tensor):
             return result
 
     # Operator methods that route through torch_dispatch
-    def __matmul__(self, other):
-        """Matrix multiplication using @ operator."""
-        # Use torch.matmul to ensure it goes through __torch_dispatch__
-        return torch.matmul(self, other)
     
     def __rmatmul__(self, other):
         """Right matrix multiplication."""
         return torch.ops.aten.matmul(other, self)
 
-    def __add__(self, other):
-        """Addition using + operator."""
-        return torch.add(self, other)
 
     def __radd__(self, other):
         """Right addition."""
         return torch.add(other, self)
 
-    def __sub__(self, other):
-        """Subtraction using - operator."""
-        return torch.sub(self, other)
 
     def __rsub__(self, other):
         """Right subtraction."""
         return torch.sub(other, self)
 
-    def __mul__(self, other):
-        """Multiplication using * operator."""
-        return torch.mul(self, other)
 
     def __rmul__(self, other):
         """Right multiplication."""
         return torch.mul(other, self)
 
-    def __truediv__(self, other):
-        """Division using / operator."""
-        return torch.div(self, other)
 
     def __rtruediv__(self, other):
         """Right division."""
         return torch.div(other, self)
 
-    def __index__(self):
-        """
-        Support indexing operations (e.g., tensor[:, :seq_length] where seq_length is LazyTensor).
-        
-        This is needed for HuggingFace model compatibility where LazyTensor values
-        are used as tensor indices.
-        
-        Returns:
-            int: The materialized tensor value as an integer
-        """
-        # Materialize the tensor and convert to Python int
-        concrete = self.materialize()
-        
-        # Handle scalar tensors
-        if concrete.numel() == 1:
-            return int(concrete.item())
-        
-        # Handle multi-element tensors (take first element)
-        # This matches PyTorch's behavior for indexing
-        return int(concrete.flatten()[0].item())
     
-    def __bool__(self):
-        """
-        Boolean conversion for control flow.
-        
-        Called by:
-          - if tensor: ...
-          - while tensor: ...
-          - assert tensor
-        
-        This is WHERE control flow materialization happens,
-        not in the operations that produce the values.
-        """
-        logger.debug(f"__bool__ called on LazyTensor: {self.operation}")
-        concrete = self.materialize()
-        return bool(concrete)
     
-    def __int__(self):
-        """Integer conversion."""
-        concrete = self.materialize()
-        return int(concrete)
     
-    def __float__(self):
-        """Float conversion."""
-        concrete = self.materialize()
-        return float(concrete)
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
@@ -1217,6 +1147,7 @@ class LazyTensor(torch.Tensor):
         Binary operations like x + y call torch.add(x, y) which comes here.
         """
         kwargs = kwargs or {}
+        check_operation(func, args, kwargs)
 
         func_name = getattr(func, '__name__', '') if hasattr(func, '__name__') else ''
         func_qualname = getattr(func, '__qualname__', '') if hasattr(func, '__qualname__') else ''
@@ -1496,8 +1427,11 @@ class LazyTensor(torch.Tensor):
             if len(args) > 0:
                 arg = args[0]
                 if type(arg).__name__ == 'LazyTensor':
-                    # For LazyTensor, detach() should return self (no gradient tracking anyway)
-                    return arg
+                    # A detached tensor is a distinct read-only alias, even in
+                    # inference. Never collapse Python identity into the source.
+                    return cls('aten::detach', [arg], {}, shape=arg.shape,
+                               dtype=arg.dtype, device=arg.original_device,
+                               layout_meta=arg._layout_tensor())
                 # For regular tensors, let PyTorch handle it normally
                 # Don't intercept - return NotImplemented to let PyTorch's default handler take over
                 return NotImplemented
@@ -1638,75 +1572,10 @@ class LazyTensor(torch.Tensor):
                 # If we have a mix of LazyTensor and concrete tensors outside capture context,
                 # materialize all LazyTensors and let PyTorch handle it normally
                 if lazy_count > 0 and concrete_tensor_count > 0:
-                    # Materialize all LazyTensor arguments
-                    materialized_args = []
-                    target_device = None
-                    target_dtype = None  # ✅ FIX: Track target dtype for consistency
-                    all_dtypes = []  # Collect all dtypes to determine best target
-
-                    for arg in args:
-                        if type(arg).__name__ == 'LazyTensor':
-                            # ✅ CRITICAL FIX: Preserve dtype during materialization
-                            expected_dtype = arg.dtype if hasattr(arg, 'dtype') and arg.dtype is not None else None
-                            materialized = arg.materialize()
-                            # If we haven't determined target device/dtype yet, use this tensor's
-                            if target_device is None and isinstance(materialized, torch.Tensor):
-                                target_device = materialized.device
-                            if isinstance(materialized, torch.Tensor):
-                                # Collect dtype for later analysis
-                                dtype_to_use = expected_dtype if expected_dtype is not None else materialized.dtype
-                                all_dtypes.append(dtype_to_use)
-                                if target_dtype is None:
-                                    target_dtype = dtype_to_use
-                            # ✅ CRITICAL: Ensure materialized tensor has correct dtype
-                            if expected_dtype is not None and isinstance(materialized, torch.Tensor):
-                                if materialized.dtype != expected_dtype:
-                                    logger.debug(
-                                        f"Coercing materialized tensor dtype from {materialized.dtype} to {expected_dtype} "
-                                        f"for operation {func.__name__ if hasattr(func, '__name__') else 'unknown'}"
-                                    )
-                                    materialized = materialized.to(dtype=expected_dtype)
-                            materialized_args.append(materialized)
-                        else:
-                            materialized_args.append(arg)
-                            # Track dtype from concrete tensors too
-                            if isinstance(arg, torch.Tensor):
-                                all_dtypes.append(arg.dtype)
-                                if target_dtype is None:
-                                    target_dtype = arg.dtype
-
-                    # ✅ CRITICAL FIX: Determine best target dtype (prioritize float16 for model weights)
-                    # If any tensor is float16, use float16 as target (for float16 models)
-                    # Otherwise, use the most common dtype or first dtype
-                    if all_dtypes:
-                        float16_count = sum(1 for d in all_dtypes if d == torch.float16)
-                        if float16_count > 0:
-                            # Prioritize float16 if any tensor is float16 (model weights)
-                            target_dtype = torch.float16
-                            logger.debug(f"Using float16 as target dtype (found {float16_count} float16 tensors)")
-                        else:
-                            # Use first dtype as target
-                            target_dtype = all_dtypes[0]
-
-                    # Move all tensors to the same device if needed
-                    if target_device is not None:
-                        for i, arg in enumerate(materialized_args):
-                            if isinstance(arg, torch.Tensor) and arg.device != target_device:
-                                materialized_args[i] = arg.to(target_device)
-                    
-                    # ✅ CRITICAL FIX: Coerce all tensor arguments to same dtype if they're floating point
-                    # This prevents dtype mismatch errors in operations like F.linear
-                    if target_dtype is not None and target_dtype.is_floating_point:
-                        for i, arg in enumerate(materialized_args):
-                            if isinstance(arg, torch.Tensor) and arg.dtype.is_floating_point and arg.dtype != target_dtype:
-                                logger.debug(
-                                    f"Coercing argument {i} dtype from {arg.dtype} to {target_dtype} "
-                                    f"for operation {func.__name__ if hasattr(func, '__name__') else 'unknown'}"
-                                )
-                                materialized_args[i] = arg.to(dtype=target_dtype)
-
-                    # Call the function with materialized arguments
-                    return func(*materialized_args, **kwargs)
+                    with disable_interception(InterceptionContext.MATERIALIZATION):
+                        materialized_args = [arg.materialize() if isinstance(arg, LazyTensor) else arg
+                                             for arg in args]
+                        return func(*materialized_args, **kwargs)
 
             # For operations involving LazyTensors inside capture context, create new LazyTensor
             op_name = cls._normalize_op_name(func)
@@ -2390,15 +2259,9 @@ class LazyTensor(torch.Tensor):
 
     def _materialize_local(self) -> torch.Tensor:
         """
-        Materialize locally using optimized execution pipeline.
+        Materialize through the supported graph executor exactly once.
 
-        Week 3 Integration: Uses MaterializationOptimizer for:
-        - Topological sort for batch execution
-        - CUDA streams for pipelining
-        - Pinned memory for faster transfers
-        - Reduced Python overhead
-
-        Falls back to graph builder if optimization fails.
+        The incomplete stream optimizer is not attempted or silently substituted.
         """
         # ✅ CRITICAL FIX: Special handling for LazyTensors created from data (model weights)
         # These should return the original data with dtype preserved
@@ -2427,25 +2290,10 @@ class LazyTensor(torch.Tensor):
         except ImportError:
             pass  # importlib always available; defensive only
 
-        try:
-            # ✅ Week 3: Use MaterializationOptimizer for optimized local execution
-            from ...server.optimizations.materialization_optimizer import MaterializationOptimizer
-            from ...server.executor import _executor
-
-            optimizer = MaterializationOptimizer(
-                enable_pinned_memory=True,
-                enable_streams=True
-            )
-
-            logger.debug("Using MaterializationOptimizer for local execution")
-            return optimizer.execute_optimized(self, _executor)
-
-        except Exception as e:
-            logger.warning(f"MaterializationOptimizer failed: {e}, falling back to graph builder")
-            # Fallback to original implementation
-            from .graph_builder import get_global_builder
-            builder = get_global_builder()
-            return builder.materialize(self)
+        # One authoritative executor; the removed optimizer attempted broken
+        # imports and silently fell back after allocating streams/scheduling.
+        from .graph_builder import get_global_builder
+        return get_global_builder().materialize(self)
 
     def _materialize_remote(self) -> torch.Tensor:
         """
@@ -3552,41 +3400,52 @@ class LazyTensor(torch.Tensor):
         # grad_fn is a special PyTorch attribute - return None for LazyTensor
         return None
     
+    def _layout_tensor(self):
+        """Return exact meta layout, or refuse a query we cannot answer."""
+        cached = object.__getattribute__(self, '_layout_meta')
+        if cached is not None:
+            return cached
+        from .operator_identity import parse_qualified_name, resolve, invoke
+        from .automatic_dispatch import AutomaticDispatch
+        operation = self.operation
+        try:
+            with disable_interception(InterceptionContext.CONSTRUCTION):
+                inputs, _ = AutomaticDispatch._to_meta_tensors(self.inputs)
+                kwargs = dict(self.kwargs)
+                name = operation.split('::')[-1].split('.')[0]
+                factories = {'randn', 'rand', 'zeros', 'ones', 'empty', 'randint', 'full', 'tensor'}
+                if name == 'tensor' and len(inputs) == 1 and isinstance(inputs[0], torch.Tensor):
+                    result = inputs[0].clone().to(dtype=self.dtype)
+                elif name in factories:
+                    result = torch.empty(self.shape, dtype=self.dtype, device='meta',
+                                         memory_format=kwargs.get('memory_format', torch.contiguous_format))
+                else:
+                    if 'device' in kwargs:
+                        kwargs['device'] = 'meta'
+                    identity = parse_qualified_name(operation)
+                    fn = resolve(identity, first_input=inputs[0] if inputs else None)
+                    result = invoke(fn, inputs, kwargs)
+                if not isinstance(result, torch.Tensor) or result.device.type != 'meta':
+                    raise UnsupportedLegacyTensorError('operation did not produce one meta tensor')
+                object.__setattr__(self, '_layout_meta', result)
+                return result
+        except UnsupportedLegacyTensorError:
+            raise
+        except Exception as exc:
+            raise UnsupportedLegacyTensorError(
+                f"Legacy LazyTensor cannot establish exact layout for {operation}"
+            ) from exc
+
     def is_contiguous(self, memory_format=torch.contiguous_format) -> bool:
-        """
-        Check if tensor is contiguous in memory.
-        
-        For LazyTensor, we assume contiguous by default since we haven't
-        materialized yet. This can be refined later.
-        """
-        return object.__getattribute__(self, '_is_contiguous') if hasattr(self, '_is_contiguous') else True
-    
+        return self._layout_tensor().is_contiguous(memory_format=memory_format)
+
     def stride(self, dim: Optional[int] = None):
-        """
-        Return the stride of the tensor.
-        
-        For LazyTensor, compute stride from shape assuming contiguous layout.
-        """
-        shape = self.shape
-        if not shape:
-            return () if dim is None else 1
-        
-        # Compute contiguous strides
-        strides = []
-        stride = 1
-        for s in reversed(shape):
-            strides.append(stride)
-            stride *= s
-        strides.reverse()
-        
-        if dim is None:
-            return tuple(strides)
-        
-        # Normalize negative dimension
-        if dim < 0:
-            dim = len(shape) + dim
-        return strides[dim]
-    
+        meta = self._layout_tensor()
+        return meta.stride() if dim is None else meta.stride(dim)
+
+    def storage_offset(self):
+        return self._layout_tensor().storage_offset()
+
     def is_floating_point(self) -> bool:
         """Check if tensor has floating point dtype."""
         dtype = self.dtype

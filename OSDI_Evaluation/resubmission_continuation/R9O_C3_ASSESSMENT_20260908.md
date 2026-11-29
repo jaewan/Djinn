@@ -213,3 +213,54 @@ No new application search, baseline-framework rewrite, pressure sweep, GPU run,
 commit, push, install or external communication occurred. Source/raw custody is
 established separately by the R9-O closure receipt; same-disk copying is not
 independent-storage replication.
+
+## Current-source C3 refresh — 2026-09-13
+
+This update follows the active implementation plan's existing-operations reuse
+work. The strategic stop/application-search language above belongs to R9-O;
+master §14.41 retains the original evaluation families. It is not a current
+prerequisite to every replay. The historical captures and their limits remain.
+
+Reviewed source: integration HEAD cb12ee83c924a2027f2f5498ae43dbe3b4d8e734
+plus the H0/H1 candidate. The twelve-file SHA256/AST inventory is
+`artifacts/h0_h1_repair_20260913/c3_source.json`; the functions below were read
+from this checkout. These continuation/NNsight source files were not edited in
+this refresh. No LOC, development-time or integration-saving estimate is used.
+
+| Exercised responsibility | Current shared implementation | Specialized work / capable alternative |
+|---|---|---|
+| Capture producer and backing | Both residual `_capture` and `capture_heads.encode` call `PersistentStateStore.persist`, using `TensorMember` and `Record` | Capturing the right context, donor slices and head sites remains adapter-specific. The NN composition already stores independent CPU/device originals |
+| Owner/model/role lookup | Both dispatch through `ContinuationExecutor.execute` and `_get` | The NN wrapper keys records by `(owner, handle)` and validates role; its fixed-model premise is legitimate |
+| Versioned borrow and placement | Both resume paths call `borrow_many_for_execution`; `_begin_borrow_locked` restores and `_finish_borrow_locked` retains completion tracking | Required-member selection and suffix execution remain specialized; a capable composition can factor its own immutable table without implementing unexercised CAS/export/leases |
+| Immutable working values and admission | Both use the existing `device_allocation_preflight` for working clones | NN also clones working prefixes. Allocation-site admission is extra implemented Djinn behavior, not measured engineering savings |
+| Results | Head `_scores` and residual suffix output feed the existing execution/response path | Scientific score selection remains specialized; NN `_scores` already materializes CPU results |
+| Owner close | Store `release_session` and executor `release_session_metadata` serve both producers | NN owner-table deletion after completed serialized calls is sufficient for the exercised history; a shared NN close helper remains admissible factoring |
+
+The older fixed-head clone warning is resolved in current source:
+`head_continuation.resume_heads.replace` preflights the actual projection clone.
+The existing fixed/growing positive and refusal controls at
+`test_head_continuation.py::test_actual_projection_clone_is_preflighted_and_failure_is_reusable`
+exercise this behavior. This observation does not certify every allocation in
+every adapter.
+
+Fresh focused CPU results: Djinn head/continuation tests **27 passed**; the
+actual isolated NN head backend **2 tests passed**, including its score/patch
+subcases. Logs are `c3_cpu.txt` and `c3_nnsight_cpu.txt` under the artifact root.
+The NN run resolves this checkout's backend and records Python interpreter,
+NNsight 0.7.0, torch 2.8.0+cu128 and transformers 5.15.0. Its environment differs
+from Djinn's transformers 4.44.2; these CPU controls are not a matched performance
+comparison or a new GPU qualification. A first combined pytest command failed
+collection because this legacy test imports a local `fixtures` module. It is
+preserved in `e1_c3_cpu.txt`; separate commands with explicit import paths passed.
+
+The close-one-owner/resume-the-other test confirms actual cross-producer use of
+one store. Immutable repeated reuse, refusal before block execution, failed
+capture/resume cleanup and admitted working copies remain exercised. KV still
+uses `multi_tenant/kv_session_manager.py`; the agent handler invokes that
+specialized eviction/restore path separately from persistent-state parking.
+
+Conclusion for C3 remains bounded: implemented factoring is established, and
+substantial comparative engineering savings remain unmeasured. A capable
+composition may factor common code. These histories do not justify charging it
+for transactional, asynchronous or pressure semantics they do not exercise.
+B1 useful-work-under-pressure and the retained E1 campaigns remain separate.

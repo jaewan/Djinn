@@ -15,6 +15,24 @@ from r9s_histories import extract_reference
 from r9s_oracle import canonical_histories, prepare_histories
 
 
+def test_auditor_cli_imports_in_fresh_isolated_process(tmp_path):
+    """The CLI imports its contract dependencies without pytest path pollution.
+
+    Contract dependencies load at module import, so --help exercises the same
+    monitor/pressure resolution used by a real complete pressure acquisition.
+    """
+    import os
+    import subprocess
+    import sys
+    bootstrap = ('import runpy,sys; sys.path.insert(0,sys.argv[1]); '
+                 'path=sys.argv[2]; sys.argv=[path,"--help"]; runpy.run_path(path,run_name="__main__")')
+    result = subprocess.run([sys.executable, '-I', '-B', '-c', bootstrap,
+        str(reducer.REPO), str(reducer.HERE / 'audit.py')], cwd=tmp_path,
+        env=dict(os.environ, CUDA_VISIBLE_DEVICES=''), capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert '--auditor-cpu-gate' in result.stdout and '--reference' in result.stdout
+
+
 def _receipt(label, decoded):
     wire = ModelExecutionSerializer.serialize_execute_response(*decoded)
     return dict(label=label, file=label + '-decoded-00.pt', status=decoded[2], message=decoded[3],
@@ -26,6 +44,9 @@ def fixture(stage='small'):
     old = old_fixture()
     run_id = old['report']['run_id']
     reference, scores = old['reference'], old['scores']
+    if stage == 'pressure_resume':
+        reference['fixture'].update(fixture_role='pressure_resume', n=1)
+        reference['fixture_sha256'] = reducer.identity(reference['fixture'])
     if stage == 'fleet':
         _expand_reference(reference, scores, old['native'])
     report = dict(schema='r9w-public-resource/1', stage=stage, run_id=run_id, rows=[], observations={}, phases=[], close={},
@@ -33,7 +54,7 @@ def fixture(stage='small'):
     tensors = {}
     for index, spec in enumerate(reducer.call_inventory(stage)):
         label, owner, visit = spec['label'], spec['owner'], spec['visit']
-        arm = 'optin' if stage == 'pressure' else 'ordinary'
+        arm = 'optin' if stage in ('pressure', 'pressure_resume') else 'ordinary'
         row = deepcopy(next(r for r in old['report']['rows'] if r['label'] == f'{arm}_v{visit}'))
         sid = f'r9w-{run_id}-{owner}'
         row.update(label=label, id=sid, case_id=spec['case_id'], submitted_at=10 * index + 1,
@@ -58,6 +79,10 @@ def fixture(stage='small'):
             decoded = (value, row['metrics'], 'success', None)
             tensors[row['returned_tensor']] = value
         receipt = _receipt(label, decoded)
+        if stage == 'pressure_resume':
+            wire = ModelExecutionSerializer.serialize_execute_response(*decoded)
+            receipt.update(observer_schema='merged-fleet-owned-decoded/1', receive_hashing=True,
+                received_frame_sha256=hashlib.sha256(len(wire).to_bytes(8, 'big') + wire).hexdigest())
         row['decoded_responses'] = [receipt]
         tensors[receipt['file']] = decoded
         report['rows'].append(row)
@@ -113,7 +138,7 @@ def rewire(data, label, decoded=None):
     target['decoded_responses'] = [_receipt(label, data['tensors'][filename])]
 
 
-@pytest.mark.parametrize('stage,count,tokens', [('small', 2, 4), ('fleet', 81, 162), ('pressure', 9, 16)])
+@pytest.mark.parametrize('stage,count,tokens', [('small', 2, 4), ('fleet', 81, 162), ('pressure', 9, 16), ('pressure_resume', 13, 24)])
 def test_actual_full_payload_prefix_and_wire_bindings(stage, count, tokens):
     data = fixture(stage)
     original = deepcopy(data['report'])
@@ -251,8 +276,9 @@ def test_acks_cannot_replace_actual_lifecycle(change):
 
 
 def shutdown_fixture(stage='small'):
-    run, n = '123456abcdef', 80 if stage == 'fleet' else 4 if stage == 'pressure' else 1
-    owners = [f'r9w-{run}-' + (f'blocker{i}' if stage == 'pressure' else f's{i:03}') for i in range(n)]
+    is_pressure = stage in ('pressure', 'pressure_resume')
+    run, n = '123456abcdef', 80 if stage == 'fleet' else 4 if is_pressure else 1
+    owners = [f'r9w-{run}-' + (f'blocker{i}' if is_pressure else f's{i:03}') for i in range(n)]
     leaves, tracked = {}, []
     for image, owner in enumerate(owners):
         leaves[owner] = []
@@ -270,7 +296,7 @@ def shutdown_fixture(stage='small'):
             'segment.current': segments, 'reserved_bytes.current': reserved, 'num_host_alloc': segments, 'num_host_free': 0}
     barrier = dict(host_mappings={sid: reducer.KV_BYTES for sid in owners}, host_tensors=leaves,
         host_tensor_inventory_complete=True, host_tensor_inventory_scope='complete_current', host_allocator=dict(host))
-    public = dict(stage=stage, run_id=run, observations={('blockers_parked' if stage == 'pressure' else 'barrier_parked'): {'resource_gate': {'shutdown': barrier}}})
+    public = dict(stage=stage, run_id=run, observations={('blockers_parked' if is_pressure else 'barrier_parked'): {'resource_gate': {'shutdown': barrier}}})
     empty = dict(sessions={}, host_mappings={}, host_tensors={}, control_image_ids=[], pending_execution_ids=[],
                  retained_execution_result_ids=[], leases={}, server_running=False)
     raw = dict(schema='r9w-shutdown/1', enabled=True, worker_error=None, errors=[], interpreter_exit_observed_here=False,
@@ -285,6 +311,8 @@ def shutdown_fixture(stage='small'):
         progress_monitors=[], copies=[], events=[], host_snapshots={}, drain=dict(requested=True, called=True, returned=True,
             api='torch._C._host_emptyCache', start_ns=1000, end_ns=1100), qualified=False, checks={'producer_lies': False})
     calls = [('allocate_and_swap', sid) for sid in owners] + ([] if stage == 'pressure' else [('restore_and_copy', owners[0])])
+    if stage == 'pressure_resume':
+        calls += [('restore_and_copy', sid) for sid in owners[1:]]
     for index, (direction, sid) in enumerate(calls):
         raw['copies'].append(dict(index=index, direction=direction, session_id=sid, started_ns=index * 2, returned_ns=index * 2 + 1,
             success=True, logical_bytes=reducer.KV_BYTES, event_recorded=True, event_ready_after_fence=True))
@@ -367,11 +395,11 @@ def test_shutdown_flags_do_not_launder_raw_failures(change):
     assert not reducer.shutdown_facts(raw, public)['valid']
 
 
-def pressure_fixture():
+def pressure_fixture(stage='pressure'):
     import json
     from OSDI_Evaluation.resubmission_fleet.public_resource_gate.pressure import PressureConfig, plan_pressure
     from dataclasses import asdict
-    data = fixture('pressure')
+    data = fixture(stage)
     report, run = data['report'], data['report']['run_id']
     margin, high = int(2.5 * reducer.GIB), 1_635_910_144
     def state(image, length=8193, swapped=False, step=2):
@@ -442,6 +470,18 @@ def pressure_fixture():
     message = (f"RESOURCE_EXHAUSTED: llm_prefill requires {metrics['required_bytes']} bytes plus "
                f"{metrics['safety_margin_bytes']} safety bytes, but only {metrics['free_bytes']} GPU bytes are free")
     decoded = {'target_refused': dict(metrics=metrics, status='error', message=message)}
+    if stage == 'pressure_resume':
+        tail_tags = [target + ':closed']
+        for index in range(4):
+            tail_tags += [f'restored_blocker{index}', f'continued_blocker{index}', blockers[index] + ':closed']
+        for index, tag in enumerate(tail_tags):
+            s = deepcopy(raw['snapshots']['continued'])
+            s['monotonic_ns'] = 170 + index * 10
+            s['executor_begins'] = 8 if index == 0 else 8 + (index + 1) // 3
+            raw['snapshots'][tag] = s
+            report['observations'][tag] = {'pressure_observation': deepcopy(s)}
+        raw['snapshots']['ballast_released']['monotonic_ns'] = 310
+        raw['snapshots']['ballast_released']['executor_begins'] = 12
     return raw, report, decoded
 
 
@@ -499,6 +539,17 @@ def production_refusal(monkeypatch, offered, required, free):
     class Writer:
         def __init__(self):
             self.parts, self.drains = [], 0
+            self.transport = self
+            self.limits = (16384, 65536)
+
+        def get_write_buffer_limits(self):
+            return self.limits
+
+        def set_write_buffer_limits(self, *, high, low):
+            self.limits = (low, high)
+
+        def get_write_buffer_size(self):
+            return 0
 
         def write(self, value):
             self.parts.append(value)
@@ -516,7 +567,11 @@ def production_refusal(monkeypatch, offered, required, free):
 
     assert asyncio.run(exchange()) is False
     framed = b''.join(writer.parts)
-    assert framed[0] == MessageType.EXECUTE_MODEL and writer.drains == 1
+    assert framed[0] == MessageType.EXECUTE_MODEL
+    # Segmented framing drains before writing, after each part, and after
+    # restoring watermarks. Verify the complete wire, not the old write count.
+    assert writer.drains == len(writer.parts) + 2
+    assert writer.limits == (16384, 65536)
     assert int.from_bytes(framed[1:9], 'big') == len(framed) - 9
     decoded = ModelExecutionSerializer.deserialize_execute_response(framed[9:])
     assert launches == [] and len(reclaims) == 1 and not torch.cuda.is_initialized()

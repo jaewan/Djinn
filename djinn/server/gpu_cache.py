@@ -7,7 +7,7 @@ on warm requests.
 Phase 1 Enhancement:
 - Memory-aware eviction (evict by bytes until target freed)
 - Prometheus metrics support
-- asyncio.Lock for async-safe operations
+- Shared reentrant metadata lock for cache operations and observation
 - Memory pressure handling
 """
 
@@ -15,6 +15,8 @@ import asyncio
 import logging
 import sys
 import time
+import threading
+from functools import wraps
 from collections import OrderedDict
 from typing import Any, Dict, Optional
 
@@ -22,6 +24,15 @@ import numpy as np
 import torch
 
 logger = logging.getLogger(__name__)
+
+
+def _metadata_serialized(method):
+    """Protect cache descriptors; this is not a GPU-completion/eviction lease."""
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._metadata_lock:
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class SimpleGPUCache:
@@ -35,7 +46,7 @@ class SimpleGPUCache:
     
     Phase 1 enhancements:
     - Memory-aware eviction: Evict LRU entries until target MB is freed
-    - asyncio.Lock: Thread-safe access from async contexts
+    - Reentrant metadata lock: synchronized descriptors and inventory
     - Memory tracking: Per-model and total memory usage
     """
 
@@ -48,6 +59,7 @@ class SimpleGPUCache:
             device: Target device (defaults to cuda:0 if available, else cpu)
             max_memory_mb: Maximum total memory in MB (optional). If set, enables memory-aware eviction.
         """
+        self._metadata_lock = threading.RLock()
         # Cache storage: identifier-based format (new)
         self.cache_new: OrderedDict[str, torch.Tensor] = OrderedDict()  # identifier → tensor
         
@@ -79,6 +91,7 @@ class SimpleGPUCache:
             self.device,
         )
 
+    @_metadata_serialized
     def get_weights(
         self,
         model_id: str,
@@ -196,6 +209,7 @@ class SimpleGPUCache:
 
         return gpu_weights
 
+    @_metadata_serialized
     def evict_until_freed(self, required_mb: float) -> float:
         """
         Evict LRU entries until at least required_mb is freed.
@@ -245,6 +259,7 @@ class SimpleGPUCache:
         
         return freed_mb
 
+    @_metadata_serialized
     def _evict_oldest_model(self) -> None:
         """Evict the oldest (least recently used) model."""
         if not self.cache_old:
@@ -266,14 +281,17 @@ class SimpleGPUCache:
             evicted_memory / 1024**2,
         )
 
+    @_metadata_serialized
     def has_model(self, model_id: str) -> bool:
         """Check if model is cached without updating LRU."""
         return model_id in self.cache_old
 
+    @_metadata_serialized
     def get_model_memory_mb(self, model_id: str) -> float:
         """Get memory usage of a cached model in MB."""
         return self._model_memory.get(model_id, 0) / (1024 * 1024)
 
+    @_metadata_serialized
     def get_weights_by_identifier(
         self,
         weight_dict: Dict[str, torch.Tensor]
@@ -319,6 +337,21 @@ class SimpleGPUCache:
         
         return gpu_weights
     
+    @_metadata_serialized
+    def peek_weight(self, identifier):
+        """Return retained backing without changing LRU/statistics."""
+        return self.cache_new.get(identifier)
+
+    @_metadata_serialized
+    def publish_weight(self, identifier, tensor):
+        """Publish already-placed backing for legacy registration.
+
+        Preserve that caller's historical accounting policy; observation uses
+        actual backing, not the legacy counters. No transfer or fence occurs.
+        """
+        self.cache_new[identifier] = tensor
+
+    @_metadata_serialized
     def clear(self) -> None:
         """Clear all cached weights."""
         self.cache_old.clear()
@@ -328,6 +361,7 @@ class SimpleGPUCache:
         self.stats["total_memory_bytes"] = 0
         logger.info("GPU cache cleared")
 
+    @_metadata_serialized
     def get_stats(self) -> Dict[str, Any]:
         """Get cache statistics."""
         total_requests = self.stats["hits"] + self.stats["misses"]
@@ -343,6 +377,7 @@ class SimpleGPUCache:
             "oom_recovery_count": self.stats["oom_recovery_count"],
         }
 
+    @_metadata_serialized
     def warmup(self, model_id: str, weight_dict: Dict[int, np.ndarray]) -> None:
         """
         Pre-load a model into the cache.

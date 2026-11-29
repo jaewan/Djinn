@@ -1,20 +1,10 @@
-"""
-Cache Query Protocol: Client-side cache query for GPU disaggregation.
+"""Fresh cache-presence queries for the legacy tensor transport.
 
-Before sending tensors to the server, queries which identifiers are already cached.
-This is the CRITICAL optimization that enables 99.8% network reduction.
-
-Protocol:
-1. Client → Server: CACHE_QUERY with list of tensor IDs
-2. Server → Client: Response with cached IDs
-3. Client filters tensors: only send missing IDs
-
-Performance:
-- Query latency: ~5-10ms (vs ~6000ms for transferring 5.8GB)
-- Query size: ~1-5KB (list of IDs)
-- Response size: ~1-5KB (list of cached IDs)
-
-This is Phase 1, Component 2 of the enhancement plan.
+Presence is a point-in-time hint, not a residency lease. Every query revalidates
+with the receiver; remembered hits never authorize omitting bytes. Consumers
+must still handle receiver misses if eviction occurs after a response. Optional
+worker-generation tokens scope local diagnostic snapshots and reject late
+responses from a superseded client generation.
 """
 
 import asyncio
@@ -67,6 +57,8 @@ class CacheQueryClient:
         """Initialize client state."""
         # Map server_address → cached IDs (local cache state)
         self._cache_state: Dict[str, Set[str]] = {}
+        self._generations = {}
+        self._query_serial = {}
         
         # Thread safety - use RLock for re-entrant locking
         self._state_lock = threading.RLock()
@@ -87,7 +79,8 @@ class CacheQueryClient:
         server_address: str,
         tensor_identifiers: Set[str],
         use_local_cache: bool = True,
-        timeout: float = 5.0
+        timeout: float = 5.0,
+        worker_generation: Optional[str] = None,
     ) -> CacheQueryResult:
         """
         Query server for cached tensor identifiers.
@@ -95,7 +88,7 @@ class CacheQueryClient:
         Args:
             server_address: Server to query (e.g., "localhost:5556")
             tensor_identifiers: Set of tensor identifiers to check
-            use_local_cache: If True, check local cache first (optimization)
+            use_local_cache: Retained for compatibility; positive hints are always revalidated
             timeout: Timeout for server query in seconds
         
         Returns:
@@ -106,45 +99,40 @@ class CacheQueryClient:
         with self._state_lock:
             self.stats['queries'] += 1
         
-        # Optimization: Check local cache first
-        if use_local_cache:
-            with self._state_lock:
-                if server_address in self._cache_state:
-                    local_cached = self._cache_state[server_address] & tensor_identifiers
-                    local_missing = tensor_identifiers - local_cached
-                    
-                    # If we have high confidence in local cache (>90% cached locally)
-                    # we can skip the RPC query
-                    if len(tensor_identifiers) > 0 and len(local_cached) / len(tensor_identifiers) > 0.9:
-                        logger.debug(
-                            f"Using local cache state for {server_address}: "
-                            f"{len(local_cached)}/{len(tensor_identifiers)} cached"
-                        )
-                        
-                        query_time = (time.perf_counter() - start_time) * 1000
-                        with self._state_lock:
-                            self.stats['total_time_ms'] += query_time
-                            self.stats['local_cache_hits'] += 1
-                        
-                        return CacheQueryResult(
-                            cached_identifiers=local_cached,
-                            missing_identifiers=local_missing,
-                            query_time_ms=query_time
-                        )
-        
+        tensor_identifiers = set(tensor_identifiers)
+        if not tensor_identifiers:
+            return CacheQueryResult(set(), set(), 0.0)
+        # Presence is a hint, not a lease. Without receiver-side miss recovery a
+        # remembered hit cannot authorize omitting tensor bytes after eviction.
+        # Retain use_local_cache for call compatibility, but revalidate every
+        # query. Generation changes also invalidate the diagnostic snapshot.
+        with self._state_lock:
+            if self._generations.get(server_address) != worker_generation:
+                self._cache_state.pop(server_address, None)
+            self._generations[server_address] = worker_generation
+            serial = self._query_serial.get(server_address, 0) + 1
+            self._query_serial[server_address] = serial
+
         # Make RPC query to server
         try:
             with self._state_lock:
                 self.stats['server_queries'] += 1
             
             cached_ids = await self._query_server(server_address, tensor_identifiers, timeout)
+            cached_ids = set(cached_ids) & tensor_identifiers
             missing_ids = tensor_identifiers - cached_ids
             
             # Update local cache state
             with self._state_lock:
-                if server_address not in self._cache_state:
-                    self._cache_state[server_address] = set()
-                self._cache_state[server_address].update(cached_ids)
+                if (self._query_serial.get(server_address) != serial or
+                        self._generations.get(server_address) != worker_generation):
+                    cached_ids = set()
+                    missing_ids = tensor_identifiers
+                if (self._query_serial.get(server_address) == serial and
+                        self._generations.get(server_address) == worker_generation):
+                    known = self._cache_state.setdefault(server_address, set())
+                    known.difference_update(tensor_identifiers)
+                    known.update(cached_ids)
                 
                 # Update stats
                 self.stats['cache_hits'] += len(cached_ids)
@@ -173,6 +161,8 @@ class CacheQueryClient:
             with self._state_lock:
                 self.stats['total_time_ms'] += query_time
                 self.stats['errors'] += 1
+                if self._query_serial.get(server_address) == serial:
+                    self._cache_state.pop(server_address, None)
             
             # On error, assume nothing is cached (safe fallback)
             return CacheQueryResult(
@@ -203,75 +193,44 @@ class CacheQueryClient:
         Returns:
             Set of cached identifiers
         """
-        host, port_str = server_address.split(':')
-        port = int(port_str)
-        
-        # Establish connection
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
-            timeout=timeout
-        )
-        
-        # ✅ PHASE 3: Apply TCP optimizations for high-performance transfer
-        import socket
-        sock = writer.get_extra_info('socket')
-        if sock:
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)  # 16MB
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)  # 16MB
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, 64 * 1024 * 1024)
-                except (AttributeError, OSError):
-                    pass
-            except Exception as e:
-                logger.debug(f"Failed to optimize TCP socket: {e}")
-        
+        host, port_str = server_address.rsplit(':', 1)
+        query_json = json.dumps({'identifiers': sorted(tensor_identifiers)}).encode()
+        if len(query_json) > 1024 * 1024:
+            raise ValueError("cache query exceeds the server's 1 MiB request limit")
+        writer = None
+        completed = False
         try:
-            # Prepare query message
-            query_message = {
-                'identifiers': list(tensor_identifiers)
-            }
-            query_json = json.dumps(query_message).encode('utf-8')
-            
-            # Send query
-            # Protocol: [message_type (1 byte)][length (8 bytes)][data]
-            # Use 8 bytes to match server's _recv_message protocol (supports large messages)
-            message_type = (0x04).to_bytes(1, 'big')  # CACHE_QUERY
-            length = len(query_json).to_bytes(8, 'big')  # FIX: Use 8 bytes to match server
-            
-            writer.write(message_type)
-            writer.write(length)
-            writer.write(query_json)
-            await writer.drain()
-            
-            # Receive response
-            # Protocol: [message_type (1 byte)][length (8 bytes)][data]
-            # Match server's _send_message protocol (8-byte length for large messages)
-            msg_type_response = await asyncio.wait_for(
-                reader.readexactly(1),
-                timeout=timeout
-            )
-            response_length_bytes = await asyncio.wait_for(
-                reader.readexactly(8),  # FIX: Use 8 bytes to match server protocol
-                timeout=timeout
-            )
-            response_length = int.from_bytes(response_length_bytes, 'big')
-            
-            response_data = await asyncio.wait_for(
-                reader.readexactly(response_length),
-                timeout=timeout
-            )
-            
-            response = json.loads(response_data.decode('utf-8'))
-            cached_ids = set(response.get('cached_identifiers', []))
-            
-            return cached_ids
-        
+            async with asyncio.timeout(timeout):
+                reader, writer = await asyncio.open_connection(host, int(port_str))
+                writer.write(b"\x04" + len(query_json).to_bytes(8, 'big'))
+                writer.write(query_json)
+                await writer.drain()
+                if await reader.readexactly(1) != b"\x04":
+                    raise ValueError("unexpected cache query response type")
+                length = int.from_bytes(await reader.readexactly(8), 'big')
+                if length > 1024 * 1024:
+                    raise ValueError("cache query response exceeds 1 MiB")
+                response = json.loads(await reader.readexactly(length))
+                identifiers = response.get('cached_identifiers')
+                if not isinstance(identifiers, list) or any(type(item) is not str for item in identifiers):
+                    raise ValueError("invalid cache presence response")
+                completed = True
+                return set(identifiers)
         finally:
-            writer.close()
-            await writer.wait_closed()
-    
+            if writer is not None:
+                transport = writer.transport
+                if not completed:
+                    transport.abort()
+                writer.close()
+                try:
+                    async with asyncio.timeout(min(.1, max(.01, timeout))):
+                        await writer.wait_closed()
+                except asyncio.CancelledError:
+                    transport.abort()
+                    raise
+                except Exception:
+                    transport.abort()
+
     def invalidate_cache(self, server_address: Optional[str] = None):
         """
         Invalidate local cache state.
@@ -283,8 +242,13 @@ class CacheQueryClient:
         with self._state_lock:
             if server_address:
                 self._cache_state.pop(server_address, None)
+                self._generations.pop(server_address, None)
+                self._query_serial[server_address] = self._query_serial.get(server_address, 0) + 1
             else:
                 self._cache_state.clear()
+                self._generations.clear()
+                for key in self._query_serial:
+                    self._query_serial[key] += 1
             logger.debug(f"Cache invalidated for {server_address or 'all servers'}")
     
     def get_stats(self) -> Dict[str, any]:

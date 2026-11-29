@@ -258,7 +258,8 @@ def test_hybrid_executor_calls_real_continuation_and_unwinds_failed_materializat
     hybrid.phase_executor = None
     stats = dict(vmu_total_allocated_mb=0, vmu_total_capacity_mb=1, vmu_utilization_percent=0,
                  persistent_allocated_mb=0, persistent_allocated_bytes=0)
-    hybrid.vmu = SimpleNamespace(lock=threading.RLock(), reset_stack=lambda: None, get_stats=lambda: stats)
+    hybrid.vmu = SimpleNamespace(device=torch.device('cpu'), lock=threading.RLock(),
+                                 reset_stack=lambda: None, get_stats=lambda: stats)
     monkeypatch.setattr(module, 'get_continuation_executor', lambda: executor)
     monkeypatch.setattr(hybrid, '_ensure_model_on_gpu', lambda model: model)
     def run(values):

@@ -1,287 +1,126 @@
+> Historical research and execution record. The current reading route is
+> [docs/DJINN_CURRENT_STATUS.md](docs/DJINN_CURRENT_STATUS.md); incomplete items
+> here do not authorize new work. Original evidence and dated decisions follow.
+
 # Djinn resubmission: research charter and gated execution specification
 
-Updated: 2026-09-10 UTC. Revision: **R9-AJ actual200 switching and original-model P128/cache pilots closed; bounded retirement contrast prepared next**.
-**Current authority: §14.41, with resource scheduling in §14.47 and selected checkpoint download in §14.49; completed handoff: §§14.42–14.52; retained experiments: §14.53; source-publication prerequisite: §§14.54–14.55; actual-model qualification: §14.56; active work: §14.57.** The owner confirms that OSDI'26 was accepted,
-retracted for administrative reasons, and cleared for ASPLOS resubmission.
-Reuse of the original contribution, accurate prose and benchmark families is
-selected; finding an additional contribution is not a prerequisite. This does
-not reinstate withdrawn numbers or override contradictory evidence.
-**Section 14 governs; §§14.17–14.40 preserve execution history. R9-Z qualifies:
-capable LMCache completes 160 responses/320 numerical positions below the
-20-GiB observed envelope (18.830 GiB peak;118.784s service). The old 41.36-GiB
-baseline reservation is not intrinsic. The bounded C3 repair also qualifies:
-167 CPU tests, six GPU tests and an actual failure-fence control. Overall NARROW;
-strong comparative C2/C3 remains unestablished.**
-**Current decision (§14.41):** retain the selected C2/C3 negative findings and
-close those application branches, but supersede their blanket stop on original
-evaluation replay. Select R9-6 bounded multi-model turnover and parallel
-readiness work for original capacity, white-box and overhead evaluations.
-C3's finite effect, cancellation and completion repairs establish validity,
-not comparative value. **R9-AA bounded turnover is now qualified:** one real
-public A→B→A acquisition, independent complete-output oracle, corrected 53/53
-saved-data checks, and 250 final focused CPU tests. Tiny common-endpoint
-white-box checks pass 18/18 on CPU and separately 18/18 on A40. Original
-comparisons are still incomplete. **R9-AB's short three-model G50 acquisitions
-have completed:** both arms'12 outputs match independent native IDs and full
-final logits, with actual placement and cleanup independently inspected.
-Formal saved-data reduction passes31 grouped checks; the sealed mutation audit
-detects42 specified corruptions (§14.43). Its instrumented resident hits are
-roughly2× slower than the baseline despite zero model movement. Same-worker
-observer and execution-mode controls qualify53/53 and48/48 correctness checks,
-respectively, but do not explain that gap: the observer effect is small and the
-mode sequence has strong order variation. The selected bounded same-worker
-plain/production-loop comparison has now completed under R9-AC below;
-this is not another application hunt. R9-AB final focused integration
-passes382 tests plus26 separately counted subtests, with no failures/skips;
-failed runner-collection captures remain preserved. All287 captured runtime
-files are unchanged. Copy-only custody is indexed by the R9-AB receipt below;
-no production optimization, new comparative win or publication-ready verdict
-follows. **R9-AC completed (§14.44):** attribution102/102, full-forward17/17,
-and finalCPU115 primary tests plus24 subtests pass. Both decode bodies inherit
-approximately500ms inside the same worker. Full128-token CPU-logit delivery is
-90.4–104.7ms public versus7.7–13.2ms native; this output contract does not support
-a small fixed tax. No runtime optimization is selected from these observations.
-The scoped cache audit lacks actual13B/70B inputs; the legacy white-box prompt
-constructs1031 tokens with the available mirror tokenizer, not2048. Original
-checkpoint correctness and H100/L4 replay remain unqualified. **R9-AD completed
-(§14.45):** both200-request arms qualify409/409 saved-data checks, with29 primary
-CPU tests and40 subtests. Djinn has116hits versus150 and124.610s summed response
-time versus63.300s for the capable baseline. Generation intervals contain85.2%
-of that observed gap; this is descriptive accounting, not causal attribution.
-No model/policy weakening or runtime optimization followed. **R9-AE completed
-(§14.48):** the five-cut tiny CPU preparation qualifies116/116 saved-data checks,
-with147 primary tests and113 separately counted subtests. All75 complete outputs
-are retained. Separate authoritative host images and current backing are checked
-for immutability; the real public algorithm is exercised through modeled
-transport only. A bounded standalone GPU diagnostic finds an18.175ms reversible
-factory contrast, insufficient to explain the approximately500ms worker
-observations; no runtime optimization follows. **R9-AF completed (§14.49):**
-the owner-authorized Llama-2-13B safetensors/tokenizer/config download completed
-at immutable revision `5c31dfb671ce7cfe2d7bb7c04375e44c55e815b1` (26,034,162,834B).
-Full payload/config/input preparation passes. Actual native/retained and real
-public execution on the local A40 qualifies all five cuts with136/136 independent
-checks and75 complete FP32 outputs. Each cut physically parks30,451,712B of
-private state, restores/intervenes correctly and releases owned resources;
-inert cleaned lease metadata remains explicitly observed. Small shared-functional
-qualification on na1 independently passes136/136, not13B or performance evidence.
-Final CPU gate:79 primary tests plus96 subtests, zero failures/skips. All287
-runtime files remain unchanged; no runtime repair or optimization was needed.
-The original failed small public capture is retained with its measurement-
-contract correction. The earlier CPU runner remains deliberately tiny-only.
-**R9-AG completed (§14.50):** shared-na1 small functional and actual13B local
-qualifications pass74/74 per arm. One ordered recompute/retained/Djinn pilot
-also passes74/74 per arm and the independent three-arm gate, with90 complete
-pilot outputs including warmups. FinalCPU:103 primary tests plus74 subtests.
-Djinn takes14.240–18.221s per episode versus3.824–6.366s retained; per-cut
-Djinn/retained ratios2.806–3.768 are a negative single-block observation, not
-statistical claims. Atcut39 identity, client delivery is2,041ms versus55.66ms
-reported executor time. The large outside-executor residual is not attributed
-to a cause yet; parking/restore/close take only16.6–32.1ms per Djinn episode.
-All287 runtime files remained unchanged in R9-AG. **Historical next step
-(§14.51, now completed by R9-AH):** one bounded full-output
-delivery-path diagnostic, with original-roster switching/overhead preparation
-in parallel. Do not repeat13B functionality or reopen application discovery.
-Qualification instrumentation and checkpoint hashing are not inference latency.
-Submitted input/revision, H100/L4 timing and remaining original-model cells
-are still unqualified; actual13B functionality is not a restored speedup.
-Unresolved cost is not an indefinite replay gate; publication readiness is not
-implied by successful mechanism qualification.
-**R9-AH completed (§14.52):** response-copy attribution led to one wire-compatible
-single-Tensor serializer optimization. Both actual13B captures pass 29/29
-independent checks; one instrumented pair observed 14.190s → 12.902s per episode,
-not a statistically established speedup. Parallel tiny Llama/Mistral/Phi G50
-switching qualifies 34/34 on na1 using the captured pre-optimization runtime.
-**Historical R9-AH boundary:** actual original-roster checkpoints and public GPU
-P128 were then unqualified. R9-AI has now closed those selected A40 functional
-cells (§14.56): G50 36/36 and P128 13/13 independent checks pass.
-**Next (§14.57):** bounded actual-roster switching and P128 overhead pilots,
-then complete the retained evaluations. No new C2/C3 advantage follows.
-R9-Z remains a baseline-only observation, not a new paired ratio. Source/backup
-custody is recorded separately from scientific acceptance.
-**R9-Y completed:**746 CPU tests/34 subtests; all320 numerical positions per
-arm and all required lifecycle/evidence/process gates qualify under1,618 frozen
-sources. No runtime/X source edits, GPU repeats, new numerical extension or
-remote GPU use. Immediate immutable CPU snapshots precede service completion;
-evidence-durable and full episode remain separate. Resumed-worker/placement time
-increased while client waits fell, so no causal speedup/kernel-regression claim.
-Three agents implemented/reviewed disjoint pieces; main integrated, acquired and
-accepted. Both na1 handoffs were verified/incorporated selectively. Owner permits
-idle na1 GPU overflow without disturbing others; local resources sufficed.
-**Resource update (§14.47):** the owner permits bounded functional GPU tests and
-development on shared `na1` while other jobs retain memory. This is not an
-exclusive-device qualification or permission to interfere with those jobs.
-Performance measurements remain on the idle local A40 under the strict guard.
-§§14.41–14.53 supersede older "next" pointers below. Cloud purchase remains unapproved;
-claim-specific replay preparation no longer depends on a new C2/C3 advantage.
-**Historical R9-W outcome:** the fleet retains80 distinct generated host images and
-completes81 responses, not80 two-visit histories. Its terminal epilogue drains
-all pinned-host reservation to zero with actual worker/client exit. Pressure
-refuses before execution, then parking releases1,879,277,568 live device bytes;
-the unchanged controller reclaims cached segments and the identical same-owner
-request generates and continues correctly. The failed first pressure audit is
-preserved; corrected CPU-qualified reduction of the SAME acquisition passes.
-Final focused CPU gate:418 passed,17 subtests passed, four existing gated skips.
-Exactly two runtime files change for the false lost-KV retry defect;283 remain
-unchanged. Next: complete opt-in80-history qualification and one fresh capable
-offload/recompute comparison, not another general allocator diagnostic (§14.35).
-**Historical owner authorization:** R9-W bounded public shutdown and generation-pressure
-work with parallel agents, on this machine; `na1` only if local resources overflow
-(§14.35). Local resources suffice, so no remote work is selected. Full campaigns and
-repeated trials are unnecessary at this stage. R9-T's bounded pilots are closed
-with copy-verified custody (§14.32). The below R9-S authorization/status is
-historical and not authority to restart pressure_v3.
-**R9-V outcome:** 198 focused CPU tests and 13 subtests passed. Three pinned-host
-allocation/teardown probes and one real-KV pressure probe pass independent raw
-reduction and unchanged monitoring. Explicit host release drains measured
-40/70-GiB reservations; the new cached baseline passes too, so no timeout repair
-is claimed. Parking releases 1,879,277,568 live device bytes and the existing
-controller then completes the same 3,758,555,136-B restore it previously refused.
-Separate pointer-range reuse is observed. All 285 runtime files remain unchanged
-in this packet. Next: real public-worker quiescent shutdown/transfer qualification,
-then one public pressure witness, before a small matched comparison (§14.34).
-Overall NARROW; component success does not supply the comparative core.
-**R9-U outcome:** 201 focused CPU tests passed, two existing gated tests skipped;
-one ten-call public smoke and its independent raw-data reduction passed.
-Long delivered outputs match the sealed native reference; G1/EOS/full-forward
-contracts, actual KV placement and cleanup pass. Projection remains opt-in;
-default/full admission can be stricter, not its output contract. Public large-pool
-shutdown and generation under pressure remain unqualified; R9-V closes only
-component gates. Overall
-NARROW; see §14.33 and its bounded next decision, not another full campaign.
-**Earlier owner authorization:** proceed with the numerical-policy work and
-actively parallelize expert review/implementation. The binding prospective
-[R9-S protocol](OSDI_Evaluation/resubmission_fleet/PROTOCOL_R9S.md) separates strict
-same-backend transfer correctness from an explicit 0.05-nat per-token likelihood
-contract against an offline FP32 reference. It does not rewrite R9-R's failure.
-Calibration/confirmation precede any pressure comparison; no new result is
-implied by this selection. Overall NARROW remains.
-**Closed R9-S status:** calibration, repaired confirmation v4 and original
-80-case workload v2 passed under matching Python freezes. Workload v1
-stopped because a no-offload reuse check wrongly excluded legal recomputation;
-its failed capture is preserved. Both S3 matrices stopped on monitoring timeouts:
-v1 after10 validated cells, v2 after21. No third matrix is selected and no
-comparative ratios are admissible. Qualification remains passed; comparative
-performance remains incomplete. Measurement reliability is the immediate next
-gate, ahead of the separate workspace/admission investigation. See §14.31 and
-the [R9-S record](OSDI_Evaluation/resubmission_fleet/RESULTS_R9S_20260908.md).
-**2026-09-08 owner authorization:** connect real public continuation correctness
-to the original many-live/few-active scenario. R9-R is a descriptive fleet
-experiment, not reopening the rejected white-box candidates or restoring
-80-versus-48. Qualification precedes pressure/timing; the capable offloader may
-cache, recompute and batch. [Frozen packet](OSDI_Evaluation/resubmission_fleet/PROTOCOL_R9R.md).
-**R9-R bounded execution closed:** R1 public-path and R2 actual vLLM/LMCache
-qualifications passed at N=2 for both 512/8,192-token contexts. The expanded
-N=80 native reference fails the exact-token gate at one 8K visit; the disagreement
-reproduces without Djinn. **R3 pressure matrix NOT RUN.** No 80-agent or density
-claim follows. Next priority is a prospective numerical-oracle policy, not a
-runtime optimization. [R9-R result](OSDI_Evaluation/resubmission_fleet/RESULTS_R9R_20260908.md).
-Overall NARROW remains.
-HEAD remains `3d4e6b7`; executed R9 work is source-captured and uncommitted.
-**Owner decision, 2026-09-08: defer broad transparency engineering.** Keep bounded
-model-source/residency transparency; applications may supply explicit lifecycle
-operations and named adapters. §1.6 records the resubmission wording and what an
-unimplemented analyzer cannot establish. **R9-Q has now executed §14.29's
-comparator-first gate:** reject per-pair residual interpolation as a strong
-comparative prototype; no application/GPU pilot selected. Three known lifecycle
-seams reproduce in bounded CPU diagnostics, not a composition correctness PASS.
-See the [R9-Q result](OSDI_Evaluation/resubmission_composition/RESULTS_R9Q_20260908.md).
-This closes one candidate, not every possible application or the research project.
-Status remains **NARROW / strong comparative core unestablished**.
-**Historical R9-J recommendation:** NARROW, with manuscript/cloud deferred at
-that stage; §14.41 now governs replay selection. **R9-J's
-implementation, decision experiments and verified copy-only custody are complete
-(115 captures).** The new application is qualified, but five fresh paired comparisons
-do not establish a reliable Djinn advantage. The owner delegated scientific
-scope/acceptance choices to the coding/research agent; that changes decision
-authority, not the evidence required for a strong resubmission core.
-**R9-K experiments and 16-capture copy-only custody complete (§14.23).** The adaptive instance
-does not establish capacity value. A separate growing-batch prototype reduces
-native development-map latency 26.47%, with captures charged and independently
-checked outputs. Actual NNsight can express the same schedule on CPU.
-**R9-L symmetric service integration/comparison is executed (§14.24).** All four
-configurations qualify and all twenty complete 48-case runs pass the frozen
-task/precision/resource/source gates. Growing/fixed latency geomeans are 0.92953
-(Djinn) and 0.90782 (NN), with block ranges crossing one. Growing Djinn/NN is
-1.22996, not a comparative win. Final focused CPU gate: 207 tests + 72 subtests;
-actual NN CPU: 2 tests. Copy-only closure verified 45 captures.
-**R9-M counterfactual and attribution packet is executed (§14.25).** The 24
-development singleton maps qualify without saved deep prefixes: 960 observed
-block-row evaluations per case, maximum error 0.0001526 nat against 0.05.
-Final focused CPU gate: 71 tests + 96 subtests. Fresh independent reviews verify
-the raw results; all 283 runtime files stayed unchanged. Closure copy-verified
-21 captures, with the final tracker preserved separately. No timing or full fused-application
-claim follows. Close this static map as a persistence-necessity candidate.
-**R9-N (§14.26) COMPLETE; placement optimization closed.**
-The qualified exact-alias/derived-ring profile moves 6.25% fewer weight bytes and
-has 5.18% lower observed complete-episode latency than the fresh original Djinn
-profile over three paired blocks. It uses 269,914,112 B more ring storage.
-Candidate/NN latency ratios reverse across blocks (GM 1.0044); no NN win or
-equivalence is established. Host/GPU costs remain higher than NN. Close placement
-optimization, retain the restricted opt-in profile and remain **NARROW**. The
-biggest resubmission obstacle remains unestablished C2/C3 value.
-Cloud/manuscript remains deferred; strong resubmission core still unestablished.
+**Current task authority:** [the focused execution plan](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/docs/DJINN_FOCUSED_EXECUTION_PLAN_20260929.md).
+P1/P2 are complete; the direct compiler bridge failed its CPU gate. Consult the
+[boundary decision](artifacts/frontend_boundary_audit_20260929/DECISION.md). The dated
+integration updates and work lists below are historical; they do not authorize
+resuming old experiments, optimization or application ports.
 
-**Earlier evidence: R9-O comparative C3 assessment COMPLETE (§14.27).**
-**R9-P (§14.28), bounded execution COMPLETE.** Two small runtime
-repairs are tested: fixed-head clone admission and ordinary issued-work failure
-fencing. The latter has an actual A40 failed-read witness (pre-fix-method control
-reads 2 instead of 3; repaired method reads 3, twice each). This is not a corrupt
-successful-response observation or public-server qualification. Focused CPU
-checks: 144 passed, 2 explicit real-weight skips; no full-suite claim. Both P1
-candidate cards close as **NO_CONSEQUENTIAL_CANDIDATE**; P2 selects no C2/C3
-prototype or comparative pilot. Keep **NARROW**; P3/P4 are NOT SELECTED and P5 is
-deferred. See the [R9-P record](OSDI_Evaluation/resubmission_continuation/R9P_WORK_RECORD.md).
+**Historical integration update, 2026-09-17:** implementation-plan §32 and
+[the operator-group report](artifacts/remote_tensor_groups_20260917/REVIEW.md)
+lead the reading route. Ordinary remote tensor operations can execute in bounded
+transactional groups. 95 CPU tests and default/capped A40 gates pass; the measured
+12-op eager/group medians are 63.15/36.04 ms, versus 0.155 ms bare native. This is a
+real reduction in boundary overhead, far from near-native execution. The 21.23 GiB
+baseline is overwhelmingly eager VMU Text backing; an existing 256 MiB cap is
+qualified only for the tensor programs, not model serving. Next: commit-path
+attribution and reusable guarded plans before larger comparative-utility studies.
+Historical results below remain source-specific.
 
-The R9-O head producer genuinely reuses the unchanged persistent
-store and existing owner/borrow/admission/cleanup interfaces. Both sides still
-need specialized model/analysis code. For the exercised immutable serialized
-history, straightforward incumbent factoring remains a legitimate alternative;
-no substantial comparative integration advantage is established. The meaningful
-head task does not require its qualification's parking/deep-state lifecycle, and
-its result cannot be combined with OPT's separate cost cell into useful oversized
-analysis. Five source captures verified; 283 runtime files unchanged; existing
-CPU checks pass (23 Djinn tests; 2 actual-NNsight tests). **Close the present C3
-argument as an unestablished strong-core candidate; retain NARROW.** R9-P has now
-executed the bounded baseline-first screen: existing white-box and compiler
-adaptation instances do not supply a new consequential conflict. Do not repeat
-that screen or open another optimization/model/hardware hunt automatically.
-Further expansion needs a newly selected scientific proposition or an explicitly
-narrower objective. Affected public paths require requalification before new
-claim-bearing measurements; §14.28 records this boundary and the closed queue.
+## Current reading route — updated 2026-09-14
 
-**Historical performance result: R9-I improves Djinn, but does not defeat the informed incumbent.**
-The qualified 39.5-GiB, tail32, one-slot profile reduces paired episode latency
-20.02% / 9.74% / 10.06% at cuts 15 / 27 / 39 versus the fresh 37-GiB control.
-It remains 8.01% / 8.28% / 8.22% slower than NNsight/Accelerate tail33.
-All 192 qualification and 180 measured + 36 warmup v2 episodes pass the independent
-checks. A real cancellation/teardown race was reproduced and repaired; its failed
-v1 campaign is preserved and excluded. Subsequent review reproduced a distinct
-timeout-cleanup cancellation race. R9-J repairs it and applies the all-operation
-peak gate in acquisition and independent qualification; these are not retroactive
-failures of the clean R9-I runs. Explicit Data/Stack budgets fall 60%; this
-is not a shared-session capacity improvement. All observed GPU peaks fit 40 GiB,
-but complete startup peaks cannot be reconstructed for R9-I. New R9-J captures
-use a reset-aware PyTorch allocator observer installed before worker construction.
-§14.21 records the historical
-corrected memory reduction, evidence and custody status.
+**Framework integration update, 2026-09-16:** the implementation plan §19 records
+completed owner-start custody, transactional cache binding, and shared KV/activation
+publication. [Qualification report](artifacts/framework_lifetime_integration_20260916/REVIEW.md):
+589 CPU passes /10 skips, 2 isolated comparator passes, and A40 groups of 67 /13 /1
+passes. These are bounded correctness/integration results, not new performance
+claims. The dated chronology below retains its original source-specific status.
 
-**Application assessment changes the precision interpretation, not acceptance:**
-all six existing numerical variants choose the same largest-signed-effect cut
-in 32/32 case-update decisions per model, despite weak sign/total-order changes.
-Every choice is the deepest tested cut; this does not establish useful localization.
-R9-J now has a nontrivial independent head-patching screen: development selects
-three heads in layers 7–8, and all 24 disjoint confirmation cases pass the frozen
-effect criterion against random/deepest controls. Both real services qualify the
-new head operation. The first fp16 development timing screen is numerically
-unresolved at the frozen 0.05-nat resolution; the fp32 revision passes without
-widening it. Five complete-analysis pairs against device-retaining informed NN
-give Djinn/NN ratios 0.9702–1.5411 (geomean 1.3273), not a reliable Djinn win.
-Useful retained state is only 58,424–79,928 bytes per case; the selected all-head
-batch needs the initial prefix, not deep checkpoint reuse. Final-build checks
-pass: 194 focused CPU tests, 96 original public continuation cases, and 13 KV
-lifecycle obligations. This is application/implementation evidence, not C2/E5
-capacity, pressure, a full circuit, or restoration of the original abstract.
-Historical R9-H/R9-G results remain intact and are not pooled into R9-I.
+The selected local remaining work is complete under `artifacts/remaining_work_20260914/`.
+HEAD remains cb12ee83c924a2027f2f5498ae43dbe3b4d8e734 plus dirty integration;
+each acquisition freezes its own source. The repaired `tiny_v2/` gates and
+`lifecycle/tiny_packet_v2/` diagnostic pass. They cover selected completion-safe
+off-loop execution through the actual QoS scheduler and the corrected copy
+observer. Initial failed captures remain intact. E1 control12 passes its reader
+and independent audit; full200 also passes all 416 reader obligations and the
+independent audit. Public response and setup-through-terminal costs are 5.76%
+and 24.03% higher than the capable cache in that instrumented fixed-order pilot.
+B1 cohort_v3 passes all six fresh cells and its raw-recomputed matrix: compiled
+vLLM APC and phase parking complete all histories under the fixed pressure;
+resident retention refuses B.first and A0.second. Tiny_v3 passes fresh normal qualification (107 checks) after queued-callback
+and Qwen constructed-buffer reservation repairs; the later four-file stale-lease
+containment passes 58 checkout CPU controls (six hardware skips) and a fresh
+Tiny_v4 normal gate (107 checks) plus independent audit. Actual70B gpu_v3 now passes all 107
+normal /5 source/resource/endpoint checks and independent audit, with exact
+first/repeat native outputs. Its long request also exposes active lease
+reclamation followed by late KV/activity publication and a success response.
+No arena reuse or corruption is observed. The reader does not cover that
+lifecycle boundary. The applied containment refuses stale publication and
+cross-lease KV adoption, but coordinated active-request/lease ownership and
+incarnation-bound queued cleanup remain strategic. The unchanged lease would
+cause the contained route to refuse the recorded long H1 request's late output.
+Do not qualify later source using the earlier H1 capture.
+See the [panel discussion](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/docs/EXPERT_PANEL_DISCUSSION_20260913.md) and final
+ledger entry for findings, cross-review and remaining design decisions.
+
+**Active authorization:** the user asked to work on remaining work after the
+panel integration. Implementation plan §9 records this continuation; §8 and
+`artifacts/panel_integration_20260913/` preserve its predecessor. Finish all local
+A40 jobs before the user obtains a paid target instance; those selected local
+jobs are now done. No instance was purchased or used. Preserve local result
+boundaries when preparing fresh target-specific gates.
+
+1. **Direction:** §14.41 retains the owner-selected OSDI'26 architecture and
+   benchmark families. Djinn concerns remote clients sharing GPU execution,
+   with shared-model, private-state and execution lifetimes decoupled.
+2. **Next work:** §14.61 and the
+   [implementation and benefit plan](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/DJINN_IMPLEMENTATION_AND_BENEFIT_PLAN_20260912.md).
+   They supersede earlier execution-order/status summaries, including §14.60's
+   original work list. They do not restore withdrawn measurements.
+3. **Handoff:** [START_ASPLOS_AGENT.md](START_ASPLOS_AGENT.md).
+   [Execution ledger](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/docs/ASPLOS_EXECUTION_LEDGER_20260912.md) entries describe
+   their recorded sources; later headings can correct earlier conclusions.
+
+The primary and maintained legacy attachment routes now share registration,
+staging validation, binding, publication and failure handling. Missing-model
+legacy registration explicitly refuses before mutation. Poisoned IDs cannot
+escape through standard-cache routing. CPU failure/turnover controls pass.
+The subsequent red-team fixes close the reproduced poisoned-cache-hit,
+streamed-geometry, partial-refusal and physical-reader gaps. Their earlier
+source-specific Tiny results remain in the ledger. The subsequent prospective
+/5 reader binds both execution arms to a frozen contract; no-contract historical
+reductions retain /4. Current bounded/pinned Tiny policies return exact native
+outputs, with separate lifecycle ownership and diagnostic records. These gates
+do not qualify the entire runtime or later model/hardware cells.
+
+Host provenance is now separate from flattening. The actual Tiny streamed
+sources were 1,980,932,096 bytes of anonymous CPU storage despite all flattening
+being views. File mappings, physical residency, checkpoint identity and
+reclaimability remain distinct; no 70B host saving is inferred.
+
+Actual13B retained/recompute and immutable-retirement pilots remain bounded
+evidence on their recorded sources. Actual70B gpu_v3 has exact native outputs
+under its recorded normal guards, together with a confirmed active-lease lifecycle
+failure outside the /5 endpoint/resource scope. Its single fixed-order request
+intervals are not a performance qualification. Host-staging size projections are
+not measured total-memory savings. Batch throughput estimates,
+peak-FLOP division and standalone H2D bandwidth do not establish per-user
+latency, utilization or implementation optimality.
+
+**Next work:** the selected local jobs, straightforward fixes, final Tiny gate
+and independent audits are complete. Source/evidence custody is recorded under
+`artifacts/remaining_work_20260914/final/`; the target preparation packet is ready.
+The user will obtain an instance after this local handoff. H1 gpu_v3 and its
+independent scoped audit are complete on their earlier source. E1 full200 and the B1
+six-cell matrix are complete. The default queued-cancellation repair and Qwen
+constructed-buffer reservation are applied and qualified by fresh Tiny_v3. Generic request/close ownership
+across default blocking and legacy asynchronous routes remains a broader design
+task: the selected off-loop diagnostic does not qualify those routes. C3's
+capable NN shared-owner factoring passes its bounded CPU controls; comparative
+engineering savings remain unmeasured. Batching, GDS, transparency and
+transactional V4 are not prerequisites.
+
+The previous 523-line opening status chronology is preserved in
+[the reconciliation archive (archived copy)](docs/REPOSITORY_CLEANUP_20261003.md#removed-files).
+Numbered historical sections remain below for rationale and provenance; a
+section's old "next" or "closed" label is not a current instruction. No raw
+capture, failed result, benchmark protocol or manuscript was removed.
+The [document index](docs/DOCUMENT_INDEX.json) distinguishes current authority
+from earlier program records.
 
 ## 0. Authority, scope, and immediate decision
 
@@ -289,34 +128,40 @@ This is the single planning document for rebuilding the withdrawn/retracted OSDI
 
 For the approved resubmission scope, this document supersedes earlier strategy recommendations, not historical evidence, original manuscripts, or executable behavior. If code or artifacts contradict it, preserve the discrepancy and correct this document. It cannot make a feature implemented or a result established by declaration. The older `DJINN_DESIGN_AND_RESEARCH_PLAN.md` now points here; its dated verdicts and historical section 7 are not current submission gates. Updating evidence does not retroactively authorize work or permit conflicts with another owner's active edits.
 
-**Reading route:** read this status, section 0, §§14.1–14.9 (the research contract),
-§14.17 (source/stage ledger), and **§§14.41–14.47 (current authority, execution
-and handoff)**. For the completed fleet work and its decision, read §§14.30–14.40.
-Read the completed stage and raw records named by the selected packet before
-using its results. §§14.10–14.40 are execution history, not parallel active queues.
-Consult sections 3 and 6 for implementation/evidence details and section 8 for
-evidence practices. Sections 7, 12 and 13 do not restart S0, G0 or closed pilots.
+**Reading route:** the opening, this section, §14.41 for the retained research
+direction, and §14.61 plus the implementation companion for current work.
+Read the selected packet's source and raw records before using its results.
+§§14.1–14.9 preserve the original contract, §14.17 the historical stage ledger,
+and subsequent completed sections the execution history—not parallel active
+queues. Consult sections 3 and 6 for implementation/evidence context and
+section 8 for evidence practices. Sections 7, 12 and 13 do not restart S0, G0
+or closed pilots.
 
 **Precedence:** R9 section 14 governs the new continuation workstream where it differs from earlier application selection, G0 thresholds, prototype completeness, packet order, or measurement defaults. It does not erase historical owner decisions or reinterpret their results. In particular, the previous requirement that document-analysis KV service carry C2 is not imposed on R9; a proprietary trace, customer SLO, ten-minute run, or blanket production-readiness certificate is not a prerequisite for a bounded descriptive PoC experiment. Scientific outcome claims still require an appropriate comparator and predeclared endpoints. The submitted manuscript authority is **`OSDI_Paper/Texts`**, as confirmed by the owner; recovering another draft is not a prerequisite.
 
 ### Research direction and current decision
 
-Preserve the original framework-level disaggregation direction around the
-**existing public worker**, not a wholesale V4 migration. R9 has now implemented
-and compared reusable white-box continuation, including streamed execution and
-a capable retained-state alternative; do not rebuild those as unfinished work.
-The missing result is a useful comparative outcome from the composition.
-§14.28 tests whether a specific task makes state lifetime, execution region and
-memory placement jointly consequential before funding another mechanism.
-KV and ordinary larger-than-memory generation remain supporting evidence.
-This is selective reconstruction plus improvements and corrected evaluation,
-not permission to reuse the original numerical headlines. If the bounded screen
-finds no consequential gap, narrow or stop this route rather than manufacture
-one with a weaker baseline.
+Preserve the original remote-client/shared-GPU direction around the **existing
+public worker**, not a wholesale V4 migration. R9 has implemented and compared
+reusable white-box continuation, including streamed execution and a capable
+retained-state alternative; do not rebuild those as unfinished work. §14.41
+selects completion of the retained benchmark families. The older §14.28
+application screen is history, not a prerequisite to each replay.
+
+The remaining scientific work is to establish the useful behavior, avoided
+work and resource costs of the implemented abstraction against capable
+alternatives. §14.61 orders the current correctness and qualification repairs
+before affected comparisons. This is selective reconstruction plus improvements
+and corrected evaluation—not permission to restore original numerical headlines
+or require a win over every specialist. Preserve negative results and narrow
+unsupported claims; do not manufacture differentiation with a weaker baseline.
 
 ### Baseline and evidence language
 
-- Primary repository: `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos`.
+- Current integration checkout: `/home/anna_yoon/Djinn_h100_integration_20260910`,
+  reviewed at cb12ee8; verify current HEAD and dirty identity. The original
+  evidence checkout is `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/Djinn_asplos`;
+  do not edit it by mistaking the shell's starting directory for active source.
 - Original R2 inspected committed baseline: `31f41657f7196bb20ad46c9744a242a534d87202`; retained as historical identity, not today's executable build.
 - R3 inspection HEAD: `3d4e6b7fb740779758253cd46df1bd323e3ab11d`. Tracked edits and untracked harnesses/results remain. Recent captures identify their executable build by copied source, patch, settings and manifests, not HEAD alone. A next run must pin its own source identity; do not assume the entire dirty tree was approved by a previous packet.
 - Related V4 repository: `../Djinn_v4_integrated_data_plane`, inspected HEAD `17a7b17dc26c6e27253c5849a79d90e4fcd29673`; original independent V4 audit baseline `ea5747c9c567887922e60f79a9eefbf3d850a023`.
@@ -7921,3 +7766,465 @@ prepared, not executed. Remaining paper-level work is qualified cloud/original
 cells and prospective publication repetitions followed by claim/prose
 reconciliation. The owner-selected original contribution remains the basis;
 additional novelty/application hunting is not substituted for those steps.
+
+### 14.58 R9-AK — disjoint local retirement contrast while H100 delivery is repaired
+
+The owner explicitly says the H100 agent's implementation is local to that
+remote node and not yet committed/pushed. Treat the shared review as coordination,
+not an available patch or accepted new performance result. Do not duplicate its
+coordinator, transport/framing, serializer/decoder, output-materialization,
+baseline-materialization or H100 observer work. Integrate only after that owner
+hands off completed source, tests and qualification evidence; all combined
+execution claims will need combined-source acceptance.
+
+The completed A40 pilots establish substantial public-output overhead, but not
+the H100 profile's specific digest/copy costs. Conversely, the local actual200
+pilot identifies a separate retirement-interval gap. Main now selects the
+previously prepared `campaign_readiness/RETIREMENT_WORK_ORDER_R9AK_20260910.md`,
+on `work/retirement-a40-20260910` from `0502763`, with three disjoint agents for
+runtime/image ownership, acquisition, and independent reduction. Main owns
+scope/guard integration, source acceptance and serial local A40 acquisition.
+
+Both modes retain the same independent pinned host parameter images after the
+same normal setup. `copy_back` copies resident immutable parameters into those
+preexisting destinations; `reuse_image` omits only that copy. Keep auxiliary
+preservation, actual quiescence/fences, alias/layout checks, detachment and
+reclamation unchanged. No default path or wire-selectable policy changes.
+Failures after retained-authority writes start must poison authority and refuse
+further use while retaining backing until quiescent cleanup. Image-owner release
+is not physical host-memory reclamation: retired Parameters can still own that
+storage until worker cleanup.
+
+After focused CPU and independent reader acceptance, the fixed six-role order is
+fresh reference, unchanged capable native baseline, then public A-B-B-A over the
+same original-roster12-request G50 trace. Freeze exact inputs, source, modes,
+resource bounds, output endpoints and mode-aware copy inventory before launch.
+Require complete numerical, image integrity, storage-union, auxiliary-copy,
+source, resource and cleanup evidence. Stop on invalidity, not unfavorable valid
+timing. No full200 repetition or publication statistics is selected here.
+
+This contrast tests the copy decision under equal retained allocation, not the
+allocation benefit versus current production, pure DMA time, general mutable
+weight support or a new C2/C3 edge. The strong baseline remains unchanged.
+Current implementation/qualification status and eventual results are maintained
+in `OSDI_Evaluation/resubmission_replay/RESULTS_R9AK_20260910.md`. At opening,
+focused CPU work is underway and no R9-AK GPU evidence exists. The remaining
+paper-level gates are still qualified cloud/original cells, prospective
+publication repetitions and final claim/prose reconciliation—not a new thesis.
+
+**R9-AK closed 2026-09-10:** all six fresh guarded A40 acquisitions execute
+`744fcf1aa7f902f84b02458d43832486b1acd2e6`; the final independent reduction passes
+103/103 with no failures/unevaluated checks. All 48 public responses and 12 native
+responses match fresh repeated full native outputs. Both public modes retain
+the same 33,519,663,104 B parameter-image payload and identical complete image
+digests. Reuse removes 46,996,494,336 B trace and 20,042,831,872 B terminal weight
+D2H, while setup copies, weight H2D, auxiliary preservation, ownership/fences,
+physical detachment and complete cleanup remain observed. Total copy events are
+6,854/control versus 4,784/reuse; zero is established by full per-tensor coverage.
+391 distinct focused CPU tests passed, including a mutation-discriminating fix
+for partially installed guards before the old retired marker. No full suite or
+H100-owned edit was performed.
+
+The predeclared A-B / B-A pairs have response sums 23.6950→20.1539 s and
+23.8737→20.1062 s: 14.9445% / 15.7810% lower with reuse. Victim retirement falls
+3.66037→0.13960 s and 3.70920→0.14252 s (about 96.2%). Generation and activation
+also vary slightly, so this is an equal-allocation copy-decision contrast,
+including its software observer effects—not a pure-DMA decomposition or a
+stable publication ratio. Including setup and terminal image integrity/release,
+the paired reduction is only 5.13–5.33%; all endpoints remain explicit. Reuse
+still exceeds the capable native baseline's 18.3074 s response sum; that baseline
+has a distinct native CPU endpoint and only one episode. No baseline victory
+or general memory savings follows.
+
+Public sampled peaks are 26.4473 GiB GPU and 40.8349–40.9012 GiB owned RSS; the
+known CPU storage union is identical across modes. Active host images consume
+memory even when their model is GPU-resident, so equal retained allocation does
+not measure host cost versus the old default. All 1,047 guard samples satisfy the
+selected limits; maximum sample gap 4.4737 s is disclosed. All owned processes and
+GPU contexts are absent after cleanup. Exact values, sources, both chronological
+pairs, per-request endpoints and custody are in the R9-AK results record and
+`R9AK_CUSTODY_20260910.json`.
+
+Retain reuse as the bounded immutable-model switching candidate, without a
+production-default change or another diagnostic sweep. Further larger/original
+switching measurements need a prospective selected-mode scope; old default
+timings cannot serve as a matched allocation-policy arm. Wait for the remote
+owner's completed response-delivery source/handoff before integration, then
+qualify combined sources rather than borrowing either branch's old acceptance.
+Original cloud/campaign and publication-repetition gates remain; additional
+novelty or a new application search is not substituted for completing them.
+
+### 14.59 Merged-source actual13B qualification on A40 — 2026-09-10
+
+The source merge is no longer deferred. HEAD623df4c was frozen for fresh local
+native/public cut10 and five-cut acquisitions. Independent audits accept32/32
+and136/136 respectively, including75 full outputs and the selected physical
+lifecycle controls. All four guarded roles exited0 and released owned GPU
+contexts. See `OSDI_Evaluation/resubmission_replay/RESULTS_MERGED_A40_QUALIFICATION_20260910.md`.
+
+This qualifies the selected resident actual13B functional path, not all merged
+subsystems, retirement-image modes,70B capacity or comparative performance.
+The CPU-qualified owning retirement capture/reader is opt-in and still needs an
+explicit new scope/entrypoint/source binding; the legacy recorder is unchanged.
+The next measurement path is fresh competent three-arm timing qualification
+using these new references, followed only on acceptance by a bounded comparison.
+Historical H100 raw evidence is required to verify historical claims, not as a
+prerequisite for fresh local qualification. No default-policy switch, publication
+campaign, new application hunt or post-hoc performance threshold is selected.
+
+### 14.60 Implementation and architectural-benefit reassessment — 2026-09-12
+
+The owner requests another critical motivation/design/code review and a detailed
+improvement plan. The companion
+[implementation and benefit plan](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/DJINN_IMPLEMENTATION_AND_BENEFIT_PLAN_20260912.md)
+now specifies source-backed findings, seven scenario thought experiments,
+implementation scopes, controls, exit gates and parallel work boundaries.
+It supplements §14.41, not the historical application-hunt stopping rules.
+Review source is `f7f93982fee47bad1b48d239d45a26ef18b4950a`; this turn changes
+documentation only and performs three CPU-only probes with no CUDA initialization.
+
+**What Djinn should be good at:** sharing immutable models across CPU clients,
+separating private-state lifetime from HBM residency, reusing retained computation,
+avoiding unnecessary immutable-weight copy-back, and providing bounded oversized
+execution. These can avoid work, duplication and blocked useful capacity; they
+do not imply faster identical kernels, unique KV offload, or superiority over an
+equally informed shared worker. Internal ring reuse is not driver-visible memory
+release to an unrelated process. The ordinary forward's plan remains observability
+only, and HF activations are not proven to use the declared VMU Stack layout.
+
+**Fresh counterexamples:**
+
+- A failed first ring-hook attachment leaves a registration. Retrying a different
+  constant-weight model under the same fingerprint returns success, publishes
+  the new full digest, and binds the old resident weights. This is reproduced
+  with real CPU cache/ring code, not claimed GPU output corruption. Pinned-HF
+  successful captures are not thereby invalidated.
+- A four-root-parameter model reports four blocks, three streamed, hooks
+  installed and streaming active, but only the model-pass hook exists. Unsupported
+  topology must refuse; implementing general traversal is unnecessary for the PoC.
+- Replacing Tiny public v2's full physical inventory in memory by two invented
+  one-byte blocks leaves all capacity-reader checks passing. The numerical
+  oracle and previous manual source checks remain evidence; the reader's
+  physical/source-bound label needs repair. Original verdicts remain preserved.
+
+**Order:** H0 makes registration publication coherent and hook coverage fail-closed;
+E0 independently versions physical/source acceptance and bounded owned-tree
+teardown. H1 then settles common host accounting and propagates an explicit
+long-execution budget before actual70B G2/G50. Keep raw RSS visible; the mapped-RSS
+guard refusal is not host exhaustion and cannot be relabeled PASS. E1 completes
+the selected immutable-image switching, actual13B, capacity and overhead/cache
+comparisons. The merged retirement diagnostic is already complete; no new short
+optimization sweep is selected. Preparation for existing target-hardware cells
+can proceed while these local repairs are made.
+
+B1 supplements replay with a bounded mixed immediate/tool, useful-work-under-
+pressure comparison against boundary and capable demand/offload/recompute
+policies. Pure tool-only histories cannot identify signal value; preserve batching
+for external baselines and separate durable observation from service timing.
+C3 records actual shared custody/placement/cleanup implementations and adapter
+costs for existing operations, allowing reasonable factoring in the comparator.
+Neither lane introduces a new mandatory application or presumed positive result.
+Global output budgeting and broader sustained-service hardening are conditional
+on exercising those histories, not prerequisites for every serial experiment.
+
+**What this corrects in the previous assessment:** independent bit-exact output
+checks remain important but do not establish streaming; current mask refusal and
+execution-stream failure fencing must not be reported as missing; completed
+transport work must not be replanned as unimplemented. Hardening is necessary
+where failures affect the supported path, but is not itself application benefit.
+Finish the retained experiments with bounded claims rather than either promising
+a win or declaring the architecture valueless from specialist parity/loss alone.
+
+### 14.61 Documentation reconciliation and next execution order — 2026-09-13
+
+The owner asks to retire stale guidance and follow the independent reassessment.
+Research direction remains §14.41: strengthen the remote-sharing prototype and
+finish the retained evaluations, not replace them with a new application hunt
+or a mandatory throughput architecture.
+
+At reviewed runtime cb12ee83c924a2027f2f5498ae43dbe3b4d8e734, the primary-path
+identity/coverage repairs, structural reader repairs and measured small-model
+results remain valuable. Their former whole-package H0/E0 closure was too broad.
+Two subsequent CPU counterexamples are carried into the
+[implementation specification](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/DJINN_IMPLEMENTATION_AND_BENEFIT_PLAN_20260912.md):
+the maintained wrapper still falls back after an undersized staging refusal
+and mutation; anonymous contiguous sources are counted as views without proving
+checkpoint backing. The first probe stubs the fallback destination and does not
+claim a newly executed wrong output. These findings need runtime repairs;
+documentation reconciliation does not close them.
+
+The next order is:
+
+1. Close the supported registration lifecycle, including resource preparation,
+   publication, failure and retirement; establish truthful host-source provenance.
+   Reuse central identity checks. Either share the narrow protocol across
+   maintained routes or refuse unsupported routes before mutation.
+2. Finish affected small public qualification: independent complete outputs,
+   structural geometry, use-time physical controls, source/receipt/check-set
+   identity and teardown. Final slot readback alone is insufficient.
+3. Obtain actual70B output only under a prospectively selected common resource
+   contract or adequately provisioned host. In parallel, finish retained
+   switching, actual13B and ordinary-overhead comparisons on their qualified
+   paths. A blocked 70B host does not block those independent tasks.
+4. Complete bounded B1 useful-work and C3 reuse-accounting work without
+   presuming a positive outcome. Preserve competent shared/informed baselines,
+   legal batching, equal outputs and actual host costs.
+
+The implementation plan withdraws 12-microsecond block compute, 99.98%-idle,
+32× per-sequence latency and proven-optimal-ring interpretations. Slow staging
+can limit a pipeline without proving overlap useless. Four-bit model size
+alone proves neither equal task quality nor a measured alternative speed.
+Serialized GPU execution is compatible with remote sharing; long lock holds
+and batching restrictions must still be measured against the chosen contract.
+
+Do not start batching/GDS, general transparency or transactional integration
+from the archived proposals. Select optimization only from a consequential
+measured bottleneck. Evidence that mechanisms work, measured comparative benefit,
+and publication readiness remain separate conclusions.
+
+The master opening, implementation plan, execution handoff and document index
+now form one reading route. Superseded advisory analyses and the previous
+opening/plan/handoff are archived with an explicit recovery map; raw results,
+protocols and the separate transactional workspace remain untouched.
+This is a documentation-only reconciliation, not a new campaign authorization
+or a change to historical evidence.
+
+
+#### Executed H0/H1 provenance + small E0 gate — 2026-09-13
+
+The reconciled next order above has now advanced through its first two gates
+on a frozen candidate. Exact sources, commands, preserved failures, limits and
+next actions are in the final entry of
+[the execution ledger](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/docs/ASPLOS_EXECUTION_LEDGER_20260912.md).
+Raw root: `artifacts/h0_h1_repair_20260913/`; candidate manifest SHA256
+`a27c78917683e6a9e33dd7611a30197efdaf5b520c9ec80aedd5dec79e324cdb`.
+
+The supported cache routes share `_register_and_attach_ring_model`. Staging
+precedes model mutation; publication failure participates in rollback/poison
+handling; poisoned models refuse execution and smaller-cache rerouting.
+Missing-model legacy requests refuse explicitly. Real retirement followed by
+larger geometry refuses cleanly without stranding an unaffected registration.
+Host-source provenance records normalization copies and actual retained backing;
+unknown physical residency/reclaimability stays unknown.
+
+Fresh A40 Tiny P48/G4 bounded acquisition: two correct complete public outputs,
+bit-exact native final logits, 200 positive block-use observations, followed by
+one diagnostic cloned-source refusal. /4 qualifies 67/67 with no unknowns;
+both raw-RSS guards PASS and owned cleanup is clear. This is correctness and
+physical-use evidence with expensive observation, not service timing. Source
+stayed unchanged through acquisition/reduction.
+
+The old timing-sensitive staging-fence mutation escaped once. That negative
+control result is retained. A new delayed-DMA test passes intact and fails its
+byte assertion with the fence removed; source-pair reversal also fails its byte
+assertion. The new test changes no runtime and does not relabel the escaped
+mutation as a pass.
+
+E1 switching/forward preparation: 162 CPU checks pass; no new full200 or target-
+hardware campaign was launched. C3 existing Djinn/NN head tests pass 27 and 2
+respectively, with source/versions and qualification limits recorded in the
+[updated existing assessment](OSDI_Evaluation/resubmission_continuation/R9O_C3_ASSESSMENT_20260908.md).
+The actual70B guard was not relaxed or rerun without a demonstrated host-resource
+change. Next is the common-host H1 decision and independent prospective E1
+execution preparation; B1 pressure/useful-work is still open. No commit, push,
+cloud purchase, external message, manuscript edit or delegation occurred.
+
+#### Local red-team repairs and paired Tiny verification — 2026-09-13
+
+The user selected straightforward fixes and deferred broader strategic wiring.
+All four findings in `docs/H0_H1_E0_RED_TEAM_AUDIT_20260913.md` now have local
+repairs: poisoned cache-hit/public lookup refusal, streamed geometry admission,
+complete failure containment with an independent forward refusal fallback, and
+correlated physical evidence with stable disjoint resident spans. Secondary
+containment errors preserve the original attachment failure and do not skip
+other owners. The existing serialized-use and worker-restart boundaries remain.
+
+Current manifest: `artifacts/redteam_fixes_20260913/candidate_source.json`, 317
+files, SHA256 `7d4d9a0eb3e97e00a909c09aa55cab6f0de19836bfb772264e2a1bda415c5743`.
+Affected CPU checks pass 324 with 16 GPU skips; the final full-fingerprint writer
+change passes its 22-test file separately. Fresh guarded A40 Tiny P48/G4 workers
+qualify without physical instrumentation (56/56, explicit structural /3) and
+with diagnostic physical observation (69/69, /4). Both match preserved native
+IDs and final logits exactly. Diagnostic use has 200 positive block events and
+one isolated wrong-source refusal. Guarded cleanup is clear in both workers.
+
+The new reader rejects all three audit evidence mutations on the fresh capture;
+the intact capture and the wrong-positive-byte control discriminate correctly.
+Full-ID checking also exposed truncation in the older acquisition writer. The
+old capture/receipt and old 67/67 verdict remain unchanged; the new reader refuses
+that capture on `use_event_identity`. No prefix matching or retrospective receipt
+repair was used. `/4` now defaults on the CLI; `/3` remains an explicit structural
+or historical mode. Shared resident-alias qualification needs an independent
+alias contract and is outside this disjoint-resident gate.
+
+Implementation plan §8 records the deferred component-design questions. No
+service efficiency, actual70B execution, host savings, H100 qualification, or
+new E1/B1/C3 comparative result follows from this local repair. Exact commands,
+source/receipt verification, and the preserved failed controls are in the final
+ledger entry and `artifacts/redteam_fixes_20260913/`.
+
+#### Convened AI panel and local follow-up — 2026-09-13
+
+At the user's request, three AI reviewers scrutinized lifecycle, evidence and
+performance architecture, exchanged questions, challenged proposed fixes and
+reviewed the resulting bounded patches. This is an AI review, not external
+human certification. The [discussion record](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/docs/EXPERT_PANEL_DISCUSSION_20260913.md)
+and implementation plan §8 record the design recommendations within the retained
+research direction. Initial probes and captures remain preserved.
+
+Local repairs close partial-retirement guard containment, mixed direct-cache/
+service descriptor publication, repeated endpoint validation, native/public
+runner identity and paired host-policy consistency. Broader placement/resource
+contracts remain open. The reader explicitly distinguishes matching reported
+limits from prospective approval and requested-deadline qualification.
+
+New source: `artifacts/expert_panel_20260913/candidate_source.json`, 317 files,
+SHA256 `f9793589f1731b23aab71cdc4ea40ec389ca5c307cbbcdd7b574bc2b03477e04`.
+Six affected lifecycle files passed 219 tests; the final missing-service-identity
+follow-up passed its complete 27-test file, with overlapping coverage. Reader
+checks passed 108 tests and 15 subtests. New malformed-record controls refuse;
+preserved earlier-runtime captures re-reduce at 74/74 normal and 87/87 physical.
+No fresh GPU acquisition qualifies the panel runtime. Its relevant small GPU
+gate remains before any new acquired-correctness claim.
+
+The panel recommends common host ownership/accounting before expanded H1 backing
+or a new staging producer, while keeping independent E1/B1 measurement moving.
+An event-loop probe demonstrates blocking on a synthetic CPU forward only; real
+GPU staging cost and service improvement remain unmeasured. No worker-thread
+optimization, guard-scope change, actual70B attempt or new comparative result
+was selected. Final sources, commands, controls and limitations are recorded in
+the latest execution-ledger entry and panel `verification.json`.
+
+#### Coordinated integration and guarded A40 results — 2026-09-14
+
+The user's subsequent authorization has been executed with the three AI
+reviewers. Placement leases now join cache authority to active execution;
+participating host-payload admission covers loading, backing, staging,
+retirement, swap, private state and store-owned export/retry evidence.
+Canonical streamed bindings and reactivation ownership refresh release
+obsolete backing. Optional immutable source retention and quiescent staging
+replacement have focused lifecycle controls. Shared payload accounting is
+separate from process RSS and physical-memory feasibility.
+
+Candidate B is the 329-file frozen source manifest
+`artifacts/panel_integration_20260913/candidate_b/source.json`, SHA256
+`15cb66803de370b6ed4cb3f983911b0c1ebbd214156c99dda837307a0dae2226`.
+All 297 final runtime files match it. Subsequent evaluator and reader repairs
+have distinct source records. The final combined snapshot is in
+`artifacts/panel_integration_20260913/final/`; it preserves current sources and
+evidence identities without retroactively qualifying an older acquisition.
+
+Fresh bounded/pinned Tiny policies pass exact native endpoints and prospective
+resource/source gates. One fixed-order normal repeat was 1411.0 ms bounded
+versus 353.4 ms pinned under the same limits, with greater pinned-policy setup
+time and sampled RSS. Pinned timing still exposes about 348 ms of event-loop
+delay. These measurements select an existing policy for this cell; they do not
+establish optimality or a stable/general speedup.
+
+The final pinned lifecycle diagnostic passes both native comparisons and all
+ownership/refusal assertions. An evaluator coroutine had retained the old
+registration; its scoped polling repair permits release before explicit GC.
+The unchanged runtime avoids 219,164,672 resident D2H bytes using retained
+immutable sources, with a measured 2.632 s source-validation cost. Earlier
+failed diagnostics and their causes remain intact. Candidate A's physical-use
+capture remains evidence for A only; Candidate B has no new physical-use gate.
+
+B1's selected original 8K first-case pressure/resume cell now independently
+qualifies: 13 offered calls, one typed refusal before parking, 12 executions,
+four parks, useful B first/continuation work and close, and four exact A
+continuations after restore. Complete native logits/IDs, FP32 qualification,
+DMA completion and shutdown checks pass. The final source-bound auditor gate
+passes 460 tests and 17 subtests, with four existing GPU-gated skips. A response
+observer failure and later reader import failure are preserved; the reader
+repair re-audited the same successful acquisition without a GPU rerun.
+
+The next strategic work remains a capable B1 comparison with legal reuse and
+batching, explicit completion/cancellation rules for any off-loop execution or
+staging producer, a feasible prospective actual70B host contract, and the
+retained E1/C3 comparisons. No new actual70B output, comparative B1 advantage,
+H100 result or publication readiness follows from these local gates. Commands,
+resource observations, limitations and evidence links are in the final
+[execution-ledger entry](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/docs/ASPLOS_EXECUTION_LEDGER_20260912.md).
+
+
+#### Remaining local work completed and containment boundary — 2026-09-14
+
+The selected local follow-through is complete with the three AI reviewers.
+Selected completion-safe launch now composes with actual QoS ownership; a real
+GPU cancellation failure and copy-observer double counting were reproduced,
+repaired and requalified on their own source. Later queued/prestart cancellation
+and Qwen constructed-buffer admission repairs have CPU controls and Tiny_v3
+normal qualification. Initial failures remain preserved.
+
+E1 full200 passes 416 output/source/resource obligations and independent review,
+but every public paired request is slower than the capable pinned cache. Public/
+native response is 338.583/320.142 seconds; setup through terminal integrity and
+release is 506.593/408.453 seconds. Trace H2D is equal, parameter D2H zero in both.
+B1 cohort_v3 passes all six fresh cells and its matrix after preserving the Qwen
+reservation and evaluator zero-copy drain failures. Phase parking helps relative
+to resident retention under fixed pressure, but compiled-vLLM APC matches phase
+completion. Neither instrumented fixed-order cell establishes a publication
+performance advantage. C3 factoring works; comparative engineering savings
+remain unmeasured.
+
+Actual70B gpu_v3 passes its 107 normal obligations with exact native first/repeat
+IDs and full final logits, unchanged physical/payload guards and clean teardown.
+The same capture proves that the separate 300-second lease monitor reclaimed an
+active arena before later KV/activity publication and the success response.
+No arena reuse or numerical corruption was observed. Normal /5 does not test
+that lifetime ordering, and the numerical/resource PASS is retained alongside
+the lifecycle failure.
+
+The reviewed four-file containment binds guarded KV to the exact lease object
+and refuses stale admission/publication with `SESSION_LEASE_INVALID`. It avoids
+identifier-only finalization on that detected-stale path and keeps CUDA, awaits,
+callbacks and last-owner destruction outside the short lease lock. Independent
+review found and closed the initial replacement-B/old-A KV adoption gap. The
+actual-checkout gate passes 58 CPU controls with six hardware skips; fresh
+Tiny_v4 native/public normal passes all 107 obligations and independent audit.
+Public source identity is
+`70e6605d328bdbb1e24379a1aab27e35eb8a36a5f7e9a613855ed838537c3029`.
+This containment does not own active execution or fix delayed identifier-only
+cleanup. It would refuse the recorded long H1 request's late publication, so
+H1 success cannot be transferred to this newer source. No long rerun is selected.
+
+The remaining strategic integration is exact-lease active-work borrowing through
+actual QoS, GPU completion and publication, incarnation-bound cleanup drain
+acknowledgements, and two-phase self-finalize/result ownership. Its actual-server
+acceptance cases are in the existing design; timeout extension or off-loop alone
+would not fix it. Source-sharing/staging and broader performance decisions remain
+bounded by measured costs. No general optimality or H100/L4 result is claimed.
+
+All selected local jobs and independent audits are complete. A prospective
+11-file Qwen transfer receipt is independently verified without retroactively
+certifying B1's earlier checkpoint reads. Final dirty source, selected evidence
+identities and cleanup are in `artifacts/remaining_work_20260914/final/` and the
+[dated execution ledger](/home/anna_yoon/Djinn_document_cleanup_20261030/before-repo/docs/ASPLOS_EXECUTION_LEDGER_20260912.md).
+The user obtains the paid instance after this local handoff; fresh target gates
+follow the [transfer/preflight packet](artifacts/remaining_work_20260914/TARGET_PREPARATION.md).
+
+### 14.62 Local serving follow-through and big-plan reassessment — 2026-09-16
+
+Subsequent owner-selected work is consolidated in implementation-plan §§10–16.
+Request/lease ownership and selected wire/arena lifetime checks are implemented
+and locally A40-tested. A measured concurrency bottleneck motivated bounded
+cohort batching and pinned native GQA; this does not replace the remote-sharing
+research direction with a mandatory general serving-engine rewrite.
+
+The latest full-server Qwen7B resident burst completes all requests. Experimental
+N=8 resumed tail improves 17.462→3.743 seconds; matched vLLM measures 1.445 seconds
+with its disclosed engine-only endpoint. Full-logit numerical qualification
+fails despite matching generated IDs, so defaults remain off. New A40 probes
+localize native drift to attention and batch drift to GEMM, with no reserved-cache
+difference in the controlled step. They do not waive the failed numerical gate.
+See `artifacts/cohort_qwen7b_20260916/REVIEW.md` and
+`artifacts/numerical_attribution_20260916/REVIEW.md` for scope and raw evidence.
+
+Current status is stronger implementation/lifetime evidence and a promising
+execution-cost reduction, not a new demonstrated architectural advantage over
+capable baselines. E1's negative overhead comparison and B1's capable-baseline
+parity remain valid source-specific findings. Next work is numerical contract /
+held-out qualification, then justified prefill/backend and lifetime-benefit
+experiments. The owner authorizes continued free local A40 use; target-instance
+purchase remains separate. Older source-specific pending statuses are not an
+instruction to rerun completed repairs.

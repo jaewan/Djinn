@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 import gc
 import os
 from pathlib import Path
@@ -13,6 +14,31 @@ from unittest.mock import patch
 import torch
 
 from OSDI_Evaluation.resubmission_replay.whitebox_13b_timing import djinn_arm
+
+
+class RegistrationObserverTests(unittest.TestCase):
+    def test_observer_preserves_registration_identity_and_refusal(self):
+        # Execute the actual nested observer in isolation: its surrounding worker
+        # requires CUDA, but forwarding registration authority must be CPU-testable.
+        tree = ast.parse(Path(djinn_arm.__file__).read_text())
+        wrapper = next(node for node in ast.walk(tree)
+                       if isinstance(node, ast.FunctionDef) and node.name == 'registered')
+        calls, rows = [], []
+        identity, cache, model = object(), object(), SimpleNamespace(state_dict=lambda: {})
+        def original(*args, **kwargs):
+            calls.append((args, kwargs))
+            return False
+        namespace = dict(time=SimpleNamespace(monotonic_ns=lambda: 1),
+                         resources=lambda: {'driver_free_bytes': 100}, registrations=rows,
+                         torch=torch, base={}, before_vmu={'driver_total_bytes': 100,
+                         'driver_free_bytes': 100}, vmu_policy=lambda *a, **kw: {},
+                         original_register=original)
+        exec(compile(ast.Module(body=[wrapper], type_ignores=[]), djinn_arm.__file__, 'exec'), namespace)
+        self.assertIs(namespace['registered'](cache, 'fp', model, 'model',
+                      registration_identity=identity), False)
+        self.assertEqual(calls[0][0], (cache, 'fp', model, 'model'))
+        self.assertIs(calls[0][1]['registration_identity'], identity)
+        self.assertIs(rows[0]['success'], False)
 
 
 class Block(torch.nn.Module):
@@ -254,9 +280,14 @@ class ProductionCpuFlowTests(unittest.TestCase):
         scope = cpu_protocol.tiny_protocol()
         model = model_from_scope(scope)
         arenas = {}
+        def free_session_data(name, *, authority):
+            # This fixture creates legacy, unprotected sessions. Production now
+            # explicitly supplies the authority keyword even for that route.
+            self.assertIsNone(authority)
+            arenas.pop(name, None)
         vmu = SimpleNamespace(data_segment=SimpleNamespace(sessions=arenas), default_session_arena_bytes=1024,
             reserve_session_arena=lambda name, size: arenas.update({name: size}),
-            free_session_data=lambda name: arenas.pop(name, None))
+            free_session_data=free_session_data)
         sessions = SessionManager(vmu=vmu, heartbeat_timeout_secs=300, monitor_interval_secs=60)
         self.addCleanup(sessions.close)
         store = PersistentStateStore(device="cpu", host_capacity_bytes=16*1024**2, session_manager=sessions)

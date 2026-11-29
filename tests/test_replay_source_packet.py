@@ -13,7 +13,9 @@ spec.loader.exec_module(packet)
 
 @pytest.mark.parametrize("name", [".api.json", ".env", ".claude/settings.json", "OSDI_Paper/main.tex",
     "artifacts/run/report.json", "OSDI_Evaluation/x/executed_source/a.py", "OSDI_Evaluation/x/capture_v1/report.json",
-    "OSDI_Evaluation/x/preparation_v1/source.py", "../escape.py", "/tmp/absolute.py", "tests/key.pem"])
+    "OSDI_Evaluation/x/preparation_v1/source.py", "../escape.py", "/tmp/absolute.py", "tests/key.pem",
+    ".env.sha256", "docs/.api.sha256", "artifacts/run/source.sha256",
+    "OSDI_Evaluation/resubmission_replay/idle_tenancy/tenancy.jsonl"])
 def test_excludes_private_and_generated_files(name):
     assert not packet.selected(name)
 
@@ -47,6 +49,49 @@ def test_export_preserves_worktree_and_verifies_copy(tmp_path):
     (out / "README.md").write_text("wrong")
     with pytest.raises(ValueError, match="differs"):
         packet.verify(out)
+
+
+def test_export_preserves_and_verifies_contract_hash_sidecar(tmp_path):
+    root, _ = fixture(tmp_path)
+    name = "docs/asplos/tensor_process_contract_v0.sha256"
+    source = root / name
+    source.parent.mkdir(parents=True)
+    source.write_text("a" * 64 + "  tensor_process_contract_v0.json\n")
+
+    def fake_git(_root, *args):
+        return name.encode() + b"\0" if args[0] == "ls-files" else b"b" * 40 + b"\n"
+
+    out = tmp_path / "preview"
+    with patch.object(packet, "git", side_effect=fake_git):
+        assert packet.export(root, out)["verified"]
+    assert (out / name).read_bytes() == source.read_bytes()
+    manifest = json.loads((out / packet.MANIFEST).read_text())
+    assert name in {row["path"] for row in manifest["files"]}
+    (out / name).write_text("c" * 64 + "  tensor_process_contract_v0.json\n")
+    with pytest.raises(ValueError, match="differs"):
+        packet.verify(out)
+
+
+def test_smoke_checks_current_selected_route_and_qualification_entrypoints(tmp_path):
+    with patch.object(packet.subprocess, "run") as run:
+        packet._smoke_imports(tmp_path)
+    command = run.call_args.args[0]
+    names = json.loads(command[-1])
+    assert len(names) == len(set(names))
+    assert {
+        "djinn.server.server_main",
+        "djinn.frontend.core.remote_tensor_rpc",
+        "djinn.frontend.core.remote_tensor_plan",
+        "djinn.server.remote_tensor_runtime",
+        "djinn.server.remote_tensor_groups",
+        "djinn.server.remote_region_executor",
+        "OSDI_Evaluation.transformer_full.qualify",
+        "OSDI_Evaluation.transformer_full.audit_qualification",
+        "OSDI_Evaluation.resubmission_replay.original_roster.service",
+    } <= set(names)
+    assert "-I" in command
+    assert run.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == ""
+    assert "PYTHONPATH" not in run.call_args.kwargs["env"]
 
 
 def test_refuses_existing_or_in_worktree_destination(tmp_path):

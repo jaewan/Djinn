@@ -739,7 +739,7 @@ class SubgraphExecutor:
         if not payload:
             return legacy_operation
 
-        from djinn.frontend.core.operator_identity import (
+        from djinn.core.operator_identity import (
             OperatorIdentity,
             parse_qualified_name,
             schema_hash,

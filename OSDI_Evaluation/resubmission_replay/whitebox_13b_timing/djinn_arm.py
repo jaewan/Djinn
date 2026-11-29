@@ -381,7 +381,7 @@ async def worker(spec, out, receipt_path, arm="djinn"):
             return model
         finally: row["end_ns"] = time.monotonic_ns()
 
-    def registered(cache, fingerprint, model, model_id=None):
+    def registered(cache, fingerprint, model, model_id=None, *, registration_identity=None):
         row = {"fingerprint": fingerprint, "start_ns": time.monotonic_ns(), "before": resources()}
         registrations.append(row)
         try:
@@ -391,7 +391,8 @@ async def worker(spec, out, receipt_path, arm="djinn"):
             row["policy"] = vmu_policy(base, total_bytes=before_vmu["driver_total_bytes"],
                 initial_free_bytes=before_vmu["driver_free_bytes"],
                 registration_free_bytes=row["before"]["driver_free_bytes"], weight_bytes=weight_bytes)
-            result = original_register(cache, fingerprint, model, model_id)
+            result = original_register(cache, fingerprint, model, model_id,
+                                       registration_identity=registration_identity)
             row.update(success=bool(result), after=resources())
             if result:
                 placement = model_observation(model, cache, cache.vmu)

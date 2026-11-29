@@ -33,6 +33,37 @@ def _require(condition, message):
         raise ValueError(message)
 
 
+def _owned_cpu_logits(value):
+    """Return one complete independent FP32 CPU image, ready for socket send.
+
+    CUDA output uses an explicitly pinned destination and the current producer
+    stream. Both source and destination remain owned until the recorded copy
+    completion is joined. This does not cast logits, pool outputs, or add a
+    second full output clone. CPU structural controls use one pageable snapshot.
+    """
+    _require(value.dtype == torch.float32 and value.device.type in ("cpu", "cuda"),
+             "baseline output must already be CPU/CUDA FP32")
+    cuda_output = value.device.type == "cuda"
+    cpu = torch.empty(tuple(value.shape), dtype=torch.float32, device="cpu",
+                      pin_memory=cuda_output)
+    if cuda_output:
+        stream = torch.cuda.current_stream(value.device)
+        completed = torch.cuda.Event()
+        try:
+            with torch.cuda.stream(stream):
+                cpu.copy_(value.detach(), non_blocking=True)
+                completed.record(stream)
+        except BaseException:
+            # A failed enqueue may have issued a partial copy. Do not release
+            # either backing until that work has quiesced.
+            stream.synchronize()
+            raise
+        completed.synchronize()
+    else:
+        cpu.copy_(value.detach())
+    return cpu
+
+
 def _integer_vector(value, name):
     if torch.is_tensor(value):
         _require(value.device.type == "cpu" and value.dtype == torch.long
@@ -266,13 +297,15 @@ class Service:
         value, metadata = self._core(owner, ids, request)
         returned = time.monotonic_ns()
         # Native Llama logits are already FP32. Never silently cast a wrong
-        # result into compliance, nor clone a250MiB CPU output unnecessarily.
+        # result into compliance. All five episode outputs use this same owning
+        # allocation and completion boundary for retained and recompute policies.
         _require(torch.is_tensor(value) and value.dtype == torch.float32
                  and list(value.shape) == self.scope["expected_output_shape"],
                  "baseline complete FP32 output shape or precision differs")
         if self.mode == "qualification":
             self._output_refs.append((owner, weakref.ref(value)))
-        cpu = value.detach().cpu().contiguous()
+        source_is_cuda = value.device.type == "cuda"
+        cpu = _owned_cpu_logits(value)
         del value
         materialized = time.monotonic_ns()
         if self.mode == "qualification":
@@ -280,8 +313,11 @@ class Service:
         metadata.update(worker_start_ns=begin, model_returned_ns=returned,
                         cpu_materialized_ns=materialized,
                         model_returned_boundary="host_return_not_kernel_completion",
-                        output_d2h_payload_bytes=cpu.numel()*cpu.element_size() if self.device.type == "cuda" else 0,
-                        raw_output_dtype="torch.float32", output_materialization="blocking_cpu_contiguous_no_dtype_cast")
+                        output_d2h_payload_bytes=cpu.numel()*cpu.element_size() if source_is_cuda else 0,
+                        raw_output_dtype="torch.float32",
+                        output_cpu_is_pinned=bool(cpu.is_pinned()),
+                        output_materialization=("fresh_pinned_cpu_fp32_current_stream_event" if source_is_cuda
+                                                else "fresh_cpu_fp32_copy"))
         return cpu, metadata
 
     def _execute_qualified(self, owner, *, ids=None, **request):

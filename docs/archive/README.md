@@ -1,7 +1,11 @@
-# Archived session notes
+# Historical document recovery
 
-Ephemeral working notes from cross-session handoffs and status dumps, moved out of
-the repo root during the 2026-08-04 cleanup. Kept for provenance; not maintained.
-Current, durable docs live at the repo root (README, DIRECTION_MEMO,
-ASPLOS_PAPER_SKELETON, RUNTIME_INTERFACE, HERO_EXPERIMENT_DESIGN,
-ASPLOS_HERO_RESULTS, ASPLOS_M1_FINDINGS, ASPLOS_PROFILE_FINDINGS).
+Superseded reviews, prompts, session histories and planning documents have been
+removed from the live reading route. The current engineering work is in
+[the implementation plan](../DJINN_IMPLEMENTATION_PLAN.md); facts and qualification
+limits are in [current status](../DJINN_CURRENT_STATUS.md).
+
+[Cleanup and recovery](../REPOSITORY_CLEANUP_20261003.md) records verified external
+copies and exact removals for October3 and October30. Test-required historical
+claim/protocol evidence and frozen empirical artifacts remain in place; their
+old next-step language never selects current work.

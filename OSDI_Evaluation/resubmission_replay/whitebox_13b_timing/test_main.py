@@ -14,6 +14,27 @@ from . import protocol,support,wire
 from .shared_guard import validate_launch
 
 
+def test_json_publication_is_complete_and_exclusive(tmp_path, monkeypatch):
+    path = tmp_path/'ready.json'
+    original = json.dump
+    def interrupted(value, stream, **kwargs):
+        stream.write('{')
+        stream.flush()
+        assert not path.exists(), 'reader could observe a partially published receipt'
+        raise RuntimeError('injected interrupted writer')
+    with monkeypatch.context() as context:
+        context.setattr(json, 'dump', interrupted)
+        with pytest.raises(RuntimeError, match='interrupted writer'):
+            support.write_json(path, {'accepted': True})
+    assert not list(tmp_path.iterdir())
+    support.write_json(path, {'accepted': True})
+    assert support.read_json(path) == {'accepted': True}
+    with pytest.raises(FileExistsError):
+        support.write_json(path, {'accepted': False})
+    assert support.read_json(path) == {'accepted': True}
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def small():
     base=protocol.af.small_scope(shared=True,cuts=protocol.CUTS)
     ref={"native_capture":"/reference","native_manifest_sha256":"a"*64,"base_scope_sha256":"b"*64,

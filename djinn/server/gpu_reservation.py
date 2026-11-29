@@ -127,6 +127,7 @@ class GpuReservationController:
             "unknown": default_workspace,
         }
         self._lock = threading.Lock()
+        self._telemetry_local = threading.local()
         self._admitted = 0
         self._rejected = 0
         self._active = 0
@@ -229,43 +230,68 @@ class GpuReservationController:
         try:
             yield sample
         finally:
-            allocated = reserved = None
-            free_after = None
-            try:
-                allocated = int(torch.cuda.max_memory_allocated(device))
-                reserved = int(torch.cuda.max_memory_reserved(device))
-                free_after, _ = torch.cuda.mem_get_info(device)
-            except Exception:
-                pass
+            from .completion_safe_launch import quarantine_if_completion_unknown
+            completion_unknown = quarantine_if_completion_unknown((self, sample))
+            pending = getattr(self._telemetry_local, "pending", None)
+            if pending is None:
+                self._observe_boundary(device, free_bytes, completion_unknown)
+            else:
+                pending[device] = min(pending.get(device, int(free_bytes)), int(free_bytes))
             with self._lock:
-                if allocated is None or reserved is None or free_after is None:
-                    self._telemetry_errors += 1
-                    self._interval_telemetry_errors += 1
-                else:
-                    self._peak_allocated_bytes = max(
-                        self._peak_allocated_bytes, allocated
-                    )
-                    self._peak_reserved_bytes = max(
-                        self._peak_reserved_bytes, reserved
-                    )
-                    observed_free = min(int(free_bytes), int(free_after))
-                    self._minimum_free_bytes = (
-                        observed_free
-                        if self._minimum_free_bytes is None
-                        else min(self._minimum_free_bytes, observed_free)
-                    )
-                    self._interval_peak_allocated_bytes = max(
-                        self._interval_peak_allocated_bytes, allocated
-                    )
-                    self._interval_peak_reserved_bytes = max(
-                        self._interval_peak_reserved_bytes, reserved
-                    )
-                    self._interval_minimum_free_bytes = (
-                        observed_free
-                        if self._interval_minimum_free_bytes is None
-                        else min(self._interval_minimum_free_bytes, observed_free)
-                    )
-                self._active = max(0, self._active - 1)
+                if not completion_unknown:
+                    self._active = max(0, self._active - 1)
+
+    @contextmanager
+    def region_telemetry(self):
+        """Amortize observations, never admission or reservation custody.
+
+        Synchronous and thread-local: use inside one joined, serialized region.
+        Free-memory minima cover node entries and region exit, not every node
+        exit. Allocator peaks remain cumulative; resetting them inside a region
+        is unsupported. Nested scopes share the outer finally-flush.
+        """
+        if getattr(self._telemetry_local, "pending", None) is not None:
+            yield
+            return
+        pending = {}
+        self._telemetry_local.pending = pending
+        try:
+            yield
+        finally:
+            del self._telemetry_local.pending
+            from .completion_safe_launch import quarantine_if_completion_unknown
+            unknown = quarantine_if_completion_unknown((self, pending)) if pending else False
+            for device, free_before in pending.items():
+                self._observe_boundary(device, free_before, unknown)
+
+    def _observe_boundary(self, device, free_before, completion_unknown):
+        allocated = reserved = free_after = None
+        try:
+            if not completion_unknown:
+                from .cuda_memory_snapshot import allocator_counters
+                counters = allocator_counters(device)
+                allocated, reserved = counters.peak_allocated, counters.peak_reserved
+                free_after, _ = torch.cuda.mem_get_info(device)
+        except Exception:
+            pass  # Observational failure must not mask execution failure.
+        with self._lock:
+            if allocated is None or reserved is None or free_after is None:
+                self._telemetry_errors += 1
+                self._interval_telemetry_errors += 1
+            else:
+                self._peak_allocated_bytes = max(self._peak_allocated_bytes, allocated)
+                self._peak_reserved_bytes = max(self._peak_reserved_bytes, reserved)
+                observed_free = min(int(free_before), int(free_after))
+                self._minimum_free_bytes = (
+                    observed_free if self._minimum_free_bytes is None
+                    else min(self._minimum_free_bytes, observed_free)
+                )
+                self._interval_peak_allocated_bytes = max(self._interval_peak_allocated_bytes, allocated)
+                self._interval_peak_reserved_bytes = max(self._interval_peak_reserved_bytes, reserved)
+                self._interval_minimum_free_bytes = (
+                    observed_free if self._interval_minimum_free_bytes is None
+                    else min(self._interval_minimum_free_bytes, observed_free)
+                )
 
     def drain_interval_stats(self) -> Dict[str, object]:
         """Return/reset intrinsic boundary telemetry since the previous drain."""

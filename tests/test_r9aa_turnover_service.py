@@ -190,6 +190,7 @@ def test_retired_execution_and_implicit_registration_refused(rig):
 
 
 def test_registration_runs_inside_actual_guard(rig):
+    rig[1].get_placement_identity = lambda fp: {'test_placement': fp}
     async def body(request):
         assert gs.gpu_guard_owned_by_current_task()
         return {'status': 'success'}

@@ -1,0 +1,7 @@
+sigpy==0.1.27
+numpy==2.4.3
+scipy==1.17.1
+numba==0.67.0
+llvmlite==0.49.0
+PyWavelets==1.10.0
+tqdm==4.67.3

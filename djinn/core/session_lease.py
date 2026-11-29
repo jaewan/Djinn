@@ -20,6 +20,8 @@ import logging
 import math
 import os
 import threading
+import time
+import weakref
 from typing import Any, Optional
 
 from ..backend.runtime.blocking_async_bridge import run_coroutine_blocking
@@ -48,6 +50,13 @@ class _LeaseRegistration:
     handles: int = 1
 
 
+@dataclass
+class _ExactRegistration:
+    endpoint: Any  # weak reference; never owns the client session
+    interval: float
+    due: float
+
+
 class SessionLeaseRenewer:
     """Renew all locally owned persistent sessions on one daemon thread."""
 
@@ -72,8 +81,11 @@ class SessionLeaseRenewer:
         if not math.isfinite(self.rpc_timeout_seconds) or self.rpc_timeout_seconds <= 0:
             raise ValueError("rpc_timeout_seconds must be positive and finite")
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._registrations: dict[str, _LeaseRegistration] = {}
+        self._exact_registrations: dict[tuple, _ExactRegistration] = {}
+        self._scheduler_loop = None
+        self._scheduler_wake = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._attempts = 0
@@ -114,13 +126,62 @@ class SessionLeaseRenewer:
                 ):
                     registration.epoch = epoch
                 registration.handles += 1
-            if self._thread is None or not self._thread.is_alive():
-                self._thread = threading.Thread(
-                    target=self._run,
-                    name="djinn-session-lease-renewer",
-                    daemon=True,
-                )
-                self._thread.start()
+            self._start_locked()
+            self._wake_locked()
+
+    def _start_locked(self):
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run,
+                name="djinn-session-lease-renewer", daemon=True)
+            self._thread.start()
+
+    def _wake_locked(self):
+        if self._scheduler_loop is not None:
+            self._scheduler_loop.call_soon_threadsafe(self._scheduler_wake.set)
+
+    def register_exact(self, key: tuple, endpoint: Any, *, interval_seconds=None) -> None:
+        """Register an exact caller-defined identity without retaining its owner.
+
+        Endpoint supplies async ``renew() -> bool`` and may set ``terminal`` to
+        stop retries. False/exception alone is transient. Re-registering the same
+        key/object is idempotent; a different owner requires a different key.
+        """
+        if type(key) is not tuple or not key:
+            raise TypeError("exact renewal key must be a nonempty immutable tuple")
+        hash(key)
+        if not callable(getattr(endpoint, "renew", None)):
+            raise TypeError("exact renewal endpoint requires async renew()")
+        interval = self.interval_seconds if interval_seconds is None else float(interval_seconds)
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("interval_seconds must be positive and finite")
+        owner = weakref.ref(self)
+
+        def expired(reference):
+            renewer = owner()
+            if renewer is not None:
+                with renewer._lock:
+                    item = renewer._exact_registrations.get(key)
+                    if item is not None and item.endpoint is reference:
+                        del renewer._exact_registrations[key]
+                        renewer._wake_locked()
+
+        reference = weakref.ref(endpoint, expired)
+        with self._lock:
+            if self._stop.is_set():
+                raise RuntimeError("session lease renewer is stopped")
+            existing = self._exact_registrations.get(key)
+            if existing is not None and existing.endpoint() is not endpoint:
+                raise RuntimeError("exact renewal identity already has another owner")
+            if existing is None:
+                self._exact_registrations[key] = _ExactRegistration(reference, interval, time.monotonic() + interval)
+            self._start_locked()
+            self._wake_locked()
+
+    def unregister_exact(self, key: tuple) -> bool:
+        with self._lock:
+            removed = self._exact_registrations.pop(key, None) is not None
+            self._wake_locked()
+            return removed
 
     def unregister(self, session_id: str) -> bool:
         """Drop one local handle registration, idempotently."""
@@ -137,6 +198,7 @@ class SessionLeaseRenewer:
         with self._lock:
             return {
                 "registered_sessions": len(self._registrations),
+                "exact_registrations": len(self._exact_registrations),
                 "registered_handles": sum(
                     item.handles for item in self._registrations.values()
                 ),
@@ -151,7 +213,9 @@ class SessionLeaseRenewer:
         """Stop renewal before the coordinator or async bridge is torn down."""
         with self._lock:
             self._registrations.clear()
+            self._exact_registrations.clear()
             self._stop.set()
+            self._wake_locked()
             thread = self._thread
         if thread is None:
             return True
@@ -161,28 +225,74 @@ class SessionLeaseRenewer:
         return not thread.is_alive()
 
     def _run(self) -> None:
-        while not self._stop.wait(self.interval_seconds):
+        try:
+            run_coroutine_blocking(self._schedule())
+        finally:
             with self._lock:
-                registrations = [
-                    (session_id, item.coordinator, item.epoch)
-                    for session_id, item in self._registrations.items()
-                ]
-            if not registrations:
-                continue
+                self._scheduler_loop = self._scheduler_wake = None
 
-            try:
-                results = run_coroutine_blocking(self._renew_all(registrations))
-            except Exception as exc:
-                logger.warning("Persistent-session lease renewal failed: %s", exc)
+    async def _renew_exact(self, item):
+        endpoint = item.endpoint()
+        if endpoint is None or getattr(endpoint, "terminal", False):
+            return False
+        try:
+            return bool(await asyncio.wait_for(endpoint.renew(), timeout=self.rpc_timeout_seconds))
+        except (Exception, asyncio.CancelledError):
+            return False
+
+    async def _schedule(self):
+        wake = asyncio.Event()
+        with self._lock:
+            self._scheduler_loop = asyncio.get_running_loop()
+            self._scheduler_wake = wake
+        pending = {}
+        legacy_due = time.monotonic() + self.interval_seconds
+        try:
+            while not self._stop.is_set():
+                wake.clear()
+                now = time.monotonic()
+                for identity, (task, item) in list(pending.items()):
+                    if task.done():
+                        result = task.result()
+                        del pending[identity]
+                        with self._lock:
+                            self._attempts += 1
+                            self._acknowledged += bool(result)
+                            self._failed += not bool(result)
+                            if identity[0] == "exact":
+                                key = identity[1]
+                                if self._exact_registrations.get(key) is item:
+                                    endpoint = item.endpoint()
+                                    if endpoint is None or getattr(endpoint, "terminal", False):
+                                        del self._exact_registrations[key]
+                                    else:
+                                        item.due = now + item.interval
+                                    del endpoint
                 with self._lock:
-                    self._attempts += len(registrations)
-                    self._failed += len(registrations)
-                continue
-
-            with self._lock:
-                self._attempts += len(results)
-                self._acknowledged += sum(results)
-                self._failed += len(results) - sum(results)
+                    if now >= legacy_due:
+                        for sid, item in self._registrations.items():
+                            identity = ("legacy", sid)
+                            if identity not in pending:
+                                task = asyncio.create_task(self._renew_one(sid, item.coordinator, item.epoch))
+                                pending[identity] = (task, item)
+                                task.add_done_callback(lambda _: wake.set())
+                        legacy_due = now + self.interval_seconds
+                    for key, item in self._exact_registrations.items():
+                        identity = ("exact", key)
+                        if item.due <= now and identity not in pending:
+                            task = asyncio.create_task(self._renew_exact(item))
+                            pending[identity] = (task, item)
+                            task.add_done_callback(lambda _: wake.set())
+                    due = [legacy_due] + [item.due for key, item in self._exact_registrations.items()
+                        if ("exact", key) not in pending]
+                try:
+                    await asyncio.wait_for(wake.wait(), timeout=max(0.001, min(due) - time.monotonic()))
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            for task, _ in pending.values():
+                task.cancel()
+            await asyncio.gather(*(task for task, _ in pending.values()), return_exceptions=True)
 
     async def _renew_all(
         self,

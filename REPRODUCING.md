@@ -1,222 +1,229 @@
-# Resubmission source and experiment entry point
+# Reproduction and qualification
 
-Use the current decision at the top of `DJINN_RESUBMISSION_MASTER_PLAN.md`.
-The architecture explainer and December experiment scripts describe historical
-work; they do not certify the present source or restore old performance claims.
+Start with [current status](docs/DJINN_CURRENT_STATUS.md), the [implementation plan](docs/DJINN_IMPLEMENTATION_PLAN.md) and [deployment contracts](docs/CONSOLIDATED_PROFILES_20260922.md). Only current user instructions select work. Historical experiment protocols and master plans are evidence, not an active queue.
 
-## What a clone must contain
+## Bounded workflow source study
 
-| Keep in source control | Keep outside source control |
-|---|---|
-| `djinn/`: runtime, including continuation/turnover/generation repairs | Credentials, `.api.json`, `.env`, assistant state |
-| `tests/`: focused regression tests | Virtual environments, compiled caches |
-| `OSDI_Evaluation/resubmission_*`: acquisition, protocols, adapters, reducers, tests and small fixtures | Raw acquisitions, tensor outputs, copied `executed_source` trees and model weights |
-| `OSDI_Evaluation/capacity_rebase`: capacity tools and records | Checkpoint caches, run logs and machine-specific launch/admission receipts |
-| Plan, result records, dependency pins and this guide | Large evidence backups; these must be transferred or reacquired separately |
+The [workflow packet](/home/anna_yoon/Djinn_transactional_private/20261102_workflow_decision/DECISION.json)
+records a one-candidate source/control stop. `WORKFLOW_FREEZE.json` fixes the
+published image-similarity recipe and separates optional guide examples from
+the core workflow. `SOURCE_VALIDATION.json` binds the fetched files and source
+references. FiftyOne `b91cc2c` requires Brain >=0.25.0,<0.26; the compatible source
+is Brain v0.25.0 `dc50ec1`. An initially fetched incompatible Brain main remains
+preserved and excluded as a supported pair. This checks declared package metadata,
+not an installed environment.
 
-No raw acquisition was moved or deleted by the repository-organization work.
-`.gitignore` protects against accidental staging; it does **not** preserve data
-against `git clean -fdx`, disk failure or deletion. Do not clean evidence-bearing
-worktrees. `R9*_CUSTODY_*.json` pointers refer to separately verified, currently
-same-disk backups; their absolute paths are not portable storage locations.
+`candidate_audit/APP_AND_GATE_CLARIFICATIONS.json` and
+`control_audit/CROSS_EXAM_CLARIFICATION.json` are authoritative addenda to the
+preserved original reports. `review/REDTEAM_FINAL_ADJUDICATION.json` accepts the
+limited source stop. `native/NATIVE_TRACE_DECISION.json` explicitly records that
+no native app, CPU probe or GPU trace was run. There are no new application
+performance, physical occupancy or output-conformance results to reproduce;
+source integrity checks are not CPU/CUDA qualification tests. No dependency
+installation is needed to inspect these records. Existing runtime qualification
+and frozen experiments remain separate.
 
-The local `OSDI_Paper/` directory is an independent nested Git repository, not
-a parent submodule. It is deliberately excluded from parent staging. A plain
-parent clone does not contain it. The 13B replay does not need that repository;
-`original_roster/prepare.py` additionally expects its submitted
-`Texts/Sec6_Evaluation.tex` for provenance. Obtain the manuscript separately
-from the owner before that preparation, or introduce a separately reviewed
-vendored/submodule arrangement. Do not stage an undocumented gitlink or publish
-the local untracked reviewer file.
+## Startup resource repair qualification
 
-## Commit, push and clone are different gates
+The [repair packet](/home/anna_yoon/Djinn_transactional_private/20261101_startup_resource/REVIEW.md)
+preserves the baseline export, candidate diff, source seals, raw output identities,
+process receipts and independent reviews. `hardware_v2/PLAN.json` describes the
+actual production supervisor/worker and two CPU-build client topology. The fixed
+baseline/candidate/candidate/baseline A40 campaign passed all four cycles and 140
+full 1-MiB outputs; its timing observations are descriptive only.
 
-At organization start, parent HEAD was `3d4e6b7`, with 40 modified tracked files,
-one tracked deletion and 1,406 untracked status entries. Many entries represent
-directories, not individual files. Essential runtime and replay modules were
-untracked. Parent `origin` pointed to a **local Git bundle**, not GitHub.
+`SOURCE_SEAL_V2.json` binds both runtime trees, launchers and the exact process
+monitor. `results/cpu_v2/RESULT.json` is the two-arm CPU rehearsal and
+`results/a40_v2/RESULT.json` is the device result. `REDUCTION.json` retains every
+measured lifecycle duration and allocator observation. The original `hardware/`,
+`SOURCE_SEAL.json` and failed `results/cpu/` remain unchanged: its launcher rejected
+the child's intended CPU because it inherited its parent's scheduling mask. The
+v2 subprocess regression verifies that each role can select its fixed CPU through
+the kernel. No GPU acquisition was retried.
 
-Do not use that historical HEAD to identify the current work. A reproducible
-handoff needs reviewed source changes committed, that exact commit available
-on the selected remote branch, and a fresh-checkout test of that commit. A
-local PASS or evidence-backup receipt does not establish GitHub availability.
-The owner has authorized the source commit. Use **`asplos-resubmission`** as the
-single submission integration branch. The owner has supplied
-`https://github.com/jaewan/Djinn` as the destination. Local commit/clone
-verification is distinct from publishing that branch; verify the remote ref
-against the exact release commit before starting an experiment.
+For current CPU checks, use the pinned CPU interpreter with managed imports,
+`CUDA_VISIBLE_DEVICES=''`, `PYTHONPATH` set to this checkout, and run
+`python -B scripts/run_qualification.py server-cpu`. The roster includes the
+19 startup/cleanup regression cases. Exact affected-suite arguments, including
+explicit hardware deselections, are in `candidate/CPU_VALIDATION_FINAL.json`.
+Use fresh output paths; frozen result directories must never be overwritten.
 
-The source-import root commit is `e90d4c6d816783aff4fb353fd629398dfafa7249`.
-The clean integration checkout on this host is
-`/home/anna_yoon/Djinn_asplos_submission`; use its current `git rev-parse HEAD`,
-including any later documentation/source commits. The old evidence-bearing
-worktree deliberately stays on its original branch and is not cleaned or reset.
+## Preserved bounded C2/C3 execution
 
-There is also a history-size barrier. The existing HEAD reaches two ordinary
-Git blobs of 113,383,833 and 559,937,473 bytes (reused at several artifact
-paths). GitHub blocks ordinary files over 100 MiB:
-[GitHub large-file policy](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github).
-Adding ignore rules or a later deletion does not remove historical blobs.
-The selected deployment arrangement is a **new root, source-only branch**, with
-explicit provenance back to the preserved research tree. Its commits do not
-have the old data-bearing commits as ancestors. This preserves, rather than
-rewrites, the original research branch and evidence. Do not force-push, remove
-tracked evidence, or migrate it to LFS without a separate decision.
+The [decision packet](/home/anna_yoon/Djinn_transactional_private/20261101_c2_c3/DECISION.json) records the completed four-step sequence and its
+prespecified stop. New source is in
+`/home/anna_yoon/Djinn_transactional_private/20261101_c2_c3/`, source seal
+`0618390f5d37eb705ed64fe00ea5b1775bbc067082514e6daa04a4c2ddd33f24`.
+The private F7 runtime and qualified Cstar backend are unchanged; new clean
+launchers remove conformance diagnostics from timing and retain the original
+native CPU replay after t1. Source records preserve the new launchers separately
+from the prior instrumented C1 harness.
 
-Use short-lived topic branches off `asplos-resubmission` for subsequent changes;
-merge qualified source there and record the exact commit in every experiment.
-Do not create divergent permanent branches per GPU. Keep old captures frozen:
-committing today's source does not retroactively change what an earlier run used.
-Historical tests that explicitly load old Git objects or external evidence still
-need the archival repository/data; this source branch is not their replacement.
+Twenty-two CPU controls and two real CPU routes passed. Four actual A40 pilots
+completed 1,536 exact episodes/3,072 full snapshots. No common W passed the
+original fixed preparation rule; there were zero reference/paired acquisitions.
+Do not compute the confirmatory ratio from pilot/survivor data, rerun the unused
+32 cells, or change the failed thresholds. The complete raw arrays and post-stop
+canonical reconstruction are preserved in `WARMUP_STOP_REDUCTION.json`.
 
-`scripts/replay_source_packet.py` can inspect, export, verify and CPU-import-test
-such a **preview** without committing or changing the index. It includes current
-tracked/untracked source under an explicit policy, excludes credentials before
-reading files, rejects several recognizable secret patterns, verifies copies,
-and records that HEAD does not identify the uncommitted preview. The secret
-scan is not a complete security proof. The export is not a Git clone, a backup
-of raw evidence, or a successful GitHub publication.
+A campaign `COMPLETE_PENDING_CLEAN_EXIT` record is provisional. Acceptance requires
+its independent parent Popen exit receipt, exact command/result/source hashes,
+returncode zero and launch-to-exit budget check. The actual GPU campaign exited 1
+on the warmup stop and was correctly unaccepted. Source and operator seals remain
+unchanged. The physical worker-footprint observation and credible startup path
+are separately documented; no new allocation-attribution experiment was run.
+Canonical runtime/test/helper promotion and C4 application qualification remain NO.
+
+## Latest selected qualification
+
+The isolated candidate in the new monitor/device packet passes selected two-arm
+C1: all eight fresh A40 cells, eight fresh composed CPU cells, 133 private CPU
+cases and the independent-client/nonreturning-call gates. Each composed stage
+records 14 histories per arm and 51 full 1-MiB output identities. In the A40 stage, F0–F8 are selected device
+histories; F9 is retained separately as shared CPU proof. The 859 server cases and
+native positive/omission controls retain explicit source continuity. Do not infer
+that the 334-file canonical baseline already contains the isolated repair.
+
+Exact evaluator/monitor/runtime source selection, artifact paths and the final
+root decision are in
+[DECISION.json](/home/anna_yoon/Djinn_transactional_private/20261101_monitor_device/DECISION.json).
+Use those selected source roots and seals; an editable install or canonical source
+path is not a substitute. Successful cells require strict complete ownership
+receipts, actual role/source identities, full output identities and cleanup/GPU
+baseline evidence. Empty counters alone do not establish physical retirement.
+Completed eight-cell protocols are not instructions to launch further GPU work.
+
+F8 completed a safe native join of real pending CUDA work before injecting
+completion uncertainty. It qualifies quarantine and process replacement, not
+driver-hang or nonreturning-kernel recovery.
+
+Performance closeout: **inconclusive; no canonical retention**. The final
+screen completed four baseline-only 16-KiB jobs, each with 577 exact receipts and
+512 measured intervals, then stopped at the declared stationarity gate. The
+first job's 64-request window medians spanned 11.1595 microseconds, exceeding
+the fixed 10.180455-microsecond envelope. Its four run medians were
+0.506725–0.513510 ms. No 1-MiB calibration or candidate timing job started.
+This supplies neither a candidate regression nor a no-regression result.
+
+The first screen failed before timing because backend configuration removed its
+injected private port. The next one-response smoke reached receipt but rejected
+a fileless module during source recording. Both sources and failures remain
+unchanged. A final separately frozen harness captures the port before sanitation
+and validates genuine namespace packages against the selected source root;
+it does not skip unknown modules. Six provenance controls, two actual import
+censuses and all four fresh one-response smokes pass. These corrections alter
+no runtime, workload, sampling, threshold, socket or affinity policy. The final
+screen retained its original 24-job/300-second maximum and stopped without retry.
+
+The failed stability gate is not a candidate regression measurement; no
+candidate samples exist. Preserve all four baseline raw arrays and the declared
+threshold. The old campaign and the earlier two failed harness sources remain
+unchanged; their records cannot substitute for a successful clean screen. No
+runtime/test/helper promotion or C2 qualification follows. Further acquisitions
+require a new prospective measurement design, not reuse of the consumed allowance.
+
+## Source identity
+
+This workspace has pre-existing modified and untracked source. Git HEAD alone is not the qualified implementation. Preserve those files; never reset or run broad Git clean. Check the imported checkout before testing:
+
+```bash
+DJINN_IMPORT_MODE=managed PYTHONPATH="$PWD" python -B -c 'import pathlib, djinn; print(pathlib.Path(djinn.__file__).resolve()); print(pathlib.Path.cwd())'
+```
+
+The imported module must belong to the selected source. An editable installation can point elsewhere. Preserve source/configuration manifests for each acquisition; a source preview is not a Git commit or a runtime qualification.
 
 ```bash
 python -B scripts/replay_source_packet.py inspect
-# OUT must name a new directory outside this worktree.
+# The output must be a NEW directory outside this worktree.
 python -B scripts/replay_source_packet.py export --out /absolute/new/source-preview
+python -B scripts/replay_source_packet.py verify --root /absolute/new/source-preview
 python -B scripts/replay_source_packet.py smoke --root /absolute/new/source-preview
 ```
 
-The smoke check isolates imports and verifies every loaded Djinn/evaluation
-module belongs to the preview, so an existing editable install cannot silently
-supply a missing file. It does not initialize CUDA or load model weights.
-The source policy also includes `state_census/` and `Evaluation/`, which existing
-tests/utilities import. For an actual committed checkout, use the distinct gate:
+The smoke isolates imports, verifies their source and does not initialize CUDA or load model weights. For a real clean committed checkout, `smoke-checkout` is a separate gate; do not use it to label this dirty worktree clean.
+
+## Environments
+
+The last qualification used Python3.11, PyTorch `2.8.0+cpu` for clean CPU tests, and `2.8.0+cu128` for CUDA-visible tests/A40 execution. Relevant replay packages used Transformers `4.44.2`. Do not silently change dependencies to obtain a pass. Direct constraints are in `requirements/`; they are not complete wheel locks.
+
+Existing local interpreters:
+
+- CPU: `/home/anna_yoon/Djinn_transactional_private/20261028_repairs/C/server-venv/bin/python`.
+- CUDA: `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/.venv-a40-py311/bin/python`.
+
+These paths describe this host, not portable installation instructions. A new host needs an isolated environment and independent pin/import verification. Managed-only clients set `DJINN_IMPORT_MODE=managed` before first import; compatibility mode has a different contract.
+
+## CPU gates
+
+Run targeted checks appropriate to the changed component, then the explicit source roster using the selected interpreter and a new report path:
 
 ```bash
-python -B scripts/replay_source_packet.py smoke-checkout
+CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python -B scripts/run_qualification.py server-cpu --junitxml /absolute/new/reports/cpu.xml
 ```
 
-That command requires a real, clean Git checkout and checks source identity
-before and after CPU imports. Preview manifests describe the import snapshot,
-not every later commit; use Git commit identity for a changing source branch.
-
-The bounded CPU test command for this handoff is below. `--import-mode=importlib`
-is required by the replay namespace packages and matches their existing runners.
-This is not the full repository suite or a CUDA qualification.
+The runner rejects empty, failing or skipped qualification. Register new required selectors; a historical passing count does not prove an unlisted test ran. CPU tests and source-import smoke do not qualify CUDA behavior. Evidence/citation checks are independently runnable:
 
 ```bash
-CUDA_VISIBLE_DEVICES='' PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python -B -m pytest -q -p no:cacheprovider --import-mode=importlib \
-  tests/test_replay_source_packet.py tests/test_response_single_tensor_join.py \
-  tests/state_census/test_schema.py \
-  OSDI_Evaluation/resubmission_replay/original_roster/test_original_roster_service.py \
-  OSDI_Evaluation/resubmission_replay/whitebox_13b_timing/test_main.py
+python -B -m pytest -q -p no:cacheprovider tests/test_claim_ledger_gate.py tests/test_memo_citations_resolve.py
 ```
 
-## Environment for the selected replay
+The historical citation checks require the historical evidence paths named in
+the ledger and memos. The October 31 check of this workspace reported 37 failures
+from absent evidence paths and 104 passes; it is separate from the passing server
+CPU source gate. Preserve missing-evidence failures rather than weakening the
+checks or presenting a source-only checkout as a complete historical packet.
 
-The existing qualification used Python 3.11, torch `2.8.0+cu128`, Transformers
-`4.44.2`, eager attention and FP16 model weights. The current direct dependency
-inventory is `requirements/replay-py311-cu128.txt`. This is an observed pin set,
-not a fully resolved wheel lock; a new-host install still needs verification.
-Do not install the broad historical `requirements.txt` as the replay recipe:
-its serving engines can change the pinned stack. Specialist baseline
-environments remain separate.
+## A40 and real remote execution
 
-For H100, keep those CUDA **12.8** wheels and use a current datacenter driver
-at least **570.124.06**. Newer compatible drivers are fine; an older 12.x
-minor-compatibility driver is not our recommended new-host configuration.
-See [H100 environment and limits](docs/H100_ENVIRONMENT.md) for the driver/runtime
-distinction, official compatibility references and the remaining hardware gates.
-
-After cloning the owner-selected branch and checking out the recorded commit,
-from that checkout's root:
+Inspect occupancy and coordinate `/tmp/djinn-resource-locks/host-performance.lock` and `gpu0.lock` before device work. Never disturb foreign jobs. Use owned workers, verified source and a new report directory. The pinned CUDA interpreter and installed Compute Sanitizer are required:
 
 ```bash
-python3.11 -m venv .venv-replay
-source .venv-replay/bin/activate
-python -m pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -r requirements/replay-py311-cu128.txt
-python -m pip install --no-deps -e .
+DJINN_CI_PYTHON=/absolute/pinned/cuda/python \
+COMPUTE_SANITIZER=/usr/local/cuda-12.9/bin/compute-sanitizer \
+DJINN_CI_REPORT_DIR=/absolute/new/reports \
+  bash scripts/run_gpu_ci.sh
 ```
 
-These commands are a preparation recipe, not a claim that this session tested
-fresh downloads or an H100 installation. Verify the installed versions before
-execution. Keep credentials outside the source checkout; never pass the token
-value as a command-line argument or copy `.api.json` into an evidence packet.
+Ordinary GPU tests remain combined. The script explicitly instruments sanitizer tests in separate file processes, including descendants. This narrower coverage does **not** resolve the preserved combined-process memcheck lifetime failure. The default `run_qualification.py --sanitizer` remains combined unless `--isolate-sanitizer-files` is requested. Isolated reports reject duplicates, skips, stale outputs and incomplete children.
 
-Run scripts from the checkout root so the `OSDI_Evaluation` namespace resolves.
-Do not reuse an editable install from the A40 worktree: it can make a broken
-clone import the original source and falsely pass.
+`ssh na1` can supply a GPU-free driver for a local A40 worker. Use the existing `OSDI_Evaluation/remote_tensor/cross_host_demo.py` and `OSDI_Evaluation/shared_tensor/` harnesses with frozen source/configuration identities on both hosts. Record SSH-forwarded endpoints separately from physical hosts; loopback endpoints over a tunnel are not raw-LAN measurements. Check actual owned GPU PID/UUID, exact outputs, clients' CUDA initialization status and cleanup. Do not replay uncertain mutations.
 
-## Paths on a different machine
+Run only the bounded acquisition selected by the implementation plan. Keep clean timings separate from diagnostics; no different-host clock subtraction or pooled-request significance. Slow delivery, control responsiveness, worker crash and durable recovery are separate outcomes.
 
-Clone the submission branch into **any directory** and run the setup/check
-commands from that clone's root. The chosen directory name is not significant:
+Zero supervisor admission counters do not establish physical frame retirement.
+The October 31 D3 CPU disconnect cut retained four large frame allocations in its
+immediate instrumented cleanup sample. Separate accounting, worker-owner and
+process-cleanup results from supervisor heap observations; do not force GC to
+erase that evidence. The subsequent qualified repair retires only the native
+terminal handler's payload aliases; it preserves admission and GPU policies.
+Its real-bytearray replay and intentional real-exception-root regression have
+different observer contracts. The passing longer-window receipt benchmark does
+not convert the preserved short-window calibration failure into a pass. See the
+current plan; that older diagnostic did not select additional acquisitions.
 
-```bash
-# After the submission branch is published to this remote:
-git clone --single-branch --branch asplos-resubmission https://github.com/jaewan/Djinn.git
-cd Djinn
-git rev-parse HEAD
-```
+The earlier November 1 F7 packet remains a historical isolated source, not a
+canonical runtime update:
+`/home/anna_yoon/Djinn_transactional_private/20261101_f7_repair/`.
+Its original device campaign stopped after two accepted cells on an unreadable
+descendant environment; the third failed and five cells were never started.
+Preserve the exact failure and source seals. PID1679424's identity/cause remain
+unknown; tracked-child cleanup and later qualification do not identify it.
 
-| Path category | What to do on H100 |
-|---|---|
-| Source, setup and test paths | Relative to the clone. Selected runners derive the repository root from their own `__file__`; Python child processes use the active interpreter. |
-| Model snapshots, cache, output directories and resource locks | Select valid paths on H100 and generate fresh scopes/receipts there. Some guards require absolute paths, but these must be H100's paths, not this developer's paths. |
-| Historical result commands, source-import provenance and custody receipts | Leave their original absolute paths unchanged. They describe old executions/storage, not H100 setup commands. |
-| Older machine-specific launch/preparation helpers | Not portable as-is; inspect and adapt the selected helper before its GPU qualification. |
+The subsequent CPU-qualified monitor packet is
+`/home/anna_yoon/Djinn_transactional_private/20261101_monitor_repair/`.
+It retains 20 pure-fake tests, five real controls and two CPU group-3 integrations.
+Its failed fixture revision is preserved separately from the accepted wait-first
+five-control source. The new monitor/device evaluator binds that exact monitor
+without editing either historical packet and independently passes the fresh gates
+listed above. Those completed acquisitions do not authorize retries or broader
+claims. Keep physical retirement, process ownership, census completeness and
+successful workload outcomes distinct in every reproduction record.
 
-Two concrete remaining dependencies were confirmed in the current source:
+## Historical experiments and evidence
 
-- `OSDI_Evaluation/resubmission_pilot/run_guarded.py` unconditionally sets
-  `HF_HUB_CACHE=/home/anna_yoon/.cache/huggingface/hub` and opens locks below
-  `/tmp/djinn-resource-locks`, including `gpu0-a40.lock`. Setting `HF_HUB_CACHE`
-  outside that wrapper does **not** override it. Do not copy its historical
-  command onto H100 and treat it as an adapted launcher.
-- `OSDI_Evaluation/resubmission_replay/forward_overhead/acquire.py` uses that
-  user's cache as its fallback. An explicit `HF_HUB_CACHE` overrides this
-  fallback when it is not replaced by the outer wrapper.
+`artifacts/` contains raw acquisitions, failures and frozen source; these remain in place. `OSDI_Evaluation/`, `experiments/` and evidence-regression memos retain source-specific contracts. Old performance does not transfer to the current source, and compatibility routes do not inherit managed guarantees.
 
-The newer bounded shared-functional guards accept `--lock-dir`, but their
-small-model/shared-resource contracts do not make them replacements for the
-actual-model exclusive timing guard. Other archival helpers intentionally bind
-old host/custody locations. No bulk path substitution or old-receipt rewriting
-is appropriate. The H100 profile/launcher work below remains an actual next
-step, not a gate already closed by importing a clone.
+The nested paper repository and model assets are separate dependencies. A source-only clone does not include private evidence, large checkpoints, virtual environments or the independent `OSDI_Paper/` repository. Do not stage credentials, model caches or undocumented gitlinks. `requirements/replay-py311-cu128.txt`, [H100 environment](docs/H100_ENVIRONMENT.md) and [bounded H100 replay](docs/H100_FIRST_REPLAY.md) describe the separate optional replay scope; they do not authorize acquisition or qualify H100 from A40 results.
 
-## Evaluation readiness after R9-AH
-
-| Family | Source / functional standing | Remaining gate |
-|---|---|---|
-| `whitebox_13b_actual`, `whitebox_13b_timing` | Actual pinned 13B, five cuts, native/retained/Djinn complete-output qualification and A40 comparison | Portable H100 resource/launch profile, native reference on that hardware, same-source qualification before timing |
-| `response_attribution` | Actual 13B full-output diagnostic; one serializer-copy optimization qualified | Single-pair observation only; not a publication timing campaign |
-| `original_roster` | Tiny Llama/Mistral/Phi G50 service switching qualified; P128 qualified on CPU | Actual model assets/inputs, full-size G50 and public P128 qualification |
-| `forward_overhead` | Actual GPT-2 P128 public/native observations | Remaining original model cells and H100 measurement profile |
-| Capacity | OPT-30B/A40 offloaded execution and comparison tools | Actual Llama-70B oracle/loading path and adequately provisioned L4 host |
-
-The selected actual 13B identity is `meta-llama/Llama-2-13b-hf` at
-`5c31dfb671ce7cfe2d7bb7c04375e44c55e815b1`; its requested checkpoint files occupy
-26,034,162,834 bytes. Use the existing explicit materializer or transfer a
-verified HF cache while preserving its snapshot/blob relationships. A Git clone
-does not download these weights. The new host's paths must be recorded in new
-preparation receipts; do not edit sealed historical receipts to make them fit.
-
-## Before starting an H100 job
-
-1. Verify the exact published source and installed dependencies in a clean
-   checkout, with no import fallback to this development machine.
-2. Materialize the selected model/input assets and verify their identities.
-3. Prepare a **new** host/device profile. The present launcher contains an A40
-   host cache path and lock-directory assumptions. VMU Data/Stack allocation
-   scales with device capacity, so the A40 scope is not an H100 launch file.
-4. Produce same-hardware native references and qualify each selected arm's
-   complete outputs, cleanup and resource use. Old admissions bind old paths,
-   source and scopes; they cannot authorize a changed checkout/profile.
-5. Only then run the declared warmups/measurements, under exclusive scheduling,
-   with complete logs and fresh capture directories. Do not turn this setup
-   check into an immediate full-repository test or publication campaign.
-
-This organization task prepares source portability. It does not itself
-qualify H100, download another model, revive a historical speedup, or demonstrate
-a new C2/C3 application advantage.
+Historical source-release instructions and removed narratives are recoverable through [cleanup and recovery](docs/REPOSITORY_CLEANUP_20261003.md#2026-10-30-consolidation). Backups are not permission to overwrite source or raw evidence.

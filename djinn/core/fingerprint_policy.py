@@ -9,6 +9,7 @@ This implements Phase 0 of the redesign plan: Fingerprint Policy Specification.
 import hashlib
 import json
 import logging
+import threading
 import torch
 import torch.nn as nn
 from typing import Optional, Tuple, Dict, Any
@@ -31,7 +32,11 @@ except ImportError:
 
 @dataclass
 class FingerprintConfig:
-    """Configuration for fingerprint computation."""
+    """Compatibility options; v3 concrete identities always hash full state.
+
+    Sampling and hub-comparison options remain available to diagnostic helpers;
+    neither can authorize a concrete model identity.
+    """
     
     # Algorithm selection
     hash_algorithm: str = 'xxhash64'  # Fast non-crypto hash
@@ -59,23 +64,16 @@ class FingerprintConfig:
 
 
 class FingerprintPolicy:
+    """Identity for immutable remote model registration.
+
+    Concrete models use complete persistent state (parameters and buffers),
+    architecture/configuration, dtype and shape. Ghost models have no bytes to
+    hash: they use checkpoint revision and parameter metadata, which the service
+    must bind to its verified immutable load. Weak cache entries are invalidated
+    by normal PyTorch tensor version/placement changes.
     """
-    Policy for computing collision-resistant fingerprints.
-    
-    Strategy:
-    1. Canonical HuggingFace models: Use model_id + revision
-    2. Fine-tuned HF models: Detect modifications, treat as private
-    3. Large private models (>10GB): Sample 1% of weights
-    4. Small private models (<10GB): Full hash
-    
-    All fingerprints include:
-    - Version prefix (for future evolution)
-    - Tenant ID (for isolation)
-    - Architecture hash (structure)
-    - Weights hash (strategy-dependent)
-    """
-    
-    VERSION = 'v2'  # Fingerprint schema version
+
+    VERSION = 'v3'  # Full persistent state, including dtype and buffers.
     
     def __init__(self, config: Optional[FingerprintConfig] = None):
         self.config = config or FingerprintConfig()
@@ -85,7 +83,35 @@ class FingerprintPolicy:
         # Key: (model_id, tenant_id, version_tag) -> (fingerprint, metadata)
         # Uses weak references to avoid memory leaks
         self._fingerprint_cache: WeakKeyDictionary = WeakKeyDictionary()
-        self._fingerprint_cache_by_key: dict = {}  # Fallback for non-model keys
+        self._cache_lock = threading.RLock()
+
+    def _cache_signature(self, model: nn.Module, arch_hash: str):
+        """Cheap mutation/placement fence; never hold an id without its owner.
+
+        Normal PyTorch writes update version counters. Inference tensors without
+        a version counter cannot use this cache. Writes through unsafe `.data`
+        aliases bypass PyTorch's own versioning and are outside this immutable
+        registration contract.
+        """
+        ghost = getattr(model, '_djinn_ghost_metadata', None)
+        if isinstance(ghost, dict) and ghost.get('ghost') is True:
+            # Explicit ghosts are metadata-only. Do not even ask for a state
+            # dictionary; client boundaries deliberately forbid that operation.
+            return (arch_hash, repr(ghost), ())
+        entries = []
+        for name, value in sorted(model.state_dict(keep_vars=True).items()):
+            if not torch.is_tensor(value):
+                entries.append((name, repr(value)))
+                continue
+            try:
+                version = value._version
+            except RuntimeError:
+                return None
+            entries.append((name, id(value), version, str(value.dtype),
+                            tuple(value.shape), tuple(value.stride()),
+                            value.storage_offset(), str(value.device),
+                            int(value.untyped_storage()._cdata)))
+        return (arch_hash, repr(getattr(model, '_djinn_ghost_metadata', None)), tuple(entries))
     
     def compute_fingerprint(
         self,
@@ -94,154 +120,62 @@ class FingerprintPolicy:
         tenant_id: str = 'default',
         version_tag: Optional[str] = None,
     ) -> Tuple[str, dict]:
+        """Return (fingerprint, metadata) for the model's current identity.
+
+        Concrete public names and version tags are labels, not permission to
+        ignore offered bytes. Unchanged models reuse a weakly-owned cached hash;
+        ordinary tensor mutations trigger a new full-state digest. Meta ghosts
+        require a checkpoint ID and defer content verification to registration.
         """
-        Compute collision-resistant fingerprint for model.
-        
-        CRITICAL PERFORMANCE NOTE:
-        This method caches fingerprints per (model_instance, tenant_id, model_id, version_tag)
-        to avoid expensive weight hashing on every call. Fingerprints are only recomputed
-        when the model instance changes or version_tag changes.
-        
-        Args:
-            model: PyTorch model
-            model_id: Optional HuggingFace model ID or user name
-            tenant_id: Tenant identifier for isolation
-            version_tag: Optional user-provided version
-        
-        Returns:
-            (fingerprint: str, metadata: dict)
-            
-        Examples:
-            # Canonical HF model
-            fp, meta = policy.compute_fingerprint(
-                model, 
-                model_id="gpt2",
-                tenant_id="research_team"
-            )
-            # fp = "v2:public_hf:gpt2:main:arch_abc123"
-            
-            # Fine-tuned model (detected as modified)
-            fp, meta = policy.compute_fingerprint(
-                finetuned_model,
-                model_id="gpt2",  # Base model
-                tenant_id="research_team"
-            )
-            # fp = "v2:private:research_team:arch_abc123:weights_def456"
-            
-            # Custom model with version
-            fp, meta = policy.compute_fingerprint(
-                custom_model,
-                model_id="MyResNet",
-                tenant_id="research_team",
-                version_tag="v1.0"
-            )
-            # fp = "v2:private:research_team:MyResNet:v1.0:arch_abc123"
-        """
-        # Check cache first (CRITICAL for performance)
-        cache_key = (id(model), model_id, tenant_id, version_tag)
-        if cache_key in self._fingerprint_cache_by_key:
-            cached_fp, cached_meta = self._fingerprint_cache_by_key[cache_key]
-            return cached_fp, cached_meta.copy()
-        
-        # Cache miss: compute fingerprint
-        components = [self.VERSION]
-        metadata = {}
-        
-        # Step 1: Compute architecture hash
+        # Cache only while the actual weakly-owned model and its tensor versions
+        # still match. Object-id reuse and ordinary PyTorch mutation invalidate it.
         arch_hash = self._compute_architecture_hash(model)
-        metadata['architecture_hash'] = arch_hash
-        
-        # Step 2: Determine if canonical HuggingFace
-        is_canonical_hf = False
-        if model_id and self._is_public_hf_id(model_id):
-            is_canonical_hf = self._verify_canonical_hf(model, model_id)
-            metadata['is_canonical_hf'] = is_canonical_hf
-        
-        # Step 3: Build fingerprint based on model type
-        if is_canonical_hf:
-            # Canonical HF: identity = model_id + revision + a param signature.
-            # M4 (aliasing): the commit SHA (revision) is content-identifying for
-            # a hub checkpoint, but _get_hf_revision falls back to 'main' when it
-            # cannot resolve a real SHA (offline / private), and a client cannot
-            # hash a ghost model's weights (they live on the meta device). We
-            # therefore always fold in a param SIGNATURE -- sorted
-            # (name, shape, dtype) over parameters+buffers, which IS available on
-            # meta tensors -- so quantized variants (dtype differs) and models
-            # with a different parameter set never collide, even under a shared
-            # model_id or an unresolved 'main' revision. (The residual case --
-            # identical architecture and identical shapes/dtypes but different
-            # weight VALUES loaded under a canonical id with an unresolved
-            # revision -- is undetectable client-side for a ghost; enable
-            # verify_hf_weights or pin a revision for that trust boundary.)
+        signature = self._cache_signature(model, arch_hash)
+        key = (model_id, tenant_id, version_tag)
+        with self._cache_lock:
+            cached = self._fingerprint_cache.get(model, {}).get(key)
+            if signature is not None and cached is not None and cached[0] == signature:
+                return cached[1], cached[2].copy()
+
+        components = [self.VERSION]
+        metadata = {"architecture_hash": arch_hash, "tenant_id": tenant_id}
+        ghost = getattr(model, "_djinn_ghost_metadata", None)
+        is_ghost = isinstance(ghost, dict) and bool(ghost.get("ghost"))
+        if not is_ghost:
+            is_ghost = any(t.device.type == "meta" for t in model.state_dict().values()
+                           if torch.is_tensor(t))
+        if is_ghost:
+            if not model_id or not self._is_public_hf_id(model_id):
+                raise ValueError("ghost fingerprint requires a checkpoint model_id")
             revision = self._get_hf_revision(model_id, model)
             param_sig = self._compute_param_signature(model)
-            components.extend([
-                'public_hf',
-                model_id,
-                revision,
-                arch_hash,
-                f"psig:{param_sig}",
-            ])
-            metadata['model_kind'] = 'public_hf'
-            metadata['revision'] = revision
-            metadata['param_signature'] = param_sig
-            if revision == 'main':
-                logger.warning(
-                    "Fingerprint for %s uses an unresolved 'main' revision; identity "
-                    "is pinned by architecture + param signature only, not weight "
-                    "content. Pin a commit revision or enable verify_hf_weights for a "
-                    "content-authoritative fingerprint.", model_id
-                )
-            
+            components.extend(["public_hf", model_id, revision, arch_hash, f"psig:{param_sig}"])
+            metadata.update(model_kind="public_hf", is_canonical_hf=True,
+                            revision=revision, param_signature=param_sig)
+            if revision == "main":
+                logger.warning("Ghost %s has unresolved revision; registration must bind an immutable checkpoint", model_id)
         else:
-            # Private/custom model
-            components.extend(['private', tenant_id])
-            
+            # A public name or version tag is not proof of the bytes in a
+            # concrete model. Hash all persistent state once per stable version.
+            weights_hash = self._compute_full_weights_hash(model)
+            components.extend(["private", tenant_id, model_id or "custom",
+                               version_tag or "", arch_hash, "full:" + weights_hash])
+            metadata.update(model_kind="private_versioned" if version_tag else "private_small",
+                            is_canonical_hf=False, weights_hash_method="full",
+                            state_digest=weights_hash,
+                            model_size_gb=sum(t.numel()*t.element_size() for t in model.state_dict().values()
+                                              if torch.is_tensor(t)) / (1024**3))
             if version_tag:
-                # User-provided version
-                components.append(model_id or 'custom')
-                components.append(version_tag)
-                components.append(arch_hash)
-                metadata['model_kind'] = 'private_versioned'
-                metadata['version'] = version_tag
-            else:
-                # Auto-version from weights
-                components.append(arch_hash)
-                
-                # Compute weights hash
-                model_size_gb = self._estimate_model_size_gb(model)
-                metadata['model_size_gb'] = model_size_gb
-                
-                if model_size_gb > self.config.large_model_threshold:
-                    # Large model: sample-based hash
-                    weights_hash = self._compute_sampled_weights_hash(
-                        model, 
-                        tenant_id
-                    )
-                    components.append(f"sampled:{weights_hash}")
-                    metadata['model_kind'] = 'private_large'
-                    metadata['weights_hash_method'] = 'sampled'
-                else:
-                    # Small model: full hash
-                    weights_hash = self._compute_full_weights_hash(model)
-                    components.append(f"full:{weights_hash}")
-                    metadata['model_kind'] = 'private_small'
-                    metadata['weights_hash_method'] = 'full'
-        
-        # Step 4: Generate final fingerprint
-        fingerprint_str = '|'.join(components)
-        fingerprint = hashlib.sha256(
-            fingerprint_str.encode()
-        ).hexdigest()[:16]
-        
-        metadata['fingerprint'] = fingerprint
-        metadata['tenant_id'] = tenant_id
-        
-        # Cache result for future calls (avoids expensive recomputation)
-        self._fingerprint_cache_by_key[cache_key] = (fingerprint, metadata.copy())
-        
+                metadata["version"] = version_tag
+        fingerprint = hashlib.sha256("|".join(components).encode()).hexdigest()[:16]
+        metadata["fingerprint"] = fingerprint
+        if signature is not None:
+            if signature != self._cache_signature(model, self._compute_architecture_hash(model)):
+                raise RuntimeError("model changed during fingerprint computation")
+            with self._cache_lock:
+                self._fingerprint_cache.setdefault(model, {})[key] = (signature, fingerprint, metadata.copy())
         return fingerprint, metadata
-    
+
     def _is_public_hf_id(self, model_id: str) -> bool:
         """Check if model_id looks like a public HuggingFace ID."""
         # Simple heuristic: contains "/" or is in known list
@@ -411,6 +345,8 @@ class FingerprintPolicy:
         arch_desc = {
             'class': model.__class__.__name__,
             'module': model.__class__.__module__,
+            'training': bool(model.training),
+            'extra_repr': model.extra_repr(),
         }
         
         # Add config if available
@@ -429,6 +365,8 @@ class FingerprintPolicy:
             if name:  # Skip root
                 arch_desc['modules'][name] = {
                     'type': module.__class__.__name__,
+                    'training': bool(module.training),
+                    'extra_repr': module.extra_repr(),
                 }
                 # Add key parameters (shapes only)
                 for param_name, param in module.named_parameters(recurse=False):
@@ -497,7 +435,7 @@ class FingerprintPolicy:
             shape_str = str(param.shape).encode()
             hasher.update(shape_str)
             # Hash parameter bytes
-            param_bytes = param.detach().cpu().numpy().tobytes()
+            param_bytes = param.detach().reshape(-1).contiguous().view(torch.uint8).cpu().numpy().tobytes()
             hasher.update(param_bytes)
         
         if XXHASH_AVAILABLE:
@@ -506,23 +444,21 @@ class FingerprintPolicy:
             return hasher.hexdigest()[:16]
     
     def _compute_full_weights_hash(self, model: nn.Module) -> str:
-        """Compute hash of all model weights."""
-        if XXHASH_AVAILABLE:
-            hasher = xxhash.xxh64()
-        else:
-            hasher = hashlib.sha256()
-        
-        for name, param in model.named_parameters():
-            # Hash name
-            hasher.update(name.encode())
-            # Hash shape
-            hasher.update(str(param.shape).encode())
-            # Hash data
-            param_bytes = param.detach().cpu().numpy().tobytes()
-            hasher.update(param_bytes)
-        
-        if XXHASH_AVAILABLE:
-            return hasher.hexdigest()
-        else:
-            return hasher.hexdigest()[:16]
+        """Hash exact persistent tensor bytes, including buffers and BF16.
 
+        Length framing avoids ambiguity between names/metadata/payload; dtype is
+        identity-bearing even when two tensors happen to share their raw bytes.
+        """
+        hasher = hashlib.sha256()
+        def part(data):
+            hasher.update(len(data).to_bytes(8, "big"))
+            hasher.update(data)
+        for name, value in sorted(model.state_dict().items()):
+            part(name.encode())
+            if not torch.is_tensor(value):
+                part(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+                continue
+            part(json.dumps([str(value.dtype), list(value.shape)]).encode())
+            raw = value.detach().reshape(-1).contiguous().view(torch.uint8).cpu().numpy()
+            part(memoryview(raw))
+        return hasher.hexdigest()

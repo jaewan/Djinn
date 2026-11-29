@@ -175,7 +175,13 @@ def backing_cleanup_valid(receipt, text):
             'Application shutdown failed' not in text)
 
 
-def worker(out, fixture, connector):
+def worker(out, fixture, connector, *, adapter=None):
+    """Own the existing engine lifecycle, optionally adapting evaluation I/O.
+
+    The optional adapter supplies configuration, complete-output packing and
+    named diagnostic commands. Default acquisitions retain their original
+    engine/sampling/response policy. Engine/backing shutdown stays here.
+    """
     signal.signal(signal.SIGTERM, base.interrupted)
     os.environ.update(VLLM_WORKER_MULTIPROC_METHOD='spawn', CUDA_HOME='/usr/local/cuda-12.9',
                       CC='/usr/bin/gcc', CXX='/usr/bin/g++')
@@ -211,18 +217,19 @@ def worker(out, fixture, connector):
             transfer = KVTransferConfig(kv_connector='LMCacheMPConnector', kv_role='kv_both',
                 kv_connector_module_path='lmcache.integration.vllm.lmcache_mp_connector',
                 kv_connector_extra_config={'lmcache.mp.host': '127.0.0.1', 'lmcache.mp.port': 15995})
-        config = base.engine_config()
+        config = base.engine_config() if adapter is None else adapter.engine_config()
+        worker_extension = WORKER_EXTENSION if adapter is None else adapter.worker_extension
         info = {'config': config, 'connector': connector, 'mode': MODE, 'fixture_sha256': identity(fixture),
                 'environment': {name: importlib.metadata.version(name)
                     for name in ('torch', 'vllm', 'lmcache', 'transformers')},
                 'interpreter': sys.executable, 'python_version': sys.version,
-                'observation': {'worker_extension_cls': WORKER_EXTENSION,
+                'observation': {'worker_extension_cls': worker_extension,
                     'rpc_method': WORKER_OBSERVATION_METHOD,
                     'allow_insecure_serialization': vllm_envs.VLLM_ALLOW_INSECURE_SERIALIZATION,
                     'serialization_env': os.environ.get('VLLM_ALLOW_INSECURE_SERIALIZATION'),
                     'scope': 'named read-only barrier observation; no serving policy override'}}
         write_json(out / 'engine_config.json', info)
-        llm = LLM(**config, kv_transfer_config=transfer, worker_extension_cls=WORKER_EXTENSION)
+        llm = LLM(**config, kv_transfer_config=transfer, worker_extension_cls=worker_extension)
         info['dtype'] = str(llm.llm_engine.model_config.dtype).removeprefix('torch.')
         require(info['dtype'] == 'float16', 'engine did not resolve to FP16')
         resolved = llm.llm_engine.vllm_config
@@ -235,11 +242,13 @@ def worker(out, fixture, connector):
             'allow_insecure_serialization': vllm_envs.VLLM_ALLOW_INSECURE_SERIALIZATION}
         require(info['resolved']['kv_connector'] == ('LMCacheMPConnector' if connector == 'lmcache' else None)
                 and info['resolved']['enforce_eager'] is False, 'wrong resolved connector/eager policy')
-        require(info['resolved']['worker_extension_cls'] == WORKER_EXTENSION
+        require(info['resolved']['worker_extension_cls'] == worker_extension
                 and info['resolved']['allow_insecure_serialization'] is False,
                 'wrong resolved observation extension or insecure serialization policy')
         cleanup['engine_before'] = managed_process_rows(engine_processes(llm))
-        params = SamplingParams(**base.sampling_kwargs(MODE))
+        if adapter is not None:
+            info['adapter'] = adapter.ready(llm)
+        params = SamplingParams(**(base.sampling_kwargs(MODE) if adapter is None else adapter.sampling_kwargs()))
         with Listener(base.ADDRESS, authkey=base.AUTH) as listener:
             write_json(out / 'ready.json', info)
             emit_child_event('worker_ready', role='incumbent_worker', connector=connector)
@@ -270,8 +279,12 @@ def worker(out, fixture, connector):
                                 'invalid batch request')
                             outputs = llm.generate([{'prompt_token_ids': row['prompt_ids']} for row in rows],
                                                    params, use_tqdm=False)
-                            reply = {'rows': base.pack_outputs(rows, outputs, diagnostic=False),
+                            packed = (base.pack_outputs(rows, outputs, diagnostic=False) if adapter is None
+                                      else adapter.pack_outputs(rows, outputs))
+                            reply = {'rows': packed,
                                      'engine_output_count': len(outputs)}
+                        elif adapter is not None and adapter.handles(op):
+                            reply = adapter.command(llm, command)
                         else:
                             raise ValueError('unknown or prohibited adapter operation: ' + str(op))
                         connection.send({'ok': True, **reply})

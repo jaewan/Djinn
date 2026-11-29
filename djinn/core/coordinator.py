@@ -24,6 +24,51 @@ from .worker_registry import WorkerAddressSpec, WorkerRegistry
 
 logger = logging.getLogger(__name__)
 
+# Explicitly selected, disclosed execution budget. Unset means unchanged
+# behaviour: the ordinary MODEL_RPC_TIMEOUT_SECONDS default applies, so no
+# existing request silently gains a longer deadline by upgrading.
+EXECUTION_TIMEOUT_ENV = "DJINN_MODEL_EXECUTION_TIMEOUT_S"
+
+
+def _validated_execution_budget(msg_type, budget):
+    """Refuse a budget that is not a finite positive number on EXECUTE_MODEL.
+
+    Deliberately strict, in the shape of the registration budget: a silently
+    coerced or misapplied deadline is how a long request ends up cut off at a
+    default it was supposed to replace, or how an unrelated control operation
+    quietly loses its cap.
+    """
+    import math
+    from djinn.wire.transport.protocol import MessageType
+    if (msg_type != MessageType.EXECUTE_MODEL
+            or isinstance(budget, bool)
+            or not isinstance(budget, (float, int))
+            or not math.isfinite(budget) or budget <= 0):
+        raise ValueError(
+            'execution timeout requires EXECUTE_MODEL and a finite positive budget')
+    return float(budget)
+
+
+def _configured_execution_budget():
+    """The selected budget, or None to leave this request's deadline unchanged.
+
+    A malformed value is refused rather than rounded to a default: choosing the
+    limit is the point of setting it.
+    """
+    import math
+    raw = os.environ.get(EXECUTION_TIMEOUT_ENV)
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        budget = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'{EXECUTION_TIMEOUT_ENV}={raw!r} is not a number') from None
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError(
+            f'{EXECUTION_TIMEOUT_ENV}={raw!r} must be finite and positive')
+    return budget
+
 
 def _raise_worker_generation_failure(response: Dict[str, Any]) -> None:
     if response.get("code") != "WORKER_GENERATION_FAILED":
@@ -542,6 +587,11 @@ class DjinnCoordinator:
         transport = transport_selector.select_transport(tensor, metadata)
         print(f"  Transport: {transport.name}")
         
+        if not getattr(transport, "supports_tensor_transfer", True):
+            raise NotImplementedError(
+                "legacy TCP tensor-transfer protocol is unsupported; use model, subgraph or state RPCs"
+            )
+
         # Register GPU memory (if needed)
         if tensor.is_cuda and hasattr(self.memory_manager, 'register'):
             self.memory_manager.register(tensor, transfer_id)
@@ -563,8 +613,8 @@ class DjinnCoordinator:
         if success:
             print(f"✓ Transfer {transfer_id} complete")
         else:
-            print(f"✗ Transfer {transfer_id} failed")
-            
+            raise RuntimeError(f"Transfer {transfer_id} failed")
+
         return transfer_id
 
     async def receive_tensor(
@@ -1491,7 +1541,55 @@ class DjinnCoordinator:
         guess it from tensor shape (WS-0d). Returns 'unknown' absent a signal."""
         return "unknown"
     
-    async def _send_tcp_request(self, server_address: str, msg_type: int, data: bytes) -> tuple[int, bytes]:
+    async def _send_tcp_request(self, server_address: str, msg_type: int, data: bytes,
+                                *, registration_timeout: Optional[float] = None,
+                                execution_timeout: Optional[float] = None):
+        """Bound connection, channel admission, request, response and cleanup."""
+        from djinn.wire.owned_response import MODEL_RPC_TIMEOUT_SECONDS
+        timeout = MODEL_RPC_TIMEOUT_SECONDS
+        stage = 'model_rpc_default'
+        if registration_timeout is not None and execution_timeout is not None:
+            raise ValueError('a request has one deadline: registration or execution, not both')
+        if registration_timeout is not None:
+            import math
+            from djinn.wire.transport.protocol import MessageType
+            if (msg_type != MessageType.REGISTER_MODEL
+                    or isinstance(registration_timeout, bool)
+                    or not isinstance(registration_timeout, (float, int))
+                    or not math.isfinite(registration_timeout) or registration_timeout <= 0):
+                raise ValueError('registration timeout requires REGISTER_MODEL and a finite positive budget')
+            # Ghost loading already has a model-size-aware outer budget. Do not
+            # truncate it to the model-execution default inside this wrapper.
+            # Ordinary execution and other control operations retain their cap.
+            timeout = registration_timeout
+            stage = 'model_registration'
+        if execution_timeout is not None:
+            # The registration repair deliberately left execution alone, so a
+            # long generation still met this wrapper's 300 s default and then
+            # the owning receiver's identical default inside it. A measured
+            # native G50 of 758.223 s cannot complete under either. This budget
+            # is an explicitly selected engineering limit that must reach BOTH
+            # waits; it is not a service-level objective, and it enables no
+            # retry.
+            timeout = _validated_execution_budget(msg_type, execution_timeout)
+            stage = 'model_execution'
+        start = time.perf_counter()
+        try:
+            async with asyncio.timeout(timeout):
+                return await self._send_tcp_request_impl(
+                    server_address, msg_type, data,
+                    execution_timeout=execution_timeout)
+        except asyncio.TimeoutError:
+            # Which deadline fired is part of the evidence: a queueing, transfer
+            # or acquisition wait inside the worker is a different finding from
+            # this transport budget expiring.
+            raise TimeoutError(
+                f'DJINN_DEADLINE stage={stage} budget={timeout:.3f}s '
+                f'elapsed={time.perf_counter() - start:.3f}s msg_type={int(msg_type)}'
+            ) from None
+
+    async def _send_tcp_request_impl(self, server_address: str, msg_type: int, data: bytes,
+                                     *, execution_timeout: Optional[float] = None):
         """
         Send TCP request to server using message-type protocol.
 
@@ -1517,6 +1615,42 @@ class DjinnCoordinator:
             return await self._send_tensor_process_request(
                 server_address, int(msg_type), data
             )
+        if int(msg_type) == 0x06:
+            # Same wire-v2 response, with final client tensor storage filled
+            # directly. Control/test adapters may still return legacy bytes;
+            # execute_remote_model accepts either representation explicitly.
+            from djinn.wire.owned_response import request_owned_model, OwnedModelResponse
+            enabled = bool(os.environ.get('DJINN_TRAFFIC_RECEIPTS_PATH'))
+            on_sent = None
+            if enabled:
+                from djinn.wire.traffic_accounting import frame_payload_sha256, record_application_frame
+                request_id = 'transport:6'
+                try:
+                    from .secure_serializer import SecureSerializer
+                    fields = SecureSerializer.deserialize_request(data)
+                    request_id = str(fields.get('_request_id') or request_id)
+                except Exception:
+                    # Existing binary requests have no generic control ID.
+                    pass
+                def on_sent():
+                    record_application_frame(
+                        endpoint='client', direction='client_to_server', message_type=6,
+                        serialized_frame_bytes=9 + len(data), logical_tensor_payload_bytes=0,
+                        request_id=request_id, category='control', frame_sha256=frame_payload_sha256(data),
+                    )
+            response_type, response = await request_owned_model(
+                server_address, data, hash_frame=enabled, on_request_sent=on_sent,
+                timeout=execution_timeout,
+            )
+            if enabled:
+                owned = isinstance(response, OwnedModelResponse)
+                record_application_frame(
+                    endpoint='client', direction='server_to_client', message_type=6,
+                    serialized_frame_bytes=9 + (response.wire_body_bytes if owned else len(response)),
+                    logical_tensor_payload_bytes=0, request_id=request_id, category='control',
+                    frame_sha256=response.frame_sha256 if owned else frame_payload_sha256(response),
+                )
+            return response_type, response
         # State, phase, and raw-subgraph paths attach richer receipts at their
         # own boundary.  All remaining framed RPCs are control traffic and must
         # still be visible to the experiment (notably capability negotiation).
@@ -1559,7 +1693,12 @@ class DjinnCoordinator:
             # Send data
             writer.write(data)
             await writer.drain()
-            if int(msg_type) not in _already_accounted:
+            # Match the receipt sink's opt-in before constructing its digest.
+            # A model response can contain hundreds of MiB of tensor bytes.
+            if (
+                int(msg_type) not in _already_accounted
+                and os.environ.get("DJINN_TRAFFIC_RECEIPTS_PATH")
+            ):
                 from djinn.wire.traffic_accounting import (
                     frame_payload_sha256,
                     record_application_frame,
@@ -1593,7 +1732,10 @@ class DjinnCoordinator:
             
             # Read response data
             response_data = await reader.readexactly(response_length)
-            if int(msg_type) not in _already_accounted:
+            if (
+                int(msg_type) not in _already_accounted
+                and os.environ.get("DJINN_TRAFFIC_RECEIPTS_PATH")
+            ):
                 from djinn.wire.traffic_accounting import (
                     frame_payload_sha256,
                     record_application_frame,
@@ -1614,8 +1756,11 @@ class DjinnCoordinator:
             # ✅ ALWAYS close connection (server closes its end too)
             try:
                 if 'writer' in locals() and writer is not None and not writer.is_closing():
-                    writer.close()
-                    await writer.wait_closed()
+                    # Failed or cancelled sends may have an unflushable queue.
+                    # Abort it before awaiting bounded close; never let cleanup
+                    # defeat an enclosing RPC timeout.
+                    from djinn.wire.response_framing import close_bounded_writer
+                    await close_bounded_writer(writer, abort=True)
             except Exception as e:
                 logger.debug(f"Error closing connection: {e}")
 
@@ -1660,12 +1805,8 @@ class DjinnCoordinator:
                 return response_msg_type, response_data
             except BaseException:
                 self._state_program_connections.pop(server_address, None)
-                if not writer.is_closing():
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
+                from djinn.wire.response_framing import abort_response
+                abort_response(writer)
                 raise
 
     async def _send_tensor_process_request(
@@ -1707,12 +1848,8 @@ class DjinnCoordinator:
                 return response_msg_type, response_data
             except BaseException:
                 self._tensor_process_connections.pop(server_address, None)
-                if not writer.is_closing():
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
+                from djinn.wire.response_framing import abort_response
+                abort_response(writer)
                 raise
 
     async def _state_request(
@@ -2644,18 +2781,23 @@ class DjinnCoordinator:
                     _reg_timeout = float(os.environ.get("DJINN_MODEL_REGISTRATION_TIMEOUT_S", "120"))
                 except (TypeError, ValueError):
                     _reg_timeout = 120.0
+                import math
+                if not math.isfinite(_reg_timeout) or _reg_timeout <= 0:
+                    raise ValueError('model registration timeout must be finite and positive')
                 try:
                     response_msg_type, response_data = await asyncio.wait_for(
                         self._send_tcp_request(
                             server_address,
                             MessageType.REGISTER_MODEL,
-                            serialized
+                            serialized,
+                            registration_timeout=_reg_timeout,
                         ),
                         timeout=_reg_timeout
                     )
                 except asyncio.TimeoutError:
                     raise RuntimeError(
-                        f"Model registration timed out after {_reg_timeout:.0f}s. "
+                        f"Model registration timed out after {time.perf_counter() - send_start:.1f}s "
+                        f"(configured budget {_reg_timeout:.0f}s). "
                         f"Server may be loading model {resolved_model_id} from HuggingFace. "
                         f"This is expected for large models on first registration."
                     )
@@ -2861,7 +3003,8 @@ class DjinnCoordinator:
                                    semantic_hints: Optional[Dict[str, Any]] = None,
                                    execution_id: Optional[str] = None,
                                    async_mode: bool = False,
-                                   worker_id: Optional[str] = None):
+                                   worker_id: Optional[str] = None,
+                                   request_timeout_ms: Optional[int] = None):
         """
         Execute registered model on remote server via RPC.
         
@@ -2911,6 +3054,12 @@ class DjinnCoordinator:
                     )
                 extra_metadata['async_mode'] = True
                 extra_metadata['execution_id'] = execution_id
+            if request_timeout_ms is not None:
+                if (isinstance(request_timeout_ms, bool)
+                        or not isinstance(request_timeout_ms, int)
+                        or request_timeout_ms <= 0):
+                    raise ValueError('request_timeout_ms must be a positive integer')
+                extra_metadata['request_timeout_ms'] = request_timeout_ms
             
             profiler = None
             try:
@@ -2954,7 +3103,8 @@ class DjinnCoordinator:
             response_msg_type, response_data = await self._send_tcp_request(
                 server_address,
                 MessageType.EXECUTE_MODEL,
-                serialized
+                serialized,
+                execution_timeout=_configured_execution_budget(),
             )
             
             if response_msg_type == MessageType.ERROR:
@@ -2964,7 +3114,17 @@ class DjinnCoordinator:
             
             # Deserialize response using binary protocol
             try:
-                if profiler and profiler.enabled:
+                from djinn.wire.owned_response import OwnedModelResponse
+                if isinstance(response_data, OwnedModelResponse):
+                    result, metrics, status, error_message = (
+                        response_data.result, response_data.metrics,
+                        response_data.status, response_data.message,
+                    )
+                    if profiler and profiler.enabled:
+                        profiler.record_phase('client_owned_receive',
+                            response_data.timings_ms['body_receive_and_parse_ms'],
+                            metadata=dict(response_data.timings_ms, response_bytes=response_data.wire_body_bytes))
+                elif profiler and profiler.enabled:
                     deserialize_start = time.perf_counter()
                     result, metrics, status, error_message = ModelExecutionSerializer.deserialize_execute_response(response_data)
                     profiler.record_phase(
@@ -2975,8 +3135,7 @@ class DjinnCoordinator:
                 else:
                     result, metrics, status, error_message = ModelExecutionSerializer.deserialize_execute_response(response_data)
             except Exception:
-                logger.error(f"⚠️  Failed to parse EXECUTE_MODEL response ({len(response_data)} bytes)")
-                logger.error(f"Response head: {response_data[:32].hex()}")
+                logger.error('Failed to parse EXECUTE_MODEL response')
                 raise
 
             if status == 'success':
@@ -3251,15 +3410,14 @@ class DjinnCoordinator:
         except Exception as e:
             logger.error(f"Resume from checkpoint failed: {e}")
             raise
-
-    async def send_signal_phase(
+    async def send_signal_phase_detail(
         self,
         session_id: str,
         phase: str,
         estimated_resume_ms: Optional[int] = None,
         epoch: Optional[int] = None,
         worker_id: Optional[str] = None,
-    ) -> bool:
+    ) -> Dict[str, Any]:
         """
         Send a semantic phase signal and wait for the worker response.
         
@@ -3274,7 +3432,16 @@ class DjinnCoordinator:
             estimated_resume_ms: Optional hint for IO_WAIT - ms until COMPUTE signal (enables proactive pre-fetch)
         
         Returns:
-            True if the worker completed phase handling successfully
+            The worker's response dict. `status == 'ok'` means the transition
+            completed; `kv_action` names WHERE the session's KV actually was
+            (restored / already_resident / no_kv_state / swapped_not_restored).
+
+            That field is the whole point of returning a dict. The bool wrapper
+            below cannot express it, and a caller measuring whether dormant
+            state survived non-residency has no other way to ask: 'the signal
+            succeeded' and 'the state was still there' are different facts, and
+            a successful COMPUTE on a session whose KV was dropped looks
+            identical to one that restored.
         """
         from ..errors import (
             RemoteExecutionError,
@@ -3342,7 +3509,8 @@ class DjinnCoordinator:
                             worker_id=worker_id,
                         )
                     logger.warning(f"Signal {phase} error: {error.get('message', 'Unknown')}")
-                    return False
+                    return {"status": "error", "reason": "worker_error",
+                            "message": error.get("message"), "code": error.get("code")}
                 
                 # Any non-error response indicates success
                 response = SecureSerializer.deserialize_response(response_data)
@@ -3369,10 +3537,10 @@ class DjinnCoordinator:
                 if response.get('status') == 'ok':
                     logger.info(f"✅ Signal {phase} sent for session {session_id[:12]}, "
                                f"estimated_resume_ms={estimated_resume_ms}")
-                    return True
+                    return response
                 else:
                     logger.warning(f"Signal {phase} failed: {response}")
-                    return False
+                    return response
             except (
                 ResourceExhaustedError,
                 StaleEpochError,
@@ -3386,13 +3554,27 @@ class DjinnCoordinator:
                 ) from exc
             except Exception as e:
                 logger.debug(f"Signal {phase} send error: {e}")
-                return False
+                return {"status": "error", "reason": "send_failed", "message": str(e)}
 
         except (ResourceExhaustedError, StaleEpochError, RemoteExecutionError):
             raise
         except Exception as e:
             logger.debug(f"send_signal_phase error: {e}")
-            return False
+            return {"status": "error", "reason": "signal_failed", "message": str(e)}
+
+    async def send_signal_phase(
+        self,
+        session_id: str,
+        phase: str,
+        estimated_resume_ms: Optional[int] = None,
+        epoch: Optional[int] = None,
+        worker_id: Optional[str] = None,
+    ) -> bool:
+        """Did the worker complete the phase transition? See send_signal_phase_detail."""
+        response = await self.send_signal_phase_detail(
+            session_id, phase, estimated_resume_ms, epoch, worker_id=worker_id,
+        )
+        return response.get("status") == "ok"
 
     async def close_remote_session(
         self,

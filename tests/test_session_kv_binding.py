@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import torch
+
 from djinn.server.server import _bind_session_kv
 
 
@@ -15,7 +17,7 @@ def session(**overrides):
 
 
 def test_multi_token_prefill_continuation_receives_authoritative_kv():
-    cache = object()
+    cache = ((torch.zeros(1, 1, 3, 2), torch.zeros(1, 1, 3, 2)),)
     original = {"input_ids": "four tool tokens"}
     bound, error = _bind_session_kv(
         original,

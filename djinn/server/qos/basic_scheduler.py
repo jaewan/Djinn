@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import math
+import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -38,20 +40,26 @@ class ScheduledWork:
     coro_factory: Callable[[], Awaitable[Any]]
     future: asyncio.Future
     metadata: Dict[str, Any] = field(default_factory=dict)
-    enqueued_at: float = field(default_factory=time.time)
+    enqueued_at: float = field(default_factory=time.monotonic)
+    completion_safe: bool = False
+    completion: Optional[asyncio.Future] = None
+    task: Optional[asyncio.Task] = None
+    started: bool = False
+    execution_finished: bool = False
+    cancel_requested: bool = False
+    context: Optional[contextvars.Context] = None
 
 
 class BasicQosScheduler:
     """
     Minimal QoS-aware scheduler.
 
-    Provides strict priority ordering (Realtime > Interactive > Batch) with
-    per-class concurrency limits and bounded total concurrency.
+    Provides priority ordering, soft per-class shares and a hard total
+    concurrency bound. With opt-in aging, aged work wins at the next slot.
     
-    Phase 3 Enhancement: LIFO scheduling during overload
-    - When total queue depth > 2x concurrency, switches to LIFO (pop from end)
-    - Ensures newest requests get served even during congestion
-    - Prevents timeout for requests with full deadline budget
+    Optional overload LIFO applies only before the aging threshold. Aging
+    bounds overtaking at dispatch opportunities; it is not a wall-clock latency
+    guarantee and cannot preempt a running model call.
     """
 
     def __init__(
@@ -61,10 +69,13 @@ class BasicQosScheduler:
         escalation_delay_ms: float = 800.0,
         overload_threshold_multiplier: float = 0.5,
         use_lifo_on_overload: bool = True,
+        aging_enabled: Optional[bool] = None,
     ):
         if max_concurrency <= 0:
             raise ValueError("max_concurrency must be positive")
 
+        self.aging_enabled = (os.environ.get('DJINN_QOS_AGING_V1', '0') == '1'
+                              if aging_enabled is None else bool(aging_enabled))
         self._max_concurrency = max_concurrency
         self._queues: Dict[QoSClass, Deque[ScheduledWork]] = {
             qos: deque() for qos in QoSClass
@@ -143,31 +154,93 @@ class BasicQosScheduler:
         qos_class: QoSClass,
         coro_factory: Callable[[], Awaitable[Any]],
         metadata: Optional[Dict[str, Any]] = None,
+        *, completion_safe: bool = False,
     ) -> Any:
         """
         Submit work for execution under the specified QoS class.
         
-        FAST PATH: Decode requests skip queue if GPU slot available.
+        Opt-in aging applies the same queue discipline to decode and other work.
         """
         metadata = metadata or {}
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
-        work = ScheduledWork(coro_factory=coro_factory, future=future, metadata=metadata)
+        work = ScheduledWork(coro_factory=coro_factory, future=future, metadata=metadata,
+            completion_safe=completion_safe,
+            completion=loop.create_future() if completion_safe else None,
+            context=contextvars.copy_context() if completion_safe else None)
 
         async with self._lock:
-            # FAST PATH: Decode with available slot = immediate execution (no queue)
-            if (metadata.get('execution_phase') == 'decode' 
-                and self._inflight_total < self._max_concurrency):
+            # The legacy decode fast path is retained unless aging is enabled.
+            # Both policies respect total-slot accounting.
+            if (not self.aging_enabled and metadata.get('execution_phase') == 'decode'
+                    and self._inflight_total < self._max_concurrency):
                 self._inflight_total += 1
                 self._inflight_per_class[qos_class] += 1
-                # Execute immediately, bypass queue
-                asyncio.create_task(self._execute_work(qos_class, work))
+                self._start_work(qos_class, work)
             else:
-                # Normal path: append to queue
                 self._queues[qos_class].append(work)
                 await self._maybe_dispatch_locked()
 
+        if completion_safe:
+            return await self._await_owned_work(qos_class, work)
         return await future
+
+    def _start_work(self, qos_class, work):
+        coroutine = self._execute_work(qos_class, work)
+        if work.context is None:
+            work.task = asyncio.create_task(coroutine)
+        else:
+            # Queued work may be dispatched by a previous request's finalizer.
+            # Its execution must retain the submitting request's ContextVars.
+            work.task = work.context.run(asyncio.create_task, coroutine)
+
+    async def _cancel_owned_work(self, qos_class, work):
+        """Remove queued work or cancel the started body exactly once."""
+        async with self._lock:
+            work.cancel_requested = True
+            if work.task is None:
+                self._queues[qos_class].remove(work)
+                work.future.cancel()
+                work.completion.set_result(None)
+            elif work.started and not work.execution_finished:
+                work.task.cancel()
+            # A dispatched task that has not run must enter its finally block
+            # to release the already charged QoS slot. It observes the flag at
+            # entry; cancelling Task before its first instruction skips finally.
+
+    async def _await_owned_work(self, qos_class, work):
+        """Join the actual work and QoS cleanup, not only its response Future."""
+        cancellation = None
+        cancellation_task = None
+        while not work.completion.done():
+            try:
+                await asyncio.shield(work.completion)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+                if cancellation_task is None:
+                    cancellation_task = asyncio.create_task(self._cancel_owned_work(qos_class, work))
+        if cancellation_task is not None:
+            while not cancellation_task.done():
+                try:
+                    await asyncio.shield(cancellation_task)
+                except asyncio.CancelledError as exc:
+                    cancellation = exc
+            cancellation_task.result()
+        error = None
+        try:
+            result = work.future.result()
+        except BaseException as exc:
+            error = exc
+        # Completion is signaled after the slot finalizer, with no later await.
+        # Also surface an unexpected finalizer failure rather than accepting an
+        # already published successful response while QoS cleanup failed.
+        if work.task is not None:
+            work.task.result()
+        if cancellation is not None:
+            raise cancellation from error
+        if error is not None:
+            raise error
+        return result
 
     async def _maybe_dispatch_locked(self) -> None:
         while self._inflight_total < self._max_concurrency:
@@ -182,25 +255,22 @@ class BasicQosScheduler:
             # Phase 3: Check for overload and use LIFO if needed
             is_overload = self._check_overload()
             
-            # Decide between FIFO and LIFO
-            # - LIFO for recent decode requests (cache locality)
-            # - LIFO during overload (fairness for all requests)
-            # - FIFO otherwise (FCFS discipline)
-            
-            # Check if the LAST item (most recent) is a decode for potential LIFO
-            if queue and queue[-1].metadata.get('execution_phase') == 'decode':
-                work = queue.pop()  # LIFO: pop most recent decode
-                self.stats["lifo_scheduled"] += 1
-            elif is_overload and self.use_lifo_on_overload and queue:
-                work = queue.pop()  # LIFO: pop most recent on overload
+            # Aging takes precedence over locality. LIFO may reorder only
+            # work that has not exhausted its bounded queue preference window.
+            aged = (self.aging_enabled and
+                    (time.monotonic() - queue[0].enqueued_at) * 1000.0 >= self._escalation_delay_ms)
+            legacy_decode = (not self.aging_enabled and
+                             queue[-1].metadata.get('execution_phase') == 'decode')
+            if legacy_decode or (not aged and is_overload and self.use_lifo_on_overload):
+                work = queue.pop()
                 self.stats["lifo_scheduled"] += 1
             else:
-                work = queue.popleft()  # FIFO: pop oldest request
+                work = queue.popleft()
                 self.stats["fifo_scheduled"] += 1
-            
+
             self._inflight_total += 1
             self._inflight_per_class[next_class] += 1
-            asyncio.create_task(self._execute_work(next_class, work))
+            self._start_work(next_class, work)
 
     def _check_overload(self) -> bool:
         """
@@ -230,21 +300,27 @@ class BasicQosScheduler:
         return is_overload
     
     def _pick_next_class_locked(self) -> Optional[QoSClass]:
-        now = time.time()
+        now = time.monotonic()
         
-        # PHASE 2.2: Check for decode requests first (any class) - they're short and latency-sensitive
-        for qos in QoSClass:
-            queue = self._queues[qos]
-            for i, work in enumerate(queue):
-                if work.metadata.get('execution_phase') == 'decode':
-                    # Decode found - promote to front if not already
-                    if i > 0:
-                        # Remove from current position, insert at front
+        # At each available-slot boundary, oldest aged work wins globally.
+        # This bounds overtaking, not execution time: running work is not
+        # preempted. Class limits remain soft work-conserving shares.
+        heads = [(queue[0].enqueued_at, qos) for qos, queue in self._queues.items()
+                 if queue]
+        if self.aging_enabled and heads:
+            oldest, qos = min(heads, key=lambda item: item[0])
+            if (now - oldest) * 1000.0 >= self._escalation_delay_ms:
+                return qos
+
+        if not self.aging_enabled:
+            for qos in QoSClass:
+                queue = self._queues[qos]
+                for work in queue:
+                    if work.metadata.get('execution_phase') == 'decode':
                         queue.remove(work)
                         queue.appendleft(work)
-                        logger.debug(f"Decode-priority: promoted {work.metadata.get('request_id')} to front")
-                    return qos
-        
+                        return qos
+
         # Fall back to existing priority logic
         for qos in QoSClass:
             queue = self._queues[qos]
@@ -274,8 +350,12 @@ class BasicQosScheduler:
 
     async def _execute_work(self, qos_class: QoSClass, work: ScheduledWork) -> None:
         execution_start = None
+        queue_latency_ms = 0.0
+        work.started = True
         try:
-            queue_latency_ms = (time.time() - work.enqueued_at) * 1000.0
+            if work.cancel_requested or work.future.cancelled():
+                raise asyncio.CancelledError()
+            queue_latency_ms = (time.monotonic() - work.enqueued_at) * 1000.0
             logger.debug(
                 "QoS[%s] starting request_id=%s queue_latency=%.1fms",
                 qos_class.value,
@@ -285,22 +365,35 @@ class BasicQosScheduler:
             # PHASE 1.5 FIX: Store queue latency in request dict if available
             request_ref = work.metadata.get('_request_ref')
             if request_ref is not None:
+                request_ref['_scheduler_queue_latency_ms'] = queue_latency_ms
                 request_ref['_queue_latency_ms'] = queue_latency_ms
             # Also store in metadata for logging
             work.metadata['_queue_latency_ms'] = queue_latency_ms
-            execution_start = time.time()
+            execution_start = time.monotonic()
             result = await work.coro_factory()
             # PHASE 1.5 FIX: Ensure queue latency is in result metrics if it's a dict
             if isinstance(result, dict) and 'metrics' in result:
-                result['metrics']['queue_latency_ms'] = queue_latency_ms
+                metrics = result['metrics']
+                metrics['scheduler_queue_latency_ms'] = queue_latency_ms
+                # Dispatch precedes GPU admission. These waits are disjoint;
+                # replacing the latter with the former hid seconds of queueing.
+                metrics['queue_latency_ms'] = (
+                    queue_latency_ms + metrics.get('gpu_guard_queue_latency_ms', 0.0)
+                )
             if not work.future.cancelled():
                 work.future.set_result(result)
+        except asyncio.CancelledError as exc:
+            if not work.completion_safe:
+                raise
+            if not work.future.done():
+                work.future.set_exception(exc)
         except Exception as exc:
             if not work.future.cancelled():
                 work.future.set_exception(exc)
         finally:
-            total_latency_ms = (time.time() - work.enqueued_at) * 1000.0
-            execution_time_ms = (time.time() - execution_start) * 1000.0 if execution_start else 0.0
+            work.execution_finished = True
+            total_latency_ms = (time.monotonic() - work.enqueued_at) * 1000.0
+            execution_time_ms = (time.monotonic() - execution_start) * 1000.0 if execution_start else 0.0
             logger.info(
                 "QoS[%s] completed request_id=%s total_latency=%.1fms "
                 "(queue=%.1fms, execution=%.1fms)",
@@ -310,12 +403,16 @@ class BasicQosScheduler:
                 queue_latency_ms,
                 execution_time_ms,
             )
-            async with self._lock:
-                self._inflight_total = max(0, self._inflight_total - 1)
-                self._inflight_per_class[qos_class] = max(
-                    0, self._inflight_per_class[qos_class] - 1
-                )
-                await self._maybe_dispatch_locked()
+            try:
+                async with self._lock:
+                    self._inflight_total = max(0, self._inflight_total - 1)
+                    self._inflight_per_class[qos_class] = max(
+                        0, self._inflight_per_class[qos_class] - 1
+                    )
+                    await self._maybe_dispatch_locked()
+            finally:
+                if work.completion is not None and not work.completion.done():
+                    work.completion.set_result(None)
     
     def get_stats(self) -> Dict[str, Any]:
         """Get scheduler statistics (Phase 3)."""
@@ -326,4 +423,3 @@ class BasicQosScheduler:
             "queued_per_class": {qos.value: len(q) for qos, q in self._queues.items()},
             "max_concurrency": self._max_concurrency,
         }
-

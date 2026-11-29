@@ -1,0 +1,2 @@
+-c ci-base-py311.txt
+torch==2.8.0+cpu

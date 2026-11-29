@@ -391,26 +391,6 @@ def build_lifecycle_plan(
     )
 
 
-def _static_candidate_unique_bytes(graph_module: GraphModule) -> int:
-    """Observation-only size of rejected graph intermediates.
-
-    Export metadata contains FakeTensors, so this value is a coverage denominator,
-    never evidence of an allocation or reclamation.  Storage implementation tokens
-    deduplicate views even in this conservative rejected-program accounting.
-    """
-
-    by_storage: Dict[Tuple[str, int], int] = {}
-    for node in graph_module.graph.nodes:
-        if node.op != "call_function":
-            continue
-        for tensor in _tensor_leaves(node.meta.get("val")):
-            try:
-                storage = tensor.untyped_storage()
-                key = (str(tensor.device), int(storage._cdata))
-                by_storage[key] = max(by_storage.get(key, 0), int(storage.nbytes()))
-            except (AttributeError, RuntimeError, TypeError):
-                continue
-    return sum(by_storage.values())
 
 
 class BoundedLifecycleExecutor:

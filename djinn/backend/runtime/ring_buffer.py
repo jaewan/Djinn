@@ -2,12 +2,14 @@
 Skip-End Ring Buffer for Weight Streaming
 
 Implements circular buffer for streaming model weights through VRAM that's
-smaller than model size. Enables running 140GB models on 60GB GPUs.
+smaller than model size. Supported model/layout paths require independent
+correctness and host-resource qualification; capacity arithmetic alone does
+not establish successful execution of a particular large checkpoint.
 
 Key Features:
 - Skip-End Allocator: Pre-computed layer offsets, never splits tensors across buffer wrap
 - Pre-Computed Views: Tensor views into ring buffer computed at startup
-- Slot Management: Track in-use slots with CUDA events (no CPU blocking in hot path)
+- Slot Management: Track in-use slots with CUDA events
 - Async Pipelining: Dual-stream architecture (prefetch + compute)
 
 Architecture:
@@ -21,7 +23,7 @@ Architecture:
 │   └─ Skip to start if new layer doesn't fit here       │
 └─────────────────────────────────────────────────────────┘
 
-Event Tracking (GPU-side synchronization, zero CPU blocking):
+Event Tracking (bounded host staging additionally uses CPU completion waits):
 - layer_ready_events[i]: Signals weight for layer i is available in ring
 - layer_done_events[i]: Signals layer i computation is complete, slot can be reused
 
@@ -42,7 +44,7 @@ import re
 import torch
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -144,6 +146,12 @@ class TransformerBlock:
     # For streamed blocks:
     host_buffer: Optional[torch.Tensor] = None  # Concatenated pinned weights
     param_offsets: Dict[str, Tuple[int, int]] = field(default_factory=dict)  # param → (start, end) in host_buffer
+    # Bounded host backing: the checkpoint's own per-parameter slices, in
+    # param_offsets order, instead of one concatenated pinned copy of the block.
+    # Their storage can be anonymous, file mapped or shared. This view layout
+    # alone establishes neither file backing nor reclaimability.
+    host_sources: Dict[str, torch.Tensor] = field(default_factory=dict)
+    host_lease: Any = None
 
 
 @dataclass
@@ -205,6 +213,13 @@ class ModelRegistration:
     layer_done_events: Dict[int, torch.cuda.Event] = field(default_factory=dict)
     tied_weights: Dict[str, str] = field(default_factory=dict)  # alias -> canonical name
     streaming_layout: Dict[str, object] = field(default_factory=dict)
+    # Authoritative content identity this registration was admitted under, as
+    # computed by the registering authority (ModelCacheV23's full digest). A
+    # model_id is a NAME; it does not constrain the bytes a later caller offers
+    # under it. Same-id reuse compares this, never the id alone. None means no
+    # authority supplied one, which is a reason to refuse reuse, not to assume
+    # agreement -- see register_model.
+    content_digest: Optional[str] = None
     # Physical sharing is separate from registry name resolution. Only exact
     # input storage views selected as resident appear here (alias -> resident
     # canonical); streamed names retain independent host buffers/slot lifetimes.
@@ -248,6 +263,7 @@ class WeightRingBuffer:
         slot_sizing: Optional[str] = None,
         residency_policy: Optional[str] = None,
         resident_aliases: Optional[str] = None,
+        host_backing: Optional[str] = None,
     ):
         """
         Initialize ring buffer.
@@ -289,6 +305,19 @@ class WeightRingBuffer:
                             if slot_sizing is None else slot_sizing)
         if self.slot_sizing not in ("legacy", "exact"):
             raise ValueError("slot_sizing must be 'legacy' or 'exact'")
+        # "pinned": every streamed block gets its own concatenated pinned host
+        # copy, so pinned host memory scales with the streamed model -- about
+        # 98 GiB for Llama-2-70B against a 34 GiB ring. That is unswappable and
+        # irreclaimable, and it is what an oversized-execution claim actually
+        # costs the host.
+        # "bounded": blocks keep the checkpoint's own slices and transfers stage
+        # through a small fixed pinned pool, so host residency stays reclaimable
+        # page cache. It adds one host copy per block per pass.
+        # Default remains "pinned": every qualified capture to date used it.
+        self.host_backing = (os.environ.get("DJINN_RING_HOST_BACKING", "pinned")
+                             if host_backing is None else host_backing)
+        if self.host_backing not in ("pinned", "bounded"):
+            raise ValueError("host_backing must be 'pinned' or 'bounded'")
         self.residency_policy = (os.environ.get("DJINN_RING_RESIDENCY_POLICY", "registration")
                                  if residency_policy is None else residency_policy)
         if self.residency_policy not in ("registration", "tail_layers"):
@@ -351,6 +380,13 @@ class WeightRingBuffer:
         
         # Allocation tracking
         self.registrations: Dict[str, ModelRegistration] = {}  # model_id -> registration
+
+        # model_id -> reason, for registrations whose attachment failed after
+        # the ring was mutated and whose detachment could NOT be proved. Their
+        # backing stays owned and the id stays refused: a half-bound model must
+        # not be silently re-offered as a usable one. Recovery is explicit
+        # (worker restart), never an automatic warm retry.
+        self._poisoned_model_ids: Dict[str, str] = {}
         
         # Per-model state for runtime
         self.active_model_id: Optional[str] = None
@@ -415,7 +451,8 @@ class WeightRingBuffer:
         self,
         model_id: str,
         state_dict: Dict[str, torch.Tensor],
-        layer_order: Optional[List[str]] = None
+        layer_order: Optional[List[str]] = None,
+        content_digest: Optional[str] = None,
     ) -> ModelRegistration:
         """
         Register a model's weights for ring buffer streaming.
@@ -427,17 +464,36 @@ class WeightRingBuffer:
             model_id: Unique model identifier
             state_dict: PyTorch model state dict
             layer_order: Optional explicit layer ordering. If None, uses state_dict order.
+            content_digest: Authoritative full-content identity of ``state_dict``,
+                supplied by the registering authority (ModelCacheV23). Required to
+                REUSE an existing registration under the same id; a model_id alone
+                never authorizes reuse of somebody else's resident bytes.
         
         Returns:
             ModelRegistration with layer metadata and GPU events
         
         Raises:
             ValueError: If model too large and fractional residency disabled
+            RuntimeError: If the id is poisoned, or same-id reuse cannot be
+                proved to refer to the same content.
         """
         with self.lock:
+            poison = self._poisoned_model_ids.get(model_id)
+            if poison is not None:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_POISONED: {model_id!r} has a failed "
+                    f"registration whose detachment could not be proved "
+                    f"({poison}); its backing is still owned. Explicit recovery "
+                    f"(worker restart) is required -- a retry must not be served "
+                    f"from a half-bound registration."
+                )
             if model_id in self.registrations:
+                existing = self.registrations[model_id]
+                self._assert_reusable_registration(
+                    model_id, existing, state_dict, layer_order, content_digest,
+                )
                 logger.debug(f"Model {model_id} already registered, returning cached")
-                return self.registrations[model_id]
+                return existing
             
             # Determine layer order
             if layer_order is None:
@@ -473,7 +529,9 @@ class WeightRingBuffer:
                 if self.resident_aliases == "exact":
                     raise ValueError("exact resident aliases require fractional residency")
                 # Simple case: everything fits
-                return self._register_fully_resident(model_id, state_dict, layer_order, total_bytes)
+                registration = self._register_fully_resident(model_id, state_dict, layer_order, total_bytes)
+                registration.content_digest = content_digest
+                return registration
             else:
                 # Oversubscribed case: fractional residency
                 config_dict = self.config.get_config() if isinstance(self.config, RingBufferConfig) else self.config
@@ -486,9 +544,143 @@ class WeightRingBuffer:
                         f"Enable fractional residency to allow partial model loading."
                     )
                 
-                return self._register_with_fractional_residency(
+                registration = self._register_with_fractional_residency(
                     model_id, state_dict, layer_order, total_bytes
                 )
+                registration.content_digest = content_digest
+                return registration
+
+    def _assert_reusable_registration(
+        self, model_id, existing, state_dict, layer_order, content_digest,
+    ) -> None:
+        """Refuse same-id reuse that cannot be shown to mean the same weights.
+
+        Caller holds the ring lock. Reuse hands a NEW caller the resident bytes
+        an EARLIER one wrote. The id is a name chosen by the requester, so it
+        proves nothing about content; before this check a second model offered
+        under a recycled id silently executed on the first model's weights.
+
+        Authoritative check: the full content digest supplied by the registering
+        authority. When the incumbent carries one, a reuser must match it and
+        must not omit it.
+
+        Digest-less lower-level callers may reserve new backing, but same-id
+        reuse is refused: matching structure never proves matching weights.
+        """
+        if existing.content_digest is not None or content_digest is not None:
+            if content_digest is None:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_UNVERIFIED: {model_id!r} is registered "
+                    f"under a verified content identity; reusing it requires the "
+                    f"offered content digest, not the model id alone"
+                )
+            if existing.content_digest is None:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_UNVERIFIED: {model_id!r} was registered "
+                    f"without a verified content identity and cannot be reused "
+                    f"under digest {content_digest[:16]}..."
+                )
+            if existing.content_digest != content_digest:
+                raise RuntimeError(
+                    f"RING_REGISTRATION_IDENTITY_CONFLICT: {model_id!r} holds "
+                    f"content {existing.content_digest[:16]}... but registration "
+                    f"offers {content_digest[:16]}...; refusing to bind the "
+                    f"offered model to different resident weights"
+                )
+            return
+
+        # No digest on either side means identity cannot be established, and a
+        # structural match does NOT establish it: two models with the same
+        # architecture and different weights are structurally identical, so the
+        # earlier "structural match plus a warning" fallback handed the second
+        # one the first one's resident bytes and logged that it had done so.
+        # Reachable in production, not only in theory: RingBufferModelCache
+        # registers through this entry point without a digest and is selectable
+        # through ResilientModelHandler.
+        raise RuntimeError(
+            f"RING_REGISTRATION_UNVERIFIED: {model_id!r} is already registered "
+            f"and neither side offers a content digest, so reuse cannot be "
+            f"shown to mean the same weights. Supply content_digest from the "
+            f"registering authority."
+        )
+
+    def poison_registration(self, model_id: str, reason: str) -> None:
+        """Refuse this id permanently; keep its backing owned.
+
+        For a registration whose attachment failed after the ring was mutated
+        and whose detachment could not be proved. Storage that a module may
+        still alias is NOT freed or reused -- that would hand live views to the
+        next registrant. The registration object is retained (and marked) so
+        that ownership, not just the refusal, survives.
+        """
+        with self.lock:
+            self._poisoned_model_ids[model_id] = reason
+            for manager in list(getattr(self, '_bound_hook_managers', {}).get(model_id, ())):
+                try:
+                    manager.refuse_failed_attachment()
+                except BaseException:
+                    # One failed containment must not skip the other owners or
+                    # replace the attachment error being reconciled. The poison
+                    # record remains authoritative for admission and execution.
+                    logger.exception("Failed to install refusal guards for %r", model_id)
+            logger.error(
+                "RING_REGISTRATION_POISONED %r: %s. Backing remains owned; "
+                "explicit recovery is required.", model_id, reason,
+            )
+
+    def discard_failed_registration(self, model_id: str, *, model=None) -> bool:
+        """Roll back a registration that was never bound to anything.
+
+        Complete rollback is only safe where detachment is PROVED, so this
+        refuses unless no hook manager or model was ever published as an owner
+        and no live tensor of ``model`` aliases this ring's storage. When that
+        cannot be shown the id is poisoned instead and False is returned; the
+        caller must not report the ring clean.
+        """
+        with self.lock:
+            registration = self.registrations.get(model_id)
+            if registration is None:
+                return model_id not in self._poisoned_model_ids
+            owners = getattr(self, '_bound_hook_managers', {}).get(model_id, ())
+            models = getattr(self, '_bound_ring_models', {}).get(model_id, ())
+            bound = any(True for _ in owners) or any(True for _ in models)
+            aliased = False
+            if model is not None:
+                storage = self.buffer.untyped_storage()._cdata
+                aliased = any(
+                    t.untyped_storage()._cdata == storage
+                    for t in list(model.parameters()) + list(model.buffers())
+                )
+            if bound or aliased:
+                self._poisoned_model_ids[model_id] = (
+                    "failed attachment left live ring bindings"
+                    if bound else "failed attachment left aliased module tensors"
+                )
+                logger.error(
+                    "RING_REGISTRATION_POISONED %r: cannot roll back a "
+                    "registration with live bindings/aliases.", model_id,
+                )
+                return False
+            if self.device.type == 'cuda':
+                # Registration copies may have been issued before attachment
+                # failed. Do not reuse their destinations until they finish.
+                torch.cuda.synchronize(self.device)
+            end = max([registration.buffer_end_offset] +
+                      [slot.offset + slot.capacity_bytes
+                       for slot in registration.streaming_slots])
+            del self.registrations[model_id]
+            if self.active_model_id == model_id:
+                self.active_model_id = next(iter(self.registrations), None)
+            if not self.registrations:
+                self._global_allocation_offset = 0
+            elif self._global_allocation_offset == end:
+                self._global_allocation_offset = registration.buffer_start_offset
+            logger.info(
+                "Rolled back unbound ring registration %r (%d bytes reusable); "
+                "no module held a view of it.",
+                model_id, end - registration.buffer_start_offset,
+            )
+            return True
     
     def _partition_into_blocks(
         self,
@@ -836,6 +1028,7 @@ class WeightRingBuffer:
         )
         
         # Phase 1: Partition model into transformer blocks
+        source_normalization = {}
         blocks = self._partition_into_blocks(state_dict, layer_order)
         registration.blocks = blocks
         aliases = self._exact_resident_aliases(state_dict, layer_order, blocks)
@@ -939,6 +1132,8 @@ class WeightRingBuffer:
                 
                 # Concatenate all params in this block into one pinned buffer
                 block_tensors = []
+                block_sources = {}
+                normalization_leases = []
                 param_offset = 0
                 block.param_offsets = {}
                 
@@ -953,10 +1148,40 @@ class WeightRingBuffer:
                     block.param_offsets[param_name] = (param_offset, param_offset + param_bytes)
                     param_offset += param_bytes
                     
-                    # Flatten tensor for concatenation
-                    if tensor.is_cuda:
-                        tensor = tensor.cpu()
-                    block_tensors.append(tensor.flatten().contiguous())
+                    # Record device normalization BEFORE replacing the source.
+                    # A view of an anonymous CPU copy is still anonymous backing.
+                    origin_device = str(tensor.device)
+                    device_copy_bytes = 0
+                    normalization_lease = None
+                    if tensor.device.type != 'cpu' or not tensor.is_contiguous():
+                        from .host_memory import get_host_memory_budget
+                        normalization_lease = get_host_memory_budget().reserve(
+                            f'ring-normalization:{model_id}:{param_name}',
+                            'source_normalization', param_bytes)
+                        normalization_leases.append(normalization_lease)
+                    if tensor.device.type != 'cpu':
+                        # Produce one contiguous CPU destination; a subsequent
+                        # flatten must not allocate a second temporary copy.
+                        tensor = tensor.to('cpu', memory_format=torch.contiguous_format)
+                        device_copy_bytes = param_bytes
+                    flattened = tensor.contiguous().view(-1)
+                    if normalization_lease is not None:
+                        normalization_lease.commit([flattened])
+                    is_view = (flattened.untyped_storage().data_ptr()
+                               == tensor.untyped_storage().data_ptr())
+                    source_normalization[param_name] = dict(
+                        input_device=origin_device,
+                        device_to_host_copy_bytes=device_copy_bytes,
+                        flatten_view_bytes=param_bytes if is_view else 0,
+                        flatten_copy_bytes=0 if is_view else param_bytes,
+                    )
+                    block_tensors.append(flattened)
+                    # Keyed HERE, next to the span it belongs to. Pairing this
+                    # by position after the fact would be silently wrong the
+                    # moment the two collections diverge, and a swap between two
+                    # equal-sized parameters -- q_proj and o_proj are both
+                    # 8192x8192 on Llama -- passes every length check.
+                    block_sources[param_name] = flattened
                     
                     # Create allocation (no fixed offset, will use slot)
                     allocation = LayerAllocation(
@@ -973,14 +1198,46 @@ class WeightRingBuffer:
                     registration.layer_names.append(param_name)
                     registration.streamed_layers.append(param_name)
                 
-                # Concatenate all params into one buffer and pin
-                if block_tensors:
-                    # Convert to bytes for concatenation
-                    byte_tensors = [t.view(torch.uint8) for t in block_tensors]
-                    concatenated = torch.cat(byte_tensors, dim=0)
-                    block.host_buffer = (concatenated.pin_memory()
-                                         if self.device.type == 'cuda'
-                                         else concatenated)
+                if block_tensors and self.host_backing == "bounded":
+                    # Retain source storage owners through staging/DMA. No torch.cat (which materialises
+                    # the block in anonymous memory) and no pin_memory (which
+                    # copies it again). Source mapping/reclaimability is observed
+                    # separately and never inferred from this policy. The streamer
+                    # assembles each block into a bounded pinned staging buffer
+                    # at transfer time instead.
+                    block.host_sources = block_sources
+                    from .host_memory import get_host_memory_budget
+                    block.host_lease = get_host_memory_budget().retain(
+                        f'ring:{model_id}:{block.block_name}', 'stream_sources', block_sources.values())
+                elif block_tensors:
+                    # Fill ONE destination directly from the verified source
+                    # slices. `torch.cat` followed by `.pin_memory()` copies the
+                    # whole block twice -- once into a pageable buffer, once
+                    # into the pinned one -- and holds both at the same time.
+                    # Measured on a 1.59 GiB Llama-2-70B layer: 0.915 s against
+                    # 0.279 s, byte-identical, and one fewer transient copy of
+                    # the block. Allocating with pin_memory=True matters for the
+                    # same reason: `.pin_memory()` on an existing tensor is
+                    # itself a copy.
+                    pinned = self.device.type == 'cuda'
+                    from .host_memory import get_host_memory_budget
+                    lease = get_host_memory_budget().reserve(
+                        f'ring:{model_id}:{block.block_name}', 'pinned_weights', block.total_bytes)
+                    buffer = torch.empty(block.total_bytes, dtype=torch.uint8,
+                                         pin_memory=pinned)
+                    for name, (start, end) in block.param_offsets.items():
+                        buffer[start:end].copy_(
+                            block_sources[name].view(torch.uint8))
+                    block.host_buffer = buffer
+                    block.host_lease = lease.commit([buffer])
+                # Ownership has transferred to bounded source leases or the
+                # completed pinned destination. Drop temporary tensor refs
+                # before releasing their normalization reservations.
+                block_tensors = []
+                block_sources = None
+                flattened = tensor = None
+                for normalization_lease in normalization_leases:
+                    normalization_lease.release()
             
             # Pre-create GPU events for this block
             if self.device.type == 'cuda':
@@ -1098,6 +1355,18 @@ class WeightRingBuffer:
         )
         # Machine-readable byte ledger: reserved storage is not live weight
         # payload, and neither is a measured CUDA copy rate.
+        from .host_source_provenance import describe_host_sources
+        from .host_memory import get_host_memory_budget
+        retained_sources = {}
+        for block in blocks:
+            retained_sources.update(block.host_sources)
+            if block.host_buffer is not None:
+                retained_sources[block.block_name + '::__packed_backing__'] = block.host_buffer
+        provenance = describe_host_sources(
+            retained_sources, source_normalization,
+            additional_copy_bytes=sum(b.host_buffer.numel() for b in blocks
+                                      if b.host_buffer is not None),
+        )
         registration.streaming_layout = {
             "residency_policy": self.residency_policy,
             "resident_aliases": self.resident_aliases,
@@ -1114,6 +1383,23 @@ class WeightRingBuffer:
             "slot_capacity_bytes": slot_capacity,
             "staging_bytes": len(registration.streaming_slots) * slot_capacity,
             "unused_bytes": self.capacity_bytes - current_offset,
+            # Host cost of this placement, which the device-side ledger above
+            # does not show. Under "pinned" this tracks the streamed payload;
+            # under "bounded" it is the fixed staging pool instead.
+            "host_backing_policy": self.host_backing,
+            "pinned_host_bytes": sum(
+                b.host_buffer.numel() for b in blocks
+                if getattr(b, "host_buffer", None) is not None
+                and b.host_buffer.is_pinned()),
+            "host_source_bytes": sum(
+                sum(t.numel() * t.element_size() for t in b.host_sources.values())
+                for b in blocks if b.host_sources),
+            # Compatibility counters measure flattening only, including
+            # temporary sources in pinned mode. They never prove file backing.
+            "host_source_view_bytes": provenance['flatten_view_bytes'],
+            "host_source_copied_bytes": provenance['flatten_copy_bytes'],
+            "host_source_provenance": provenance,
+            "host_payload_budget": get_host_memory_budget().snapshot(),
         }
         logger.info("RING_LAYOUT=%s", json.dumps(registration.streaming_layout,
                                                sort_keys=True))
@@ -1386,6 +1672,7 @@ class WeightRingBuffer:
     def clear(self) -> None:
         """Clear all registrations and reset buffer."""
         with self.lock:
+            self._assert_relocation_unbound()
             self.registrations.clear()
             self.active_model_id = None
             self._global_allocation_offset = 0
@@ -1467,6 +1754,8 @@ class WeightRingBuffer:
                     f"Cannot evict: model {model_id} not resident (state={reg.state})"
                 )
                 return 0
+
+            self._assert_relocation_unbound(model_id)
             
             # Mark as swapped
             reg.state = ModelState.SWAPPED
@@ -1480,6 +1769,23 @@ class WeightRingBuffer:
             )
             
             return bytes_freed
+
+    def _assert_relocation_unbound(self, model_id=None) -> None:
+        """Refuse legacy relocation beneath live module/view binding owners.
+
+        Caller holds the ring lock. The guarded retirement protocol detaches
+        owners before reclaiming; metadata-only legacy eviction cannot do that.
+        Raw views obtained by standalone users still require caller exclusion.
+        """
+        ids = (model_id,) if model_id is not None else tuple(self.registrations)
+        for key in ids:
+            managers = getattr(self, '_bound_hook_managers', {}).get(key, ())
+            models = getattr(self, '_bound_ring_models', {}).get(key, ())
+            if any(True for _ in managers) or any(True for _ in models):
+                raise RuntimeError(
+                    'RING_RELOCATION_LIVE_BINDINGS: legacy relocation requires '
+                    f'detached model owners ({key!r}); use guarded retirement'
+                )
 
     def _forget_retired_registration(self, model_id, *, registration, manager):
         """Reclaim a detached registration; never equivalent to evict_model.
@@ -1557,6 +1863,8 @@ class WeightRingBuffer:
             if reg.state == ModelState.RESIDENT:
                 logger.debug(f"Model {model_id} already resident")
                 return 0
+
+            self._assert_relocation_unbound(model_id)
             
             # Save original state for recovery
             original_state = reg.state
@@ -1720,6 +2028,7 @@ class WeightRingBuffer:
         
         MUST be called with lock held.
         """
+        self._assert_relocation_unbound()
         if any(reg.streaming_layout.get("resident_aliases") == "exact"
                for reg in self.registrations.values()):
             raise RuntimeError("exact resident aliases do not support whole-model defragmentation")

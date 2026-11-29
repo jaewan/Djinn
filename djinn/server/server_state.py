@@ -54,6 +54,7 @@ class ServerState:
         }
         
         self._initialized = False
+        self.profile_name: Optional[str] = None
         self._gpu_warmed = False  # ✅ Track if GPU has been warmed up (once-only)
         self._warmup_lock = threading.Lock()  # Thread-safe warmup
     
@@ -74,16 +75,22 @@ class ServerState:
                     cls._instance = cls()
         return cls._instance
     
-    def initialize(self, gpu_id: int = 0) -> None:
+    def initialize(self, gpu_id: int = 0, *, profile=None) -> None:
         """
         Initialize server components.
         
         Args:
             gpu_id: GPU device ID (default: 0)
         """
+        if profile is None:
+            from djinn.core.deployment_profile import configured_profile
+            profile = configured_profile()
         if self._initialized:
+            if self.profile_name != profile.name:
+                raise ValueError("ServerState already belongs to another deployment profile")
             logger.warning("ServerState already initialized, skipping")
             return
+        self.profile_name = profile.name
         
         # Set device
         if torch.cuda.is_available() and gpu_id < torch.cuda.device_count():
@@ -93,6 +100,19 @@ class ServerState:
             self.device = torch.device("cpu")
             logger.warning("⚠️  No GPU available, using CPU")
         
+        # These compatibility owners serve routes refused by named profiles.
+        # ModelCacheV23 and managed residency retain their separate authorities
+        # and are constructed by their admitted handlers when needed.
+        if profile.name == "compatibility":
+            self._initialize_compatibility(gpu_id)
+
+        import time
+        self.stats['start_time'] = time.time()
+        self._initialized = True
+        logger.info("Server state initialized for %s", profile.name)
+
+    def _initialize_compatibility(self, gpu_id: int) -> None:
+        """Construct the single compatibility executor shared by the server."""
         # Initialize GPU cache with the correct device
         try:
             from .gpu_cache import get_global_cache
@@ -121,12 +141,6 @@ class ServerState:
             logger.debug(f"Optimization executor not available: {e}")
             self.optimization_executor = None
         
-        # Initialize stats
-        import time
-        self.stats['start_time'] = time.time()
-        
-        self._initialized = True
-        logger.info("✅ Server state initialized")
     
     def warmup_gpu(self) -> bool:
         """
@@ -194,6 +208,7 @@ class ServerState:
             'graph_cache_misses': 0,
         }
         self._initialized = False
+        self.profile_name = None
     
     def get_stats(self) -> Dict[str, Any]:
         """Get server statistics."""

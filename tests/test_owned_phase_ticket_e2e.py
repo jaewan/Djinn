@@ -1,0 +1,207 @@
+"""Production-shaped round trip: owned IO_WAIT -> ticket -> guarded COMPUTE.
+
+Real SessionManager lease and holds, real KVSessionManager bound to that lease,
+real HostSwapPool with CPU doubles for CUDA. Covers the red-team gaps: the
+guarded+ticket restore path (re-entrant lease lock), an epoch fence between park
+and resume, and an idempotent lost-reply COMPUTE retry.
+"""
+import asyncio
+import gc
+import threading
+import time
+import weakref
+from contextlib import contextmanager, nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from djinn.server.owned_phase import handle_owned_phase
+import djinn.server.session_manager as leases
+
+
+def _kv(value=1.0):
+    return ((torch.full((1, 1, 2, 2), value), torch.full((1, 1, 2, 2), value)),)
+
+
+@pytest.fixture(params=['per_tensor_host', 'prepinned_slab'])
+def rig(monkeypatch, request):
+    from djinn.backend.runtime.host_memory import HostMemoryBudget
+    from djinn.server import completion_safe_launch as completion, gpu_serialization as serial
+    from djinn.server import host_swap_pool_v2 as pools
+    from djinn.server.multi_tenant import kv_session_manager as kvm
+
+    monkeypatch.setattr(leases, 'get_memory_metrics', lambda: None)
+    manager = leases.SessionManager(vmu=None, monitor_interval_secs=60)
+    hold = manager.admit_request('s', 3, 'seed', time.monotonic() + 60)
+    hold.release()
+    monkeypatch.setattr(leases, 'get_session_manager', lambda: manager)
+
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    budget = HostMemoryBudget(1 << 22)
+    pool = pools.HostSwapPool(pool_size_gb=0.01, host_budget=budget)
+    if request.param == 'prepinned_slab':
+        # Same managed park/restore path, host image served from slab regions.
+        from djinn.server.pinned_kv_slab import PinnedKVSlab
+        slab = PinnedKVSlab(1 << 20, pin=False)
+        pool._slab, pool._slab_lease = slab, budget.retain('kv-host-slab', 'kv_host_slab', [slab._base])
+    monkeypatch.setattr(pools, 'get_swap_pool', lambda: pool)
+    monkeypatch.setattr(pools, '_global_swap_pool', pool)
+    monkeypatch.setattr(pools, '_require_cuda_source', lambda *a: None)
+    monkeypatch.setattr(pools, '_require_restore_device', lambda *a: None)
+    noop = lambda: None
+    monkeypatch.setattr(pools, 'get_metrics', lambda: SimpleNamespace(
+        record_swap_success=noop, record_swap_failure=noop,
+        record_restore_success=noop, record_restore_failure=noop))
+    monkeypatch.setattr(pools, '_allocate_host_kv_tensor', lambda d: torch.empty(d.shape, dtype=d.dtype))
+    monkeypatch.setattr(pools, '_allocate_cuda_kv_tensor', lambda d, device: torch.empty_like(d))
+    monkeypatch.setattr(completion, '_completion_fault', None)
+    monkeypatch.setattr(completion, '_quarantine', [])
+    monkeypatch.setattr(serial, '_lock', None)
+    monkeypatch.setattr(serial, '_owner_task', None)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'Event', lambda: SimpleNamespace(record=lambda *_: None,
+                                                                    synchronize=lambda: None))
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: SimpleNamespace(wait_event=lambda *_: None))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *_: None)
+    monkeypatch.setattr(kvm, '_swap_ttl_for', lambda sid: None)
+    monkeypatch.setattr(kvm, '_swap_deadline_probe_for', lambda sid: None)
+    monkeypatch.setattr('djinn.server.gpu_reservation.get_gpu_reservation_controller',
+                        lambda: SimpleNamespace(reservation=lambda **kw: nullcontext()))
+
+    kv = kvm.KVSessionManager()
+    lease = manager.sessions['s']
+    session = kvm.KVSession('s', 0, kv_cache=_kv(), bytes_used=32, _publication_lease=lease)
+    kv._sessions['s'] = session
+    kv.stats['kv_bytes_pinned'] = 32
+    monkeypatch.setattr(kvm, 'get_kv_session_manager', lambda: kv)
+    store_calls = []
+    result = dict(failed_states=[], moved_states=0, moved_bytes=0)
+    store = SimpleNamespace(park_session=lambda sid: store_calls.append('park') or result,
+                            restore_session=lambda sid: store_calls.append('restore') or result,
+                            get_parked_size_bytes=lambda sid: 0)
+    monkeypatch.setattr('djinn.server.persistent_state_store._store', store)
+    monkeypatch.setattr('djinn.server.persistent_state_store.get_persistent_state_store', lambda: store)
+    server = SimpleNamespace(_v1_deadline=lambda req: time.monotonic() + 60)
+    yield SimpleNamespace(manager=manager, kv=kv, session=session, pool=pool, server=server,
+                          store_calls=store_calls, lease=lease)
+    manager.close()
+
+
+def phase(rig, name, epoch=3, **extra):
+    return asyncio.run(handle_owned_phase(rig.server, dict(session_id='s', epoch=epoch,
+                                                           phase=name, **extra)))
+
+
+def test_public_ticket_round_trip_with_real_managers(rig):
+    parked = phase(rig, 'IO_WAIT')
+    assert parked['status'] == 'ok' and parked['kv_action'] == 'evicted'
+    ticket = parked['kv_placement']['ticket']
+    assert ticket['lease_epoch'] == 3 and rig.session.is_swapped
+    resumed = phase(rig, 'COMPUTE', kv_ticket=ticket)
+    assert resumed['status'] == 'ok' and resumed['kv_action'] == 'restored'
+    assert not rig.session.is_swapped and not rig.pool.swapped_sessions
+    assert not rig.lease.resource_borrows
+
+
+def test_lost_reply_compute_retry_is_idempotent(rig):
+    ticket = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    assert phase(rig, 'COMPUTE', kv_ticket=ticket)['kv_action'] == 'restored'
+    retry = phase(rig, 'COMPUTE', kv_ticket=ticket)
+    assert retry['status'] == 'ok' and retry['kv_action'] == 'already_resident'
+    assert retry['kv_ticket'] == 'consumed'
+
+
+def test_consumed_ticket_is_stale_after_content_changes(rig):
+    ticket = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    phase(rig, 'COMPUTE', kv_ticket=ticket)
+    rig.session.content_version += 1  # a committed model step after the restore
+    retry = phase(rig, 'COMPUTE', kv_ticket=ticket)
+    assert retry['status'] == 'error' and retry['code'] == 'STALE_PARK_TICKET'
+
+
+def test_epoch_fence_between_park_and_resume_reissues_ticket(rig):
+    old = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    rig.manager.accept_epoch('s', 4)  # fences the same lease object to epoch 4
+    again = phase(rig, 'IO_WAIT', epoch=4)
+    assert again['kv_action'] == 'already_parked'
+    new = again['kv_placement']['ticket']
+    assert new['lease_epoch'] == 4 and new['park_id'] == old['park_id']
+    # The old-epoch ticket can never be presented at the new epoch...
+    assert phase(rig, 'COMPUTE', epoch=4, kv_ticket=old)['code'] == 'INVALID_KV_TICKET'
+    # ...and the re-issued one restores.
+    assert phase(rig, 'COMPUTE', epoch=4, kv_ticket=new)['kv_action'] == 'restored'
+
+
+def test_fence_after_publication_guard_cannot_reissue_for_new_epoch(rig, monkeypatch):
+    """A resumed old phase cannot publish or return a successor's ticket."""
+    old = phase(rig, 'IO_WAIT')['kv_placement']['ticket']
+    calls_before = list(rig.store_calls)
+    original_guard = rig.manager.request_publication_guard
+    failures = []
+
+    @contextmanager
+    def guard_with_fence_after_exit(hold):
+        with original_guard(hold):
+            yield
+
+        # Exactly the interleaving in which another manager user acquires the
+        # lock after this guard releases it, before the old task continues.
+        def advance():
+            try:
+                rig.manager.accept_epoch('s', 4)
+            except Exception as exc:
+                failures.append(exc)
+
+        thread = threading.Thread(target=advance)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive() and not failures
+
+    monkeypatch.setattr(rig.manager, 'request_publication_guard', guard_with_fence_after_exit)
+    result = phase(rig, 'IO_WAIT', epoch=3)
+    assert result['status'] == 'error'
+    assert result['progress']['kv_placement']['ticket'] == old
+    assert rig.session.park_ticket.as_dict() == old
+    assert rig.store_calls == calls_before
+
+    # The new owner can still explicitly reissue and use the same park.
+    monkeypatch.setattr(rig.manager, 'request_publication_guard', original_guard)
+    current = phase(rig, 'IO_WAIT', epoch=4)['kv_placement']['ticket']
+    assert current['lease_epoch'] == 4 and current['park_id'] == old['park_id']
+    assert phase(rig, 'COMPUTE', epoch=4, kv_ticket=current)['kv_action'] == 'restored'
+
+
+@pytest.mark.asyncio
+async def test_park_releases_source_without_cyclic_collection(rig):
+    """A committed park must not retain source tensors through a helper cycle."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        refs = [weakref.ref(t) for layer in rig.session.kv_cache for t in layer]
+        result = await handle_owned_phase(rig.server, {'session_id': 's', 'epoch': 3, 'phase': 'IO_WAIT'})
+        assert result['status'] == 'ok' and result['kv_action'] == 'evicted'
+        await asyncio.sleep(0)
+        assert all(ref() is None for ref in refs), 'parked GPU source held until cyclic GC'
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_restored_tensors_release_on_close_without_cyclic_collection(rig):
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        parked = await handle_owned_phase(rig.server, {'session_id': 's', 'epoch': 3, 'phase': 'IO_WAIT'})
+        ticket = parked['kv_placement']['ticket']
+        restored = await handle_owned_phase(
+            rig.server, {'session_id': 's', 'epoch': 3, 'phase': 'COMPUTE', 'kv_ticket': ticket})
+        assert restored['status'] == 'ok' and restored['kv_action'] == 'restored'
+        refs = [weakref.ref(t) for layer in rig.session.kv_cache for t in layer]
+        await rig.kv.close_session('s')
+        await asyncio.sleep(0)
+        assert all(ref() is None for ref in refs), 'restored GPU destination held until cyclic GC'
+    finally:
+        if enabled:
+            gc.enable()

@@ -202,7 +202,9 @@ class ModelSwitchCoordinator:
 
         if not is_owner:
             # Coalesced waiter: share the owner's result.
-            return await future
+            # A cancelled waiter must not cancel the shared result observed by
+            # the owner and other waiters.
+            return await asyncio.shield(future)
 
         # We are the owner: perform the switch under the per-model lock.
         model_lock = await self._get_model_lock(model_id)
@@ -642,4 +644,3 @@ class ModelSwitchCoordinator:
             'ring_buffer_stats': self.ring_buffer.get_stats(),
             'swap_pool_stats': self.swap_pool.get_stats(),
         }
-

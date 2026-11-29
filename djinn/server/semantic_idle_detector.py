@@ -30,6 +30,7 @@ This enables 50 agents to share 60GB GPU VRAM by time-sharing:
 import logging
 import threading
 import time
+from contextlib import nullcontext
 import asyncio
 from typing import Dict, Optional, Set, Callable, Awaitable, Any
 from dataclasses import dataclass, field
@@ -207,7 +208,7 @@ class SemanticActivityTracker:
             self.stats["sessions_tracked"] += 1
             logger.debug(f"Registered session for tracking: {session_id}")
     
-    def record_operation(self, session_id: str) -> None:
+    def record_operation(self, session_id: str, *, publication_guard=None) -> None:
         """
         Record GPU operation for a session (update timestamp).
         
@@ -220,40 +221,41 @@ class SemanticActivityTracker:
             return
         
         with self._lock:
-            if session_id not in self._sessions:
-                # Auto-register inline. We already hold self._lock, which is a
-                # non-reentrant threading.Lock, so we must NOT call
-                # register_session() here (it re-acquires self._lock -> deadlock).
-                now = time.time()
-                self._sessions[session_id] = SessionActivity(
-                    session_id=session_id,
-                    created_at=now,
-                    last_op_time=now,
-                )
-                self.stats["sessions_tracked"] += 1
-                logger.debug(f"Auto-registered session for tracking: {session_id}")
-                return
+            with publication_guard() if publication_guard is not None else nullcontext():
+                if session_id not in self._sessions:
+                    # Auto-register inline. We already hold self._lock, which is a
+                    # non-reentrant threading.Lock, so we must NOT call
+                    # register_session() here (it re-acquires self._lock -> deadlock).
+                    now = time.time()
+                    self._sessions[session_id] = SessionActivity(
+                        session_id=session_id,
+                        created_at=now,
+                        last_op_time=now,
+                    )
+                    self.stats["sessions_tracked"] += 1
+                    logger.debug(f"Auto-registered session for tracking: {session_id}")
+                    return
 
-            activity = self._sessions[session_id]
-            was_idle = activity.is_idle
-            
-            # Update timestamp and state
-            activity.last_op_time = time.time()
-            
-            # Track cumulative idle time if resuming
-            if was_idle and activity.idle_detected_at is not None:
-                idle_duration = activity.last_op_time - activity.idle_detected_at
-                activity.total_idle_time_seconds += idle_duration
-                activity.idle_detected_at = None
-            
-            resume_callbacks_to_run = []
-            if activity.state != SessionIdleState.ACTIVE:
-                activity.state = SessionIdleState.ACTIVE
-                activity.restore_event_count += 1
-                self.stats["resume_detections"] += 1
-                logger.debug(f"Session {session_id} resumed (was idle)")
-                resume_callbacks_to_run = list(self._resume_callbacks)
-        
+                activity = self._sessions[session_id]
+                was_idle = activity.is_idle
+
+                # Update timestamp and state
+                activity.last_op_time = time.time()
+
+                # Track cumulative idle time if resuming
+                if was_idle and activity.idle_detected_at is not None:
+                    idle_duration = activity.last_op_time - activity.idle_detected_at
+                    activity.total_idle_time_seconds += idle_duration
+                    activity.idle_detected_at = None
+
+                resume_callbacks_to_run = []
+                if activity.state != SessionIdleState.ACTIVE:
+                    activity.state = SessionIdleState.ACTIVE
+                    activity.restore_event_count += 1
+                    self.stats["resume_detections"] += 1
+                    logger.debug(f"Session {session_id} resumed (was idle)")
+                    resume_callbacks_to_run = list(self._resume_callbacks)
+
         # Run resume callbacks (outside lock)
         for callback in resume_callbacks_to_run:
             self._invoke_callback(callback, session_id, "resume")
@@ -337,51 +339,12 @@ class SemanticActivityTracker:
             ]
     
     def schedule_prefetch(self, session_id: str) -> None:
-        """
-        TIER 2 OPTIMIZATION: Schedule proactive KV prefetch before expected resume.
-        
-        Uses estimated_resume_ms to prefetch KV cache 100ms before agent resumes,
-        hiding PCIe transfer latency behind agent's external work.
-        """
-        with self._lock:
-            activity = self._sessions.get(session_id)
-            if not activity or activity.estimated_resume_ms <= 0:
-                return
-            
-            # Schedule prefetch 100ms before expected resume
-            prefetch_delay_ms = max(0, activity.estimated_resume_ms - 100)
-            prefetch_delay_s = prefetch_delay_ms / 1000.0
-            
-            # Cancel any existing prefetch task
-            if activity.prefetch_task and not activity.prefetch_task.done():
-                activity.prefetch_task.cancel()
-            
-            # Schedule new prefetch
-            if self._event_loop:
-                try:
-                    activity.prefetch_task = self._event_loop.call_later(
-                        prefetch_delay_s,
-                        lambda: asyncio.create_task(self._execute_prefetch(session_id))
-                    )
-                    logger.info(f"📅 Scheduled prefetch for {session_id[:12]} in {prefetch_delay_ms}ms")
-                except Exception as e:
-                    logger.warning(f"Failed to schedule prefetch for {session_id[:12]}: {e}")
+        """Do not schedule by reusable session ID without a committed park ticket."""
+        logger.debug("KV prefetch disabled until an exact park ticket is available: %s", session_id[:12])
     
     async def _execute_prefetch(self, session_id: str) -> None:
-        """Execute the prefetch operation (restore KV from host to GPU)."""
-        try:
-            from .multi_tenant.kv_session_manager import get_kv_session_manager
-            kv_manager = get_kv_session_manager()
-            
-            logger.info(f"🔄 Executing prefetch for {session_id[:12]}")
-            bytes_restored = await kv_manager.restore_kv_from_host(session_id)
-            
-            if bytes_restored > 0:
-                logger.info(f"✅ Prefetch complete for {session_id[:12]}: {bytes_restored/(1024**2):.1f}MB")
-            else:
-                logger.debug(f"Prefetch skipped for {session_id[:12]} (not swapped or already restored)")
-        except Exception as e:
-            logger.error(f"Prefetch failed for {session_id[:12]}: {e}", exc_info=True)
+        """Refuse legacy unbound timers, including ones created before shutdown."""
+        logger.debug("Skipped unbound KV prefetch for %s", session_id[:12])
     
     def _invoke_callback(
         self, 
@@ -511,6 +474,11 @@ class SemanticActivityTracker:
 
 # Global singleton instance
 _global_activity_tracker: Optional[SemanticActivityTracker] = None
+
+
+def peek_activity_tracker() -> Optional[SemanticActivityTracker]:
+    """Return the existing tracker; observation never starts a new owner."""
+    return _global_activity_tracker
 
 
 def get_activity_tracker(

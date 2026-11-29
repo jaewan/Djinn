@@ -21,6 +21,9 @@ BASE = "OSDI_Evaluation.resubmission_replay.campaign_readiness"
 LANES = {
     "switching": (BASE + ".switching", frozenset({"reference", "baseline", "public"})),
     "forward": (BASE + ".forward", frozenset({"reference", "native", "public"})),
+    "retirement": (BASE + ".retirement", frozenset({"reference", "baseline", "public"})),
+    "retirement_owned": (BASE + ".retirement_owned", frozenset({"reference", "baseline", "public"})),
+    "selected_switching": (BASE + ".selected_switching", frozenset({"reference", "baseline", "public"})),
 }
 SCHEMA = inherited.SCHEMA
 

@@ -201,6 +201,7 @@ class ModelExecutionSerializer:
             'execution_id': metadata.get('execution_id'),
             'async_mode': metadata.get('async_mode'),
             'epoch': metadata.get('epoch'),
+            'request_timeout_ms': metadata.get('request_timeout_ms'),
             # djinn.capture_activation / djinn.patch_activation directives. This
             # dict is an allowlist, so a key missing from it is dropped even though
             # the client serialized it -- which is how the first activation-patching
@@ -213,7 +214,6 @@ class ModelExecutionSerializer:
             # worker silently returns the full sequence.
             'logits_reduction': metadata.get('logits_reduction'),
             # Phase 3: Extract semantic hints from metadata
-            'execution_phase': metadata.get('execution_phase'),
             'priority': metadata.get('priority'),
             'kv_cache_size_mb': metadata.get('kv_cache_size_mb'),
             'expected_tokens': metadata.get('expected_tokens'),
@@ -238,8 +238,95 @@ class ModelExecutionSerializer:
         # explicit null/False/unknown values must reach validation, not vanish.
         if 'generation_projection' in metadata:
             extras['generation_projection'] = metadata['generation_projection']
+        if 'model_step' in metadata:
+            extras['model_step'] = metadata['model_step']
+        if 'capture_attempt' in metadata:
+            extras['capture_attempt'] = metadata['capture_attempt']
+        # Presence matters for the strict model contract: null is invalid and
+        # an internal spelling must be rejected, not silently treated as delta.
+        for key in ('session_prompt', '_session_prompt', 'execution_phase', '_execution_phase', '_worker_id'):
+            if key in metadata:
+                extras[key] = metadata[key]
 
         return fingerprint, inputs, profile_id, extras
+
+    @staticmethod
+    def serialize_execute_response_segments(
+        result: Any, metrics=None, status='success', message=None,
+    ):
+        """Encode wire-v2 metadata and retain completed CPU tensor views.
+
+        Tensor, flat tensor dict/tuple/list, and None control responses are
+        supported. Unsupported structures are refused before a frame starts.
+        The caller owns all result values until transmission completes.
+        """
+        from .dtype_registry import tensor_byte_view, resolve_torch_dtype
+        from djinn.wire.result_segments import ResultSegments
+
+        if isinstance(result, torch.Tensor):
+            kind, structure, values = RESULT_TYPE_TENSOR, None, [result]
+        elif isinstance(result, dict):
+            if any(not isinstance(key, str) or not isinstance(value, torch.Tensor)
+                   for key, value in result.items()):
+                raise ValueError('model response dictionaries must map strings to tensors')
+            kind = RESULT_TYPE_DICT
+            structure = {'keys': list(result), 'types': [type(v).__name__ for v in result.values()]}
+            values = list(result.values())
+        elif isinstance(result, (tuple, list)):
+            if any(not isinstance(value, torch.Tensor) for value in result):
+                raise ValueError('model response sequences must contain only tensors')
+            kind = RESULT_TYPE_TUPLE
+            structure = {'length': len(result), 'types': [type(v).__name__ for v in result]}
+            values = list(result)
+        elif result is None:
+            kind, structure, values = RESULT_TYPE_CUSTOM, {'type': 'NoneType'}, []
+        else:
+            raise ValueError('unsupported model response structure')
+        if len(values) > 256:
+            raise ValueError('too many model response tensors')
+        metadata = {'status': status, 'metrics': metrics or {}, 'result_structure': structure}
+        if message:
+            metadata['message'] = message
+        raw = json.dumps(metadata, allow_nan=False).encode('utf-8')
+        if len(raw) > 1024**2:
+            raise ValueError('model response metadata exceeds limit')
+        parts = [ModelExecutionSerializer._build_response_header(len(raw), kind), raw]
+        owners = []
+        if kind in (RESULT_TYPE_DICT, RESULT_TYPE_TUPLE):
+            parts.append(struct.pack('>I', len(values)))
+        planned = []
+        total = sum(len(part) for part in parts)
+        for index, value in enumerate(values):
+            if (value.device.type != 'cpu' or value.layout != torch.strided
+                    or resolve_torch_dtype(str(value.dtype)) is None):
+                raise ValueError('supported completed strided CPU result required')
+            prefix = []
+            if kind == RESULT_TYPE_DICT:
+                key = structure['keys'][index].encode('utf-8')
+                if len(key) > 65536:
+                    raise ValueError('model response key exceeds limit')
+                prefix.extend((struct.pack('>I', len(key)), key))
+            shape = json.dumps(list(value.shape)).encode('utf-8')
+            dtype = str(value.dtype).encode('utf-8')
+            if value.ndim > 32 or len(shape) > 4096 or any(dim > 1024**3 for dim in value.shape):
+                raise ValueError('model response rank exceeds limit')
+            size = value.numel() * value.element_size()
+            prefix.extend((struct.pack('>I', len(shape)), shape,
+                           struct.pack('>I', len(dtype)), dtype, struct.pack('>Q', size)))
+            total += sum(len(part) for part in prefix) + size
+            if total > 1024**3:
+                raise ValueError('model response exceeds 1 GiB frame limit')
+            planned.append((value, prefix, size))
+        # Validate every logical tensor and aggregate footprint BEFORE any
+        # noncontiguous layout materialization can allocate a payload copy.
+        for value, prefix, size in planned:
+            owner, view = tensor_byte_view(value)
+            if len(view) != size:
+                raise ValueError('model result changed during response preparation')
+            owners.append(owner)
+            parts.extend((*prefix, view))
+        encoded = ResultSegments(tuple(parts), tuple(owners))
+        return encoded
 
     @staticmethod
     def serialize_execute_response(

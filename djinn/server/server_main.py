@@ -21,12 +21,53 @@ def configure_logging(level_name: str) -> None:
 logger = logging.getLogger(__name__)
 
 
+def disable_worker_factory_interception() -> bool:
+    """Restore torch's factory functions in a worker process.
+
+    `import djinn` in compatibility mode wraps torch tensor factories for
+    client-side lazy capture. A worker never captures: no server route enters
+    a capture context or creates `remote_accelerator` tensors, and the wrapper's
+    server-executor branch is only activated by the client-side dispatcher for
+    in-process materialization. In a worker the wrapper therefore always passes
+    through, but still costs a Python call per tensor creation inside every
+    forward (~0.8 ms/request measured on GPT-2/OPT-125M). Device registration
+    and the Module.to patch are kept. DJINN_WORKER_FACTORY_INTERCEPTION=1 keeps
+    the wrapper. Returns True when factories were restored.
+    """
+    import os
+    if os.environ.get('DJINN_WORKER_FACTORY_INTERCEPTION') == '1':
+        return False
+    from djinn.frontend.core.factory_interceptor import get_factory_interceptor
+    interceptor = get_factory_interceptor()
+    if not interceptor._wrapped:
+        return False
+    restored = len(interceptor._original_functions)
+    interceptor.unwrap()
+    logger.info("Worker restored %d torch factory functions (no client-side capture in a worker)",
+                restored)
+    return True
+
+
 async def main():
+    import os
     parser = argparse.ArgumentParser(description='Djinn Server')
     parser.add_argument('--port', type=int, default=5556, help='Server port')
     parser.add_argument('--host', type=str, default='0.0.0.0', help='Server host')
+    from djinn.core.deployment_profile import PROFILE_NAMES, configure_launch_profile
+    parser.add_argument('--profile', choices=PROFILE_NAMES,
+                        default=os.environ.get('DJINN_DEPLOYMENT_PROFILE', 'compatibility'),
+                        help='Enforced route contract; compatibility preserves historical dispatch')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID')
     parser.add_argument('--log-level', default='warning', help='Server logging level')
+    parser.add_argument('--registration-dtype', default=None,
+                        help='dtype the worker materialises registered models in, e.g. float16. '
+                             'Under HuggingFace interception the client sends a weightless ghost '
+                             'and cannot pass torch_dtype, so the worker decides; leaving this '
+                             'unset means the checkpoint dtype is used, which can differ from what '
+                             'a comparison arm was configured with.')
+    parser.add_argument('--registration-attention', default=None,
+                        help="attention implementation for registered models, e.g. 'eager'. Same "
+                             'reason: the intercepted client cannot pass attn_implementation.')
     parser.add_argument('--max-concurrent', type=int, default=64, 
                         help='Max concurrent requests (default: 64 for high-concurrency experiments)')
     parser.add_argument('--max-vram-gb', type=float, default=80.0,
@@ -58,6 +99,7 @@ async def main():
                         help='Activation checkpoint pool size in GB (default: 64)')
     
     args = parser.parse_args()
+    configure_launch_profile(args.profile)
     configure_logging(args.log_level)
 
     # The public process owns no CUDA context. It supervises a private worker
@@ -66,6 +108,10 @@ async def main():
     # only to prevent recursive supervision in the child.
     if not args.worker_child:
         from .worker_supervisor import run_supervisor
+        profile_path = os.environ.get('DJINN_RESIDENT_PROFILE_PATH')
+        if profile_path:
+            from .resident_profile import Observer
+            Observer(profile_path + '.supervisor.json').install_supervisor()
 
         await run_supervisor(
             host=args.host,
@@ -85,7 +131,34 @@ async def main():
     import os
     os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
     logger.info(f"   CUDA_VISIBLE_DEVICES: {args.gpu}")
-    
+
+    disable_worker_factory_interception()
+
+    # Explicit evaluation ceiling, installed only in the GPU child before VMU/model allocation.
+    evaluation_budget = None
+    if (os.environ.get('DJINN_EVAL_ALLOCATOR_BUDGET_GIB') is not None
+            or os.environ.get('DJINN_EVAL_ALLOCATOR_BUDGET_PATH') is not None):
+        from .allocator_budget import install_from_environment
+        evaluation_budget = install_from_environment(worker_child=True)
+
+    # The pre-pinned KV host slab is pinned when its pool is built (model-v1
+    # default: min(1 GiB, pool); see host_swap_pool_v2.prepin_request). Build the
+    # pool now so the first park does not pay for pinning.
+    from .host_swap_pool_v2 import get_swap_pool, prepin_request
+    pool_gb = (args.host_swap_pool_gb if args.enable_semantic_scheduler else
+               float(os.environ.get("DJINN_KV_HOST_POOL_GB", args.host_swap_pool_gb)))
+    prepin_bytes, prepin_explicit = prepin_request(int(pool_gb * 1024**3))
+    if prepin_bytes > 0:
+        prepin_pool = get_swap_pool(pool_size_gb=(args.host_swap_pool_gb
+                                                  if args.enable_semantic_scheduler else None))
+        if prepin_pool._slab is None:
+            if prepin_explicit:
+                raise RuntimeError(f"KV_HOST_PREPIN_UNAVAILABLE: {prepin_pool.slab_error}")
+            logger.warning("   KV host slab unavailable (%s); parks use per-tensor pinned memory",
+                           prepin_pool.slab_error)
+        else:
+            logger.info("   KV host slab: %.0f MiB pre-pinned", prepin_pool._slab.capacity / 1024**2)
+
     # Ring buffer configuration
     if args.ring_buffer:
         logger.info(f"   Ring Buffer: ENABLED")
@@ -127,6 +200,8 @@ async def main():
         logger.info("Capability policy: broad mode, no manifest configured")
 
     from .server import DjinnServer, ServerConfig
+    if evaluation_budget is not None:
+        evaluation_budget.install_resource_report(DjinnServer)
     import os
     
     # Set environment variables to control server configuration
@@ -157,8 +232,10 @@ async def main():
         # **CRITICAL**: Wire semantic scheduler components together
         # Register KV manager callbacks for idle/resume events
         kv_manager = get_kv_session_manager()
-        activity_tracker.register_idle_callback(kv_manager.evict_kv_to_host)
-        activity_tracker.register_resume_callback(kv_manager.restore_kv_from_host)
+        # Session-ID-only callbacks cannot name an exact incarnation: the idle
+        # wrapper refuses lease-bound sessions and resume is left on demand.
+        activity_tracker.register_idle_callback(kv_manager.idle_park_callback)
+        activity_tracker.register_resume_callback(kv_manager.resume_restore_callback)
         
         # Start activity tracker (pass current event loop for async callbacks)
         try:
@@ -169,7 +246,7 @@ async def main():
         
         logger.info(f"   ✅ SemanticActivityTracker started (idle_threshold={args.idle_threshold_seconds}s)")
         logger.info(f"   ✅ HostSwapPool initialized ({args.host_swap_pool_gb} GB)")
-        logger.info(f"   ✅ Callbacks wired: idle→evict, resume→restore")
+        logger.info(f"   ✅ Callbacks wired: idle→typed park (unbound sessions only), resume→on-demand")
     
     # Experiment 3: Initialize breakpoint debugging components
     if args.enable_breakpoints:
@@ -212,9 +289,17 @@ async def main():
         node_id='djinn-server',
         control_port=args.port + 1,
         data_port=args.port,
-        gpu_indices=[args.gpu]
+        gpu_indices=[args.gpu],
+        registration_dtype=args.registration_dtype,
+        registration_attention_implementation=args.registration_attention,
     )
     
+    # Evaluation-only observer: no instrumentation on the ordinary request path.
+    profile_path = os.environ.get('DJINN_RESIDENT_PROFILE_PATH')
+    if profile_path:
+        from .resident_profile import Observer
+        Observer(profile_path).install()
+
     server = DjinnServer(config)
     
     # Configure tenant limits with CLI parameters

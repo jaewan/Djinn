@@ -58,7 +58,10 @@ class MemoryAwareModelCache:
         
         # Auto-detect available memory if not specified
         if max_memory_gb is None:
-            if torch.cuda.is_available():
+            # Guard on the configured placement, not on host GPU presence: the
+            # else branch below is the supported CPU configuration, and
+            # mem_get_info refuses a cpu device even when a GPU exists.
+            if self.device.type == 'cuda' and torch.cuda.is_available():
                 # ✅ IMPROVEMENT: Use actual FREE GPU memory, not total memory
                 # This accounts for other processes using the GPU
                 free_memory_bytes, total_memory_bytes = torch.cuda.mem_get_info(self.device)
@@ -188,8 +191,8 @@ class MemoryAwareModelCache:
         # ✅ FIX: Handle both dict and list formats for weight_ids
         weight_ids_iter = weight_ids.values() if isinstance(weight_ids, dict) else weight_ids
         for weight_id in weight_ids_iter:
-            if weight_id in self.weight_cache.cache_new:
-                cached_tensor = self.weight_cache.cache_new[weight_id]
+            cached_tensor = self.weight_cache.peek_weight(weight_id)
+            if cached_tensor is not None:
                 param_bytes += cached_tensor.numel() * cached_tensor.element_size()
         
         # Estimate activation memory (heuristic: ~25% of params for peak activations)
@@ -252,7 +255,7 @@ class MemoryAwareModelCache:
                                 gpu_tensor = weight_tensor.to(self.device, non_blocking=True)
                                 
                                 # Add to Phase 1 cache
-                                self.weight_cache.cache_new[weight_id] = gpu_tensor
+                                self.weight_cache.publish_weight(weight_id, gpu_tensor)
                                 
                                 # Also register in SmartTensorRegistry
                                 if self.tensor_registry:
@@ -286,7 +289,7 @@ class MemoryAwareModelCache:
                             
                             gpu_tensor = weight_tensor.to(self.device, non_blocking=True)
                             # Add to Phase 1 cache
-                            self.weight_cache.cache_new[weight_id] = gpu_tensor
+                            self.weight_cache.publish_weight(weight_id, gpu_tensor)
                             
                             # Also register in SmartTensorRegistry for shared caching with graph-based system
                             # This allows graph-based execution to reuse weights cached by model cache
@@ -353,8 +356,9 @@ class MemoryAwareModelCache:
         for param_name, weight_id in weight_ids_iter:
             if param_name not in state_dict:
                 # Get from Phase 1 cache
-                if weight_id in self.weight_cache.cache_new:
-                    state_dict[param_name] = self.weight_cache.cache_new[weight_id]
+                cached_tensor = self.weight_cache.peek_weight(weight_id)
+                if cached_tensor is not None:
+                    state_dict[param_name] = cached_tensor
                 else:
                     logger.warning(f"Weight {weight_id} not found in cache")
         

@@ -8,6 +8,7 @@ Djinn's semantic cache pipeline.
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 import socket
 import threading
@@ -89,6 +90,7 @@ class EnhancedModelManager:
             self.coordinator = coordinator
 
         self.registered_models: Dict[str, Dict[str, Any]] = {}
+        self._registration_locks: Dict[str, asyncio.Lock] = {}
         self._connection_pool: Dict[str, List[tuple]] = {}
         self._connection_lock = asyncio.Lock()
         self._connection_timeout = 60.0
@@ -111,20 +113,17 @@ class EnhancedModelManager:
         self._server_address_cache: Dict[Tuple[str, str], Tuple[str, float]] = {}
         self._cache_lock = asyncio.Lock()
         self._last_execution_metrics: Dict[str, Any] = {}
+        self._model_step_clients: Dict[Tuple[str, int], Any] = {}
+        self._model_step_lock = asyncio.Lock()
 
     def _optimize_tcp_socket(self, sock) -> None:
         try:
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16 * 1024 * 1024)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_WINDOW_CLAMP, 64 * 1024 * 1024)
-            except (AttributeError, OSError):
-                pass
+            from djinn.wire.tcp_options import configure_low_latency
+            configure_low_latency(sock)
             actual_sndbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
             actual_rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
             logger.debug(
-                "✅ TCP optimized: NODELAY=1, SNDBUF=%sMB, RCVBUF=%sMB",
+                "✅ TCP policy: NODELAY=1, autotuned SNDBUF=%sMB, RCVBUF=%sMB",
                 f"{actual_sndbuf/(1024*1024):.1f}",
                 f"{actual_rcvbuf/(1024*1024):.1f}",
             )
@@ -141,33 +140,24 @@ class EnhancedModelManager:
     async def register_model(self, model: nn.Module, model_id: Optional[str] = None) -> str:
         fingerprint, metadata = self._compute_fingerprint(model, model_id=model_id)
 
-        if fingerprint in self.registered_models:
-            logger.debug("Model %s already registered locally", fingerprint[:8])
-            return fingerprint
-
-        ghost_metadata = getattr(model, "_djinn_ghost_metadata", None)
-        self.registered_models[fingerprint] = {
-            "model_id": model_id,
-            "model": model,
-            "registered_at": 0,
-            "fingerprint_meta": metadata,
-            "ghost_metadata": ghost_metadata,
-        }
-
-        if self.coordinator:
-            try:
+        lock = self._registration_locks.setdefault(fingerprint, asyncio.Lock())
+        async with lock:
+            if fingerprint in self.registered_models:
+                return fingerprint
+            ghost_metadata = getattr(model, "_djinn_ghost_metadata", None)
+            if self.coordinator:
+                # Publish local success only after remote acknowledgement. A
+                # failed/cancelled attempt must be retryable on the next call.
                 await self.coordinator.register_remote_model(
                     fingerprint=fingerprint,
                     model=model,
                     model_id=model_id,
                     ghost_metadata=ghost_metadata,
                 )
-                logger.info("✅ Model registered on server: %s", fingerprint[:8])
-            except Exception as exc:
-                logger.error("Server registration failed: %s", exc)
-                raise  # Re-raise so caller knows registration failed
-        else:
-            logger.info("✅ Model registered locally: %s", fingerprint[:8])
+            self.registered_models[fingerprint] = {
+                "model_id": model_id, "model": model, "registered_at": time.time(),
+                "fingerprint_meta": metadata, "ghost_metadata": ghost_metadata,
+            }
 
         return fingerprint
 
@@ -237,6 +227,19 @@ class EnhancedModelManager:
                     for k, v in qos_hints.items()
                     if k not in ("qos_class", "deadline_ms")
                 } or None
+                step_client = await self._model_step_client_for(qos_hints)
+                if step_client is not None:
+                    options = {k: v for k, v in qos_hints.items()
+                               if k not in ('session_id', 'epoch', 'session_prompt',
+                                            'execution_phase', 'qos_class', 'deadline_ms')}
+                    result, metrics = await step_client.execute(
+                        fingerprint, inputs, phase=qos_hints['execution_phase'],
+                        prompt_mode=qos_hints.get('session_prompt', 'delta'),
+                        options=options, profile_id=profile_id,
+                        qos_class=qos_hints.get('qos_class'),
+                        deadline_ms=qos_hints.get('deadline_ms'))
+                    self._last_execution_metrics = metrics or {}
+                    return (result, self._last_execution_metrics) if return_metrics else result
                 result, metrics = await self.coordinator.execute_remote_model(
                     fingerprint=fingerprint,
                     inputs=inputs,
@@ -270,6 +273,65 @@ class EnhancedModelManager:
             f"Cannot execute model {fingerprint}: no coordinator available. "
             "Ensure Djinn server is running and client is connected."
         )
+
+    async def _model_step_client_for(self, hints):
+        """Bind natural semantic calls to the worker's negotiated contract."""
+        session_id, epoch = hints.get('session_id'), hints.get('epoch')
+        phase = hints.get('execution_phase')
+        if (not session_id or type(epoch) is not int or epoch < 0
+                or phase not in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}
+                or not callable(getattr(self.coordinator, '_query_remote_capabilities', None))):
+            return None
+        key = (session_id, epoch)
+        async with self._model_step_lock:
+            existing = self._model_step_clients.get(key)
+            if existing is not None:
+                return existing
+            # Refresh on each new session: a worker may have been replaced since
+            # a previous session negotiated its process incarnation.
+            capabilities = await self.coordinator._query_remote_capabilities()
+            contract = (capabilities.get('deployment_profile') or {}).get('model_step') or {}
+            if not contract.get('required_for_semantic_kv'):
+                return None
+            if contract.get('schema') != 'djinn.model-step/1':
+                raise RuntimeError('worker requires an unsupported model-step contract')
+            if len(self._model_step_clients) >= 4096:
+                raise RuntimeError('model-step client session capacity is exhausted')
+            from .model_step_client import ModelStepClient
+            client = ModelStepClient(self.coordinator, session_id, epoch,
+                                     capabilities.get('worker_process_epoch'))
+            self._model_step_clients[key] = client
+            return client
+
+    async def retry_model_step(self, session_id: str, epoch: int):
+        """Recover a pending model call without submitting its mutation twice."""
+        client = self._model_step_clients.get((session_id, epoch))
+        if client is None:
+            raise RuntimeError('no model-step session exists for this identity')
+        result, metrics = await client.retry()
+        self._last_execution_metrics = metrics or {}
+        return result, self._last_execution_metrics
+
+    async def acknowledge_model_step_unavailable(self, session_id: str, epoch: int):
+        client = self._model_step_clients.get((session_id, epoch))
+        if client is None:
+            raise RuntimeError('no model-step session exists for this identity')
+        await client.acknowledge_unavailable()
+
+    def pending_model_step_reduction(self, session_id: str, epoch: int):
+        client = self._model_step_clients.get((session_id, epoch))
+        if client is None or not client.has_pending_step:
+            raise RuntimeError('no pending model step exists for this identity')
+        return client.pending_reduction
+
+    async def forget_model_step_session(self, session_id: str, epoch: int):
+        """Release local bookkeeping after a resolved session is closed."""
+        async with self._model_step_lock:
+            key = (session_id, epoch)
+            client = self._model_step_clients.get(key)
+            if client is not None and client.has_pending_step:
+                raise RuntimeError('cannot forget an unresolved model step')
+            self._model_step_clients.pop(key, None)
 
     async def execute_encoder_stage(
         self,

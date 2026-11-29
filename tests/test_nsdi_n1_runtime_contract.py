@@ -264,11 +264,12 @@ async def test_phase_ack_waits_for_legacy_kv_transition(monkeypatch):
             pass
 
     class KV:
-        async def evict_kv_to_host(self, _session_id):
+        async def park_kv_to_host(self, _session_id):
+            from djinn.server.multi_tenant.kv_session_manager import KVPlacementResult
             events.append('evict-start')
             await __import__('asyncio').sleep(0)
             events.append('evict-complete')
-            return 128
+            return KVPlacementResult('moved', moved_bytes=128)
 
         async def restore_kv_from_host(self, _session_id):
             events.append('restore-start')
@@ -434,11 +435,15 @@ async def test_signal_phase_preserves_worker_generation_failure_type():
 
 
 @pytest.mark.asyncio
-async def test_signal_phase_has_a_real_rpc_deadline():
+async def test_signal_phase_has_a_real_rpc_deadline(monkeypatch):
     coordinator = DjinnCoordinator(CoordinatorConfig(
         node_id='client', server_address='worker:5556'
     ))
-    coordinator._central_config.performance.operation_timeout = 0.01
+    # get_config() is process-global. Restore this override at test exit so a
+    # later coordinator does not inherit an artificial 10 ms RPC deadline.
+    monkeypatch.setattr(
+        coordinator._central_config.performance, "operation_timeout", 0.01,
+    )
 
     async def never_returns(*_args):
         await asyncio.sleep(60)
@@ -509,9 +514,13 @@ async def test_authoritative_session_close_is_idempotent_and_cancels_other_work(
     server._task_lock = asyncio.Lock()
     server._pending_tasks = {('session', 'other'): other}
     server._task_results = {}
-    monkeypatch.setattr(kv_module, 'get_kv_session_manager', lambda: KV())
-    monkeypatch.setattr(store_module, 'get_persistent_state_store', lambda: Store())
-    monkeypatch.setattr(activity_module, 'get_activity_tracker', lambda: Tracker())
+    kv_owner, state_owner, activity_owner = KV(), Store(), Tracker()
+    monkeypatch.setattr(kv_module, '_global_kv_session_manager', kv_owner)
+    monkeypatch.setattr(store_module, '_store', state_owner)
+    monkeypatch.setattr(activity_module, '_global_activity_tracker', activity_owner)
+    monkeypatch.setattr(kv_module, 'get_kv_session_manager', lambda: kv_owner)
+    monkeypatch.setattr(store_module, 'get_persistent_state_store', lambda: state_owner)
+    monkeypatch.setattr(activity_module, 'get_activity_tracker', lambda: activity_owner)
     monkeypatch.setattr(server_module, 'get_session_manager', lambda: Sessions())
 
     first = await server._close_session_resources('session')

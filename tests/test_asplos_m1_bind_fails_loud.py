@@ -56,6 +56,9 @@ def _make_manager_with_streamed_block(bad_shape):
     ring_buffer = SimpleNamespace(
         buffer=buffer,
         registrations={"m": registration},
+        # Production rings publish poisoned registrations here so every
+        # already-installed execution hook fails closed after attachment.
+        _poisoned_model_ids=set(),
         tied_weights={},
         set_tied_weights=lambda *a, **k: None,
     )

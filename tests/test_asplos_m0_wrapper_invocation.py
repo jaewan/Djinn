@@ -114,7 +114,12 @@ def test_ordinary_wrapper_invocation_is_running_loop_safe_and_metadata_only():
             def _get_server_address(self):
                 return "offline-worker:15555"
 
-            async def _send_tcp_request(self, server_address, message_type, payload):
+            # Borrows the production register_remote_model above, so it must
+            # accept the deadline keywords that call site passes. Pinning the
+            # old three-argument signature is what made this double raise
+            # TypeError once registration gained an explicit budget.
+            async def _send_tcp_request(self, server_address, message_type, payload,
+                                        **deadlines):
                 await asyncio.sleep(0)
                 request = SecureSerializer.deserialize_request(payload)
                 assert server_address == "offline-worker:15555"

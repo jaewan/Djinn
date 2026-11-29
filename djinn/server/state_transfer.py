@@ -49,10 +49,15 @@ def encode_bundle(session_id: str, epoch: int, states: Iterable[TransferState]) 
             "version": item.version,
         })
         payload.extend(raw)
+        # The caller's export reservation covers snapshots, the growing
+        # bytearray, and one encoded/materialized payload. Do not keep the
+        # final per-tensor bytes alive during final payload materialization.
+        del raw
     canonical = _canonical_header(session_id, epoch, manifest)
-    digest = hashlib.sha256(canonical + payload).hexdigest()
+    digest = hashlib.sha256(canonical)
+    digest.update(payload)
     return StateTransferBundle(
-        STATE_TRANSFER_SCHEMA, session_id, epoch, tuple(manifest), bytes(payload), digest
+        STATE_TRANSFER_SCHEMA, session_id, epoch, tuple(manifest), bytes(payload), digest.hexdigest()
     )
 
 

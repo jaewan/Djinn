@@ -89,3 +89,126 @@ def test_interval_telemetry_is_intrinsic_and_drains(monkeypatch):
     }
     assert controller.drain_interval_stats()["admitted"] == 0
     assert controller.stats()["peak_allocated_bytes"] == 400
+
+
+def _telemetry_control(monkeypatch, values):
+    import djinn.server.gpu_reservation as module
+    samples = iter(values)
+    calls = []
+    monkeypatch.setattr(module.torch.cuda, 'is_available', lambda: True)
+    def free(device):
+        calls.append(('free', device))
+        return next(samples), 2000
+    def peak(device):
+        calls.append(('peak', device))
+        return 450
+    monkeypatch.setattr(module.torch.cuda, 'mem_get_info', free)
+    monkeypatch.setattr(module.torch.cuda, 'max_memory_allocated', peak)
+    monkeypatch.setattr(module.torch.cuda, 'max_memory_reserved', lambda device: 600)
+    return GpuReservationController(safety_margin_bytes=0), calls
+
+
+def test_region_telemetry_keeps_each_admission_and_flushes_once(monkeypatch):
+    controller, calls = _telemetry_control(monkeypatch, [1000, 700, 900])
+    with controller.region_telemetry():
+        for _ in range(2):
+            with controller.reservation(phase='node', required_bytes=100):
+                assert controller.stats()['active'] == 1
+            assert controller.stats()['active'] == 0
+        assert not any(c[0] == 'peak' for c in calls)
+    assert [c[0] for c in calls] == ['free', 'free', 'peak', 'free']
+    result = controller.drain_interval_stats()
+    assert result['admitted'] == 2
+    assert result['peak_allocated_bytes'] == 450
+    assert result['minimum_free_bytes_at_boundaries'] == 700
+    assert result['telemetry_errors'] == 0
+
+
+def test_region_refuses_later_node_under_pressure(monkeypatch):
+    from contextlib import nullcontext
+    import djinn.server.gpu_reservation as module
+    controller, calls = _telemetry_control(monkeypatch, [1000, 50, 50, 40])
+    monkeypatch.setattr(module.torch.cuda, 'device', lambda device: nullcontext())
+    monkeypatch.setattr(module.torch.cuda, 'empty_cache', lambda: None)
+    with pytest.raises(GpuReservationRejected):
+        with controller.region_telemetry():
+            with controller.reservation(phase='first', required_bytes=100):
+                pass
+            with controller.reservation(phase='second', required_bytes=100):
+                pytest.fail('must refuse before work')
+    assert controller.stats()['active'] == 0
+    assert controller.stats()['rejected'] == 1
+    assert sum(c[0] == 'peak' for c in calls) == 1
+    assert controller.drain_interval_stats()['minimum_free_bytes_at_boundaries'] == 40
+
+
+def test_region_exception_and_nesting_flush_and_reset(monkeypatch):
+    controller, calls = _telemetry_control(monkeypatch, [1000, 900, 800, 700])
+    with pytest.raises(ValueError, match='operation'):
+        with controller.region_telemetry():
+            with controller.region_telemetry():
+                with controller.reservation(phase='node', required_bytes=100):
+                    raise ValueError('operation')
+    assert controller.stats()['active'] == 0
+    assert sum(c[0] == 'peak' for c in calls) == 1
+    with controller.reservation(phase='ordinary', required_bytes=100):
+        pass
+    assert sum(c[0] == 'peak' for c in calls) == 2
+
+
+def test_region_unknown_completion_quarantines_and_does_not_query_cuda(monkeypatch):
+    import djinn.server.completion_safe_launch as completion
+    controller, calls = _telemetry_control(monkeypatch, [1000])
+    owners = []
+    monkeypatch.setattr(completion, 'quarantine_if_completion_unknown',
+                        lambda owner: owners.append(owner) or True)
+    with controller.region_telemetry():
+        with controller.reservation(phase='node', required_bytes=100):
+            pass
+    assert calls == [('free', 0)]
+    assert controller.stats()['active'] == 1
+    assert controller.stats()['telemetry_errors'] == 1
+    assert len(owners) == 2  # Per-reservation owner and scope owner both retained.
+
+
+def test_region_telemetry_error_preserves_original_failure(monkeypatch):
+    import djinn.server.gpu_reservation as module
+    controller, _ = _telemetry_control(monkeypatch, [1000])
+    def fail(device):
+        raise RuntimeError('telemetry')
+    monkeypatch.setattr(module.torch.cuda, 'max_memory_allocated', fail)
+    with pytest.raises(ValueError, match='original'):
+        with controller.region_telemetry():
+            with controller.reservation(phase='node', required_bytes=100):
+                raise ValueError('original')
+    assert controller.stats()['active'] == 0
+    assert controller.stats()['telemetry_errors'] == 1
+
+
+def test_region_scope_is_thread_local(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    controller, calls = _telemetry_control(monkeypatch, [1000, 900, 800, 700])
+    def other_thread():
+        with controller.reservation(phase='other', required_bytes=100):
+            pass
+    with controller.region_telemetry():
+        with controller.reservation(phase='node', required_bytes=100):
+            pass
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(other_thread).result()
+        assert sum(c[0] == 'peak' for c in calls) == 1
+    assert sum(c[0] == 'peak' for c in calls) == 2
+    assert controller.stats()['active'] == 0
+
+
+def test_empty_and_cpu_region_do_not_query_cuda(monkeypatch):
+    import djinn.server.gpu_reservation as module
+    monkeypatch.setattr(module.torch.cuda, 'is_available', lambda: False)
+    monkeypatch.setattr(module.torch.cuda, 'mem_get_info', lambda *a: pytest.fail('CUDA query'))
+    controller = GpuReservationController()
+    with controller.region_telemetry():
+        pass
+    with controller.region_telemetry():
+        with controller.reservation(phase='cpu', required_bytes=100):
+            pass
+    assert controller.stats()['telemetry_errors'] == 0

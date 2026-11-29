@@ -1,67 +1,95 @@
 {
   "schema": "djinn-document-index-v1",
-  "purpose": "One machine-readable statement of which documents are authoritative. Four partly-superseding strategy memos appeared within 48 hours on 2026-08-16/17; an agent or reviewer opening any one of them could not tell where it sat. Enforced by tests/test_memo_citations_resolve.py.",
+  "purpose": "One current status and implementation plan, supported contracts, and required historical evidence. Historical documents never authorize work.",
   "status_vocabulary": {
-    "canonical": "Authoritative now. Amend in place; do not fork a new interpretation.",
-    "historical": "Part of the scientific record. Still true about what it recorded. Not authoritative on strategy.",
+    "canonical": "Current reading guide or implemented contract within its stated scope; follow current user instructions.",
+    "historical": "Preserved dated decisions, proposals or observations. May contain subsequently corrected interpretations; not current execution authority.",
     "superseded": "Its conclusions are replaced. Must carry a visible banner naming superseded_by. Never silently rewritten.",
     "evidence_only": "Reports one experiment. Authoritative on its own measurement, on nothing else."
   },
   "rules": [
-    "A document with status 'superseded' MUST name its successor in superseded_by and MUST carry a banner in its first 30 lines naming that successor.",
-    "New interpretations amend a canonical document rather than creating a sibling.",
-    "Reconciliation order is DJINN_INFRASTRUCTURE_INTEGRATION_DECISION_20260816.md section 14."
+    "A document with status 'superseded' MUST name its successor in superseded_by and carry that successor in its first 30 lines.",
+    "Current reading route: README.md, docs/DJINN_CURRENT_STATUS.md, docs/DJINN_IMPLEMENTATION_PLAN.md and deployment profiles. Follow the current user-selected task.",
+    "ASPLOS/NSDI master plans and old agent prompts retain historical decisions; their incomplete stages do not select new work.",
+    "Frozen claim/ABI records remain authoritative only about their own source, protocol and scope.",
+    "Cleanup does not qualify evidence. Preserve raw captures, failed gates and frozen source; exact removed-document recovery is recorded in docs/REPOSITORY_CLEANUP_20261003.md."
   ],
   "documents": [
     {
-      "path": "DJINN_INFRASTRUCTURE_INTEGRATION_DECISION_20260816.md",
+      "path": "DJINN_RESUBMISSION_MASTER_PLAN.md",
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
+    },
+    {
+      "path": "START_ASPLOS_AGENT.md",
       "status": "canonical",
-      "role": "Executive decision on system boundary, substrate, integration contracts, kill criteria, and reconciliation order. Its 2026-08-18 priority override and addendum section J make the OSDI-faithful, evidence-repaired ASPLOS GPU-disaggregation system the active program: retain and harden LazyTensor for a declared subset, close application/baseline/concurrency/evidence gaps, and submit or defer before new scheduler work. Guard-qualified PyTorch resource control, Ray integration, and multi-GPU placement remain the preserved post-ASPLOS program."
+      "role": "Current reading route, contract or reproduction guidance; follow the latest user-selected task.",
+      "authority_scope": "current ASPLOS handoff"
+    },
+    {
+      "path": "REPRODUCING.md",
+      "status": "canonical",
+      "role": "Current reading route, contract or reproduction guidance; follow the latest user-selected task.",
+      "authority_scope": "setup and reproduction, not research claims"
+    },
+    {
+      "path": "docs/archive/README.md",
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
+    },
+    {
+      "path": "DJINN_INFRASTRUCTURE_INTEGRATION_DECISION_20260816.md",
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "DJINN_TRANSACTIONAL_TENSOR_CONTINUATIONS_SCIENTIFIC_REVIEW_20260813.md",
-      "status": "canonical",
-      "role": "Scientific review: records H1/H3 unmet, defines H-TC1..H-TC4, the parking model, hostile schedules, and the section 5.1 defeater."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "DJINN_DESIGN_AND_RESEARCH_PLAN.md",
-      "status": "canonical",
-      "role": "Primary design and research plan. Its 2026-08-22 prospective architecture pointer adopts bounded location transparency through an exact eager frontend plus compiler-formed native regions over Tensor Process state; it does not reverse KILL_EFFECTS_NOVELTY or NO_DEFENSIBLE_ASPLOS_CORE. No effect scheduler, physical deployment, or manuscript is authorized before the new semantic, compiler and equal-information gates pass."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "DJINN_TENSOR_PROCESS_ARCHITECTURE_V1.md",
-      "status": "canonical",
-      "role": "Prospective Tensor Process architecture after the PyTorch interception audit and Sprite review. Defines bounded transparency, stable process/storage identity, exact eager and compiled-region planes, state treatment, relocation boundaries, existing-code disposition, implementation order and falsification gates. It is a design hypothesis, not an experimental result, positive paper claim, or submission authorization."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "ASPLOS_PAPER_SKELETON.md",
-      "status": "canonical",
-      "role": "Active ASPLOS'27 paper plan and current-evidence firewall. Its 2026-08-21 amendment records that automatic compiler effects are not a contribution and that the salvage inventory returned NO_DEFENSIBLE_ASPLOS_CORE. Tensor Process remains architecture; AdaBN remains a mutation/isolation fixture. Preserve and disclose the official OSDI administrative disposition. This file is not a submit authorization."
-    },
-    {
-      "path": "ASPLOS_SUBMISSION_PROGRAM_20260821.md",
-      "status": "canonical",
-      "role": "Submission-program ordering after the 2026-08-21 effects kill. Records KILL_EFFECTS_NOVELTY and NO_DEFENSIBLE_ASPLOS_CORE. Does not authorize two-host, an effect scheduler, or a manuscript."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_osdi_salvage_inventory_schema_v1.md",
-      "status": "canonical",
-      "role": "Frozen scoring schema for OSDI salvage. Frozen before claim evaluation. Not a paper result and not an authorization to implement, measure, or submit."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_osdi_salvage_inventory_v1.md",
-      "status": "canonical",
-      "role": "Filled OSDI salvage matrix and the 2026-08-21 decision NO_DEFENSIBLE_ASPLOS_CORE. No ASPLOS submission from this tree until a new schema and core exist. Not a paper result."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_tensor_process_effect_opportunity_census_protocol_v1_2.md",
-      "status": "canonical",
-      "role": "Frozen v1.2 census gate for compiler-derived writable-set opportunity. Investment-kill rules; not a catalog of applications."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_tensor_process_effect_opportunity_census_frame_freeze_v1.md",
-      "status": "canonical",
-      "role": "Prospectively frozen torchvision catalog and uniform transaction map (deaafaa) before the draw."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_tensor_process_effect_opportunity_census_results_v1.md",
@@ -75,48 +103,45 @@
     },
     {
       "path": "DJINN_GPU_DISAGGREGATION_RESEARCH_NEXT_SESSION_20260817.md",
-      "status": "canonical",
-      "role": "Historical execution prompt whose 2026-08-20 two-host instruction is overridden by the 2026-08-21 banner: KILL_EFFECTS_NOVELTY and NO_DEFENSIBLE_ASPLOS_CORE. Do not paste it as a license to run two-host, an effect scheduler, or paper assembly. DJINN_DESIGN_AND_RESEARCH_PLAN.md is strategy authority after that date. Ring, SRG, inherited density, multi-GPU and Ray-replacement claims remain forbidden."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "ASPLOS_NEXT_SESSION.md",
       "status": "historical",
-      "role": "Protected A40/ASPLOS campaign handoff retained because later provenance records cite and hash it. It is not a current research prompt."
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
     },
     {
       "path": "DJINN_STRONG_SCIENCE_NEXT_SESSION_20260815.md",
       "status": "historical",
-      "role": "Completed evidence-hardening campaign prompt retained with its ledger and protected-file hashes. It is not a current research prompt."
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
     },
     {
       "path": "DJINN_TRANSACTIONAL_TENSOR_CONTINUATIONS_NEXT_SESSION.md",
       "status": "historical",
-      "role": "Transactional-continuation campaign handoff retained as provenance for the frozen ABI and later reviews. Its strategy is not current."
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
     },
     {
       "path": "NSDI_UNBLOCK_NEXT_SESSION.md",
       "status": "historical",
-      "role": "Historical NSDI dependency-audit handoff retained because strategy and provenance records cite it. It does not authorize a Ray replacement or cluster-manager implementation."
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
     },
     {
       "path": "DJINN_CONTINUATION_API_FROZEN_V1.md",
-      "status": "canonical",
-      "role": "The frozen continuation ABI and its declared limits. Version table checked against the implementation by tests/test_frozen_record_matches_implementation.py."
-    },
-    {
-      "path": "DJINN_STORAGEGRAPH_ITEMS_1_TO_5_CHECKPOINT_20260820.md",
-      "status": "canonical",
-      "role": "Self-contained checkpoint for the five bounded StorageGraph objectives. Its 2026-08-21 banner records that the remaining derive-effects hypothesis failed the census (KILL_EFFECTS_NOVELTY). The file remains evidence of local transaction mechanism, not an ASPLOS core."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
     },
     {
       "path": "DJINN_THESIS_EVALUATION_20260817.md",
-      "status": "canonical",
-      "role": "Current thesis status against H-TC1..H-TC4, with the correction log."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "docs/CLAIM_LEDGER.json",
-      "status": "canonical",
-      "role": "Machine-readable statement of what each measured claim may say, with the G4 subcondition/overall distinction. Enforced by tests/test_claim_ledger_gate.py; a summary that promotes a subcondition into an overall verdict fails the build."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
     },
     {
       "path": "DIRECTION_MEMO.md",
@@ -132,18 +157,21 @@
     },
     {
       "path": "experiments/djinn_g4_ray_substitution_accounting_v2.md",
-      "status": "canonical",
-      "role": "The frozen G4 comparative accounting protocol: guarantee matrix, five-figure code accounting, performance as a separate endpoint, and the cross-workload aggregation rule. Frozen before any line of Arm R existed."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/djinn_post_g4_direction_screen_v1.md",
-      "status": "canonical",
-      "role": "Research-option screen after G4: bounded decoding, the negative-result study, and five OSDI-derived mechanisms, each with a strongest baseline and prospective kill criteria. Adopts nothing and may not be cited as evidence. The later design-plan section 0.3 adds a distinct prerequisite question—guard-qualified contract feasibility and node-local compile-policy/admission value—without weakening this screen's placement/resource gates."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/djinn_phase1_census_v1.md",
-      "status": "canonical",
-      "role": "Prospectively frozen Phase 1 application-census protocol. Its sealed result found insufficient population for the continuation/lifecycle thesis: K2, K3, K4's missing-joint-distribution alternative, and K7 fired. It did not evaluate the later guard-qualified semantic-resource-control mechanism and supplies no evidence for that mechanism."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_lazytensor_alias_mutation_root_cause_v1.md",
@@ -152,13 +180,15 @@
     },
     {
       "path": "experiments/asplos_post_hlt1_osdi_mechanism_audit_v1.md",
-      "status": "canonical",
-      "role": "Post-H-LT1 mechanism-selection gate for the original OSDI direction. Finds no current causal ASPLOS winner and permits only a bounded M0 feasibility audit of generic PyTorch weight-residency control before any new performance campaign."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_tensor_process_contract_r1_v0.md",
-      "status": "canonical",
-      "role": "R1 Tensor Process contract and implementation audit. Freezes the cross-layer identities, lifecycle, transaction guarantee and Unknown policy; provides an executable reference model; maps existing components and gaps; and authorizes only R2 analytical mechanism selection, not runtime or performance work."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_tensor_process_r2_action_selection_v1.md",
@@ -168,8 +198,9 @@
     },
     {
       "path": "experiments/asplos_tensor_process_r2_action_selection_v2.md",
-      "status": "canonical",
-      "role": "Current R2 action record. The corrected population opportunity passes, but operator gate O returns DEFER_O. S is not run, no action is selected for R3, and no ring, scheduler or comparative campaign is authorized."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_r2_residency_population_protocol_v1.md",
@@ -198,8 +229,9 @@
     },
     {
       "path": "experiments/asplos_r2_residency_population_results_v2.md",
-      "status": "canonical",
-      "role": "Corrected formal R2 population result. PASS_P: 12/18 qualify through public-module phase locality across nine non-diffusion domains and six maintainers; Q1 and Q3 are zero. This authorizes only operator and semantic gates, not a Djinn mechanism or implementation."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_r2_operator_evidence_protocol_v1.md",
@@ -213,18 +245,21 @@
     },
     {
       "path": "experiments/asplos_r2_operator_interview_protocol_v1.md",
-      "status": "canonical",
-      "role": "Prepared, inactive protocol for independently reopening operator gate O. It freezes eligibility, neutral questions, two-coder evidence rules, ethics/consent obligations, the existing six-report/three-organization threshold and the stronger phase-relevance condition. It does not authorize interviews, S or implementation by itself."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_r2_operator_evidence_reopening_protocol_v2.md",
-      "status": "canonical",
-      "role": "Prospectively freezes structured coding of late-discovered Alibaba production diffusion traces, a Roboflow production cache-churn incident and SwiftDiffusion under the unchanged v1 reopening thresholds. It can authorize only semantic gate S, never implementation directly."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_r2_operator_evidence_reopening_results_v2.md",
-      "status": "canonical",
-      "role": "Current operator-evidence decision: PASS_O_PHASE from one qualifying Alibaba public trace and two phase-relevant units across Alibaba and Roboflow. This authorizes semantic gate S only; R3 and performance work remain unauthorized."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_r2_semantic_differential_protocol_v1.md",
@@ -240,28 +275,33 @@
     },
     {
       "path": "experiments/asplos_r2_semantic_differential_protocol_v1_1.md",
-      "status": "canonical",
-      "role": "Corrected semantic protocol requiring positive evidence before a field may be coded irrelevant."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_r2_semantic_differential_results_v1_1.md",
-      "status": "canonical",
-      "role": "Current semantic-gate result: INDETERMINATE_S_EVIDENCE. Artifact identity is explicitly matched, while natural storage/effect/guard relevance is unavailable; R3-R6 remain unauthorized."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_semantic_telemetry_implementation_plan_v1.md",
-      "status": "canonical",
-      "role": "Prospectively frozen implementation plan for a research-only semantic evidence instrument. It authorizes immutable observation records, a pure counterfactual controller and adversarial gates, but no scheduler, ring, R3 mechanism or performance campaign."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_semantic_telemetry_implementation_results_v1.md",
-      "status": "canonical",
-      "role": "Implementation result for the sealed semantic telemetry instrument. The observation/counterfactual boundary is adversarially tested, but no natural operator trace was collected; semantic gate S remains INDETERMINATE_S_EVIDENCE and R3-R6 remain unauthorized."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_semantic_telemetry_natural_observation_protocol_v1.md",
-      "status": "canonical",
-      "role": "Prospectively frozen acquisition protocol for independently attested natural semantic observations in exactly the Alibaba and Roboflow operator units. Public trace coverage cannot substitute for operator instrumentation."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_semantic_telemetry_natural_observation_results_v1.md",
@@ -270,13 +310,15 @@
     },
     {
       "path": "experiments/asplos_semantic_telemetry_operator_handoff_v1.md",
-      "status": "canonical",
-      "role": "Minimal external-operator integration and privacy handoff for collecting one independently attested natural semantic decision event with the bounded recorder. It does not authorize R3."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_semantic_operator_package_plan_v1.md",
-      "status": "canonical",
-      "role": "Frozen requirements for the portable detached-attestation envelope, identity-bound semantic helpers and permanently synthetic local rehearsal. Package completion cannot close S."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_semantic_operator_package_results_v1.md",
@@ -285,13 +327,15 @@
     },
     {
       "path": "experiments/asplos_semantic_operator_outreach_v1.md",
-      "status": "canonical",
-      "role": "Unsent Alibaba and Roboflow collaboration drafts plus the minimal attachment checklist. External access would strengthen future external validity but is no longer on the controlled-public ASPLOS branch's critical path."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_public_trace_controlled_deployment_plan_v1.md",
-      "status": "canonical",
-      "role": "Historical controlled-public ASPLOS execution plan from 2026-08-20. Two-host and semantic-action ablations in this file are not authorized after KILL_EFFECTS_NOVELTY / NO_DEFENSIBLE_ASPLOS_CORE. It remains a plan, not a measured result."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_gentd26_path2_opportunity_protocol_v1.md",
@@ -305,8 +349,9 @@
     },
     {
       "path": "experiments/asplos_storage_graph_m0_protocol_v1_1.md",
-      "status": "canonical",
-      "role": "Frozen bounded StorageGraph M0 protocol. It admits shape/layout/alias/scalar-specialized registered ATen graphs with explicit no-external-effects certification and requires exact P1-P3 values, topology, versions, fencing, replay, atomic Djinn-state publication and fail-closed plants over CPU/A40 loopback TCP. It does not claim arbitrary Python, crash durability, physical remote execution or performance."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_storage_graph_m0_results_v1_1.md",
@@ -315,8 +360,9 @@
     },
     {
       "path": "experiments/asplos_guard_qualified_storagegraph_protocol_v1.md",
-      "status": "canonical",
-      "role": "Prospectively frozen bounded integration protocol for capturing unchanged P1-P3 callables into guarded StorageGraph execution, testing storage-aware admission against shape/profile and equal-information controls, and diagnosing persistent TCP without making a physical-network claim."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_guard_qualified_storagegraph_results_v1.md",
@@ -325,8 +371,9 @@
     },
     {
       "path": "experiments/asplos_storage_native_publication_protocol_v1.md",
-      "status": "canonical",
-      "role": "Prospectively frozen protocol for live unique-storage publication: automatic captured-ATen write closure, write-local staging/hashing, content-bound authority, failure-atomic receipts, explicit materialization and predeclared CPU/A40 performance thresholds."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_storage_native_publication_results_v1.md",
@@ -335,8 +382,9 @@
     },
     {
       "path": "experiments/lt/ray_trace_baseline_acceptance_protocol_v1_1.md",
-      "status": "canonical",
-      "role": "Frozen strongest equal-information Ray/PyTorch actor-memory baseline protocol. It binds exact program/input/alias/handle/component/config identity, staged publication, storage-group versions, fencing, replay, bounded cache and a trusted bounded synchronous program contract; physical two-host and trace rows remain mandatory for overall acceptance."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_ray_trace_baseline_results_v1_1.md",
@@ -351,13 +399,15 @@
     },
     {
       "path": "experiments/asplos_semantic_effect_batching_protocol_v1_1.md",
-      "status": "canonical",
-      "role": "Frozen H-SEB confirmatory correction. It requires request-private scatter for every output, observed no-effect evidence for refusals, and a separately implemented explicit classifier before a corrected aggregate may be read. It authorizes no server or performance work."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/asplos_semantic_effect_batching_results_v1_1.md",
-      "status": "canonical",
-      "role": "Corrected H-SEB local result: PASS_SE, FAIL_B_COVERAGE, OBSERVED_D and BASELINE_MATCHES_D. Storage/effect semantics are representable and safety-relevant, but P3 transform coverage and explicit substitution stop batching integration for the current submission."
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction.",
+      "recorded_status": "canonical"
     },
     {
       "path": "experiments/djinn_g4_ray_substitution_accounting_v1.md",
@@ -367,8 +417,8 @@
     },
     {
       "path": "docs/0_OVERVIEW.md",
-      "status": "historical",
-      "role": "OSDI-era system description (v2.3.20, Dec 2025). Its performance table and 'OSDI-Ready Production' status are not current claims."
+      "status": "canonical",
+      "role": "Short navigation entry retained for existing citations; current facts and work live in status/implementation plan."
     },
     {
       "path": "DJINN_G4_RAY_SUBSTITUTION_RESULTS.md",
@@ -389,6 +439,82 @@
       "path": "DJINN_ADAPTER_COST_RESULTS_V1.md",
       "status": "evidence_only",
       "role": "Contract-facing adapter SLOC. Numerator only; H-TC1's comparative threshold needs the Ray baseline."
+    },
+    {
+      "path": "artifacts/remaining_work_20260914/AUDIT_RESULTS.md",
+      "status": "evidence_only",
+      "role": "Completed selected local result report with source-specific CPU/GPU gates, preserved failures, final containment and remaining strategic lifecycle gaps. Not blanket runtime qualification."
+    },
+    {
+      "path": "artifacts/remaining_work_20260914/TARGET_PREPARATION.md",
+      "status": "historical",
+      "role": "Historical evidence/protocol record; not current execution authority. Retained for citations, regression checks or reproduction."
+    },
+    {
+      "path": "README.md",
+      "status": "canonical",
+      "role": "Current reading route, contract or reproduction guidance; follow the latest user-selected task."
+    },
+    {
+      "path": "docs/CONSOLIDATED_PROFILES_20260922.md",
+      "status": "canonical",
+      "role": "Current reading route, contract or reproduction guidance; follow the latest user-selected task."
+    },
+    {
+      "path": "docs/DJINN_CURRENT_STATUS.md",
+      "status": "canonical",
+      "role": "Current reading route, contract or reproduction guidance; follow the latest user-selected task."
+    },
+    {
+      "path": "docs/REPOSITORY_CLEANUP_20261003.md",
+      "status": "canonical",
+      "role": "Current reading route, contract or reproduction guidance; follow the latest user-selected task."
+    },
+    {
+      "path": "docs/DJINN_IMPLEMENTATION_PLAN.md",
+      "status": "canonical",
+      "role": "Sole current engineering work plan; source-bound R/G tasks, gates and rollback."
+    },
+    {
+      "path": "docs/REGION_TEMPORARY_BUDGET_20260922.md",
+      "status": "canonical",
+      "role": "Implemented optional read-only temporary allowance contract."
+    },
+    {
+      "path": "docs/REMOTE_TENSOR_PHASE_TRANSACTION_20260919.md",
+      "status": "canonical",
+      "role": "Implemented phase publication, placement and completion contract."
+    },
+    {
+      "path": "docs/REQUEST_LEASE_LIFETIME_DECISION_20260914.md",
+      "status": "canonical",
+      "role": "Request/lease lifetime invariants retained as contract provenance."
+    },
+    {
+      "path": "docs/H100_ENVIRONMENT.md",
+      "status": "canonical",
+      "role": "Separate optional H100 replay environment; does not select acquisition."
+    },
+    {
+      "path": "docs/H100_FIRST_REPLAY.md",
+      "status": "canonical",
+      "role": "Separate bounded H100 replay runbook; not current work authorization."
     }
-  ]
+  ],
+  "updated_at": "2026-10-28",
+  "current_program": {
+    "name": "Bounded audit repairs completed; research expansion remains separately paused",
+    "entry_point": "START_ASPLOS_AGENT.md",
+    "research_authority": "docs/DJINN_CURRENT_STATUS.md",
+    "implementation_specification": "docs/CONSOLIDATED_PROFILES_20260922.md",
+    "implementation_design": "docs/DJINN_INTEGRATED_RUNTIME_DESIGN_20260926.md",
+    "archive_map": "docs/REPOSITORY_CLEANUP_20261003.md",
+    "qualification_scope": "October28 clean430CPU, installedCPU-onlyclient, source13CUDA, additional5phase,13memcheck,2racecheck and2synccheck on A40. See docs/DJINN_CURRENT_STATUS.md and private dated manifests; historical results retain their own source.",
+    "rules": [
+      "Current user instructions prevail; preserve pre-existing dirty work.",
+      "Historical master plans do not automatically select new application, hardware or runtime work.",
+      "Use source-frozen reports for measured claims; the working tree is not identified by HEAD alone."
+    ]
+  },
+  "cleanup_recovery": "docs/REPOSITORY_CLEANUP_20261003.md"
 }

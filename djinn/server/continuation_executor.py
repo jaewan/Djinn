@@ -8,7 +8,7 @@ holds references to store members, never a second tensor backing/placement path.
 No inference about arbitrary operator effects, captured Python frames or KV.
 """
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import threading
 import uuid
@@ -18,6 +18,10 @@ import torch
 import transformers
 
 from .continuation_contract import SCHEMA, ContinuationError, validate_handle, validate_request
+
+
+class _PrefixBoundaryReached(Exception):
+    """Private control signal raised after the requested block has completed."""
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,9 @@ class Record:
     tree: dict
     versions: dict
     tensor_bytes: int
+    pending_publication: dict = field(default_factory=dict, repr=False)
+    publication_complete: bool = False
+    publication_lease: object = field(default=None, repr=False)
 
 
 class SuffixAdapter:
@@ -76,8 +83,15 @@ class SuffixAdapter:
         if (getattr(model, 'model_parallel', False) or (self.ring is None and any(
                 p.device != self.device or p.dtype != self.dtype for p in model.parameters()))):
             raise ContinuationError('single-device, uniform-precision model required')
+        # Hash the complete serialized configuration on every operation.  The
+        # default diff form reconstructs two default configurations each time;
+        # the full form avoids that work and detects changes to all serialized
+        # fields, including fields omitted from a default-relative diff.  This
+        # is deliberately not cached by model identity: live config mutation
+        # must invalidate previously captured continuations.
         self.signature = (kind, type(model).__name__, len(self.blocks), str(self.dtype),
-                          str(self.device), hashlib.sha256(model.config.to_json_string().encode()).hexdigest())
+                          str(self.device), hashlib.sha256(
+                              model.config.to_json_string(use_diff=False).encode()).hexdigest())
         self.last_region = None
 
     def region_modules(self, cut=None):
@@ -141,6 +155,21 @@ class SuffixAdapter:
         with self.region():
             return self.model(**inputs, use_cache=False, return_dict=True)
 
+    def validate_donor_prefix(self, inputs):
+        """Qualify the narrow contract before any checkpoint backing is created."""
+        from .continuation_prefix import validate
+        return validate(self, inputs)
+
+    def donor_prefix(self, inputs, cut):
+        """Run the qualified embedding and blocks through ``cut``.
+
+        The caller installs the ordinary capture hook and owns completion.
+        This is deliberately separate from a full Hugging Face forward and
+        does not run final normalization, projection, or later blocks.
+        """
+        from .continuation_prefix import execute
+        execute(self, inputs, cut)
+
     def suffix(self, cut, working, *, last_token_only=False):
         hidden = working["hidden"]
         expected = set(range(cut + 1, len(self.blocks)))
@@ -201,28 +230,47 @@ class ContinuationExecutor:
             raise ContinuationError("missing/released checkpoint")
         if record.owner != owner:
             raise ContinuationError("foreign checkpoint")
+        if not record.publication_complete:
+            raise ContinuationError('checkpoint producer completion is pending')
+        manager = self.store._session_manager
+        if manager is not None:
+            with manager.lock:
+                if manager.sessions.get(owner) is not record.publication_lease:
+                    raise ContinuationError('checkpoint belongs to an older session incarnation')
         if (record.fingerprint != fingerprint or record.model() is not adapter.model
                 or record.signature != adapter.signature or record.role != role):
             raise ContinuationError("model, adapter, context or role mismatch")
         return record
 
     @torch.no_grad()
-    def execute(self, model, inputs, *, owner, fingerprint, request):
+    def execute(self, model, inputs, *, owner, fingerprint, request,
+                defer_completion=False, request_hold=None):
+        """Execute one continuation operation inside the caller's GPU guard.
+
+        Standalone captures return ready handles. ``defer_completion`` is an
+        internal producer mode: the caller must retain that guard and finalize
+        or abort the capture before exposing a handle or permitting park/close.
+        Pending records are not store execution borrows.
+        """
         request = validate_request(request)
         if not isinstance(owner, str) or not owner or not isinstance(fingerprint, str) or not fingerprint:
             raise ContinuationError("owner session and registered model identity required")
         adapter = SuffixAdapter(model)
-        with self._lock:
+        with self.store.request_scope(request_hold), self._lock:
             if request['op'] in {'capture_heads', 'resume_heads'}:
                 from .head_continuation import capture_heads, resume_heads
                 if request['op'] == 'capture_heads':
-                    return capture_heads(self, adapter, inputs, owner, fingerprint, request)
+                    result = capture_heads(self, adapter, inputs, owner, fingerprint, request)
+                    self._prepare_capture_publication(owner, result[1]['handle'], defer_completion)
+                    return result
                 return resume_heads(self, adapter, inputs, owner, fingerprint, request)
             if request["op"] == "forward":
                 output = adapter.forward(inputs)
                 return output, {"schema": SCHEMA, "op": "forward", "execution_region": adapter.last_region}
             if request["op"] == "capture":
-                return self._capture(adapter, inputs, owner, fingerprint, request)
+                result = self._capture(adapter, inputs, owner, fingerprint, request)
+                self._prepare_capture_publication(owner, result[1]['handle'], defer_completion)
+                return result
             if inputs:
                 raise ContinuationError("resume consumes worker checkpoint, not replacement inputs")
             record = self._get(owner, request["handle"], fingerprint, adapter, "recipient")
@@ -255,10 +303,58 @@ class ContinuationExecutor:
                             "execution_region": adapter.last_region,
                             "lifecycle": self.lifecycle('resume')}
 
+    def _prepare_capture_publication(self, owner, handle, defer_completion):
+        """Stage all backing first; a capture has one completion boundary."""
+        from .state_publication import StateCompletion
+        record = self._records[validate_handle(handle)]
+        try:
+            record.pending_publication = {
+                sid: self.store.prepare_completed_publication(state_id=sid, session_id=owner)
+                for sid in record.versions}
+            leases = [identity.lease for identity, _ in record.pending_publication.values()]
+            record.publication_lease = leases[0] if leases else None
+            if any(lease is not record.publication_lease for lease in leases):
+                raise ContinuationError('capture spans different session incarnations')
+            if self.store.device.type == 'cpu':
+                self.finalize_capture(owner, handle, StateCompletion.cpu())
+            elif not defer_completion:
+                # Standalone direct callers keep a ready-to-resume handle. The
+                # shipped executor defers and lends its existing joined event.
+                event = torch.cuda.Event()
+                event.record(torch.cuda.current_stream(self.store.device))
+                event.synchronize()
+                self.finalize_capture(owner, handle,
+                    StateCompletion.from_event(event, self.store.device))
+        except BaseException:
+            self.abort_capture(owner, handle)
+            raise
+
+    def finalize_capture(self, owner, handle, completion, *, request_hold=None):
+        """Consume common completion receipts before exposing a capture handle.
+
+        The producer calls this after its existing forward/materialization join.
+        No GPU synchronization is added; no tensor owner survives in metadata.
+        """
+        with self.store.request_scope(request_hold), self._lock:
+            record = self._records.get(validate_handle(handle))
+            if record is None or record.owner != owner:
+                raise ContinuationError('missing/foreign pending checkpoint')
+            if record.publication_complete:
+                return
+            if not record.pending_publication or set(record.pending_publication) != set(record.versions):
+                raise ContinuationError('checkpoint publication was not fully staged')
+            for prepared in record.pending_publication.values():
+                self.store.complete_prepared_publication(prepared, completion)
+            record.publication_complete = True
+            record.pending_publication.clear()
+
     def _capture(self, adapter, inputs, owner, fingerprint, request):
         cut, role = request["cut"], request["role"]
         if not 0 <= cut < len(adapter.blocks):
             raise ContinuationError("cut outside supported blocks")
+        handle_only = request.get('output') == 'handle_only'
+        use_prefix = adapter.validate_donor_prefix(inputs) if handle_only else False
+        stop_token = object()
         key = uuid.uuid4().hex
         versions, memo, tree = {}, {}, {"context": {}}
         byte_count = 0
@@ -291,6 +387,8 @@ class ContinuationExecutor:
             if hidden.ndim != 3 or hidden.shape[0] != 1:
                 raise ContinuationError("invalid checkpoint shape")
             tree["hidden"] = encode(hidden[:, -1:, :] if role == "donor" else hidden)
+            if use_prefix:
+                raise _PrefixBoundaryReached(stop_token)
 
         def context_hook(index):
             def observe(_module, args, kwargs):
@@ -306,7 +404,21 @@ class ContinuationExecutor:
                     for index in range(cut + 1, len(adapter.blocks)):
                         hooks.callback(adapter.blocks[index].register_forward_pre_hook(
                             context_hook(index), with_kwargs=True).remove)
-                output = adapter.forward(inputs)
+                if use_prefix:
+                    try:
+                        adapter.donor_prefix(inputs, cut)
+                    except _PrefixBoundaryReached as stop:
+                        if len(stop.args) != 1 or stop.args[0] is not stop_token:
+                            raise
+                    else:
+                        raise ContinuationError('qualified prefix did not stop at its boundary')
+                    output = None
+                else:
+                    output = adapter.forward(inputs)
+                    if handle_only:
+                        # Same public contract, full execution: useful for
+                        # rollback and a matched performance ablation.
+                        output = None
             if "hidden" not in tree or (role == "recipient" and set(tree["context"]) != set(range(cut + 1, len(adapter.blocks)))):
                 raise ContinuationError("incomplete checkpoint")
             self._records[key] = Record(owner, fingerprint, weakref.ref(adapter.model), adapter.signature,
@@ -315,6 +427,12 @@ class ContinuationExecutor:
             for state_id in versions:
                 self.store.release(state_id=state_id, session_id=owner)
             raise
+        finally:
+            # Recursive encode closes over itself and memo. Without clearing
+            # these temporary source owners, that cycle retains CUDA backing
+            # until cyclic GC, even after the stored checkpoint parks/closes.
+            # Hooks are removed above; the store owns independent copies.
+            memo.clear()
         return output, {"schema": SCHEMA, "op": "capture", "handle": {"schema": SCHEMA, "id": key},
                         "role": role, "cut": cut, "tensor_bytes": byte_count, "members": len(versions),
                         "use_cache": False, "immutable": True,

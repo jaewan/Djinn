@@ -137,17 +137,23 @@ def prepare(out):
     try:
         frozen = protocol()
         write_json(out / 'protocol.json', frozen)
-        cache = Path(os.environ.get('HF_HUB_CACHE', '/home/anna_yoon/.cache/huggingface/hub'))
-        revision = cache / 'models--gpt2' / 'snapshots' / frozen['revision']
+        from huggingface_hub.constants import HF_HUB_CACHE
+        cache = Path(os.environ.get('HF_HUB_CACHE', HF_HUB_CACHE)).expanduser().resolve()
+        revision = cache / ('models--' + frozen['model_id'].replace('/', '--')) / 'snapshots' / frozen['revision']
         files = []
-        for name in ('config.json', 'model.safetensors'):
+        index = revision / 'model.safetensors.index.json'
+        weights = (sorted(set(json.loads(index.read_text())['weight_map'].values()))
+                   if index.is_file() else ['model.safetensors'])
+        for name in ['config.json', *(['model.safetensors.index.json'] if index.is_file() else []), *weights]:
             path = revision / name
             if not path.is_file():
                 raise FileNotFoundError(path)
             files.append({'name': name, 'path': str(path), 'resolved': str(path.resolve()),
                           'bytes': path.stat().st_size, 'sha256': digest(path)})
         config = json.loads((revision / 'config.json').read_text())
-        if config['model_type'] != 'gpt2' or config.get('vocab_size') != 50257:
+        expected_type = {'gpt2': 'gpt2', 'microsoft/phi-2': 'phi',
+                         'meta-llama/Llama-2-7b-hf': 'llama'}[frozen['model_id']]
+        if config['model_type'] != expected_type or config.get('vocab_size') != frozen['logits_shape'][-1]:
             raise ValueError('cached config geometry differs')
         result.update(ready=True, checkpoint=files, cuda_imported='torch.cuda' in sys.modules,
                       gpu_qualification=False)
@@ -410,8 +416,8 @@ async def drive_client(out, frozen, *, manager, model, close_session, torch,
                        logits_shape=list(output.shape), logits_dtype=str(output.dtype))
             row['close_start_ns'] = time.monotonic_ns()
             if row['returned_owner'] and row['returned_owner'] != owner:
-                row['unexpected_owner_close'] = await close_session(row['returned_owner'])
-            row['close'] = await close_session(owner)
+                row['unexpected_owner_close'] = await close_session(row['returned_owner'], epoch=row['hints']['epoch'])
+            row['close'] = await close_session(owner, epoch=row['hints']['epoch'])
             row['close_end_ns'] = time.monotonic_ns()
             row['close_success'] = (row['close'].get('status') == 'success'
                                     and row['close'].get('session_id') == owner)
@@ -435,6 +441,15 @@ async def drive_client(out, frozen, *, manager, model, close_session, torch,
     finally:
         write_json(out / 'result.json', result)
     return 0 if result['completed'] else 2
+
+
+def decode_received_response(payload):
+    """Use the validated owned receiver result without another payload copy."""
+    from djinn.wire.owned_response import OwnedModelResponse
+    from djinn.core.model_execution_serializer import ModelExecutionSerializer
+    if isinstance(payload, OwnedModelResponse):
+        return payload.result, payload.metrics, payload.status, payload.message
+    return ModelExecutionSerializer.deserialize_execute_response(payload)
 
 
 async def client(out):
@@ -467,7 +482,7 @@ async def client(out):
     try:
         return await drive_client(out, frozen, manager=manager, model=model,
             close_session=djinn.close_session_async, torch=torch, capture_replies=replies,
-            decode_response=ModelExecutionSerializer.deserialize_execute_response)
+            decode_response=decode_received_response)
     finally:
         coordinator._send_tcp_request = original
         write_json(out / 'stop.request', {'reason': 'client_finished'})
