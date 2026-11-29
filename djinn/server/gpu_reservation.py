@@ -126,6 +126,15 @@ class GpuReservationController:
             "decode": default_workspace,
             "unknown": default_workspace,
         }
+        # Shape-bucketed transient workspace: (phase, token bucket, context
+        # bucket) -> high-water of measured peak minus the step's persistent
+        # KV allocation. A 16-token delta is no longer charged a 2k prefill's
+        # workspace, and KV growth is reserved exactly, not learned.
+        self._bucketed: Dict[tuple, int] = {}
+        # Sessions whose KV is on the device: session -> (last prefill tokens,
+        # context tokens). Persistent admissions keep room for the largest
+        # next-step workspace among them (steps are serialized by the guard).
+        self._resident_sessions: Dict[str, tuple] = {}
         self._lock = threading.Lock()
         self._telemetry_local = threading.local()
         self._admitted = 0
@@ -162,6 +171,81 @@ class GpuReservationController:
                 key, self._workspace_highwater["unknown"]
             )
 
+    @staticmethod
+    def _bucket(value) -> int:
+        value = max(1, int(value or 1))
+        return 1 << (value - 1).bit_length()
+
+    def workspace_estimate(self, phase: Optional[str], tokens: Optional[int] = None,
+                           context: Optional[int] = None) -> int:
+        """Transient workspace for a step of this shape (bytes).
+
+        Exact bucket if observed; otherwise the tightest observed bucket that
+        dominates this shape (larger or equal in both dimensions); otherwise the
+        phase-wide high-water (conservative, the previous behaviour).
+        """
+        key = self.normalize_phase(phase)
+        if tokens is None:
+            return self.workspace_bytes(phase)
+        tb, cb = self._bucket(tokens), self._bucket(context)
+        with self._lock:
+            exact = self._bucketed.get((key, tb, cb))
+            if exact is not None:
+                return exact
+            dominating = [v for (k, t, c), v in self._bucketed.items()
+                          if k == key and t >= tb and c >= cb]
+            if dominating:
+                return min(dominating)
+            return self._workspace_highwater.get(key, self._workspace_highwater["unknown"])
+
+    def observe_workspace_shape(self, phase: Optional[str], tokens: int, context: int,
+                                transient_bytes: int) -> None:
+        key = self.normalize_phase(phase)
+        if key == "restore":
+            return
+        measured = max(0, int(transient_bytes))
+        bucket = (key, self._bucket(tokens), self._bucket(context))
+        with self._lock:
+            if measured > self._bucketed.get(bucket, -1):
+                self._bucketed[bucket] = measured
+            if measured > self._workspace_highwater.get(key, 0):
+                self._workspace_highwater[key] = measured
+
+    def note_session_step(self, session_id: Optional[str], phase: Optional[str],
+                          tokens: int, context: int) -> None:
+        """The session's KV is on the device after a step of this shape."""
+        if not session_id:
+            return
+        with self._lock:
+            last_prefill = self._resident_sessions.get(session_id, (1, 0))[0]
+            if self.normalize_phase(phase) == "prefill":
+                last_prefill = max(1, int(tokens))
+            self._resident_sessions[session_id] = (last_prefill, int(context))
+
+    def note_session_resident(self, session_id: str, context: int) -> None:
+        with self._lock:
+            last_prefill = self._resident_sessions.get(session_id, (1, 0))[0]
+            self._resident_sessions[session_id] = (last_prefill, int(context))
+
+    def session_released(self, session_id: Optional[str]) -> None:
+        """The session's KV left the device (parked or closed)."""
+        if session_id:
+            with self._lock:
+                self._resident_sessions.pop(session_id, None)
+
+    def turn_workspace(self, session_id: Optional[str], context: Optional[int] = None) -> int:
+        """Largest transient this session's next step may need."""
+        with self._lock:
+            last_prefill, ctx = self._resident_sessions.get(session_id, (1, context or 0))
+        ctx = ctx if context is None else context
+        return max(self.workspace_estimate("decode", 1, ctx),
+                   self.workspace_estimate("prefill", last_prefill, ctx))
+
+    def max_active_turn_workspace(self, exclude: Optional[str] = None) -> int:
+        with self._lock:
+            sessions = [(sid, v) for sid, v in self._resident_sessions.items() if sid != exclude]
+        return max((self.turn_workspace(sid, ctx) for sid, (_, ctx) in sessions), default=0)
+
     def observe_workspace(self, phase: Optional[str], measured_bytes: int) -> None:
         key = self.normalize_phase(phase)
         measured = max(0, int(measured_bytes))
@@ -181,10 +265,24 @@ class GpuReservationController:
         phase: str,
         required_bytes: Optional[int] = None,
         device: int = 0,
+        persistent_bytes: int = 0,
+        session_id: Optional[str] = None,
+        own_turn_workspace: int = 0,
     ) -> Iterator[ReservationSample]:
+        """Admit an operation needing ``required_bytes`` transient plus
+        ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
+
+        A persistent admission must leave room for the margin plus the largest
+        next-step workspace among sessions already on the device (and this
+        session's own), so no admitted session is starved mid-turn.
+        """
         if required_bytes is None:
             required_bytes = self.workspace_bytes(phase)
-        required = max(0, int(required_bytes))
+        persistent = max(0, int(persistent_bytes))
+        required = max(0, int(required_bytes)) + persistent
+        headroom = 0
+        if persistent:
+            headroom = max(int(own_turn_workspace), self.max_active_turn_workspace(exclude=session_id))
 
         if not torch.cuda.is_available():
             sample = ReservationSample(phase, required, 0, 0)
@@ -192,7 +290,12 @@ class GpuReservationController:
             return
 
         free_bytes, _ = torch.cuda.mem_get_info(device)
-        if required + self.safety_margin_bytes > int(free_bytes):
+
+        def insufficient(free):
+            return (required + self.safety_margin_bytes > int(free)
+                    or (persistent and int(free) - persistent - self.safety_margin_bytes < headroom))
+
+        if insufficient(free_bytes):
             # The live state may have been parked into PyTorch's unused cache.
             # Do not flush on ordinary requests and do not count fragmented,
             # graph-private or pending-stream blocks as available optimistically.
@@ -214,12 +317,12 @@ class GpuReservationController:
         )
         with self._lock:
             self._last_sample = sample
-            if required + self.safety_margin_bytes > int(free_bytes):
+            if insufficient(free_bytes):
                 self._rejected += 1
                 self._interval_rejected += 1
                 raise GpuReservationRejected(
                     phase=phase,
-                    required_bytes=required,
+                    required_bytes=required + (headroom if persistent else 0),
                     free_bytes=int(free_bytes),
                     safety_margin_bytes=self.safety_margin_bytes,
                 )

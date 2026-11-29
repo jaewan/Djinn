@@ -380,6 +380,31 @@ class _V1RequestRecord:
             handle.cancel()
 
 
+def _input_token_count(inputs) -> int:
+    ids = inputs.get('input_ids') if isinstance(inputs, dict) else None
+    try:
+        return int(ids.shape[-1]) if ids is not None and getattr(ids, 'ndim', 0) >= 1 else 0
+    except Exception:
+        return 0
+
+
+def _kv_new_buffer_bytes(result, request_cache) -> int:
+    """Bytes of KV buffers the step allocated that stay with the session.
+
+    Counted from the produced cache's storages that were not already backing the
+    request cache (first prefill or growth), including reserved capacity.
+    """
+    try:
+        produced = getattr(result, 'past_key_values', None)
+        if produced is None and isinstance(result, dict):
+            produced = result.get('past_key_values')
+        from .kv_append import storage_set, resident_bytes_of
+        before = storage_set(request_cache)
+        return resident_bytes_of(produced, exclude=before)
+    except Exception:
+        return 0
+
+
 def _request_private_session_kv(cache_obj):
     """Fork supported cache metadata without copying its immutable prefix.
 
@@ -413,7 +438,9 @@ def _request_private_session_kv(cache_obj):
         raise TypeError(
             "session KV isolation supports legacy tuples and exact "
             "transformers==4.44.2 DynamicCache only")
-    if getattr(cache_obj.update, "__func__", None) is not DynamicCache.update:
+    from .kv_append import append_update, enabled as append_enabled, is_append_update
+    update_func = getattr(cache_obj.update, "__func__", None)
+    if update_func is not DynamicCache.update and not is_append_update(update_func):
         raise TypeError("a modified DynamicCache update has no prefix-isolation contract")
     keys = getattr(cache_obj, "key_cache", None)
     values = getattr(cache_obj, "value_cache", None)
@@ -436,6 +463,11 @@ def _request_private_session_kv(cache_obj):
     private.key_cache = list(keys)
     private.value_cache = list(values)
     private._seen_tokens = seen
+    if append_enabled():
+        # Append into reserved capacity beyond the authoritative length instead
+        # of torch.cat: no per-step copy of the shared prefix (see kv_append).
+        import types
+        private.update = types.MethodType(append_update, private)
     return private
 
 
@@ -6008,7 +6040,14 @@ class DjinnServer:
                         )
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
-                        required_workspace = controller.workspace_bytes(execution_phase)
+                        from .kv_append import growth_bytes as _kv_growth_bytes, kv_tokens as _kv_tokens
+                        step_tokens = _input_token_count(inputs)
+                        step_context = _kv_tokens(inputs.get('past_key_values'))
+                        step_growth = _kv_growth_bytes(inputs.get('past_key_values'), step_tokens)
+                        estimate = getattr(controller, 'workspace_estimate', None)
+                        required_workspace = (estimate(execution_phase, step_tokens, step_context)
+                                              if callable(estimate) and step_tokens
+                                              else controller.workspace_bytes(execution_phase))
                         if inputs.get('_generation_params'):
                             from .generation_workspace import generation_workspace_floor
                             known_logits = generation_workspace_floor(
@@ -6018,11 +6057,15 @@ class DjinnServer:
                                 # full-logit underestimates, but cannot prove the
                                 # total forward fits. Never lower old high-water.
                                 required_workspace = max(required_workspace, known_logits)
-                        with model_cache.placement_lease(fingerprint, expected_model=model), controller.reservation(
-                            phase=execution_phase or "unknown",
-                            required_bytes=required_workspace,
-                            device=gpu_index,
-                        ):
+                        reservation_kwargs = dict(phase=execution_phase or "unknown",
+                                                  required_bytes=required_workspace, device=gpu_index)
+                        if step_growth and callable(estimate):
+                            # KV growth stays allocated: admit it as persistent so
+                            # resident sessions keep room for their next step.
+                            reservation_kwargs.update(persistent_bytes=step_growth,
+                                                      session_id=session_id)
+                        with model_cache.placement_lease(fingerprint, expected_model=model), \
+                                controller.reservation(**reservation_kwargs):
                             result, measured = await executor.execute_with_lazy_outputs(
                                 model=model,
                                 inputs=inputs,
@@ -6039,10 +6082,20 @@ class DjinnServer:
                         compact_host_output = getattr(measured, '_compact_output_lease', None)
                         if compact_host_output is not None:
                             request['_compact_host_output'] = compact_host_output
-                        controller.observe_workspace(
-                            execution_phase,
-                            int(max(0.0, measured.memory_peak_mb) * 1024**2),
-                        )
+                        measured_peak = int(max(0.0, measured.memory_peak_mb) * 1024**2)
+                        observe_shape = getattr(controller, 'observe_workspace_shape', None)
+                        if callable(observe_shape) and step_tokens:
+                            # Learn the transient only: reserved KV growth (exact)
+                            # and the KV that stays allocated are not workspace.
+                            persistent_kv = step_growth or _kv_new_buffer_bytes(
+                                result, inputs.get('past_key_values'))
+                            observe_shape(execution_phase, step_tokens, step_context,
+                                          measured_peak - persistent_kv)
+                            note = getattr(controller, 'note_session_step', None)
+                            if callable(note) and session_id:
+                                note(session_id, execution_phase, step_tokens, step_context + step_tokens)
+                        else:
+                            controller.observe_workspace(execution_phase, measured_peak)
                         # Only the audited native producer can issue this
                         # metadata-publication capability. Cohort/custom paths
                         # retain the joined transfer fallback for now.

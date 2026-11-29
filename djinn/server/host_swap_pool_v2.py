@@ -188,6 +188,15 @@ def _require_independent_kv_storage(data) -> None:
                 or tensor.is_conj() or tensor.is_neg()):
             raise TypeError('unsupported KV tensor storage layout')
         storage = tensor.untyped_storage()
+        from .kv_append import is_prefix_view
+        if is_prefix_view(tensor):
+            # A sequence-prefix view of one dense [B,H,C,D] buffer (kv_append):
+            # its own storage, offset 0, a dense logical prefix. Park copies
+            # the prefix only; the reserved tail is never transferred.
+            if storage._cdata in seen:
+                raise TypeError('shared or aliased KV storage is not supported')
+            seen.add(storage._cdata)
+            continue
         if (not tensor.numel() or tensor.storage_offset() != 0
                 or storage.nbytes() != tensor.numel() * tensor.element_size()):
             raise TypeError('unsupported KV storage extent or offset')
@@ -210,13 +219,27 @@ def _require_independent_kv_storage(data) -> None:
 
 
 def _allocate_host_kv_tensor(data):
-    """Allocate the same physical layout in pinned host memory."""
+    """Allocate the same physical layout in pinned host memory.
+
+    A sequence-prefix view (kv_append) is parked as a dense copy of its
+    logical prefix: the reserved tail is not host state.
+    """
+    from .kv_append import is_prefix_view
+    if is_prefix_view(data):
+        return torch.empty(data.shape, dtype=data.dtype, device='cpu', pin_memory=True)
     return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
                                device='cpu', pin_memory=True)
 
 
 def _allocate_cuda_kv_tensor(data, gpu_device: int):
-    """Allocate the same physical layout on the session's device."""
+    """Allocate the same physical layout on the session's device.
+
+    With KV append enabled a restored layer gets reserved capacity, so the first
+    step after a resume appends in place instead of growing (kv_append).
+    """
+    from .kv_append import allocate_prefix, enabled
+    if enabled() and data.ndim == 4:
+        return allocate_prefix(tuple(data.shape), data.dtype, f'cuda:{gpu_device}')
     return torch.empty_strided(data.shape, data.stride(), dtype=data.dtype,
                                device=f'cuda:{gpu_device}')
 
@@ -239,6 +262,12 @@ def _require_restore_device(data, gpu_device: int) -> None:
     expected = torch.device('cuda', gpu_device)
     if any(tensor.device != expected for tensor in _host_tensors(data)):
         raise RuntimeError('restored KV is not entirely on the session CUDA device')
+
+
+def _kv_logical_signature(data):
+    if isinstance(data, torch.Tensor):
+        return (tuple(data.shape), data.dtype)
+    return tuple(_kv_logical_signature(item) for item in data)
 
 
 def _kv_layout_signature(data):
@@ -747,7 +776,10 @@ class HostSwapPool:
                 region, region_offsets = None, None
                 if self._slab is not None:
                     from .pinned_kv_slab import region_layout
-                    region_offsets, region_bytes = region_layout(list(_host_tensors(data_to_swap)))
+                    from .kv_append import is_prefix_view
+                    sources = list(_host_tensors(data_to_swap))
+                    region_dense = [is_prefix_view(t) for t in sources]
+                    region_offsets, region_bytes = region_layout(sources, region_dense)
                     region = self._slab.allocate(region_bytes)
                     if region is None:
                         self.stats["prepin_fallbacks"] += 1
@@ -782,7 +814,8 @@ class HostSwapPool:
                 cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
                 staged_sources.append(data)
                 if region is not None:
-                    cpu_buf = region.tensor_like(data, region_offsets[len(staged_destinations)])
+                    index = len(staged_destinations)
+                    cpu_buf = region.tensor_like(data, region_offsets[index], dense=region_dense[index])
                 else:
                     cpu_buf = _allocate_host_kv_tensor(data)
                 staged_destinations.append(cpu_buf)
@@ -943,7 +976,9 @@ class HostSwapPool:
             try:
                 _require_independent_kv_storage(source)
                 _require_independent_kv_storage(result)
-                if _kv_layout_signature(source) != _kv_layout_signature(result):
+                # Restored layers may carry reserved capacity (kv_append): compare
+                # the logical layout (shape, dtype), not physical strides.
+                if _kv_logical_signature(source) != _kv_logical_signature(result):
                     raise RuntimeError('restored KV layout, shape or dtype differs from source')
                 _require_restore_device(result, mapping.gpu_device)
             except TypeError as error:
@@ -1105,6 +1140,23 @@ class HostSwapPool:
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
             return mapping is not None and not mapping.park_pending
+
+    def restore_device_bytes(self, session_id: str) -> tuple:
+        """(device bytes a restore will hold incl. reserved capacity, KV length)."""
+        from .kv_append import chunk_tokens, enabled
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            data = None if mapping is None else mapping.cpu_data
+        if data is None:
+            return 0, 0
+        total, length = 0, 0
+        for tensor in _host_tensors(data):
+            if enabled() and tensor.ndim == 4:
+                b, h, length, d = tensor.shape
+                total += b * h * (length + chunk_tokens()) * d * tensor.element_size()
+            else:
+                total += tensor.numel() * tensor.element_size()
+        return total, int(length)
 
     def get_swapped_size_bytes(self, session_id: str) -> int:
         """Return the exact H2D allocation required to restore one session."""

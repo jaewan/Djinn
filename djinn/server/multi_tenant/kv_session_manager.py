@@ -286,6 +286,16 @@ class StaleKVParkTicket(RuntimeError):
         super().__init__(f'session {session_id}: stale KV park ticket ({reason})')
 
 
+def _note_admission(controller, method, *args):
+    """Best-effort admission-ledger update (controller doubles may lack it)."""
+    function = getattr(controller, method, None)
+    if callable(function):
+        try:
+            function(*args)
+        except Exception:
+            logger.debug("admission ledger %s failed", method, exc_info=True)
+
+
 def _lease_epoch(sess):
     return getattr(sess._publication_lease, 'epoch', None)
 
@@ -587,6 +597,8 @@ class KVSessionManager:
     async def close_session(self, session_id: str) -> int:
         """Remove exact metadata, then retire its owners without the registry lock."""
         result = await self._close_session(session_id)
+        from djinn.server.gpu_reservation import get_gpu_reservation_controller
+        _note_admission(get_gpu_reservation_controller(), 'session_released', session_id)
         return result if result is not None else 0
 
     async def _close_session(self, session_id: str, *, idle_candidate=None,
@@ -1167,6 +1179,8 @@ class KVSessionManager:
                                 pool.commit_managed_park(session_id, actual_bytes, park_token,
                                                          publish, park_id=minted.park_id)
                                 ticket, committed = minted, True
+                                from djinn.server.gpu_reservation import get_gpu_reservation_controller
+                                _note_admission(get_gpu_reservation_controller(), 'session_released', session_id)
                     try:
                         # Once a copy has completed, publication or rollback
                         # remains mandatory even under repeated cancellation.
@@ -1391,7 +1405,19 @@ class KVSessionManager:
                         f"session {session_id} is marked swapped but has no host mapping"
                     )
                 controller = get_gpu_reservation_controller()
+                device_bytes, context = (pool.restore_device_bytes(session_id)
+                                         if hasattr(pool, 'restore_device_bytes') else (restore_bytes, 0))
+                # Admit a resume only if, with this session's KV back on the
+                # device, the largest next step among resident sessions (this
+                # one included) still fits: never resume into a turn that
+                # cannot finish (typed refusal; the session stays parked).
+                turn = getattr(controller, 'turn_workspace', None)
                 with controller.reservation(
+                    phase="restore", required_bytes=0,
+                    persistent_bytes=max(restore_bytes, device_bytes), device=sess.gpu_id,
+                    session_id=session_id,
+                    own_turn_workspace=turn(session_id, context) if callable(turn) else 0,
+                ) if callable(turn) else controller.reservation(
                     phase="restore", required_bytes=restore_bytes, device=sess.gpu_id,
                 ):
                     restore_token = pool.begin_managed_restore(session_id)
@@ -1465,6 +1491,7 @@ class KVSessionManager:
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
                                 committed = True
+                        _note_admission(controller, 'note_session_resident', session_id, context)
                         # Drop the last host owner outside metadata/lease locks.
                         mapping.cpu_data = None
                         del mapping, old_kv

@@ -55,3 +55,5 @@ tests/test_evaluation_allocator_budget.py
 tests/test_owned_phase_ticket_e2e.py
 tests/test_pinned_kv_slab.py
 tests/test_text_allocator_fit.py
+tests/test_kv_append.py
+tests/test_admission_turns.py
