@@ -140,6 +140,12 @@ async def _transition(sid, phase, hold, ticket=None):
             # A delayed COMPUTE that names a park must not act on a successor:
             # check before any persistent restore; restore re-checks at commit.
             stale = await kv.check_park_ticket(sid, ticket)
+            if stale == "consumed":
+                # Lost-reply retry of a COMPUTE that already restored this exact
+                # park: succeed idempotently (on-demand restore finds it resident).
+                progress["kv_ticket"] = "consumed"
+                ticket = None
+                stale = None
             if stale is not None:
                 progress["kv_action"] = "stale_park_ticket"
                 return _error("STALE_PARK_TICKET", f"KV park ticket is stale: {stale}",

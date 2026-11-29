@@ -76,7 +76,7 @@ def env(monkeypatch):
     monkeypatch.setattr(torch.cuda, 'synchronize', synchronize)
     monkeypatch.setattr(module, '_swap_ttl_for', lambda sid: None)
     monkeypatch.setattr(module, '_swap_deadline_probe_for', lambda sid: None)
-    sessions = SimpleNamespace(lock=threading.Lock(), sessions={})
+    sessions = SimpleNamespace(lock=threading.RLock(), sessions={})  # production SessionManager.lock is an RLock
     monkeypatch.setattr(sm_module, 'get_session_manager', lambda: sessions)
     manager = module.KVSessionManager()
 
@@ -521,3 +521,14 @@ async def test_legacy_handler_stops_before_persistent_park(monkeypatch, outcome,
     response = await AgentPhaseHandler().on_phase_signal('s', 'IO_WAIT', {})
     assert response['status'] == 'error' and response['code'] == code
     assert response['persistent_state'] == {'outcome': 'not_attempted'} and calls == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_completion_dominates_stale_guard_and_refusal(env):
+    lease = env.lease(epoch=1)
+    env.add(lease=lease)
+    guard = env.guard(lease)
+    lease.epoch = 2  # the guard is stale...
+    env.completion._completion_fault = RuntimeError('earlier fault')  # ...and the worker is faulted
+    assert (await env.manager.park_kv_to_host('s', publication_guard=guard)).outcome == 'indeterminate'
+    assert (await env.manager.idle_park_callback('s')).outcome == 'indeterminate'

@@ -96,6 +96,9 @@ class KVSession:
     # inside the pool's commit critical section and cleared by restore commit,
     # superseding update and close.
     park_ticket: Optional["KVParkTicket"] = field(default=None, compare=False)
+    # park_id of the most recent park restored into this incarnation; lets a
+    # lost-reply COMPUTE retry with the consumed ticket be recognised.
+    last_restored_park_id: Optional[str] = field(default=None, compare=False)
 
     def __post_init__(self):
         self.had_authoritative_kv = bool(self.had_authoritative_kv or self.kv_cache is not None)
@@ -298,12 +301,22 @@ async def _pool_mapping_state(session_id):
 
 
 def _ticket_mismatch(sess, ticket, pool_state) -> Optional[str]:
-    """None when ticket names sess's live committed park; else the reason."""
+    """None when ticket names sess's live committed park; else the reason.
+
+    'consumed' means the park this ticket names was already restored into the
+    same KV incarnation and content version under the same epoch, and nothing
+    has changed since: a lost-reply retry of the same COMPUTE, not a successor.
+    """
     if sess is None:
         return 'session_absent'
     if sess.incarnation != ticket.incarnation:
         return 'kv_incarnation_changed'
     if sess.park_ticket is None:
+        if (not sess.is_swapped and sess.kv_cache is not None
+                and sess.content_version == ticket.content_version
+                and _lease_epoch(sess) == ticket.lease_epoch
+                and sess.last_restored_park_id == ticket.park_id):
+            return 'consumed'
         return 'not_parked'
     if sess.park_ticket != ticket:
         return 'park_changed'
@@ -530,6 +543,7 @@ class KVSessionManager:
                         sess.had_authoritative_kv = bool(sess.had_authoritative_kv or kv_gpu is not None)
                         sess.is_swapped = False
                         sess.park_ticket = None
+                        sess.last_restored_park_id = None
                         sess.bytes_used = new_bytes
                         sess.last_access = time.time()
                         sess.step_count += 1
@@ -990,6 +1004,16 @@ class KVSessionManager:
             ticket = sess.park_ticket
             if (ticket is not None and pool_state is not None and not pool_state['pending']
                     and pool_state['managed'] and pool_state['park_id'] == ticket.park_id):
+                epoch = _lease_epoch(sess)
+                if ticket.lease_epoch != epoch:
+                    # The lease was fenced to a newer epoch (same lease object)
+                    # after this park. The caller already passed the current
+                    # epoch's guard, so re-issue the ticket for that epoch: the
+                    # park_id (and pool mapping) is unchanged, and the old-epoch
+                    # ticket no longer equals sess.park_ticket, so it is stale.
+                    ticket = sess.park_ticket = KVParkTicket(
+                        ticket.session_id, ticket.incarnation, epoch,
+                        ticket.content_version, ticket.park_id)
                 return KVPlacementResult('already_parked', ticket=ticket, **info)
             return KVPlacementResult('state_lost', 'missing_committed_mapping', **info)
         if pool_state is not None:
@@ -1022,6 +1046,17 @@ class KVSessionManager:
         async with self._session_operation(session_id):
             pool_state = await _pool_mapping_state(session_id)
             async with self._lock:
+                sess = self._sessions.get(session_id)
+                try:
+                    # Unknown device completion dominates every other answer,
+                    # including stale/refused: quarantined owners may look
+                    # inconsistent, and nothing may be decided about them.
+                    assert_gpu_completion_known()
+                except GpuCompletionUnknown as error:
+                    return KVPlacementResult(
+                        'indeterminate', f'worker_completion_unknown: {error}',
+                        incarnation=sess.incarnation if sess else None,
+                        content_version=sess.content_version if sess else None)
                 try:
                     with publication_guard() if publication_guard is not None else nullcontext():
                         sess = self._sessions.get(session_id)
@@ -1033,15 +1068,6 @@ class KVSessionManager:
                     return KVPlacementResult('refused', 'requires_epoch_bound_phase',
                                              incarnation=sess.incarnation,
                                              content_version=sess.content_version)
-                try:
-                    # Unknown device completion dominates any metadata answer:
-                    # quarantined owners may legitimately look inconsistent.
-                    assert_gpu_completion_known()
-                except GpuCompletionUnknown as error:
-                    return KVPlacementResult(
-                        'indeterminate', f'worker_completion_unknown: {error}',
-                        incarnation=sess.incarnation if sess else None,
-                        content_version=sess.content_version if sess else None)
                 early = self._park_precheck(sess, pool_state)
                 if early is not None:
                     return early
@@ -1286,18 +1312,21 @@ class KVSessionManager:
                                 old_kv = sess.kv_cache
                                 def publish():
                                     old = (sess.kv_cache, sess.had_authoritative_kv, sess.is_swapped,
-                                           sess.bytes_used, self.stats['kv_bytes_pinned'], sess.park_ticket)
+                                           sess.bytes_used, self.stats['kv_bytes_pinned'], sess.park_ticket,
+                                           sess.last_restored_park_id)
                                     try:
                                         sess.kv_cache = restored
                                         sess.had_authoritative_kv = True
                                         sess.is_swapped = False
                                         sess.bytes_used = size_bytes
                                         self.stats['kv_bytes_pinned'] += size_bytes
+                                        sess.last_restored_park_id = (sess.park_ticket.park_id
+                                                                      if sess.park_ticket else None)
                                         sess.park_ticket = None
                                     except BaseException:
                                         (sess.kv_cache, sess.had_authoritative_kv, sess.is_swapped,
                                          sess.bytes_used, self.stats['kv_bytes_pinned'],
-                                         sess.park_ticket) = old
+                                         sess.park_ticket, sess.last_restored_park_id) = old
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
                                 committed = True
