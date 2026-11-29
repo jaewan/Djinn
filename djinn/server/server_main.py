@@ -21,6 +21,33 @@ def configure_logging(level_name: str) -> None:
 logger = logging.getLogger(__name__)
 
 
+def disable_worker_factory_interception() -> bool:
+    """Restore torch's factory functions in a worker process.
+
+    `import djinn` in compatibility mode wraps torch tensor factories for
+    client-side lazy capture. A worker never captures: no server route enters
+    a capture context or creates `remote_accelerator` tensors, and the wrapper's
+    server-executor branch is only activated by the client-side dispatcher for
+    in-process materialization. In a worker the wrapper therefore always passes
+    through, but still costs a Python call per tensor creation inside every
+    forward (~0.8 ms/request measured on GPT-2/OPT-125M). Device registration
+    and the Module.to patch are kept. DJINN_WORKER_FACTORY_INTERCEPTION=1 keeps
+    the wrapper. Returns True when factories were restored.
+    """
+    import os
+    if os.environ.get('DJINN_WORKER_FACTORY_INTERCEPTION') == '1':
+        return False
+    from djinn.frontend.core.factory_interceptor import get_factory_interceptor
+    interceptor = get_factory_interceptor()
+    if not interceptor._wrapped:
+        return False
+    restored = len(interceptor._original_functions)
+    interceptor.unwrap()
+    logger.info("Worker restored %d torch factory functions (no client-side capture in a worker)",
+                restored)
+    return True
+
+
 async def main():
     import os
     parser = argparse.ArgumentParser(description='Djinn Server')
@@ -104,6 +131,8 @@ async def main():
     import os
     os.environ['CUDA_VISIBLE_DEVICES'] = str(args.gpu)
     logger.info(f"   CUDA_VISIBLE_DEVICES: {args.gpu}")
+
+    disable_worker_factory_interception()
 
     # Explicit evaluation ceiling, installed only in the GPU child before VMU/model allocation.
     evaluation_budget = None

@@ -49,3 +49,7 @@ tests/test_owner_resource_inventory.py
 tests/test_kv_placement_contract.py
 tests/test_pool_lock_release.py
 tests/test_hot_path_trims.py
+tests/test_worker_factory_interception.py
+tests/test_cuda_memory_snapshot.py
+tests/test_evaluation_allocator_budget.py
+tests/test_gpu_reservation.py

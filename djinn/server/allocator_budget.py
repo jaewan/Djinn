@@ -45,9 +45,17 @@ class AllocatorBudget:
 
     def observe(self):
         with self.lock:
-            cuda = self.torch.cuda
-            self.peak_allocated = max(self.peak_allocated, int(cuda.max_memory_allocated(self.device)))
-            self.peak_reserved = max(self.peak_reserved, int(cuda.max_memory_reserved(self.device)))
+            import torch as _real_torch
+            if self.torch is _real_torch:
+                from .cuda_memory_snapshot import allocator_counters
+                counters = allocator_counters(self.device)
+                peak_allocated, peak_reserved = counters.peak_allocated, counters.peak_reserved
+            else:  # an injected torch double (tests): use its public API
+                cuda = self.torch.cuda
+                peak_allocated = int(cuda.max_memory_allocated(self.device))
+                peak_reserved = int(cuda.max_memory_reserved(self.device))
+            self.peak_allocated = max(self.peak_allocated, peak_allocated)
+            self.peak_reserved = max(self.peak_reserved, peak_reserved)
 
     def sample(self, label='sample'):
         with self.lock:

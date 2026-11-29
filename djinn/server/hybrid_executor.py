@@ -308,7 +308,8 @@ def _begin_cuda_allocator_window(device: int = 0) -> Optional[int]:
     if not torch.cuda.is_available():
         return None
     try:
-        baseline = int(torch.cuda.memory_allocated(device))
+        from .cuda_memory_snapshot import allocator_counters
+        baseline = allocator_counters(device).allocated
         torch.cuda.reset_peak_memory_stats(device)
         return baseline
     except Exception as exc:
@@ -323,7 +324,8 @@ def _end_cuda_allocator_window_mb(
     if baseline_bytes is None:
         return 0.0
     try:
-        peak_bytes = int(torch.cuda.max_memory_allocated(device))
+        from .cuda_memory_snapshot import allocator_counters
+        peak_bytes = allocator_counters(device).peak_allocated
     except Exception as exc:
         logger.debug("CUDA allocator peak telemetry unavailable: %s", exc)
         return 0.0

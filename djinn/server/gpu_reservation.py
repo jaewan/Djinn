@@ -268,8 +268,9 @@ class GpuReservationController:
         allocated = reserved = free_after = None
         try:
             if not completion_unknown:
-                allocated = int(torch.cuda.max_memory_allocated(device))
-                reserved = int(torch.cuda.max_memory_reserved(device))
+                from .cuda_memory_snapshot import allocator_counters
+                counters = allocator_counters(device)
+                allocated, reserved = counters.peak_allocated, counters.peak_reserved
                 free_after, _ = torch.cuda.mem_get_info(device)
         except Exception:
             pass  # Observational failure must not mask execution failure.
