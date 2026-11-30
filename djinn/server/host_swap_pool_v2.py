@@ -1160,7 +1160,10 @@ class HostSwapPool:
             restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
             # The caller's stream, captured before entering restore_stream's
             # context (inside it, current_stream() would be restore_stream).
-            caller_stream = torch.cuda.current_stream(gpu_device) if torch.cuda.is_available() else None
+            # Only with real CUDA state (destinations exist by now on the
+            # served path); CPU rigs that fake availability must not touch it.
+            caller_stream = (torch.cuda.current_stream(gpu_device)
+                             if torch.cuda.is_available() and torch.cuda.is_initialized() else None)
             if self.restore_stream:
                 with torch.cuda.stream(self.restore_stream):
                     gpu_data = move_tensors_to_gpu()
