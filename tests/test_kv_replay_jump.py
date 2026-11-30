@@ -78,6 +78,14 @@ def test_jumping_replay_equals_the_stepwise_reference(seed, monkeypatch):
     want = reference_replay(s1, e1, appends, append_path)
     assert got == want
     assert [item[:2] + item[3:] for item in state] == [item[:2] + item[3:] for item in s1]
+    # Keys: the same sharing pattern (which items share a record, which are
+    # None) and the same extent per record (review: compare these too).
+    def shape(st, ext):
+        ids = {}
+        return [(None if it[2] is None else ids.setdefault(id(it[2]), len(ids)),
+                 None if it[2] is None else ext.get(it[2])) for it in st]
+    assert shape(state, extents) == shape(s1, e1)
+    assert len(extents) == len(e1)
 
 
 def test_replay_cost_scales_with_regrowths_not_generation_steps(monkeypatch):
