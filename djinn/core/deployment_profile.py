@@ -12,6 +12,8 @@ from djinn.wire.transport.protocol import MessageType
 
 PROFILE_SCHEMA = "djinn.deployment-profile/1"
 PROFILE_NAMES = ("compatibility", "managed-tensor-v1", "model-v1")
+# Startup-only guard for evaluation runs: refuse the compatibility profile.
+REQUIRE_NAMED_ENV = "DJINN_REQUIRE_NAMED_PROFILE"
 _REMOTE = frozenset({MessageType.REMOTE_TENSOR, MessageType.REMOTE_TENSOR_RENEW})
 _COMMON = frozenset({MessageType.GET_CAPABILITIES, MessageType.RESOURCE_REPORT})
 _MODEL = frozenset({
@@ -165,6 +167,11 @@ def configured_profile(environ=None):
     name = env.get("DJINN_DEPLOYMENT_PROFILE", "compatibility")
     if name not in PROFILE_NAMES:
         raise ValueError(f"unknown Djinn deployment profile: {name}")
+    if env.get(REQUIRE_NAMED_ENV, "0") == "1" and name == "compatibility":
+        # Evaluation runs must not fall back to the legacy request routes
+        # (ARCHITECTURE_20261130 step 1): refuse to start instead.
+        raise ValueError(f"{REQUIRE_NAMED_ENV}=1 refuses the compatibility profile "
+                         "(legacy request routes); set DJINN_DEPLOYMENT_PROFILE")
     v1 = env.get("DJINN_REQUEST_LIFETIME_V1", "0") == "1"
     serial = env.get("DJINN_SERIALIZE_GPU_EXECUTION", "1") not in ("0", "false", "False")
     remote = env.get("DJINN_REMOTE_TENSOR", "0") == "1" and v1 and serial

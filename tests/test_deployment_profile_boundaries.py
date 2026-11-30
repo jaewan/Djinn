@@ -314,3 +314,18 @@ async def test_private_worker_drift_preserves_route_reply_framing(monkeypatch, o
         assert SecureSerializer.deserialize_response(frame[9:])['code'] == 'PROFILE_CONFIGURATION_CHANGED'
     assert reader.reads == [1]
     assert not hasattr(server, '_request_budget')
+
+
+def test_require_named_profile_refuses_compatibility_at_startup():
+    # ARCHITECTURE_20261130 step 1: evaluation runs set this so a missing or
+    # wrong profile cannot silently fall back to the legacy request routes.
+    import pytest as _pytest
+    from djinn.core.deployment_profile import REQUIRE_NAMED_ENV
+    with _pytest.raises(ValueError, match="refuses the compatibility profile"):
+        configured_profile({REQUIRE_NAMED_ENV: "1"})
+    with _pytest.raises(ValueError, match="refuses the compatibility profile"):
+        configured_profile({REQUIRE_NAMED_ENV: "1", "DJINN_DEPLOYMENT_PROFILE": "compatibility"})
+    named = configured_profile({REQUIRE_NAMED_ENV: "1", "DJINN_DEPLOYMENT_PROFILE": "model-v1",
+                                "DJINN_REQUEST_LIFETIME_V1": "1"})
+    assert named.name == "model-v1" and named.manifest()["name"] == "model-v1"
+    assert configured_profile({}).name == "compatibility"     # default unchanged without the flag
