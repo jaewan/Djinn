@@ -38,11 +38,29 @@ _stats_lock = threading.Lock()
 STATS = {"transfers": 0, "boundaries": 0, "yields": 0, "yield_capped": 0,
          "boundary_no_waiter": 0, "disabled": 0,
          "reacquire_wait_ms_total": 0.0, "reacquire_wait_ms_max": 0.0}
-# Transfers currently yielded (each keeps one executor thread blocked). Touched
-# only on the event loop thread. Bounded by max_yielded(): without the bound,
-# a burst of overlapping transfers exhausts the default executor and the guard
-# holder can never start its thread (red-team D1).
+# Transfers currently yielded (each keeps one transfer thread blocked). Written
+# only on the event loop thread. Bounded by the cap: without a bound, a burst
+# of overlapping transfers exhausts the executor and the guard holder can
+# never start its thread (red-team D1).
 _yielded = 0
+# Chunked transfers run on their own executor of cap + 1 threads: at most
+# ``cap`` yielded transfers keep a thread blocked, plus the guard holder's.
+# The bound therefore does not depend on the default executor (re-review R1).
+_executor = None
+_executor_cap = None
+_executor_lock = threading.Lock()
+
+
+def _transfer_executor():
+    """(executor, cap) for chunked transfers; recreated if the cap changed."""
+    global _executor, _executor_cap
+    cap = max_yielded()
+    with _executor_lock:
+        if _executor is None or _executor_cap != cap:
+            _executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=cap + 1, thread_name_prefix="djinn-kv-transfer")
+            _executor_cap = cap
+        return _executor, cap
 
 
 def chunk_bytes() -> int:
@@ -68,11 +86,12 @@ class ChunkYield:
     """Thread-side hook: the pool calls ``before_copy`` before each tensor copy."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop, limit: int,
-                 has_waiters: Optional[Callable[[], bool]] = None):
+                 has_waiters: Optional[Callable[[], bool]] = None, cap: Optional[int] = None):
         if limit <= 0:
             raise ValueError("chunk limit must be positive")
         self._loop, self._limit = loop, int(limit)
         self._has_waiters = has_waiters
+        self.cap = max_yielded() if cap is None else int(cap)
         self._pending = 0
         self.disabled: Optional[str] = None
         self._requests: "asyncio.Queue[concurrent.futures.Future]" = asyncio.Queue()
@@ -87,18 +106,21 @@ class ChunkYield:
     def before_copy(self, nbytes: int, stream=None) -> None:
         """Called on the transfer thread before enqueueing a copy of ``nbytes``.
 
-        If a full chunk is already enqueued and other work is queued on the
-        guard, completes the chunk and yields the guard first. The first copy
-        of a transfer never yields.
+        If a full chunk is already enqueued and non-transfer work is queued on
+        the guard (and the yield cap is not reached), completes the chunk and
+        yields the guard first. The first copy of a transfer never yields.
         """
         if self._pending >= self._limit:
             self._pending = 0
             _bump("boundaries")
             if self.disabled is None:
-                # A racy read of the guard queue: a stale answer only delays a
-                # yield by one chunk or makes the loop decline it.
+                # Racy reads (hints): a stale answer only delays a yield by
+                # one chunk or makes the loop decline it. No sync and no loop
+                # round trip when the yield could not happen anyway.
                 if self._has_waiters is not None and not self._has_waiters():
                     _bump("boundary_no_waiter")
+                elif _yielded >= self.cap:
+                    _bump("yield_capped")
                 else:
                     self._complete_chunk(stream)
                     self._ask_to_yield()
@@ -129,24 +151,24 @@ class ChunkYield:
         event.synchronize()
 
 
-async def _serve(reply: concurrent.futures.Future) -> Optional[BaseException]:
+async def _serve(reply: concurrent.futures.Future, cap: int) -> Optional[BaseException]:
     """Yield the guard for one chunk boundary; returns a deferred cancellation.
 
-    Declines (the transfer keeps the guard) when max_yielded() transfers are
-    already yielded. On any error the transfer thread is told to abort (it
+    Declines (the transfer keeps the guard) when ``cap`` transfers are already
+    yielded, or when only other transfers are queued. On any error the transfer thread is told to abort (it
     rolls back) and the error is re-raised to the caller, which joins the
     thread before propagating it.
     """
     global _yielded
     from .gpu_serialization import yield_gpu_guard
     from .completion_safe_launch import GpuCompletionUnknown, assert_gpu_completion_known
-    if _yielded >= max_yielded():
+    if _yielded >= cap:
         _bump("yield_capped")
         reply.set_result(None)
         return None
     _yielded += 1
     try:
-        waited_ms, cancellation = await yield_gpu_guard()
+        waited_ms, cancellation = await yield_gpu_guard(only_for_priority=True)
     except BaseException as error:   # e.g. the caller does not own the guard
         reply.set_exception(error if isinstance(error, Exception) else RuntimeError(repr(error)))
         raise
@@ -176,14 +198,15 @@ async def run_with_guard_yields(function: Callable[[Optional[ChunkYield]], Any])
     yielded to queued work. With chunking off, ``function(None)`` runs exactly
     as before.
     """
-    from .owned_thread import run_owned_thread
-    from .gpu_serialization import guard_has_waiters
+    from .owned_thread import run_owned_thread, run_owned_thread_in
+    from .gpu_serialization import guard_has_priority_waiters
     limit = chunk_bytes()
     if limit <= 0:
         return await run_owned_thread(function, None)
     _bump("transfers")
-    hook = ChunkYield(asyncio.get_running_loop(), limit, has_waiters=guard_has_waiters)
-    thread = asyncio.ensure_future(run_owned_thread(function, hook))
+    executor, cap = _transfer_executor()
+    hook = ChunkYield(asyncio.get_running_loop(), limit, has_waiters=guard_has_priority_waiters, cap=cap)
+    thread = asyncio.ensure_future(run_owned_thread_in(executor, function, hook))
     cancellation, error = None, None
     while True:
         getter = asyncio.ensure_future(hook._requests.get())
@@ -200,7 +223,7 @@ async def run_with_guard_yields(function: Callable[[Optional[ChunkYield]], Any])
                 reply.set_exception(RuntimeError("transfer aborted after a failed guard yield"))
                 continue
             try:
-                deferred = await _serve(reply)
+                deferred = await _serve(reply, cap)
                 cancellation = cancellation or deferred
             except GeneratorExit:
                 raise                           # the coroutine is being closed: cannot await

@@ -1134,7 +1134,7 @@ class HostSwapPool:
                 # copy (and before any chunk yield), then the copies are issued.
                 gpu_data = _map_kv_tensors(source, allocate_on_gpu)
                 from . import copy2d
-                if chunk_hook is not None and any(copy2d.stages(dst) for _, dst in pairs):
+                if chunk_hook is not None and any(copy2d.stages(dst, src) for src, dst in pairs):
                     # copy_ into a strided destination stages a device temporary:
                     # it must not be allocated after other work was admitted.
                     chunk_hook.disable('staging_copy')

@@ -402,7 +402,7 @@ _D1_SCRIPT = r"""
 import asyncio, concurrent.futures, os, sys, time
 from djinn.server.gpu_serialization import gpu_execution_guard
 from djinn.server.transfer_chunks import run_with_guard_yields, STATS
-count, workers = int(sys.argv[1]), int(sys.argv[2])
+count, workers, decodes = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 
 def transfer(hook):
     for _ in range(4):
@@ -419,16 +419,25 @@ async def main():
         async with gpu_execution_guard(phase='kv_evict', timeout_seconds=1000):
             result, cancellation = await run_with_guard_yields(transfer)
         done.append(result)
+    served = []
+    async def decode():
+        # Non-transfer work that itself needs the default executor under the guard.
+        for _ in range(3):
+            async with gpu_execution_guard(phase='decode', timeout_seconds=1000):
+                await asyncio.get_running_loop().run_in_executor(None, time.sleep, 0.002)
+            served.append(1)
+            await asyncio.sleep(0.001)
     tasks = [asyncio.ensure_future(one()) for _ in range(count)]
+    tasks += [asyncio.ensure_future(decode()) for _ in range(decodes)]
     await asyncio.wait(tasks, timeout=15)
-    print(f"done={len(done)} yields={STATS['yields']}", flush=True)
+    print(f"done={len(done)} decodes={len(served)} yields={STATS['yields']}", flush=True)
     os._exit(0)          # a deadlocked executor must not hang the test process
 
 asyncio.run(main())
 """
 
 
-def _d1(count, workers, max_yielded=None):
+def _d1(count, workers, max_yielded=None, decodes=0):
     """Run the overlap scenario in a subprocess (a deadlock cannot wedge pytest)."""
     import os
     import subprocess
@@ -438,7 +447,7 @@ def _d1(count, workers, max_yielded=None):
     env.pop('DJINN_KV_TRANSFER_MAX_YIELDED', None)
     if max_yielded is not None:
         env['DJINN_KV_TRANSFER_MAX_YIELDED'] = str(max_yielded)
-    out = subprocess.run([sys.executable, '-c', _D1_SCRIPT, str(count), str(workers)],
+    out = subprocess.run([sys.executable, '-c', _D1_SCRIPT, str(count), str(workers), str(decodes)],
                          capture_output=True, text=True, timeout=60, env=env,
                          cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     line = [l for l in out.stdout.splitlines() if l.startswith('done=')]
@@ -447,14 +456,21 @@ def _d1(count, workers, max_yielded=None):
 
 
 def test_d1_yielded_transfers_cannot_exhaust_a_small_executor():
-    result = _d1(3, 2, max_yielded=1)
-    assert result['done'] == '3', result
+    result = _d1(3, 2, max_yielded=1, decodes=2)
+    assert (result['done'], result['decodes']) == ('3', '6'), result
 
 
 def test_d1_a_burst_beyond_the_default_executor_completes():
-    result = _d1(40, 0)                          # default executor: min(32, cpus + 4)
-    assert result['done'] == '40', result
+    result = _d1(40, 0, decodes=8)               # default executor: min(32, cpus + 4)
+    assert (result['done'], result['decodes']) == ('40', '24'), result
     assert int(result['yields']) >= 1, result
+
+
+def test_r1_default_cap_is_safe_on_a_tiny_default_executor():
+    """Re-review R1: the default cap (4) deadlocked when the default executor
+    had fewer than 5 threads. Transfers now have their own executor."""
+    result = _d1(20, 2, decodes=4)               # 2-thread default executor, cap 4
+    assert (result['done'], result['decodes']) == ('20', '12'), result
 
 
 @pytest.mark.asyncio
@@ -496,7 +512,7 @@ def test_c1_pool_disables_yields_for_a_staging_restore(env, copy2d_on):
     such a restore must never yield (the temporary is outside admission)."""
     from djinn.server import copy2d
     env.monkeypatch.setattr(copy2d, 'copy_2d', lambda dst, src: copy2d_on and (dst.copy_(src) is not None))
-    env.monkeypatch.setattr(copy2d, 'stages', lambda t: not copy2d_on and not t.is_contiguous())
+    env.monkeypatch.setattr(copy2d, 'stages', lambda t, host=None: not copy2d_on and not t.is_contiguous())
     hooks = []
 
     class Hook:
@@ -561,3 +577,83 @@ def test_c3_no_sync_or_round_trip_when_nobody_waits(monkeypatch):
         assert syncs == []
     finally:
         loop.close()
+
+
+# -- Re-review regressions (chunked7b PLAN change log: R1, R2, R3, hardening) ----------
+
+@pytest.mark.asyncio
+async def test_r2_a_transfer_does_not_yield_to_another_transfer(guard):
+    order = []
+
+    async def transfer(name, steps):
+        async with guard.serial.gpu_execution_guard(phase='kv_evict'):
+            order.append(name + ':in')
+            await guard.chunks.run_with_guard_yields(_copies(steps, pause=0.01))
+            order.append(name + ':out')
+    first = asyncio.ensure_future(transfer('a', 6))
+    await asyncio.sleep(0.015)                    # a is mid-transfer
+    second = asyncio.ensure_future(transfer('b', 2))
+    await asyncio.gather(first, second)
+    assert order == ['a:in', 'a:out', 'b:in', 'b:out'], order
+    assert guard.chunks.STATS['yields'] == 0, guard.chunks.STATS
+
+
+@pytest.mark.asyncio
+async def test_r2_a_transfer_yields_to_queued_non_transfer_work(guard):
+    order = []
+
+    async def transfer():
+        async with guard.serial.gpu_execution_guard(phase='kv_restore'):
+            await guard.chunks.run_with_guard_yields(_copies(6, pause=0.01))
+            order.append('transfer:out')
+
+    async def decode():
+        async with guard.serial.gpu_execution_guard(phase='decode'):
+            order.append('decode')
+    first = asyncio.ensure_future(transfer())
+    await asyncio.sleep(0.015)
+    await asyncio.gather(first, asyncio.ensure_future(decode()))
+    assert order == ['decode', 'transfer:out'], order
+    assert guard.chunks.STATS['yields'] == 1
+    assert guard.serial._priority_waiting == 0
+
+
+def test_r2_capped_or_unneeded_boundaries_cost_no_sync(monkeypatch):
+    from djinn.server import transfer_chunks
+    loop = asyncio.new_event_loop()
+    try:
+        syncs = []
+        monkeypatch.setattr(transfer_chunks.ChunkYield, '_complete_chunk',
+                            staticmethod(lambda stream: syncs.append(stream)))
+        monkeypatch.setattr(transfer_chunks, '_yielded', 4)
+        hook = transfer_chunks.ChunkYield(loop, 1, has_waiters=lambda: True, cap=4)
+        for _ in range(5):
+            hook.before_copy(1)                   # capped: must not sync or post to the loop
+        assert syncs == []
+    finally:
+        loop.close()
+
+
+def test_r3_stages_checks_the_host_side_too(monkeypatch):
+    from djinn.server import copy2d
+    from djinn.server.kv_append import allocate_prefix
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(copy2d, '_load_driver', lambda: object())
+    monkeypatch.setenv('DJINN_KV_COPY2D', '1')
+    device_side = allocate_prefix((1, 2, 2, 2), torch.float32, 'cpu')   # strided rows
+    assert not device_side.is_contiguous()
+    pageable = torch.empty((1, 2, 2, 2))
+    assert copy2d.stages(device_side) is False                 # layout alone qualifies
+    assert copy2d.stages(device_side, pageable) is True         # pageable host: copy_ would stage
+    assert copy2d.stages(device_side, torch.empty((1, 2, 3, 2))) is True   # shape mismatch
+
+
+@pytest.mark.asyncio
+async def test_hardening_skipped_release_is_logged(guard, caplog):
+    import logging
+    serial = guard.serial
+    with caplog.at_level(logging.ERROR, logger=serial.__name__):
+        async with serial.gpu_execution_guard(phase='x'):
+            serial._owner_task = None             # ownership lost inside the guard
+    assert any('not released' in record.getMessage() for record in caplog.records)
+    serial._lock.release()                        # the test's own cleanup

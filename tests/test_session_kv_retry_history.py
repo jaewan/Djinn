@@ -113,7 +113,7 @@ def test_actual_restore_sets_history_after_completion_and_reconstruction(monkeyp
                 assert sid == state.session_id
                 return size
 
-            def restore_and_copy(self, sid, gpu_id, events, *, retain_mapping=False, restore_token=None):
+            def restore_and_copy(self, sid, gpu_id, events, *, retain_mapping=False, restore_token=None, chunk_hook=None):
                 assert (sid, gpu_id) == (state.session_id, 0)
                 assert retain_mapping and restore_token is not None
                 assert lock.locked()

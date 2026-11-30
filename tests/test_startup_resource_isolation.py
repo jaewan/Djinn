@@ -348,7 +348,7 @@ def test_real_kv_transitions_still_resolve_required_pool(monkeypatch):
             monkeypatch.setattr(pools, '_global_swap_pool', pool)
             return pool
         pool.allocate_and_swap = allocate
-        pool.restore_and_copy = lambda sid, device, events, retain_mapping, restore_token: (
+        pool.restore_and_copy = lambda sid, device, events, retain_mapping, restore_token, chunk_hook=None: (
             pool.swapped_sessions[sid].cpu_data.clone())
         monkeypatch.setattr(pools, 'get_swap_pool', resolve)
         monkeypatch.setattr(pools, '_require_restore_device', lambda *_args: None)

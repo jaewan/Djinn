@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import threading
 import time
@@ -37,6 +38,11 @@ import time
 _lock: "asyncio.Lock | None" = None
 _lock_guard = threading.Lock()
 _owner_task = None
+logger = logging.getLogger(__name__)
+# KV transfers (park/restore) may yield the guard between chunks, but only to
+# other kinds of work: yielding to another transfer helps no decode.
+TRANSFER_PHASES = frozenset({"kv_evict", "kv_restore"})
+_priority_waiting = 0        # non-transfer tasks queued on the guard (loop thread only)
 
 
 def gpu_serialization_enabled() -> bool:
@@ -121,8 +127,11 @@ async def _acquire_with_deadline(lock: asyncio.Lock, timeout_seconds: float) -> 
         raise
 
 
-async def yield_gpu_guard():
+async def yield_gpu_guard(*, only_for_priority: bool = False):
     """Let GPU work already queued on the guard run, then hold the guard again.
+
+    With ``only_for_priority`` the guard is released only if non-transfer
+    work is queued (see TRANSFER_PHASES); otherwise for any live waiter.
 
     Only the task that owns the guard may call this (a chunked KV transfer
     between chunks, with nothing of its own in flight). Returns
@@ -145,6 +154,8 @@ async def yield_gpu_guard():
     waiters = getattr(lock, '_waiters', None) or ()
     if not any(not waiter.done() for waiter in waiters):
         return None, None
+    if only_for_priority and _priority_waiting <= 0:
+        return None, None
     started = time.monotonic()
     cancellation = None
     _owner_task = None
@@ -161,6 +172,12 @@ async def yield_gpu_guard():
         # task; gpu_execution_guard's exit then does not release.
     _owner_task = task
     return (time.monotonic() - started) * 1000.0, cancellation
+
+
+def guard_has_priority_waiters() -> bool:
+    """Whether non-transfer work is queued on the guard. A plain read that may
+    be stale when called from a worker thread: a hint only."""
+    return _priority_waiting > 0
 
 
 def guard_has_waiters() -> bool:
@@ -181,12 +198,13 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
         async with gpu_execution_guard():
             ...  # forward / evict / restore -- exactly one at a time on the GPU
     """
-    global _owner_task
+    global _owner_task, _priority_waiting
     from .completion_safe_launch import assert_gpu_completion_known
     assert_gpu_completion_known()
     if not gpu_serialization_enabled():
         yield
         return
+    priority = phase not in TRANSFER_PHASES
 
     if timeout_seconds is None:
         timeout_seconds = float(
@@ -198,6 +216,8 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
 
     lock = get_gpu_execution_lock()
     started = time.monotonic()
+    if priority:
+        _priority_waiting += 1
     try:
         await _acquire_with_deadline(lock, timeout_seconds)
     except asyncio.TimeoutError as exc:
@@ -208,7 +228,10 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
             deadline_seconds=timeout_seconds,
             waited_seconds=time.monotonic() - started,
         ) from exc
-    _owner_task = asyncio.current_task()
+    finally:
+        if priority:
+            _priority_waiting -= 1
+    mine = _owner_task = asyncio.current_task()
     try:
         # A prior holder can fault while this task waits for the mutex. Never
         # let that already queued registration/retirement/forward enter.
@@ -218,6 +241,8 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
         # Release only what this task owns. A chunked transfer that lost the
         # guard during a failed re-acquire (yield_gpu_guard) must not release
         # a lock another task now holds.
-        if _owner_task is asyncio.current_task():
+        if _owner_task is mine:
             _owner_task = None
             lock.release()
+        else:
+            logger.error("GPU guard not released at exit of phase %s: this task no longer owns it", phase)
