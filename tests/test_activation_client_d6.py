@@ -54,3 +54,11 @@ def test_inline_tensor_patch_travels_as_a_request_value_and_is_cleared():
         assert list(values) == [client.VALUE_INPUT_PREFIX + patch["value"]]
         assert torch.equal(values[client.VALUE_INPUT_PREFIX + patch["value"]], source)
     assert client.pending_directives() is None and client.pending_values() == {}
+
+
+def test_returned_values_are_split_from_a_dict_output_too():
+    with client.capture_activation(_model(), "0", return_value=True) as wanted:
+        value = torch.arange(4.)
+        response = {"logits": torch.ones(2), "hidden": torch.zeros(1), "activation:" + wanted.state_id: value}
+        rest = client.settle_returned_values(response, {})
+        assert set(rest) == {"logits", "hidden"} and torch.equal(wanted.value, value)

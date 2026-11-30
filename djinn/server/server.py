@@ -7054,6 +7054,8 @@ class DjinnServer:
         for item in directives.get('patch') or []:
             if (item.get('state_id') is None) == (item.get('value') is None):
                 return 'a patch directive names exactly one of state_id or an inline value'
+            if item.get('value') is not None and not isinstance(item['value'], str):
+                return 'an inline patch value is named by a string'
         for item in directives.get('capture') or []:
             if not isinstance(item.get('return', False), bool):
                 return 'capture "return" must be a boolean'

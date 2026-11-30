@@ -33,6 +33,17 @@ def test_record_consumers_marks_every_registered_stream_on_the_tensor_device():
     assert all(s not in compute_streams.registered() for s in (a, b, other))
 
 
+def test_registered_streams_are_held_weakly():
+    import gc
+    s = _Stream("cuda:0")
+    compute_streams.register(s)
+    assert any(r is s for r in compute_streams.registered())
+    del s
+    gc.collect()
+    assert all(not isinstance(r, _Stream) or r.device != torch.device("cuda:0")
+               for r in compute_streams.registered())
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_restored_block_is_not_reused_while_a_consumer_stream_still_reads_it():

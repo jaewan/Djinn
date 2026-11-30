@@ -18,28 +18,37 @@ not protect VMU-managed memory (gpu_serialization's stated basis).
 Importing this module does not initialize CUDA.
 """
 import threading
+import weakref
 
 _lock = threading.Lock()
+# Weak references: a registered stream lives as long as its executor, and a
+# discarded executor (tests construct many) must not stay recorded forever.
 _streams = []
 
 
+def _live_locked() -> list:
+    live = [ref() for ref in _streams]
+    _streams[:] = [ref for ref, s in zip(list(_streams), live) if s is not None]
+    return [s for s in live if s is not None]
+
+
 def register(stream) -> None:
-    """Register a long-lived stream that consumes restored KV (idempotent)."""
+    """Register a stream that consumes restored KV (idempotent, weakly held)."""
     if stream is None:
         return
     with _lock:
-        if all(s is not stream for s in _streams):
-            _streams.append(stream)
+        if all(s is not stream for s in _live_locked()):
+            _streams.append(weakref.ref(stream))
 
 
 def unregister(stream) -> None:
     with _lock:
-        _streams[:] = [s for s in _streams if s is not stream]
+        _streams[:] = [ref for ref in _streams if ref() is not None and ref() is not stream]
 
 
 def registered() -> list:
     with _lock:
-        return list(_streams)
+        return _live_locked()
 
 
 def record_consumers(tensors, extra=()) -> int:

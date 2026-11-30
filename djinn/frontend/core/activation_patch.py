@@ -503,15 +503,22 @@ def settle_returned_values(result: Any, metrics: Any) -> Any:
     ``capture.value`` raises with the worker's reason instead of returning None.
     """
     wanted = [capture for capture in _state.captures if capture._return_value]
-    if not wanted or not isinstance(result, dict) or RESULT_OUTPUT_KEY not in result:
-        if wanted and isinstance(metrics, dict) and metrics.get(OMITTED_METRICS_KEY):
-            logger.warning("worker omitted returned activations: %s", metrics[OMITTED_METRICS_KEY])
+    if wanted and isinstance(metrics, dict) and metrics.get(OMITTED_METRICS_KEY):
+        logger.warning("worker omitted returned activations: %s", metrics[OMITTED_METRICS_KEY])
+    if not wanted or not isinstance(result, dict):
+        return result
+    returned = {k: v for k, v in result.items()
+                if isinstance(k, str) and k.startswith(RETURNED_KEY_PREFIX)}
+    if not returned:
         return result
     for capture in wanted:
-        value = result.get(RETURNED_KEY_PREFIX + capture.state_id)
+        value = returned.get(RETURNED_KEY_PREFIX + capture.state_id)
         if value is not None:
             capture._value = value
-    return result[RESULT_OUTPUT_KEY]
+    # The server wraps a tensor output as {"output": ...} and merges into an
+    # output that is already a dict; undo exactly that.
+    rest = {k: v for k, v in result.items() if k not in returned}
+    return rest[RESULT_OUTPUT_KEY] if set(rest) == {RESULT_OUTPUT_KEY} else rest
 
 
 def settle_captures(metrics: Any) -> None:

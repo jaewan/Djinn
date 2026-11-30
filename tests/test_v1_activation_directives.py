@@ -127,7 +127,8 @@ def test_v1_validator_accepts_inline_values_and_returns(monkeypatch):
     assert server._validate_v1_request(_request(ok))[2] is None
     for bad in ({"patch": [{"module": "0", "value": "v", "state_id": "a", "session_id": "s"}]},
                 {"patch": [{"module": "0", "session_id": "s"}]},
-                {"capture": [{"module": "0", "state_id": "a", "session_id": "s", "return": "yes"}]}):
+                {"capture": [{"module": "0", "state_id": "a", "session_id": "s", "return": "yes"}]},
+                {"patch": [{"module": "0", "value": ["v"], "session_id": "s"}]}):
         assert server._validate_v1_request(_request(bad))[2]["code"] == "REQUEST_LIFETIME_UNSUPPORTED"
 
 
