@@ -316,9 +316,11 @@ class ActivationSession:
             # Advanced indexing allocates a slice, then persist clones it. Price
             # both live allocations before making either; whole capture needs
             # only the store's independent snapshot. This is not model workspace.
+            # The indexed slice (if any) is transient; the store's snapshot is
+            # persistent state and must keep guaranteed sessions covered (I3).
             with device_allocation_preflight(
-                activation.device, selected_bytes * (1 if positions is None else 2),
-                phase="activation_capture",
+                activation.device, 0 if positions is None else selected_bytes,
+                phase="activation_capture", persistent_bytes=selected_bytes,
             ):
                 snapshot = activation if positions is None else activation[:, positions, :]
                 entry = store.persist(

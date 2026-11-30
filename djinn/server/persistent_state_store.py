@@ -1849,7 +1849,8 @@ class PersistentStateStore:
         from .gpu_reservation import device_allocation_preflight
 
         with device_allocation_preflight(
-            self.device, _tensor_nbytes(tensor), phase="persistent_state_copy"
+            self.device, 0, phase="persistent_state_copy",
+            persistent_bytes=_tensor_nbytes(tensor),
         ):
             return self._copy_to_device_unchecked(tensor)
 

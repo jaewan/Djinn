@@ -108,3 +108,33 @@ def test_flush_is_skipped_when_even_the_whole_cache_cannot_fit(monkeypatch, cach
     assert stats["cache_reclaim_skipped"] == 1 - flushes
     # A skipped flush is still a reclaim attempt (audits count one per refusal).
     assert stats["cache_reclaim_attempts"] == 1
+
+
+def test_persisted_bytes_cannot_consume_a_guaranteed_sessions_headroom(monkeypatch):
+    # Architecture step 4 (5-lite): persisted state / activation captures stay
+    # allocated, so they are admitted as persistent growth. A 400-byte capture
+    # fits physically (free 1000, margin 50) but would leave 550 < 600 for the
+    # guaranteed agent's next turn (T=100, G=500): refused. Transient work of
+    # the same size only has to fit physically.
+    from djinn.server import gpu_reservation as module
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1000, 2000))
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 1)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: 1)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    controller = GpuReservationController(safety_margin_bytes=50)
+    controller._guaranteed["agent"] = (100, 500, 100, 1 << 62)
+    monkeypatch.setattr(module, "get_gpu_reservation_controller", lambda: controller)
+    with module.device_allocation_preflight("cuda:0", 400, phase="activation_patch"):
+        pass                                           # transient: physical fit only
+    with pytest.raises(GpuReservationRejected):
+        with module.device_allocation_preflight("cuda:0", 0, phase="activation_capture",
+                                                persistent_bytes=400):
+            pytest.fail("a capture must not break a guaranteed session's next turn")
+    with module.device_allocation_preflight("cuda:0", 0, phase="persistent_state_copy",
+                                            persistent_bytes=300):
+        pass                                           # 1000 - 300 - 50 = 650 >= 600

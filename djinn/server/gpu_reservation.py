@@ -859,8 +859,14 @@ def reset_gpu_reservation_controller_for_tests() -> None:
 
 
 @contextmanager
-def device_allocation_preflight(device, nbytes: int, *, phase: str):
+def device_allocation_preflight(device, nbytes: int, *, phase: str, persistent_bytes: int = 0):
     """Check one known additional allocation at its allocation site.
+
+    ``nbytes`` is transient (freed when the operation ends); ``persistent_bytes``
+    stay allocated afterwards (persisted state, activation captures). Persistent
+    bytes are admitted like any persistent growth: they must fit physically AND
+    leave every guaranteed session's next turn covered (I3), so a tensor-level
+    tenant's captures cannot consume an agent's guaranteed headroom.
 
     CPU composition stays CUDA-free. On the served CUDA path the enclosing
     execution/phase guard supplies serialization; this helper is not a new lock
@@ -875,6 +881,7 @@ def device_allocation_preflight(device, nbytes: int, *, phase: str):
         raise RuntimeError(f"cannot allocate on unavailable {device}")
     index = device.index if device.index is not None else torch.cuda.current_device()
     with get_gpu_reservation_controller().reservation(
-        phase=phase, required_bytes=nbytes, device=index
+        phase=phase, required_bytes=nbytes, device=index,
+        persistent_bytes=max(0, int(persistent_bytes)),
     ):
         yield
