@@ -258,8 +258,9 @@ async def test_guard_for_other_lease_cannot_park(env):
 async def test_valid_ticket_restores_and_clears_ticket(env):
     lease = env.lease()
     sess = env.add(lease=lease)
-    ticket = (await env.manager.park_kv_to_host('s')).ticket
-    restored = await env.manager.restore_kv_from_host('s', expected_ticket=ticket)
+    ticket = (await env.manager.park_kv_to_host('s', publication_guard=env.guard(lease))).ticket
+    restored = await env.manager.restore_kv_from_host('s', publication_guard=env.guard(lease),
+                                                      expected_ticket=ticket)
     assert restored == KV_BYTES and not sess.is_swapped and sess.park_ticket is None
     assert not env.pool.is_swapped('s')
     # The consumed ticket never restores twice; it is reported as 'consumed'
@@ -313,7 +314,7 @@ async def test_superseding_update_invalidates_ticket(env):
 async def test_lease_rollover_invalidates_ticket_without_touching_successor_park(env):
     lease = env.lease(epoch=1)
     sess = env.add(lease=lease)
-    ticket = (await env.manager.park_kv_to_host('s')).ticket
+    ticket = (await env.manager.park_kv_to_host('s', publication_guard=env.guard(lease))).ticket
     assert ticket.lease_epoch == 1
     env.lease(epoch=2)  # same ID reopened under a new lease object
     with pytest.raises(env.module.StaleKVParkTicket, match='lease_incarnation_changed'):
@@ -538,3 +539,26 @@ async def test_unknown_completion_dominates_stale_guard_and_refusal(env):
     env.completion._completion_fault = RuntimeError('earlier fault')  # ...and the worker is faulted
     assert (await env.manager.park_kv_to_host('s', publication_guard=guard)).outcome == 'indeterminate'
     assert (await env.manager.idle_park_callback('s')).outcome == 'indeterminate'
+
+
+@pytest.mark.asyncio
+async def test_unguarded_park_of_lease_bound_session_is_refused(env):
+    # P2.0 F1: without a publication guard the owner check and the commit's
+    # lease/epoch check are skipped; a lease-bound session must not move.
+    item = env.lease('s')
+    sess = env.add('s', lease=item)
+    kv = sess.kv_cache
+    result = await env.manager.park_kv_to_host('s')
+    assert result.outcome == 'refused' and result.reason == 'requires_epoch_bound_phase'
+    assert sess.kv_cache is kv and not sess.is_swapped and not env.pool.is_swapped('s')
+    assert await env.manager.evict_kv_to_host('s') == 0
+    # The same session parks under a guard bound to its lease.
+    guarded = await env.manager.park_kv_to_host('s', publication_guard=env.guard(item))
+    assert guarded.outcome == 'moved' and sess.is_swapped
+    # Restore follows the same rule: refused without a guard, nothing copied.
+    from djinn.server.session_manager import SessionLeaseInvalid
+    with pytest.raises(SessionLeaseInvalid, match='kv_requires_publication_guard'):
+        await env.manager.restore_kv_from_host('s')
+    assert sess.is_swapped and env.pool.is_swapped('s')
+    assert await env.manager.restore_kv_from_host('s', publication_guard=env.guard(item)) == KV_BYTES
+    assert not sess.is_swapped

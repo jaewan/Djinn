@@ -1118,7 +1118,13 @@ class KVSessionManager:
                     sess = self._sessions.get(session_id)
                     if sess is not None and publication_guard is not None:
                         _validate_publication_owner(sess, publication_guard)
-                    if require_unbound and sess is not None and sess._publication_lease is not None:
+                    if (sess is not None and sess._publication_lease is not None
+                            and (require_unbound or publication_guard is None)):
+                        # A lease-bound session is parked only under a guard
+                        # bound to its lease and epoch: without one, the
+                        # owner check above and the commit-time lease/epoch
+                        # check are skipped, so a fenced or expired lease
+                        # could still have its state moved.
                         return KVPlacementResult('refused', 'requires_epoch_bound_phase',
                                                  incarnation=sess.incarnation,
                                                  content_version=sess.content_version)
@@ -1415,6 +1421,8 @@ class KVSessionManager:
                         raise RuntimeError(
                             f"session {session_id} has conflicting resident and swapped KV"
                         )
+                    unguarded_lease = (publication_guard is None
+                                       and sess._publication_lease is not None)
                     identity = self._publication_identity(sess, publication_guard)
             pool = get_swap_pool()
             async with gpu_execution_guard(phase="kv_restore"):
@@ -1423,6 +1431,12 @@ class KVSessionManager:
                     raise RuntimeError(
                         f"session {session_id} is marked swapped but has no host mapping"
                     )
+                if unguarded_lease:
+                    # Same rule as parking: without a guard bound to the lease
+                    # and epoch, the commit could publish into a fenced or
+                    # expired lease. Refused before any admission or copy.
+                    from djinn.server.session_manager import SessionLeaseInvalid
+                    raise SessionLeaseInvalid(session_id, 'kv_requires_publication_guard')
                 controller = get_gpu_reservation_controller()
                 device_bytes, context = (pool.restore_device_bytes(session_id)
                                          if hasattr(pool, 'restore_device_bytes') else (restore_bytes, 0))
