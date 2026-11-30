@@ -64,7 +64,6 @@ async def test_managed_park_protects_staged_and_committed_host_state(monkeypatch
         assert not pool.is_swapped('s')
         assert pool.get_swapped_data('s') is None and pool.get_swapped_size_bytes('s') == 0
         assert pool.restore_and_copy('s') is None
-        assert pool.force_evict_oldest() == 0
         with pool._lock:
             pool.swapped_sessions['s'].expires_at = time.time() - 1
             assert pool._cleanup_stale_swaps() == 0
@@ -77,7 +76,7 @@ async def test_managed_park_protects_staged_and_committed_host_state(monkeypatch
         release.set()
         result = await asyncio.wait_for(task, timeout=5)
     assert result == 32 and session.is_swapped and session.kv_cache is None
-    assert pool.is_swapped('s') and pool.force_evict_oldest() == 0
+    assert pool.is_swapped('s')
     with pytest.raises(RuntimeError, match='managed'):
         pool.restore_and_copy('s')
     assert await manager.close_session('s') == 32

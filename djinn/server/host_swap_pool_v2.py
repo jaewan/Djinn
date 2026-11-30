@@ -1305,57 +1305,6 @@ class HostSwapPool:
             self.stats["current_swapped_mb"] = 0.0
             logger.info("Cleared host swap pool")
     
-    def empty_cache(self) -> None:
-        """
-        HARDENED: Force PyTorch to empty its CachingHostAllocator cache.
-        
-        This MUST be called between experiments to reclaim pinned memory.
-        Without this, pinned tensors accumulate and exhaust the pool.
-        
-        This is a known PyTorch limitation:
-        https://github.com/pytorch/pytorch/issues/27595
-        """
-        try:
-            torch.cuda.empty_cache()
-            torch.cuda.empty_cache()  # Call twice for safety
-            logger.info("✅ Emptied PyTorch's CachingHostAllocator cache")
-        except Exception as e:
-            logger.warning(f"Could not empty cache: {e}")
-    
-    def force_evict_oldest(self, count: int = 1) -> int:
-        """
-        Force-evict oldest swapped sessions to make room.
-        
-        Args:
-            count: Number of sessions to evict
-            
-        Returns:
-            Number of sessions actually evicted
-        """
-        with self._lock:
-            if not self.swapped_sessions:
-                return 0
-            
-            # Sort by timestamp (oldest first)
-            sorted_sessions = sorted(
-                ((sid, mapping) for sid, mapping in self.swapped_sessions.items()
-                 if not mapping.managed and mapping.restore_token is None
-                 and not mapping.park_pending),
-                key=lambda x: x[1].timestamp
-            )
-            
-            evicted = 0
-            for session_id, _ in sorted_sessions[:count]:
-                del self.swapped_sessions[session_id]
-                evicted += 1
-                logger.warning(f"Force-evicted oldest swap: {session_id[:12]}")
-            
-            if evicted:
-                self.stats["current_swapped_mb"] = sum(
-                    m.size_bytes for m in self.swapped_sessions.values()
-                ) / (1024**2)
-            
-            return evicted
 
 
 # Global singleton instance

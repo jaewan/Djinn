@@ -562,3 +562,16 @@ async def test_unguarded_park_of_lease_bound_session_is_refused(env):
     assert sess.is_swapped and env.pool.is_swapped('s')
     assert await env.manager.restore_kv_from_host('s', publication_guard=env.guard(item)) == KV_BYTES
     assert not sess.is_swapped
+
+
+def test_unowned_eviction_helpers_are_gone():
+    # P2.0 F2: get_eviction_candidates always returned [] (``with`` on an
+    # asyncio.Lock raised and was swallowed) and force_evict_oldest deleted
+    # parked host state. Server-initiated placement must go through the
+    # lease-bound park path (an owned placement primitive), not these.
+    from djinn.server.host_swap_pool_v2 import HostSwapPool
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+    assert not hasattr(KVSessionManager, 'get_eviction_candidates')
+    assert not hasattr(KVSessionManager, '_flatten_structure_to_tensor')
+    assert not hasattr(HostSwapPool, 'force_evict_oldest')
+    assert not hasattr(HostSwapPool, 'empty_cache')
