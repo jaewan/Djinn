@@ -102,8 +102,9 @@ def env(monkeypatch):
                            monkeypatch=monkeypatch)
 
 
-def _chunks(env, nbytes):
+def _chunks(env, nbytes, policy='all'):
     env.monkeypatch.setenv('DJINN_KV_TRANSFER_CHUNK_BYTES', str(nbytes))
+    env.monkeypatch.setenv('DJINN_KV_TRANSFER_YIELD', policy)
 
 
 async def _waiter(env, entered, hold=0.05, name='decode'):
@@ -657,3 +658,110 @@ async def test_hardening_skipped_release_is_logged(guard, caplog):
             serial._owner_task = None             # ownership lost inside the guard
     assert any('not released' in record.getMessage() for record in caplog.records)
     serial._lock.release()                        # the test's own cleanup
+
+
+# -- Yield policy by kind of transfer (parkyield7b PLAN: only parks yield by default) --
+
+async def _contended(g, kind, policy):
+    """A chunked transfer of ``kind`` with one decode queued behind it."""
+    if policy is None:
+        g.monkeypatch.delenv('DJINN_KV_TRANSFER_YIELD', raising=False)
+    else:
+        g.monkeypatch.setenv('DJINN_KV_TRANSFER_YIELD', policy)
+    order = []
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def copies(hook):
+        loop.call_soon_threadsafe(started.set)
+        for _ in range(6):
+            if hook is not None:
+                hook.before_copy(1)
+            time.sleep(0.01)
+        return hook is not None
+
+    async def transfer():
+        async with g.serial.gpu_execution_guard(phase='kv_evict' if kind == 'park' else 'kv_restore'):
+            chunked, _ = await g.chunks.run_with_guard_yields(copies, kind=kind)
+            order.append('transfer:out')
+            return chunked
+
+    async def decode():
+        async with g.serial.gpu_execution_guard(phase='decode'):
+            order.append('decode')
+    first = asyncio.ensure_future(transfer())
+    signal = asyncio.ensure_future(started.wait())
+    await asyncio.wait({first, signal}, return_when=asyncio.FIRST_COMPLETED)
+    signal.cancel()
+    if first.done():
+        first.result()                       # the transfer failed before copying: raise it
+    await asyncio.gather(first, asyncio.ensure_future(decode()))
+    return order, first.result(), dict(g.chunks.STATS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('policy', [None, 'park'])
+async def test_policy_park_restore_keeps_the_guard(guard, policy):
+    order, chunked, stats = await _contended(guard, 'restore', policy)
+    assert order == ['transfer:out', 'decode'], order      # the decode waited for the whole restore
+    assert chunked is False                                 # ran as with chunking off (no hook)
+    assert stats['yields'] == 0 and stats['transfers'] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('policy', [None, 'park', 'all'])
+async def test_policy_park_yields_for_a_park(guard, policy):
+    order, chunked, stats = await _contended(guard, 'park', policy)
+    assert order == ['decode', 'transfer:out'], order
+    assert chunked is True
+    assert stats['yields_park'] == 1 and stats['yields_restore'] == 0
+    assert stats['transfers_park'] == 1 and stats['reacquire_wait_ms_total_park'] > 0
+
+
+@pytest.mark.asyncio
+async def test_policy_all_yields_for_a_restore_and_counts_it(guard):
+    order, chunked, stats = await _contended(guard, 'restore', 'all')
+    assert order == ['decode', 'transfer:out'], order
+    assert stats['yields_restore'] == 1 and stats['yields_park'] == 0
+    assert stats['transfers_restore'] == 1 and stats['yields'] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['park', 'restore'])
+async def test_policy_none_equals_chunking_off(guard, kind):
+    order, chunked, stats = await _contended(guard, kind, 'none')
+    assert order == ['transfer:out', 'decode'] and chunked is False
+    assert stats['transfers'] == 0
+
+
+@pytest.mark.asyncio
+async def test_unknown_kind_or_policy_is_rejected(guard):
+    async with guard.serial.gpu_execution_guard(phase='kv_evict'):
+        with pytest.raises(ValueError):
+            await guard.chunks.run_with_guard_yields(lambda hook: 1, kind='other')
+    guard.monkeypatch.setenv('DJINN_KV_TRANSFER_YIELD', 'sometimes')
+    assert guard.chunks.yield_policy() == 'park'            # unknown value: the safe default
+
+
+@pytest.mark.asyncio
+async def test_manager_passes_the_kind_default_policy_restore_does_not_yield(env):
+    """Through the real manager and pool: with the default policy a park yields
+    to a queued decode and a restore does not."""
+    env.monkeypatch.setenv('DJINN_KV_TRANSFER_CHUNK_BYTES', str(2 * TENSOR_BYTES))
+    env.monkeypatch.delenv('DJINN_KV_TRANSFER_YIELD', raising=False)
+    sess = env.add()
+    state, log = _install_waiter_log(env)
+    _patch_log(env, log)
+    parked = await _named(env.manager.park_kv_to_host('s'), 'transfer')
+    await state.task
+    copies = _events(log, 'copy')
+    assert parked.outcome == 'moved' and _events(log, 'waiter_in')[0] < copies[-1]   # park yielded
+    state, log = _install_waiter_log(env)
+    _patch_log(env, log)
+    restored = await _named(env.manager.restore_kv_from_host('s', expected_ticket=parked.ticket),
+                            'transfer')
+    await state.task
+    copies = _events(log, 'copy')
+    assert restored > 0 and not sess.is_swapped
+    assert _events(log, 'waiter_in')[0] > copies[-1], log     # restore kept the guard
+    assert env.stats['yields_restore'] == 0 and env.stats['yields_park'] >= 1

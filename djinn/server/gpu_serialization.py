@@ -140,7 +140,8 @@ async def yield_gpu_guard(*, only_for_priority: bool = False):
 
     Re-acquisition has NO deadline and defers cancellation: the caller is in
     the middle of a transfer that must complete or roll back with the guard
-    held, and the guard context's exit releases the lock unconditionally.
+    held. (If re-acquisition fails with anything but a cancellation, the task
+    no longer owns the guard and the guard context's exit does not release.)
     FIFO: work queued before the release runs first; work queued after this
     re-acquisition waits behind the transfer.
     """

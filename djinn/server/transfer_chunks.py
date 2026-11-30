@@ -32,12 +32,20 @@ from typing import Any, Callable, Optional
 import torch
 
 ENV = "DJINN_KV_TRANSFER_CHUNK_BYTES"
+# Which transfers yield: "park" (default) = only parks. A park is background
+# work for an idle session; a restore is on a client's critical path, and a
+# yielding restore lets other sessions' decodes through (chunked7b: restore
+# reply p99 236 -> 701 ms). "all" yields both kinds, "none" neither.
+YIELD_ENV = "DJINN_KV_TRANSFER_YIELD"
+KINDS = ("park", "restore")
 MAX_YIELDED_ENV = "DJINN_KV_TRANSFER_MAX_YIELDED"
 DEFAULT_MAX_YIELDED = 4
 _stats_lock = threading.Lock()
 STATS = {"transfers": 0, "boundaries": 0, "yields": 0, "yield_capped": 0,
          "boundary_no_waiter": 0, "disabled": 0,
-         "reacquire_wait_ms_total": 0.0, "reacquire_wait_ms_max": 0.0}
+         "reacquire_wait_ms_total": 0.0, "reacquire_wait_ms_max": 0.0,
+         "transfers_park": 0, "transfers_restore": 0, "yields_park": 0, "yields_restore": 0,
+         "reacquire_wait_ms_total_park": 0.0, "reacquire_wait_ms_total_restore": 0.0}
 # Transfers currently yielded (each keeps one transfer thread blocked). Written
 # only on the event loop thread. Bounded by the cap: without a bound, a burst
 # of overlapping transfers exhausts the executor and the guard holder can
@@ -68,6 +76,19 @@ def chunk_bytes() -> int:
         return max(0, int(os.environ.get(ENV, "0")))
     except (TypeError, ValueError):
         return 0
+
+
+def yield_policy() -> str:
+    value = os.environ.get(YIELD_ENV, "park").strip().lower()
+    return value if value in ("park", "all", "none") else "park"
+
+
+def yields(kind: str) -> bool:
+    """Whether a transfer of ``kind`` may yield the guard under the policy."""
+    if kind not in KINDS:
+        raise ValueError(f"unknown KV transfer kind {kind!r}")
+    policy = yield_policy()
+    return chunk_bytes() > 0 and (policy == "all" or (policy == "park" and kind == "park"))
 
 
 def max_yielded() -> int:
@@ -151,7 +172,7 @@ class ChunkYield:
         event.synchronize()
 
 
-async def _serve(reply: concurrent.futures.Future, cap: int) -> Optional[BaseException]:
+async def _serve(reply: concurrent.futures.Future, cap: int, kind: str = "park") -> Optional[BaseException]:
     """Yield the guard for one chunk boundary; returns a deferred cancellation.
 
     Declines (the transfer keeps the guard) when ``cap`` transfers are already
@@ -177,6 +198,8 @@ async def _serve(reply: concurrent.futures.Future, cap: int) -> Optional[BaseExc
     if waited_ms is not None:
         _bump("yields")
         with _stats_lock:
+            STATS["yields_" + kind] += 1
+            STATS["reacquire_wait_ms_total_" + kind] += waited_ms
             STATS["reacquire_wait_ms_total"] += waited_ms
             STATS["reacquire_wait_ms_max"] = max(STATS["reacquire_wait_ms_max"], waited_ms)
     try:
@@ -189,8 +212,11 @@ async def _serve(reply: concurrent.futures.Future, cap: int) -> Optional[BaseExc
     return cancellation
 
 
-async def run_with_guard_yields(function: Callable[[Optional[ChunkYield]], Any]):
+async def run_with_guard_yields(function: Callable[[Optional[ChunkYield]], Any], kind: str = "park"):
     """Run ``function(hook)`` on a worker thread inside the held GPU guard.
+
+    ``kind`` is "park" or "restore". A transfer that may not yield under the
+    policy (see ``yields``) runs ``function(None)`` exactly as with chunking off.
 
     Returns ``(result, deferred_cancellation)`` like run_owned_thread, and
     like it raises a deferred cancellation (chained from the error) when the
@@ -201,9 +227,10 @@ async def run_with_guard_yields(function: Callable[[Optional[ChunkYield]], Any])
     from .owned_thread import run_owned_thread, run_owned_thread_in
     from .gpu_serialization import guard_has_priority_waiters
     limit = chunk_bytes()
-    if limit <= 0:
+    if not yields(kind):
         return await run_owned_thread(function, None)
     _bump("transfers")
+    _bump("transfers_" + kind)
     executor, cap = _transfer_executor()
     hook = ChunkYield(asyncio.get_running_loop(), limit, has_waiters=guard_has_priority_waiters, cap=cap)
     thread = asyncio.ensure_future(run_owned_thread_in(executor, function, hook))
@@ -223,7 +250,7 @@ async def run_with_guard_yields(function: Callable[[Optional[ChunkYield]], Any])
                 reply.set_exception(RuntimeError("transfer aborted after a failed guard yield"))
                 continue
             try:
-                deferred = await _serve(reply, cap)
+                deferred = await _serve(reply, cap, kind)
                 cancellation = cancellation or deferred
             except GeneratorExit:
                 raise                           # the coroutine is being closed: cannot await

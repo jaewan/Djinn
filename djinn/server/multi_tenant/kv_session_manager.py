@@ -1162,9 +1162,9 @@ class KVSessionManager:
         ticket, conflict = None, None
         try:
             async with gpu_execution_guard(phase='kv_evict'):
-                # Chunked (DJINN_KV_TRANSFER_CHUNK_BYTES > 0): queued GPU work
-                # runs between chunks; otherwise one owned thread, as before.
-                actual_bytes, cancellation = await run_with_guard_yields(swap_and_fence)
+                # Chunked (DJINN_KV_TRANSFER_CHUNK_BYTES > 0): queued non-transfer
+                # work runs between chunks; otherwise one owned thread, as before.
+                actual_bytes, cancellation = await run_with_guard_yields(swap_and_fence, kind='park')
                 if actual_bytes > 0:
                     committed = False
                     async def commit_park():
@@ -1472,7 +1472,7 @@ class KVSessionManager:
                                     error, owners=(self, sess, pool, events, restored, restore_token))
 
                     try:
-                        restored, cancellation = await run_with_guard_yields(restore_and_fence)
+                        restored, cancellation = await run_with_guard_yields(restore_and_fence, kind='restore')
                         if restored is None:
                             raise RuntimeError(
                                 f"KV restore failed for swapped session {session_id}: "
