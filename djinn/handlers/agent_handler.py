@@ -21,6 +21,26 @@ from djinn.interfaces import PhaseHandler
 logger = logging.getLogger(__name__)
 
 
+def _session_publication_guard(session_id: str):
+    """The session's live lease guard, captured as the step route binds it.
+
+    A KV session created on the step route is bound to its request lease, and
+    the KV manager parks or restores a lease-bound session only under a guard
+    for that lease. None when the session has no live lease: an unbound
+    session then moves as before, and a bound one whose lease is gone is
+    refused (its state must not move under a dead lease).
+    """
+    try:
+        from djinn.server.session_manager import SessionLeaseInvalid, get_session_manager
+        manager = get_session_manager()
+        capture = getattr(manager, 'capture_request_publication_guard', None)
+        if capture is None:
+            return None
+        return capture(session_id)
+    except SessionLeaseInvalid:
+        return None
+
+
 class AgentPhaseHandler(PhaseHandler):
     """
     Phase handler for reasoning agent workloads (ReAct, CoT, etc.).
@@ -117,7 +137,8 @@ class AgentPhaseHandler(PhaseHandler):
             kv_placement = {'outcome': 'absent', 'reason': 'no_kv_manager', 'moved_bytes': 0}
             if kv_manager:
                 # Typed outcome: a zero byte count never certifies absence.
-                placement = await kv_manager.park_kv_to_host(session_id)
+                placement = await kv_manager.park_kv_to_host(
+                    session_id, publication_guard=_session_publication_guard(session_id))
                 kv_placement = placement.as_dict()
                 kv_action = {
                     'moved': 'evicted', 'already_parked': 'already_parked',
@@ -264,7 +285,8 @@ class AgentPhaseHandler(PhaseHandler):
             if kv_manager:
                 # The manager serializes the on-demand KV transition.
                 try:
-                    restored_bytes = await kv_manager.restore_kv_from_host(session_id)
+                    restored_bytes = await kv_manager.restore_kv_from_host(
+                        session_id, publication_guard=_session_publication_guard(session_id))
                 except Exception as restore_exc:
                     from djinn.server.gpu_reservation import GpuReservationRejected
 
