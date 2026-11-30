@@ -23,6 +23,7 @@ the pre/post fences are unchanged.
 from __future__ import annotations
 
 import asyncio
+import collections
 import concurrent.futures
 import os
 import threading
@@ -37,6 +38,14 @@ ENV = "DJINN_KV_TRANSFER_CHUNK_BYTES"
 # yielding restore lets other sessions' decodes through (chunked7b: restore
 # reply p99 236 -> 701 ms). "all" yields both kinds, "none" neither.
 YIELD_ENV = "DJINN_KV_TRANSFER_YIELD"
+# How many chunks a transfer may leave unfinished on its copy stream. Issuing
+# a copy is ~2x faster than the copy engine, so without a bound most of a
+# transfer is queued and the next yield first drains all of it (parkhead7b:
+# p90 32 ms instead of one ~8 ms chunk). 2: boundary k waits for chunk k-1, so
+# one chunk is always queued while the next is issued (no copy-engine idle).
+# 0: unbounded (fb767b8 behaviour).
+INFLIGHT_ENV = "DJINN_KV_TRANSFER_MAX_INFLIGHT_CHUNKS"
+DEFAULT_INFLIGHT = 2
 KINDS = ("park", "restore")
 MAX_YIELDED_ENV = "DJINN_KV_TRANSFER_MAX_YIELDED"
 DEFAULT_MAX_YIELDED = 4
@@ -45,7 +54,9 @@ STATS = {"transfers": 0, "boundaries": 0, "yields": 0, "yield_capped": 0,
          "boundary_no_waiter": 0, "disabled": 0,
          "reacquire_wait_ms_total": 0.0, "reacquire_wait_ms_max": 0.0,
          "transfers_park": 0, "transfers_restore": 0, "yields_park": 0, "yields_restore": 0,
-         "reacquire_wait_ms_total_park": 0.0, "reacquire_wait_ms_total_restore": 0.0}
+         "reacquire_wait_ms_total_park": 0.0, "reacquire_wait_ms_total_restore": 0.0,
+         "inflight_waits": 0, "inflight_wait_ms_total": 0.0,
+         "drain_waits": 0, "drain_wait_ms_total": 0.0}
 # Transfers currently yielded (each keeps one transfer thread blocked). Written
 # only on the event loop thread. Bounded by the cap: without a bound, a burst
 # of overlapping transfers exhausts the executor and the guard holder can
@@ -91,6 +102,13 @@ def yields(kind: str) -> bool:
     return chunk_bytes() > 0 and (policy == "all" or (policy == "park" and kind == "park"))
 
 
+def max_inflight_chunks() -> int:
+    try:
+        return max(0, int(os.environ.get(INFLIGHT_ENV, DEFAULT_INFLIGHT)))
+    except (TypeError, ValueError):
+        return DEFAULT_INFLIGHT
+
+
 def max_yielded() -> int:
     try:
         return max(0, int(os.environ.get(MAX_YIELDED_ENV, DEFAULT_MAX_YIELDED)))
@@ -107,12 +125,15 @@ class ChunkYield:
     """Thread-side hook: the pool calls ``before_copy`` before each tensor copy."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop, limit: int,
-                 has_waiters: Optional[Callable[[], bool]] = None, cap: Optional[int] = None):
+                 has_waiters: Optional[Callable[[], bool]] = None, cap: Optional[int] = None,
+                 inflight: Optional[int] = None):
         if limit <= 0:
             raise ValueError("chunk limit must be positive")
         self._loop, self._limit = loop, int(limit)
         self._has_waiters = has_waiters
         self.cap = max_yielded() if cap is None else int(cap)
+        self.inflight = max_inflight_chunks() if inflight is None else max(0, int(inflight))
+        self._chunk_events = collections.deque()   # recorded, not yet waited for
         self._pending = 0
         self.disabled: Optional[str] = None
         self._requests: "asyncio.Queue[concurrent.futures.Future]" = asyncio.Queue()
@@ -127,25 +148,50 @@ class ChunkYield:
     def before_copy(self, nbytes: int, stream=None) -> None:
         """Called on the transfer thread before enqueueing a copy of ``nbytes``.
 
-        If a full chunk is already enqueued and non-transfer work is queued on
-        the guard (and the yield cap is not reached), completes the chunk and
-        yields the guard first. The first copy of a transfer never yields.
+        At each boundary (a full chunk issued) the chunk gets an event and, with
+        an in-flight bound, the transfer waits until at most ``inflight - 1``
+        earlier chunks are unfinished. If non-transfer work is queued on the
+        guard (and the yield cap is not reached), it also waits for the current
+        chunk and yields the guard. The first copy of a transfer never yields.
         """
         if self._pending >= self._limit:
             self._pending = 0
             _bump("boundaries")
             if self.disabled is None:
+                if self.inflight > 0:
+                    self._chunk_events.append(self._record_chunk(stream))
+                    while len(self._chunk_events) > self.inflight - 1:
+                        self._timed_wait(self._chunk_events.popleft(), "bound")
                 # Racy reads (hints): a stale answer only delays a yield by
-                # one chunk or makes the loop decline it. No sync and no loop
-                # round trip when the yield could not happen anyway.
+                # one chunk or makes the loop decline it. No loop round trip
+                # when the yield could not happen anyway.
                 if self._has_waiters is not None and not self._has_waiters():
                     _bump("boundary_no_waiter")
                 elif _yielded >= self.cap:
                     _bump("yield_capped")
                 else:
-                    self._complete_chunk(stream)
+                    if self.inflight > 0:
+                        if self._chunk_events:             # drain: the stream is in order,
+                            self._timed_wait(self._chunk_events[-1], "drain")   # so the newest suffices
+                            self._chunk_events.clear()
+                    else:
+                        self._complete_chunk(stream)
                     self._ask_to_yield()
         self._pending += max(0, int(nbytes))
+
+    def _timed_wait(self, event, reason: str = "bound") -> None:
+        """Wait for a chunk event; ``reason`` is "bound" (in-flight limit) or
+        "drain" (before a yield)."""
+        start = time.monotonic()
+        self._wait(event)
+        waited = (time.monotonic() - start) * 1000.0
+        with _stats_lock:
+            if reason == "drain":
+                STATS["drain_waits"] += 1
+                STATS["drain_wait_ms_total"] += waited
+            else:
+                STATS["inflight_waits"] += 1
+                STATS["inflight_wait_ms_total"] += waited
 
     def _ask_to_yield(self) -> None:
         reply = concurrent.futures.Future()
@@ -159,6 +205,23 @@ class ChunkYield:
                 # pool rolls back) instead of blocking the executor forever.
                 if not self._loop.is_running():
                     raise RuntimeError("event loop stopped during a chunked KV transfer")
+
+    @staticmethod
+    def _record_chunk(stream):
+        """An event after the copies issued so far on ``stream`` (None on CPU)."""
+        if not torch.cuda.is_available():
+            return None
+        event = torch.cuda.Event()
+        if stream is not None:
+            event.record(stream)
+        else:
+            event.record()
+        return event
+
+    @staticmethod
+    def _wait(event) -> None:
+        if event is not None:
+            event.synchronize()
 
     @staticmethod
     def _complete_chunk(stream) -> None:

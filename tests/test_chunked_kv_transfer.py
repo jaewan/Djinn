@@ -569,9 +569,12 @@ def test_c3_no_sync_or_round_trip_when_nobody_waits(monkeypatch):
     from djinn.server import transfer_chunks
     loop = asyncio.new_event_loop()
     try:
-        hook = transfer_chunks.ChunkYield(loop, 1, has_waiters=lambda: False)
+        # In-flight bound 0 = unbounded (the eb30654 rule this test was written for).
+        hook = transfer_chunks.ChunkYield(loop, 1, has_waiters=lambda: False, inflight=0)
         syncs = []
-        monkeypatch.setattr(transfer_chunks.ChunkYield, '_complete_chunk',
+        monkeypatch.setattr(transfer_chunks.ChunkYield, '_wait',
+                            staticmethod(lambda event: syncs.append(event)))
+        monkeypatch.setattr(transfer_chunks.ChunkYield, '_complete_chunk',   # the bound-0 sync path
                             staticmethod(lambda stream: syncs.append(stream)))
         for _ in range(5):
             hook.before_copy(1)                   # would block (loop not running) if it posted
@@ -624,10 +627,12 @@ def test_r2_capped_or_unneeded_boundaries_cost_no_sync(monkeypatch):
     loop = asyncio.new_event_loop()
     try:
         syncs = []
+        monkeypatch.setattr(transfer_chunks.ChunkYield, '_wait',
+                            staticmethod(lambda event: syncs.append(event)))
         monkeypatch.setattr(transfer_chunks.ChunkYield, '_complete_chunk',
                             staticmethod(lambda stream: syncs.append(stream)))
         monkeypatch.setattr(transfer_chunks, '_yielded', 4)
-        hook = transfer_chunks.ChunkYield(loop, 1, has_waiters=lambda: True, cap=4)
+        hook = transfer_chunks.ChunkYield(loop, 1, has_waiters=lambda: True, cap=4, inflight=0)
         for _ in range(5):
             hook.before_copy(1)                   # capped: must not sync or post to the loop
         assert syncs == []
@@ -765,3 +770,148 @@ async def test_manager_passes_the_kind_default_policy_restore_does_not_yield(env
     assert restored > 0 and not sess.is_swapped
     assert _events(log, 'waiter_in')[0] > copies[-1], log     # restore kept the guard
     assert env.stats['yields_restore'] == 0 and env.stats['yields_park'] >= 1
+
+
+# -- Bounded copies in flight (bounded7b PLAN: C2) ----------------------------------------
+
+class _Chunks:
+    """Fake chunk events: record() hands out ids 0, 1, ...; waits are logged."""
+
+    def __init__(self, monkeypatch, chunks):
+        self.next, self.waited, self.asked = 0, [], 0
+        monkeypatch.setattr(chunks.ChunkYield, '_record_chunk', staticmethod(self.record))
+        monkeypatch.setattr(chunks.ChunkYield, '_wait', staticmethod(self.waited.append))
+
+    def record(self, stream):
+        self.next += 1
+        return self.next - 1
+
+
+def _hook(chunks, monkeypatch, fake, *, waiters, inflight, cap=4):
+    loop = asyncio.new_event_loop()
+    hook = chunks.ChunkYield(loop, 1, has_waiters=waiters, cap=cap, inflight=inflight)
+
+    def ask():
+        fake.asked += 1
+        fake.waited.append('ask')
+    monkeypatch.setattr(hook, '_ask_to_yield', ask)
+    return loop, hook
+
+
+@pytest.mark.parametrize('inflight', [None, 2])
+def test_b1_no_waiter_boundary_waits_for_the_previous_chunk_only(monkeypatch, inflight):
+    from djinn.server import transfer_chunks as chunks
+    monkeypatch.delenv('DJINN_KV_TRANSFER_MAX_INFLIGHT_CHUNKS', raising=False)
+    fake = _Chunks(monkeypatch, chunks)
+    loop, hook = _hook(chunks, monkeypatch, fake, waiters=lambda: False, inflight=inflight)
+    try:
+        for _ in range(6):                        # 6 copies: boundaries before copies 2..6
+            hook.before_copy(1)
+        # Boundary k records chunk k-1 (ids 0..4); from the second boundary on it
+        # waits for the chunk before: at most two chunks are unfinished.
+        assert fake.waited == [0, 1, 2, 3], fake.waited
+        assert fake.asked == 0
+        assert chunks.STATS['inflight_waits'] >= 4
+    finally:
+        loop.close()
+
+
+def test_b2_waiter_boundary_drains_the_current_chunk_before_asking(monkeypatch):
+    from djinn.server import transfer_chunks as chunks
+    fake = _Chunks(monkeypatch, chunks)
+    calls = iter([False, False, True])
+    loop, hook = _hook(chunks, monkeypatch, fake, waiters=lambda: next(calls), inflight=2)
+    try:
+        for _ in range(4):                        # boundaries before copies 2, 3, 4
+            hook.before_copy(1)
+        # boundary 1: chunk 0, nobody waits; boundary 2: wait 0; boundary 3:
+        # wait 1 (bound), then drain 2 (current) and ask.
+        assert fake.waited == [0, 1, 2, 'ask'], fake.waited
+        assert chunks.STATS['drain_waits'] >= 1
+    finally:
+        loop.close()
+
+
+def test_b3_zero_is_unbounded_and_one_waits_for_every_chunk(monkeypatch):
+    from djinn.server import transfer_chunks as chunks
+    fake = _Chunks(monkeypatch, chunks)
+    loop, hook = _hook(chunks, monkeypatch, fake, waiters=lambda: False, inflight=0)
+    try:
+        for _ in range(5):
+            hook.before_copy(1)
+        assert fake.waited == []
+    finally:
+        loop.close()
+    fake = _Chunks(monkeypatch, chunks)
+    loop, hook = _hook(chunks, monkeypatch, fake, waiters=lambda: False, inflight=1)
+    try:
+        for _ in range(5):
+            hook.before_copy(1)
+        assert fake.waited == [0, 1, 2, 3]
+    finally:
+        loop.close()
+
+
+def test_b4_disabled_transfer_does_not_wait_or_yield(monkeypatch):
+    from djinn.server import transfer_chunks as chunks
+    fake = _Chunks(monkeypatch, chunks)
+    loop, hook = _hook(chunks, monkeypatch, fake, waiters=lambda: True, inflight=2)
+    try:
+        hook.disable('staging_copy')
+        for _ in range(5):
+            hook.before_copy(1)
+        assert fake.waited == [] and fake.asked == 0
+    finally:
+        loop.close()
+
+
+def test_b5_environment_default_is_two(monkeypatch):
+    from djinn.server import transfer_chunks as chunks
+    monkeypatch.delenv('DJINN_KV_TRANSFER_MAX_INFLIGHT_CHUNKS', raising=False)
+    assert chunks.max_inflight_chunks() == 2
+    monkeypatch.setenv('DJINN_KV_TRANSFER_MAX_INFLIGHT_CHUNKS', '0')
+    assert chunks.max_inflight_chunks() == 0
+    monkeypatch.setenv('DJINN_KV_TRANSFER_MAX_INFLIGHT_CHUNKS', 'x')
+    assert chunks.max_inflight_chunks() == 2
+
+
+@pytest.mark.asyncio
+async def test_b6_real_pool_park_never_has_more_than_two_unfinished_chunks(env):
+    """Through the real manager and pool: count chunk events recorded but not
+    yet waited for, at every copy."""
+    from djinn.server import transfer_chunks as chunks
+    env.monkeypatch.setenv('DJINN_KV_TRANSFER_CHUNK_BYTES', str(TENSOR_BYTES))   # boundary per tensor
+    env.monkeypatch.delenv('DJINN_KV_TRANSFER_YIELD', raising=False)
+    env.monkeypatch.delenv('DJINN_KV_TRANSFER_MAX_INFLIGHT_CHUNKS', raising=False)
+    fake = _Chunks(env.monkeypatch, chunks)
+    worst = []
+    real_before = chunks.ChunkYield.before_copy
+
+    def before(self, nbytes, stream=None):
+        real_before(self, nbytes, stream)
+        unfinished = fake.next - len([w for w in fake.waited if w != 'ask'])
+        worst.append(unfinished)
+    env.monkeypatch.setattr(chunks.ChunkYield, 'before_copy', before)
+    env.add()
+    result = await env.manager.park_kv_to_host('s')
+    assert result.outcome == 'moved'
+    assert worst and max(worst) <= 2, worst
+
+
+def test_b7_bound_zero_still_syncs_once_before_a_yield_and_never_otherwise(monkeypatch):
+    """Review D1: with bound 0 the old _complete_chunk path must sync exactly at
+    yielding boundaries (this is what c3/r2 now also watch)."""
+    from djinn.server import transfer_chunks as chunks
+    syncs, asks = [], []
+    monkeypatch.setattr(chunks.ChunkYield, '_complete_chunk', staticmethod(lambda stream: syncs.append(1)))
+    monkeypatch.setattr(chunks.ChunkYield, '_wait', staticmethod(lambda event: syncs.append('wait')))
+    calls = iter([False, True, False])
+    loop = asyncio.new_event_loop()
+    try:
+        hook = chunks.ChunkYield(loop, 1, has_waiters=lambda: next(calls), cap=4, inflight=0)
+        monkeypatch.setattr(hook, '_ask_to_yield', lambda: asks.append(1))
+        for _ in range(4):
+            hook.before_copy(1)
+        assert syncs == [1] and asks == [1]
+    finally:
+        loop.close()
