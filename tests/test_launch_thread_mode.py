@@ -43,3 +43,10 @@ async def test_ring_turnover_keeps_its_profile_requirement(guard, monkeypatch):
     async with serialization.gpu_execution_guard():
         with pytest.raises(RuntimeError, match="OFFLOOP_PROFILE_REQUIRED"):
             launches.offloop_launch_requested(_Model(), {}, return_lazy=False)
+
+
+def test_launch_thread_requires_v1_at_startup():
+    from djinn.core.deployment_profile import configured_profile
+    with pytest.raises(ValueError, match="requires DJINN_REQUEST_LIFETIME_V1"):
+        configured_profile({"DJINN_LAUNCH_THREAD": "1"})
+    assert configured_profile({"DJINN_LAUNCH_THREAD": "1", "DJINN_REQUEST_LIFETIME_V1": "1"})

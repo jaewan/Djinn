@@ -173,6 +173,10 @@ def configured_profile(environ=None):
         raise ValueError(f"{REQUIRE_NAMED_ENV}=1 refuses the compatibility profile "
                          "(legacy request routes); set DJINN_DEPLOYMENT_PROFILE")
     v1 = env.get("DJINN_REQUEST_LIFETIME_V1", "0") == "1"
+    if env.get("DJINN_LAUNCH_THREAD", "0") == "1" and not v1:
+        # The launch thread enables the server's off-loop coordination, which
+        # requires an explicit session per execution (V1 always has one).
+        raise ValueError("DJINN_LAUNCH_THREAD=1 requires DJINN_REQUEST_LIFETIME_V1=1")
     serial = env.get("DJINN_SERIALIZE_GPU_EXECUTION", "1") not in ("0", "false", "False")
     remote = env.get("DJINN_REMOTE_TENSOR", "0") == "1" and v1 and serial
     executor = env.get("DJINN_REMOTE_REGION_EXECUTOR", "off")
