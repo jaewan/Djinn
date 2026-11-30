@@ -1095,7 +1095,7 @@ class KVSessionManager:
         """
         from djinn.server.host_swap_pool_v2 import get_swap_pool
         from djinn.server.gpu_serialization import gpu_execution_guard
-        from djinn.server.owned_thread import run_owned_thread
+        from djinn.server.transfer_chunks import run_with_guard_yields
         from djinn.server.session_manager import SessionLeaseInvalid
         from djinn.server.completion_safe_launch import (
             GpuCompletionUnknown, assert_gpu_completion_known, await_uninterruptibly,
@@ -1138,7 +1138,7 @@ class KVSessionManager:
         deadline_probe = _swap_deadline_probe_for(session_id)
         park_token = object()
         refusal = {}
-        def swap_and_fence():
+        def swap_and_fence(chunk_hook=None):
             def fence():
                 if sess.gpu_id >= 0:
                     try:
@@ -1155,13 +1155,16 @@ class KVSessionManager:
             try:
                 return pool.allocate_and_swap(session_id, source, sess.gpu_id,
                     ttl_seconds=swap_ttl, deadline_probe=deadline_probe,
-                    managed=True, park_token=park_token, refusal=refusal)
+                    managed=True, park_token=park_token, refusal=refusal,
+                    **({'chunk_hook': chunk_hook} if chunk_hook is not None else {}))
             finally:
                 fence()
         ticket, conflict = None, None
         try:
             async with gpu_execution_guard(phase='kv_evict'):
-                actual_bytes, cancellation = await run_owned_thread(swap_and_fence)
+                # Chunked (DJINN_KV_TRANSFER_CHUNK_BYTES > 0): queued GPU work
+                # runs between chunks; otherwise one owned thread, as before.
+                actual_bytes, cancellation = await run_with_guard_yields(swap_and_fence)
                 if actual_bytes > 0:
                     committed = False
                     async def commit_park():
@@ -1392,7 +1395,7 @@ class KVSessionManager:
         from djinn.server.host_swap_pool_v2 import get_swap_pool, _legacy_to_dynamic_cache
         from djinn.server.gpu_reservation import get_gpu_reservation_controller
         from djinn.server.gpu_serialization import gpu_execution_guard
-        from djinn.server.owned_thread import run_owned_thread
+        from djinn.server.transfer_chunks import run_with_guard_yields
 
         async with self._session_operation(session_id):
             pool_state = (await _pool_mapping_state(session_id)
@@ -1442,13 +1445,14 @@ class KVSessionManager:
                 ):
                     restore_token = pool.begin_managed_restore(session_id)
                     committed = False
-                    def restore_and_fence():
+                    def restore_and_fence(chunk_hook=None):
                         events = []
                         restored = None
                         try:
                             restored = pool.restore_and_copy(
                                 session_id, sess.gpu_id, events, retain_mapping=True,
                                 restore_token=restore_token,
+                                **({'chunk_hook': chunk_hook} if chunk_hook is not None else {}),
                             )
                             return restored
                         finally:
@@ -1468,7 +1472,7 @@ class KVSessionManager:
                                     error, owners=(self, sess, pool, events, restored, restore_token))
 
                     try:
-                        restored, cancellation = await run_owned_thread(restore_and_fence)
+                        restored, cancellation = await run_with_guard_yields(restore_and_fence)
                         if restored is None:
                             raise RuntimeError(
                                 f"KV restore failed for swapped session {session_id}: "

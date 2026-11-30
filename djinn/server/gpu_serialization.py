@@ -121,6 +121,59 @@ async def _acquire_with_deadline(lock: asyncio.Lock, timeout_seconds: float) -> 
         raise
 
 
+async def yield_gpu_guard():
+    """Let GPU work already queued on the guard run, then hold the guard again.
+
+    Only the task that owns the guard may call this (a chunked KV transfer
+    between chunks, with nothing of its own in flight). Returns
+    ``(waited_ms, deferred_cancellation)``; ``waited_ms`` is None when no live
+    waiter was queued, in which case the guard is not released at all.
+
+    Re-acquisition has NO deadline and defers cancellation: the caller is in
+    the middle of a transfer that must complete or roll back with the guard
+    held, and the guard context's exit releases the lock unconditionally.
+    FIFO: work queued before the release runs first; work queued after this
+    re-acquisition waits behind the transfer.
+    """
+    global _owner_task
+    if not gpu_serialization_enabled():
+        return None, None
+    task = asyncio.current_task()
+    lock = _lock
+    if lock is None or task is None or task is not _owner_task or not lock.locked():
+        raise RuntimeError("yield_gpu_guard requires the current task to own the GPU guard")
+    waiters = getattr(lock, '_waiters', None) or ()
+    if not any(not waiter.done() for waiter in waiters):
+        return None, None
+    started = time.monotonic()
+    cancellation = None
+    _owner_task = None
+    lock.release()
+    while True:
+        try:
+            await lock.acquire()
+            break
+        except asyncio.CancelledError as exc:
+            # Lock.acquire never holds the lock when it raises; retry.
+            cancellation = exc
+        # Any other exception (e.g. GeneratorExit when the coroutine is
+        # closed) propagates with the guard NOT held and _owner_task not this
+        # task; gpu_execution_guard's exit then does not release.
+    _owner_task = task
+    return (time.monotonic() - started) * 1000.0, cancellation
+
+
+def guard_has_waiters() -> bool:
+    """Whether live tasks are queued on the guard. May be read from a worker
+    thread: the answer can be stale, so use it only as a hint."""
+    lock = _lock
+    waiters = getattr(lock, '_waiters', None) if lock is not None else None
+    try:
+        return any(not waiter.done() for waiter in tuple(waiters or ()))
+    except RuntimeError:          # deque mutated during iteration: assume yes
+        return True
+
+
 @contextlib.asynccontextmanager
 async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
     """Async context manager that serializes GPU work when enabled, else a no-op.
@@ -162,5 +215,9 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
         assert_gpu_completion_known()
         yield
     finally:
-        _owner_task = None
-        lock.release()
+        # Release only what this task owns. A chunked transfer that lost the
+        # guard during a failed re-acquire (yield_gpu_guard) must not release
+        # a lock another task now holds.
+        if _owner_task is asyncio.current_task():
+            _owner_task = None
+            lock.release()

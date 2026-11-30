@@ -712,7 +712,7 @@ class HostSwapPool:
                          ttl_seconds: Optional[float] = None,
                          deadline_probe: Optional[Any] = None, *,
                          managed: bool = False, park_token: Optional[Any] = None,
-                         refusal: Optional[dict] = None) -> int:
+                         refusal: Optional[dict] = None, chunk_hook=None) -> int:
         """
         Swap KV cache from GPU to pinned host memory.
 
@@ -728,6 +728,11 @@ class HostSwapPool:
 
         Returns bytes swapped, or 0 if rejected/failed (graceful degradation;
         ``refusal`` says why).
+
+        ``chunk_hook`` (transfer_chunks.ChunkYield, optional) is called before
+        each tensor copy; it may complete the copies issued so far and yield
+        the GPU guard to queued work. GpuCompletionUnknown raised by it (or by
+        the drain) propagates after rollback instead of returning 0.
         """
         if type(managed) is not bool or managed != (park_token is not None):
             raise TypeError('managed KV park requires exactly one owner token')
@@ -842,6 +847,8 @@ class HostSwapPool:
             def move_tensor_to_cpu(data):
                 nonlocal cuda_work_possible
                 cuda_work_possible |= bool(self.swap_stream is not None or data.is_cuda)
+                if chunk_hook is not None:
+                    chunk_hook.before_copy(data.numel() * data.element_size(), self.swap_stream)
                 staged_sources.append(data)
                 if region is not None:
                     index = len(staged_destinations)
@@ -852,9 +859,15 @@ class HostSwapPool:
                 # A prefix view parks by one pitched copy (no device temporary).
                 from .copy2d import copy_2d
                 if not copy_2d(cpu_buf, data):
+                    if chunk_hook is not None and not data.is_contiguous():
+                        chunk_hook.disable('runtime_fallback')   # stages on the device
                     cpu_buf.copy_(data, non_blocking=True)
                 return cpu_buf
 
+            if chunk_hook is not None:
+                from . import copy2d
+                if any(copy2d.stages(t) for t in _host_tensors(data_to_swap)):
+                    chunk_hook.disable('staging_copy')
             swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
             if self.swap_stream:
                 with torch.cuda.stream(self.swap_stream):
@@ -896,7 +909,8 @@ class HostSwapPool:
                     except BaseException as fence_error:
                         from .completion_safe_launch import mark_gpu_completion_unknown
                         mark_gpu_completion_unknown(fence_error, owners=owners)
-            if not isinstance(error, Exception):
+            from .completion_safe_launch import GpuCompletionUnknown
+            if not isinstance(error, Exception) or isinstance(error, GpuCompletionUnknown):
                 raise
             return refuse_failure(error)
 
@@ -1042,6 +1056,7 @@ class HostSwapPool:
         *,
         retain_mapping: bool = False,
         restore_token: Optional[Any] = None,
+        chunk_hook=None,
     ) -> Optional[Any]:
         """
         Restore KV cache from pinned host memory back to GPU.
@@ -1065,6 +1080,10 @@ class HostSwapPool:
             retain_mapping: Keep the host ownership entry after reconstruction.
                 A transition manager retires it only after joining completion and
                 publishing its authoritative restored cache.
+            chunk_hook: optional transfer_chunks.ChunkYield, called before each
+                tensor copy (it may yield the GPU guard between chunks). Every
+                destination is allocated before the first copy, so device
+                memory is fully held before any yield.
             
         Returns:
             Restored GPU data (tensor, tuple, list, or structure), or None if not swapped/failed
@@ -1097,23 +1116,42 @@ class HostSwapPool:
                 raise TypeError('KV restore device differs from the parked session device')
             _require_stream_device(self.restore_stream, gpu_device)
 
-            def move_tensor_to_gpu(data):
+            pairs = []
+
+            def allocate_on_gpu(data):
                 nonlocal cuda_work_possible
-                # Allocation/copy may enqueue work even if it then raises.
+                # Allocation may enqueue work even if it then raises.
                 cuda_work_possible = True
                 gpu_tensor = (_allocate_cuda_prefix_kv_tensor(data, gpu_device)
                               if mapping.prefix_layout
                               else _allocate_cuda_kv_tensor(data, gpu_device))
                 staged_destinations.append(gpu_tensor)
-                from .copy2d import copy_2d
-                if not copy_2d(gpu_tensor, data):
-                    gpu_tensor.copy_(data, non_blocking=True)
+                pairs.append((data, gpu_tensor))
                 return gpu_tensor
+
+            def move_tensors_to_gpu():
+                # Two passes: every destination is allocated before the first
+                # copy (and before any chunk yield), then the copies are issued.
+                gpu_data = _map_kv_tensors(source, allocate_on_gpu)
+                from . import copy2d
+                if chunk_hook is not None and any(copy2d.stages(dst) for _, dst in pairs):
+                    # copy_ into a strided destination stages a device temporary:
+                    # it must not be allocated after other work was admitted.
+                    chunk_hook.disable('staging_copy')
+                copy_2d = copy2d.copy_2d
+                for data, gpu_tensor in pairs:
+                    if chunk_hook is not None:
+                        chunk_hook.before_copy(data.numel() * data.element_size(), self.restore_stream)
+                    if not copy_2d(gpu_tensor, data):
+                        if chunk_hook is not None and not gpu_tensor.is_contiguous():
+                            chunk_hook.disable('runtime_fallback')
+                        gpu_tensor.copy_(data, non_blocking=True)
+                return gpu_data
 
             restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
             if self.restore_stream:
                 with torch.cuda.stream(self.restore_stream):
-                    gpu_data = _map_kv_tensors(source, move_tensor_to_gpu)
+                    gpu_data = move_tensors_to_gpu()
                     # Record ON the restore stream so the event captures the H2D copies.
                     if restore_event:
                         restore_event.record(self.restore_stream)
@@ -1123,7 +1161,7 @@ class HostSwapPool:
                 if restore_event:
                     torch.cuda.current_stream().wait_event(restore_event)
             else:
-                gpu_data = _map_kv_tensors(source, move_tensor_to_gpu)
+                gpu_data = move_tensors_to_gpu()
                 if restore_event:
                     restore_event.record(torch.cuda.current_stream())
             if event_out is not None and restore_event is not None:
@@ -1147,7 +1185,8 @@ class HostSwapPool:
                 with self._lock:
                     if drained and pin is not None and mapping.restore_token is pin:
                         mapping.restore_token = None
-            if not isinstance(e, Exception):
+            from .completion_safe_launch import GpuCompletionUnknown
+            if not isinstance(e, Exception) or isinstance(e, GpuCompletionUnknown):
                 raise
             self.stats["restore_errors"] += 1
             logger.error(f"[CRITICAL] Failed to restore session {session_id[:12]}: {e}", exc_info=True)

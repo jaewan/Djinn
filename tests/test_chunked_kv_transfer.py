@@ -1,0 +1,563 @@
+"""Chunked KV park/restore yields the GPU guard to queued work between chunks.
+
+Real HostSwapPool, KVSessionManager and GPU guard on CPU tensors with CUDA
+doubles (as test_kv_placement_contract). Every tensor copy is logged with the
+owner of the guard at that moment, so a test can prove (1) queued work runs
+between chunks, (2) no transfer copy is issued while another task holds the
+guard, (3) a restore holds all its device memory before the first yield.
+"""
+import asyncio
+import threading
+import time
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+LAYERS = 4                       # 8 tensors of 16 bytes
+TENSOR_BYTES = 16
+
+
+def _kv(value=1.0):
+    return tuple((torch.full((1, 1, 2, 2), value + i), torch.full((1, 1, 2, 2), -value - i))
+                 for i in range(LAYERS))
+
+
+@pytest.fixture
+def env(monkeypatch):
+    from djinn.backend.runtime.host_memory import HostMemoryBudget
+    from djinn.server import completion_safe_launch as completion, gpu_serialization as serial
+    from djinn.server import host_swap_pool_v2 as pools, copy2d, transfer_chunks
+    from djinn.server import session_manager as sm_module
+    from djinn.server.multi_tenant import kv_session_manager as module
+
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    pool = pools.HostSwapPool(pool_size_gb=0.01, host_budget=HostMemoryBudget(1024 * 1024))
+    monkeypatch.setattr(pools, 'get_swap_pool', lambda: pool)
+    monkeypatch.setattr(pools, '_global_swap_pool', pool)
+    monkeypatch.setattr(pools, '_require_cuda_source', lambda *_a: None)
+    monkeypatch.setattr(pools, '_require_restore_device', lambda *_a: None)
+    noop = lambda: None
+    monkeypatch.setattr(pools, 'get_metrics', lambda: SimpleNamespace(
+        record_swap_success=noop, record_swap_failure=noop,
+        record_restore_success=noop, record_restore_failure=noop))
+    log = []                      # (event, detail, guard owner name or None)
+
+    def owner():
+        task = serial._owner_task
+        return task.get_name() if task is not None else None
+
+    def host_alloc(data):
+        return torch.empty(data.shape, dtype=data.dtype, device='cpu')
+
+    def device_alloc(data, device):
+        log.append(('alloc', None, owner()))
+        return torch.empty_like(data, device='cpu')
+
+    monkeypatch.setattr(pools, '_allocate_host_kv_tensor', host_alloc)
+    monkeypatch.setattr(pools, '_allocate_cuda_kv_tensor', device_alloc)
+
+    def logged_copy(dst, src):
+        log.append(('copy', None, owner()))
+        dst.copy_(src)
+        return True
+
+    monkeypatch.setattr(copy2d, 'copy_2d', logged_copy)
+    monkeypatch.setattr(completion, '_completion_fault', None)
+    monkeypatch.setattr(completion, '_quarantine', [])
+    monkeypatch.setattr(serial, '_lock', None)
+    monkeypatch.setattr(serial, '_owner_task', None)
+    monkeypatch.setenv('DJINN_SERIALIZE_GPU_EXECUTION', '1')
+    monkeypatch.setattr('djinn.server.gpu_reservation.get_gpu_reservation_controller',
+                        lambda: SimpleNamespace(reservation=lambda **kwargs: nullcontext()))
+
+    class Event:
+        def record(self, _stream=None):
+            pass
+
+        def synchronize(self):
+            log.append(('chunk_sync', None, owner()))
+
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'Event', Event)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: SimpleNamespace(wait_event=lambda *_: None))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda *_: None)
+    monkeypatch.setattr(module, '_swap_ttl_for', lambda sid: None)
+    monkeypatch.setattr(module, '_swap_deadline_probe_for', lambda sid: None)
+    sessions = SimpleNamespace(lock=threading.RLock(), sessions={})
+    monkeypatch.setattr(sm_module, 'get_session_manager', lambda: sessions)
+    for key in transfer_chunks.STATS:
+        monkeypatch.setitem(transfer_chunks.STATS, key, type(transfer_chunks.STATS[key])())
+    manager = module.KVSessionManager()
+
+    def add(session_id='s'):
+        sess = module.KVSession(session_id, 0, kv_cache=_kv(), bytes_used=LAYERS * 2 * TENSOR_BYTES)
+        manager._sessions[session_id] = sess
+        manager.stats['kv_bytes_pinned'] += sess.bytes_used
+        return sess
+
+    return SimpleNamespace(pool=pool, module=module, manager=manager, add=add, log=log,
+                           serial=serial, completion=completion, stats=transfer_chunks.STATS,
+                           monkeypatch=monkeypatch)
+
+
+def _chunks(env, nbytes):
+    env.monkeypatch.setenv('DJINN_KV_TRANSFER_CHUNK_BYTES', str(nbytes))
+
+
+async def _waiter(env, entered, hold=0.05, name='decode'):
+    """A queued 'decode': holds the guard for ``hold`` seconds once it gets it."""
+    asyncio.current_task().set_name(name)
+    async with env.serial.gpu_execution_guard(phase='decode'):
+        env.log.append(('waiter_in', None, env.serial._owner_task.get_name()))
+        entered.set()
+        await asyncio.sleep(hold)
+        env.log.append(('waiter_out', None, env.serial._owner_task.get_name()))
+
+
+class _Log(list):
+    def __init__(self, hook):
+        super().__init__()
+        self.hook = hook
+
+    def append(self, row):
+        self.hook(self, row)
+
+
+def _install_waiter_log(env, hold=0.05):
+    """Replace env.log with a list that queues a waiter at the first copy."""
+    loop = asyncio.get_running_loop()
+    state = SimpleNamespace(task=None, entered=asyncio.Event(), started=False)
+
+    def hook(log, row):
+        list.append(log, row)
+        if row[0] == 'copy' and not state.started:
+            state.started = True
+
+            def start():
+                state.task = asyncio.ensure_future(_waiter(env, state.entered, hold))
+            loop.call_soon_threadsafe(start)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                lock = env.serial._lock
+                if lock is not None and any(not w.done() for w in (lock._waiters or ())):
+                    break
+                time.sleep(0.001)
+    new = _Log(hook)
+    env.log = new
+    return state, new
+
+
+def _patch_log(env, new):
+    """Point the fixture's closures at the new log list."""
+    import djinn.server.copy2d as copy2d
+    from djinn.server import host_swap_pool_v2 as pools
+    serial = env.serial
+
+    def owner():
+        task = serial._owner_task
+        return task.get_name() if task is not None else None
+
+    def logged_copy(dst, src):
+        new.append(('copy', None, owner()))
+        dst.copy_(src)
+        return True
+
+    def device_alloc(data, device):
+        new.append(('alloc', None, owner()))
+        return torch.empty_like(data, device='cpu')
+
+    class Event:
+        def record(self, _stream=None):
+            pass
+
+        def synchronize(self):
+            new.append(('chunk_sync', None, owner()))
+
+    env.monkeypatch.setattr(copy2d, 'copy_2d', logged_copy)
+    env.monkeypatch.setattr(pools, '_allocate_cuda_kv_tensor', device_alloc)
+    env.monkeypatch.setattr(torch.cuda, 'Event', Event)
+
+
+def _events(log, name):
+    return [i for i, row in enumerate(log) if row[0] == name]
+
+
+async def _named(coro, name):
+    asyncio.current_task().set_name(name)
+    return await coro
+
+
+# -- T1: park -----------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_t1_queued_work_runs_between_park_chunks(env):
+    _chunks(env, 2 * TENSOR_BYTES)                 # a boundary every 2 tensors
+    sess = env.add()
+    state, log = _install_waiter_log(env)
+    _patch_log(env, log)
+    result = await _named(env.manager.park_kv_to_host('s'), 'transfer')
+    await state.task
+    copies = _events(log, 'copy')
+    assert result.outcome == 'moved' and sess.is_swapped
+    assert len(copies) == 2 * LAYERS
+    w_in, w_out = _events(log, 'waiter_in')[0], _events(log, 'waiter_out')[0]
+    # The waiter ran before the park's last copy...
+    assert w_in < copies[-1], log
+    # ...and no transfer copy was issued while it held the guard.
+    assert not [i for i in copies if w_in < i < w_out], log
+    assert all(log[i][2] == 'transfer' for i in copies), log
+    assert env.stats['yields'] >= 1
+
+
+# -- T2: restore --------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_t2_restore_allocates_everything_then_yields_between_chunks(env):
+    sess = env.add()
+    parked = await env.manager.park_kv_to_host('s')      # chunking off for the park
+    assert parked.outcome == 'moved'
+    _chunks(env, 2 * TENSOR_BYTES)
+    state, log = _install_waiter_log(env)
+    _patch_log(env, log)
+    restored = await _named(env.manager.restore_kv_from_host('s', expected_ticket=parked.ticket),
+                            'transfer')
+    await state.task
+    allocs, copies = _events(log, 'alloc'), _events(log, 'copy')
+    assert restored > 0 and not sess.is_swapped
+    assert len(allocs) == len(copies) == 2 * LAYERS
+    # Every destination exists before the first copy (and so before any yield).
+    assert allocs[-1] < copies[0], log
+    w_in, w_out = _events(log, 'waiter_in')[0], _events(log, 'waiter_out')[0]
+    assert w_in < copies[-1], log
+    assert not [i for i in copies if w_in < i < w_out], log
+    # Restored content is exact.
+    layers = sess.kv_cache.to_legacy_cache() if hasattr(sess.kv_cache, 'to_legacy_cache') else sess.kv_cache
+    for got, want in zip(layers, _kv()):
+        assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
+# -- T3: no waiter, no release -------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_t3_no_queued_work_means_no_release(env):
+    _chunks(env, 2 * TENSOR_BYTES)
+    sess = env.add()
+    parked = await env.manager.park_kv_to_host('s')
+    restored = await env.manager.restore_kv_from_host('s', expected_ticket=parked.ticket)
+    assert parked.outcome == 'moved' and restored > 0 and not sess.is_swapped
+    assert env.stats['boundaries'] == 2 * 3     # 3 boundaries per 8-tensor transfer
+    assert env.stats['yields'] == 0
+
+
+# -- T4: cancellation while waiting to re-acquire ---------------------------------
+
+@pytest.mark.asyncio
+async def test_t4_cancel_while_yielded_completes_with_guard_and_reraises(env):
+    _chunks(env, 2 * TENSOR_BYTES)
+    sess = env.add()
+    state, log = _install_waiter_log(env, hold=0.2)
+    _patch_log(env, log)
+    park = asyncio.ensure_future(_named(env.manager.park_kv_to_host('s'), 'transfer'))
+    await state.entered.wait()                    # the park is yielded, the waiter holds
+    park.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await park
+    await state.task
+    copies = _events(log, 'copy')
+    assert len(copies) == 2 * LAYERS             # the transfer finished...
+    assert all(log[i][2] == 'transfer' for i in copies), log   # ...always holding the guard
+    # The copy completed, so publication was mandatory: one consistent state.
+    assert sess.is_swapped == env.pool.is_swapped('s') == True
+    assert not env.serial._lock.locked() and env.serial._owner_task is None
+
+
+# -- T5: completion unknown while yielded -----------------------------------------
+
+@pytest.mark.asyncio
+async def test_t5_completion_unknown_while_yielded_park_is_indeterminate(env):
+    _chunks(env, 2 * TENSOR_BYTES)
+    sess = env.add()
+    state, log = _install_waiter_log(env, hold=0.05)
+    _patch_log(env, log)
+    park = asyncio.ensure_future(_named(env.manager.park_kv_to_host('s'), 'transfer'))
+    await state.entered.wait()
+    with pytest.raises(env.completion.GpuCompletionUnknown):   # it poisons, then raises
+        env.completion.mark_gpu_completion_unknown(RuntimeError('fault in another holder'), owners=())
+    result = await park
+    await state.task
+    assert result.outcome == 'indeterminate', result
+    assert not sess.is_swapped and sess.kv_cache is not None
+    copies = _events(log, 'copy')
+    w_out = _events(log, 'waiter_out')[0]
+    assert not [i for i in copies if i > w_out], log   # nothing issued after the fault
+
+
+@pytest.mark.asyncio
+async def test_t5_completion_unknown_while_yielded_restore_publishes_nothing(env):
+    sess = env.add()
+    parked = await env.manager.park_kv_to_host('s')
+    _chunks(env, 2 * TENSOR_BYTES)
+    state, log = _install_waiter_log(env, hold=0.05)
+    _patch_log(env, log)
+    restore = asyncio.ensure_future(_named(
+        env.manager.restore_kv_from_host('s', expected_ticket=parked.ticket), 'transfer'))
+    await state.entered.wait()
+    with pytest.raises(env.completion.GpuCompletionUnknown):   # it poisons, then raises
+        env.completion.mark_gpu_completion_unknown(RuntimeError('fault in another holder'), owners=())
+    with pytest.raises(env.completion.GpuCompletionUnknown):
+        await restore
+    await state.task
+    assert sess.is_swapped and sess.kv_cache is None    # nothing published
+    assert env.pool.is_swapped('s')                      # host image kept
+
+
+# -- T6: chunking off ------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_t6_chunking_off_is_one_uninterrupted_transfer(env):
+    env.monkeypatch.delenv('DJINN_KV_TRANSFER_CHUNK_BYTES', raising=False)
+    sess = env.add()
+    state, log = _install_waiter_log(env)
+    _patch_log(env, log)
+    result = await _named(env.manager.park_kv_to_host('s'), 'transfer')
+    await state.task
+    copies = _events(log, 'copy')
+    assert result.outcome == 'moved'
+    assert _events(log, 'waiter_in')[0] > copies[-1]      # waiter only after the transfer
+    assert env.stats['transfers'] == env.stats['boundaries'] == 0
+
+
+# -- T7: ownership ---------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_t7_yield_requires_guard_ownership(env):
+    with pytest.raises(RuntimeError, match='own the GPU guard'):
+        await env.serial.yield_gpu_guard()
+    async with env.serial.gpu_execution_guard(phase='x'):
+        async def other():
+            return await env.serial.yield_gpu_guard()
+        with pytest.raises(RuntimeError, match='own the GPU guard'):
+            await asyncio.ensure_future(other())
+        assert await env.serial.yield_gpu_guard() == (None, None)   # owner, nobody queued
+
+
+# -- T8: the owning loop stops while a transfer thread waits to resume -------------
+
+def test_t8_stopped_loop_aborts_a_waiting_transfer_thread():
+    from djinn.server.transfer_chunks import ChunkYield
+    loop = asyncio.new_event_loop()          # never run: nobody will serve the yield
+    try:
+        hook = ChunkYield(loop, 1)
+        outcome = {}
+
+        def transfer():
+            try:
+                hook.before_copy(1)
+                hook.before_copy(1)          # boundary: asks the (stopped) loop to yield
+                outcome['result'] = 'continued'
+            except RuntimeError as error:
+                outcome['result'] = str(error)
+        thread = threading.Thread(target=transfer, daemon=True)
+        thread.start()
+        thread.join(10)
+        assert not thread.is_alive(), 'transfer thread blocked forever on a stopped loop'
+        assert 'event loop' in outcome['result']
+    finally:
+        loop.close()
+
+
+# -- Red-team regressions (chunked7b PLAN change log: D1, D2, C1, C2, C3) -------------
+
+@pytest.fixture
+def guard(monkeypatch):
+    from djinn.server import completion_safe_launch as completion, gpu_serialization as serial
+    from djinn.server import transfer_chunks
+    monkeypatch.setattr(completion, '_completion_fault', None)
+    monkeypatch.setattr(completion, '_quarantine', [])
+    monkeypatch.setattr(serial, '_lock', None)
+    monkeypatch.setattr(serial, '_owner_task', None)
+    monkeypatch.setenv('DJINN_SERIALIZE_GPU_EXECUTION', '1')
+    monkeypatch.setenv('DJINN_KV_TRANSFER_CHUNK_BYTES', '1')
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: False)
+    for key in transfer_chunks.STATS:
+        monkeypatch.setitem(transfer_chunks.STATS, key, type(transfer_chunks.STATS[key])())
+    return SimpleNamespace(serial=serial, chunks=transfer_chunks, monkeypatch=monkeypatch)
+
+
+def _copies(n, pause=0.002, fail=False):
+    def transfer(hook):
+        for _ in range(n):
+            if hook is not None:
+                hook.before_copy(1)
+            time.sleep(pause)
+        if fail:
+            raise ValueError('copy failed')
+        return n
+    return transfer
+
+
+_D1_SCRIPT = r"""
+import asyncio, concurrent.futures, os, sys, time
+from djinn.server.gpu_serialization import gpu_execution_guard
+from djinn.server.transfer_chunks import run_with_guard_yields, STATS
+count, workers = int(sys.argv[1]), int(sys.argv[2])
+
+def transfer(hook):
+    for _ in range(4):
+        if hook is not None:
+            hook.before_copy(1)
+        time.sleep(0.002)
+    return 1
+
+async def main():
+    if workers:
+        asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(workers))
+    done = []
+    async def one():
+        async with gpu_execution_guard(phase='kv_evict', timeout_seconds=1000):
+            result, cancellation = await run_with_guard_yields(transfer)
+        done.append(result)
+    tasks = [asyncio.ensure_future(one()) for _ in range(count)]
+    await asyncio.wait(tasks, timeout=15)
+    print(f"done={len(done)} yields={STATS['yields']}", flush=True)
+    os._exit(0)          # a deadlocked executor must not hang the test process
+
+asyncio.run(main())
+"""
+
+
+def _d1(count, workers, max_yielded=None):
+    """Run the overlap scenario in a subprocess (a deadlock cannot wedge pytest)."""
+    import os
+    import subprocess
+    import sys
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES='', DJINN_KV_TRANSFER_CHUNK_BYTES='1',
+               DJINN_SERIALIZE_GPU_EXECUTION='1', PYTHONDONTWRITEBYTECODE='1')
+    env.pop('DJINN_KV_TRANSFER_MAX_YIELDED', None)
+    if max_yielded is not None:
+        env['DJINN_KV_TRANSFER_MAX_YIELDED'] = str(max_yielded)
+    out = subprocess.run([sys.executable, '-c', _D1_SCRIPT, str(count), str(workers)],
+                         capture_output=True, text=True, timeout=60, env=env,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    line = [l for l in out.stdout.splitlines() if l.startswith('done=')]
+    assert line, out.stderr[-2000:]
+    return dict(kv.split('=') for kv in line[0].split())
+
+
+def test_d1_yielded_transfers_cannot_exhaust_a_small_executor():
+    result = _d1(3, 2, max_yielded=1)
+    assert result['done'] == '3', result
+
+
+def test_d1_a_burst_beyond_the_default_executor_completes():
+    result = _d1(40, 0)                          # default executor: min(32, cpus + 4)
+    assert result['done'] == '40', result
+    assert int(result['yields']) >= 1, result
+
+
+@pytest.mark.asyncio
+async def test_d2_cancellation_survives_a_failing_chunked_transfer(guard):
+    async def owner():
+        async with guard.serial.gpu_execution_guard(phase='kv_evict'):
+            await guard.chunks.run_with_guard_yields(_copies(3, pause=0.05, fail=True))
+
+    async def waiter():
+        async with guard.serial.gpu_execution_guard(phase='decode'):
+            await asyncio.sleep(0.01)
+    task = asyncio.ensure_future(owner())
+    await asyncio.sleep(0.01)
+    other = asyncio.ensure_future(waiter())
+    await asyncio.sleep(0.02)
+    task.cancel()
+    await asyncio.gather(task, other, return_exceptions=True)
+    assert task.cancelled()                       # not replaced by the ValueError
+    assert not guard.serial._lock.locked()
+
+
+def test_c1_no_yields_when_a_copy_would_stage_on_the_device(monkeypatch):
+    from djinn.server import transfer_chunks
+    loop = asyncio.new_event_loop()
+    try:
+        hook = transfer_chunks.ChunkYield(loop, 1)
+        hook.disable('staging_copy')
+        hook.before_copy(1)
+        hook.before_copy(1)                       # would block forever if it asked to yield
+        hook.before_copy(1)
+        assert hook.disabled == 'staging_copy'
+    finally:
+        loop.close()
+
+
+@pytest.mark.parametrize('copy2d_on', [False, True])
+def test_c1_pool_disables_yields_for_a_staging_restore(env, copy2d_on):
+    """A strided destination with the copy_ fallback stages a device temporary:
+    such a restore must never yield (the temporary is outside admission)."""
+    from djinn.server import copy2d
+    env.monkeypatch.setattr(copy2d, 'copy_2d', lambda dst, src: copy2d_on and (dst.copy_(src) is not None))
+    env.monkeypatch.setattr(copy2d, 'stages', lambda t: not copy2d_on and not t.is_contiguous())
+    hooks = []
+
+    class Hook:
+        disabled = None
+
+        def disable(self, reason):
+            self.disabled = reason
+
+        def before_copy(self, nbytes, stream=None):
+            hooks.append(self.disabled)
+    from djinn.server.kv_append import allocate_prefix
+    # Two heads: with B = H = 1 a prefix view counts as contiguous in PyTorch.
+    kv = tuple((allocate_prefix((1, 2, 2, 2), torch.float32, 'cpu'),
+                allocate_prefix((1, 2, 2, 2), torch.float32, 'cpu')) for _ in range(2))
+    assert not kv[0][0].is_contiguous()
+    for pair in kv:
+        for t in pair:
+            t.fill_(1.0)
+    from djinn.server import host_swap_pool_v2 as pools
+    env.monkeypatch.setattr(pools, '_allocate_cuda_prefix_kv_tensor',
+                            lambda data, device: allocate_prefix(tuple(data.shape), data.dtype, 'cpu'))
+    assert env.pool.allocate_and_swap('r', kv, 0) > 0
+    env.pool.restore_and_copy('r', 0, [], chunk_hook=Hook())
+    if copy2d_on:
+        assert hooks and all(state is None for state in hooks)
+    else:
+        assert hooks and all(state is not None for state in hooks), hooks
+
+
+@pytest.mark.asyncio
+async def test_c2_guard_exit_never_releases_a_lock_it_does_not_own(guard):
+    serial = guard.serial
+    held = asyncio.Event()
+    release = asyncio.Event()
+
+    async def other():
+        async with serial.gpu_execution_guard(phase='other'):
+            held.set()
+            await release.wait()
+    async with serial.gpu_execution_guard(phase='kv_evict'):
+        # Simulate a failed re-acquire: ownership lost while inside the guard.
+        serial._owner_task = None
+        serial._lock.release()
+        task = asyncio.ensure_future(other())
+        await held.wait()
+    assert serial._lock.locked() and serial._owner_task is task   # still the other's
+    release.set()
+    await task
+    assert not serial._lock.locked()
+
+
+def test_c3_no_sync_or_round_trip_when_nobody_waits(monkeypatch):
+    from djinn.server import transfer_chunks
+    loop = asyncio.new_event_loop()
+    try:
+        hook = transfer_chunks.ChunkYield(loop, 1, has_waiters=lambda: False)
+        syncs = []
+        monkeypatch.setattr(transfer_chunks.ChunkYield, '_complete_chunk',
+                            staticmethod(lambda stream: syncs.append(stream)))
+        for _ in range(5):
+            hook.before_copy(1)                   # would block (loop not running) if it posted
+        assert syncs == []
+    finally:
+        loop.close()
