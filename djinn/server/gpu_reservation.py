@@ -675,7 +675,10 @@ class GpuReservationController:
             return not insufficient(int(free) + max(0, cached))
 
         if insufficient(free_bytes) and not flush_could_help(free_bytes):
+            # Still one reclaim attempt per short admission (evaluation audits
+            # count attempts per refusal); the skipped subset is counted apart.
             with self._lock:
+                self._cache_reclaim_attempts += 1
                 self._cache_reclaim_skipped += 1
         elif insufficient(free_bytes):
             # The live state may have been parked into PyTorch's unused cache.

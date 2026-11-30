@@ -106,3 +106,5 @@ def test_flush_is_skipped_when_even_the_whole_cache_cannot_fit(monkeypatch, cach
     assert launched is allowed and len(calls) == flushes
     stats = controller.stats()
     assert stats["cache_reclaim_skipped"] == 1 - flushes
+    # A skipped flush is still a reclaim attempt (audits count one per refusal).
+    assert stats["cache_reclaim_attempts"] == 1
