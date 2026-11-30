@@ -197,8 +197,15 @@ def _fence_watchdog(label):
             )
 
 
+def launch_thread_enabled():
+    """General launch thread (ARCHITECTURE_20261130 step 3): ordinary model
+    executions launch on a worker thread while the guard-owning asyncio task
+    stays in charge, without the ring-turnover profile."""
+    return os.environ.get("DJINN_LAUNCH_THREAD", "0") == "1"
+
+
 def offloop_enabled():
-    return os.environ.get("DJINN_OFFLOOP_MODEL_LAUNCH", "0") == "1"
+    return os.environ.get("DJINN_OFFLOOP_MODEL_LAUNCH", "0") == "1" or launch_thread_enabled()
 
 
 def assert_gpu_completion_known():
@@ -239,6 +246,19 @@ def offloop_launch_requested(model, inputs, *, return_lazy) -> bool:
     if not offloop_enabled():
         return False
     from .gpu_serialization import gpu_guard_owned_by_current_task
+    if (launch_thread_enabled() and os.environ.get("DJINN_OFFLOOP_MODEL_LAUNCH", "0") != "1"
+            and os.environ.get("DJINN_ENABLE_RING_TURNOVER", "0") != "1"):
+        # General launch thread: weights are resident (no ring side-stream
+        # copies). Inputs outside the qualified subset stay inline rather than
+        # being refused: activation directives and continuations run hooks and
+        # store publications that assume the loop thread; lazy outputs and
+        # named projections are not qualified off-loop here.
+        if not gpu_guard_owned_by_current_task():
+            raise RuntimeError("OFFLOOP_GPU_GUARD_REQUIRED: caller task must own GPU guard")
+        assert_gpu_completion_known()
+        projection = (inputs.get("_generation_params") or {}).get("generation_projection", "full")
+        return not (return_lazy or inputs.get("_activation_directives") is not None
+                    or inputs.get("_continuation") is not None or projection != "full")
     allowed = {name.strip() for name in os.environ.get(
         "DJINN_RING_TURNOVER_ALLOWED_MODELS", "").split(",") if name.strip()}
     config = getattr(model, "config", None)

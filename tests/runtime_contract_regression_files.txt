@@ -70,3 +70,4 @@ tests/test_chunked_kv_transfer.py
 tests/test_redteam_admission.py
 tests/test_kv_replay_jump.py
 tests/test_compute_streams.py
+tests/test_launch_thread_mode.py
