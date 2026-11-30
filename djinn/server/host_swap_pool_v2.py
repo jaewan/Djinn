@@ -1158,6 +1158,16 @@ class HostSwapPool:
                 # WS-1d: order the compute stream behind the copy and keep the
                 # pinned source reserved on the restore stream until it is read.
                 _record_source_stream(source, self.restore_stream)
+                # Orders the CALLING thread's current stream behind the copies:
+                # the ordering for direct callers that use the result on that
+                # stream. The manager's restore runs on a transfer thread and
+                # is ordered by host-waiting on event_out before publication;
+                # there this wait is redundant, not a substitute.
+                # Destinations are allocated on restore_stream with no
+                # record_stream for the compute stream; that is safe only
+                # while every step host-syncs before the guard is released.
+                # Overlap or fused restore must add record_stream (or allocate
+                # on the compute stream) first.
                 if restore_event:
                     torch.cuda.current_stream().wait_event(restore_event)
             else:
