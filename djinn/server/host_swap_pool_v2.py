@@ -1155,14 +1155,16 @@ class HostSwapPool:
                     # Record ON the restore stream so the event captures the H2D copies.
                     if restore_event:
                         restore_event.record(self.restore_stream)
-                # WS-1d: order the compute stream behind the copy and keep the
-                # pinned source reserved on the restore stream until it is read.
+                # WS-1d: keep the pinned source reserved on the restore stream
+                # until it is read.
                 _record_source_stream(source, self.restore_stream)
-                # Orders the CALLING thread's current stream behind the copies:
-                # the ordering for direct callers that use the result on that
-                # stream. The manager's restore runs on a transfer thread and
-                # is ordered by host-waiting on event_out before publication;
-                # there this wait is redundant, not a substitute.
+                # Orders the CALLING thread's current stream (not necessarily
+                # the compute stream) behind the copies: the ordering for direct
+                # callers that read the result on that stream without a sync
+                # (tests/test_ws1d_kv_swap_cross_stream.py). The manager's
+                # restore runs on a transfer thread and is ordered by
+                # host-waiting on event_out before publication; there this
+                # wait is redundant, not a substitute.
                 # Destinations are allocated on restore_stream with no
                 # record_stream for the compute stream; that is safe only
                 # while every step host-syncs before the guard is released.
