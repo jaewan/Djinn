@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import concurrent.futures
+import dataclasses
 import os
 import threading
 import time
@@ -70,50 +71,100 @@ _executor_cap = None
 _executor_lock = threading.Lock()
 
 
+@dataclasses.dataclass(frozen=True)
+class TransferConfig:
+    """The four transfer knobs, parsed and validated together.
+
+    All four stay configurable: they are the experiment's ablation arms
+    (chunking on/off, yield policy, in-flight bound incl. 0 = unbounded,
+    yield cap).
+    """
+    chunk_bytes: int = 0
+    yield_policy: str = "park"
+    max_inflight_chunks: int = DEFAULT_INFLIGHT
+    max_yielded: int = DEFAULT_MAX_YIELDED
+
+    def yields(self, kind: str) -> bool:
+        if kind not in KINDS:
+            raise ValueError(f"unknown KV transfer kind {kind!r}")
+        return self.chunk_bytes > 0 and (
+            self.yield_policy == "all" or (self.yield_policy == "park" and kind == "park"))
+
+    def as_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+
+def _int(raw, default: int) -> int:
+    try:
+        return max(0, int(default if raw is None else raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _parse(raw) -> TransferConfig:
+    chunk, policy, inflight, yielded = raw
+    policy = (policy or "park").strip().lower()
+    return TransferConfig(
+        chunk_bytes=_int(chunk, 0),
+        yield_policy=policy if policy in ("park", "all", "none") else "park",
+        max_inflight_chunks=_int(inflight, DEFAULT_INFLIGHT),
+        max_yielded=_int(yielded, DEFAULT_MAX_YIELDED))
+
+
+_config_cache = (None, TransferConfig())
+
+
+def config() -> TransferConfig:
+    """The current transfer configuration, parsed once per distinct setting
+    (the environment is only compared, not re-parsed, on each call)."""
+    global _config_cache
+    raw = (os.environ.get(ENV), os.environ.get(YIELD_ENV),
+           os.environ.get(INFLIGHT_ENV), os.environ.get(MAX_YIELDED_ENV))
+    key, parsed = _config_cache
+    if key != raw:
+        parsed = _parse(raw)
+        _config_cache = (raw, parsed)
+    return parsed
+
+
 def _transfer_executor():
-    """(executor, cap) for chunked transfers; recreated if the cap changed."""
+    """(executor, cap) for chunked transfers; recreated if the cap changed.
+
+    A replaced executor is shut down without waiting (transfers already
+    running on it finish; its idle threads exit instead of leaking).
+    """
     global _executor, _executor_cap
     cap = max_yielded()
     with _executor_lock:
         if _executor is None or _executor_cap != cap:
+            old = _executor
             _executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=cap + 1, thread_name_prefix="djinn-kv-transfer")
             _executor_cap = cap
+            if old is not None:
+                old.shutdown(wait=False)
         return _executor, cap
 
 
 def chunk_bytes() -> int:
-    try:
-        return max(0, int(os.environ.get(ENV, "0")))
-    except (TypeError, ValueError):
-        return 0
+    return config().chunk_bytes
 
 
 def yield_policy() -> str:
-    value = os.environ.get(YIELD_ENV, "park").strip().lower()
-    return value if value in ("park", "all", "none") else "park"
+    return config().yield_policy
 
 
 def yields(kind: str) -> bool:
     """Whether a transfer of ``kind`` may yield the guard under the policy."""
-    if kind not in KINDS:
-        raise ValueError(f"unknown KV transfer kind {kind!r}")
-    policy = yield_policy()
-    return chunk_bytes() > 0 and (policy == "all" or (policy == "park" and kind == "park"))
+    return config().yields(kind)
 
 
 def max_inflight_chunks() -> int:
-    try:
-        return max(0, int(os.environ.get(INFLIGHT_ENV, DEFAULT_INFLIGHT)))
-    except (TypeError, ValueError):
-        return DEFAULT_INFLIGHT
+    return config().max_inflight_chunks
 
 
 def max_yielded() -> int:
-    try:
-        return max(0, int(os.environ.get(MAX_YIELDED_ENV, DEFAULT_MAX_YIELDED)))
-    except (TypeError, ValueError):
-        return DEFAULT_MAX_YIELDED
+    return config().max_yielded
 
 
 def _bump(key, value=1):
@@ -289,13 +340,15 @@ async def run_with_guard_yields(function: Callable[[Optional[ChunkYield]], Any],
     """
     from .owned_thread import run_owned_thread, run_owned_thread_in
     from .gpu_serialization import guard_has_priority_waiters
-    limit = chunk_bytes()
-    if not yields(kind):
+    settings = config()
+    limit = settings.chunk_bytes
+    if not settings.yields(kind):
         return await run_owned_thread(function, None)
     _bump("transfers")
     _bump("transfers_" + kind)
     executor, cap = _transfer_executor()
-    hook = ChunkYield(asyncio.get_running_loop(), limit, has_waiters=guard_has_priority_waiters, cap=cap)
+    hook = ChunkYield(asyncio.get_running_loop(), limit, has_waiters=guard_has_priority_waiters, cap=cap,
+                      inflight=settings.max_inflight_chunks)
     thread = asyncio.ensure_future(run_owned_thread_in(executor, function, hook))
     cancellation, error = None, None
     while True:

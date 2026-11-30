@@ -915,3 +915,39 @@ def test_b7_bound_zero_still_syncs_once_before_a_yield_and_never_otherwise(monke
         assert syncs == [1] and asks == [1]
     finally:
         loop.close()
+
+
+# -- P2.0 F7: one typed configuration; executor replacement does not leak ----
+
+def test_transfer_config_is_typed_validated_and_reparsed_only_on_change(monkeypatch):
+    from djinn.server import transfer_chunks as chunks
+    monkeypatch.setenv(chunks.ENV, "4096")
+    monkeypatch.setenv(chunks.YIELD_ENV, " ALL ")
+    monkeypatch.setenv(chunks.INFLIGHT_ENV, "bogus")
+    monkeypatch.setenv(chunks.MAX_YIELDED_ENV, "-3")
+    cfg = chunks.config()
+    assert cfg == chunks.TransferConfig(4096, "all", chunks.DEFAULT_INFLIGHT, 0)
+    assert cfg.as_dict()["yield_policy"] == "all" and cfg.yields("restore")
+    assert chunks.config() is cfg                      # unchanged setting: not re-parsed
+    monkeypatch.setenv(chunks.YIELD_ENV, "nonsense")
+    assert chunks.config().yield_policy == "park" and not chunks.yields("restore")
+    monkeypatch.setenv(chunks.ENV, "0")
+    assert not chunks.yields("park")
+    with pytest.raises(ValueError):
+        chunks.yields("other")
+
+
+def test_replaced_transfer_executor_is_shut_down(monkeypatch):
+    from djinn.server import transfer_chunks as chunks
+    monkeypatch.setattr(chunks, "_executor", None)
+    monkeypatch.setattr(chunks, "_executor_cap", None)
+    monkeypatch.setenv(chunks.MAX_YIELDED_ENV, "2")
+    first, cap = chunks._transfer_executor()
+    assert cap == 2 and chunks._transfer_executor()[0] is first
+    monkeypatch.setenv(chunks.MAX_YIELDED_ENV, "3")
+    second, cap = chunks._transfer_executor()
+    try:
+        assert cap == 3 and second is not first and first._shutdown
+    finally:
+        first.shutdown(wait=False)
+        second.shutdown(wait=False)
