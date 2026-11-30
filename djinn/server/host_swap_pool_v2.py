@@ -1133,6 +1133,15 @@ class HostSwapPool:
                 # Two passes: every destination is allocated before the first
                 # copy (and before any chunk yield), then the copies are issued.
                 gpu_data = _map_kv_tensors(source, allocate_on_gpu)
+                # Destinations are allocated on restore_stream but consumed on
+                # the compute stream(s) and the caller's stream: mark them used
+                # there, so a block freed by compute is not reused by a later
+                # restore until compute's queued work is done (I5; see
+                # compute_streams). Before any copy, so failure paths are covered.
+                cuda_destinations = [dst for _src, dst in pairs if getattr(dst, 'is_cuda', False)]
+                if cuda_destinations:
+                    from . import compute_streams
+                    compute_streams.record_consumers(cuda_destinations, extra=(caller_stream,))
                 from . import copy2d
                 if chunk_hook is not None and any(copy2d.stages(dst, src) for src, dst in pairs):
                     # copy_ into a strided destination stages a device temporary:
@@ -1149,6 +1158,9 @@ class HostSwapPool:
                 return gpu_data
 
             restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
+            # The caller's stream, captured before entering restore_stream's
+            # context (inside it, current_stream() would be restore_stream).
+            caller_stream = torch.cuda.current_stream(gpu_device) if torch.cuda.is_available() else None
             if self.restore_stream:
                 with torch.cuda.stream(self.restore_stream):
                     gpu_data = move_tensors_to_gpu()
@@ -1165,11 +1177,10 @@ class HostSwapPool:
                 # restore runs on a transfer thread and is ordered by
                 # host-waiting on event_out before publication; there this
                 # wait is redundant, not a substitute.
-                # Destinations are allocated on restore_stream with no
-                # record_stream for the compute stream; that is safe only
-                # while every step host-syncs before the guard is released.
-                # Overlap or fused restore must add record_stream (or allocate
-                # on the compute stream) first.
+                # Destinations allocated on restore_stream are record_stream'd
+                # for the registered compute streams and this caller's stream
+                # (compute_streams), so block reuse no longer depends on every
+                # step host-syncing before the guard is released.
                 if restore_event:
                     torch.cuda.current_stream().wait_event(restore_event)
             else:

@@ -388,6 +388,10 @@ class HybridExecutor:
         self.meta_simulator = meta_simulator
         self.stream_compute = torch.cuda.Stream() if torch.cuda.is_available() else None
         self.stream_transfer = torch.cuda.Stream() if torch.cuda.is_available() else None
+        # Restored KV is allocated on the pool's restore stream and consumed
+        # here: register so the pool marks it as used by this stream (I5).
+        from . import compute_streams
+        compute_streams.register(self.stream_compute)
         
         total_gpu_mb = 24000
         if torch.cuda.is_available():

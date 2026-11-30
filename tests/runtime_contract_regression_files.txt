@@ -69,3 +69,4 @@ tests/test_guard_fast_path.py
 tests/test_chunked_kv_transfer.py
 tests/test_redteam_admission.py
 tests/test_kv_replay_jump.py
+tests/test_compute_streams.py
