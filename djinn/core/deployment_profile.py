@@ -14,6 +14,7 @@ PROFILE_SCHEMA = "djinn.deployment-profile/1"
 PROFILE_NAMES = ("compatibility", "managed-tensor-v1", "model-v1")
 # Startup-only guard for evaluation runs: refuse the compatibility profile.
 REQUIRE_NAMED_ENV = "DJINN_REQUIRE_NAMED_PROFILE"
+V1_ACTIVATION_ENV = "DJINN_V1_ACTIVATION_DIRECTIVES"
 _REMOTE = frozenset({MessageType.REMOTE_TENSOR, MessageType.REMOTE_TENSOR_RENEW})
 _COMMON = frozenset({MessageType.GET_CAPABILITIES, MessageType.RESOURCE_REPORT})
 _MODEL = frozenset({
@@ -46,6 +47,7 @@ _PROFILE_ENV = (
     "DJINN_COMPACT_LAST_LOGITS",
     "DJINN_MODEL_STEP_REQUIRED",
     "DJINN_DONOR_PREFIX_ENABLED",
+    "DJINN_V1_ACTIVATION_DIRECTIVES",
 )
 
 
@@ -64,6 +66,16 @@ class DeploymentProfile:
     temporary_bytes: int
     region_cache_enabled: bool
     configuration: tuple
+
+    @property
+    def v1_activation_directives(self) -> bool:
+        """V1 requests may carry activation capture/patch directives (step 4b).
+
+        Opt-in, recorded in the configuration (a change after startup is
+        refused like any other profile setting)."""
+        if not self.lifetime_v1 or self.name == "compatibility":
+            return False
+        return self.configuration[_PROFILE_ENV.index(V1_ACTIVATION_ENV)] == "1"
 
     def check_configuration(self, environ=None):
         env = os.environ if environ is None else environ
@@ -95,6 +107,7 @@ class DeploymentProfile:
             routes[opcode.name] = dict(opcode=int(opcode), disposition=disposition)
         result = dict(schema=PROFILE_SCHEMA, name=self.name, routes=routes,
                       request_lifetime_v1=self.lifetime_v1,
+                      v1_activation_directives=self.v1_activation_directives,
                       serialized_gpu=self.serialized_gpu,
                       remote_model_qos=False,
                       model_execution="synchronous_only")

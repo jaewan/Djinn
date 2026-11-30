@@ -6136,6 +6136,10 @@ class DjinnServer:
             if request.get('_activation_directives'):
                 inputs = dict(inputs)
                 inputs['_activation_directives'] = request['_activation_directives']
+                if v1_hold is not None:
+                    # Captures and patch reads bind to this request's lease
+                    # and epoch through the store's request scope (step 4b).
+                    inputs['_activation_request_hold'] = v1_hold
 
             # Execute via HybridExecutor
             executor = get_hybrid_executor()
@@ -6991,9 +6995,13 @@ class DjinnServer:
                     'REQUEST_LIFETIME_UNSUPPORTED',
                     'V1 continuation supports non-generation forward/capture/resume only')
             request['_continuation'] = continuation
+        directives = request.get('_activation_directives')
+        if directives is not None:
+            error = self._v1_activation_directive_error(request, directives, session_id)
+            if error is not None:
+                return None, None, self._v1_error('REQUEST_LIFETIME_UNSUPPORTED', error)
         unsupported = (
             request.get('_stage') is not None
-            or request.get('_activation_directives') is not None
             or request.get('breakpoint_layer_index') is not None
         )
         if unsupported:
@@ -7002,6 +7010,35 @@ class DjinnServer:
                 'V1 supports forward/generation, semantic KV and bounded continuation')
         request['session_id'] = request['_session_id'] = session_id
         return session_id, epoch, None
+
+    def _v1_activation_directive_error(self, request: Dict, directives, session_id):
+        """Why V1 refuses these activation directives, or None (step 4b).
+
+        Allowed only with the profile's opt-in, only for this request's own
+        session, and not combined with generation, semantic KV phases or a
+        continuation. Store operations then run under the request hold
+        (request_scope), so captures bind to its lease and epoch.
+        """
+        if not self._route_profile().v1_activation_directives:
+            return 'V1 supports forward/generation, semantic KV and bounded continuation'
+        if not isinstance(directives, dict) or set(directives) - {'capture', 'patch'}:
+            return 'activation directives must be a mapping of capture/patch lists'
+        items = []
+        for group in ('capture', 'patch'):
+            listed = directives.get(group) or []
+            if not isinstance(listed, list):
+                return 'activation directives must supply lists for capture and patch'
+            items.extend(listed)
+        if not items:
+            return 'activation directives are empty'
+        if any(not isinstance(item, dict) or item.get('session_id') != session_id for item in items):
+            return 'activation directives must name this request\'s own session'
+        phase = (request.get('_execution_phase') or '').strip().lower()
+        if (request.get('_continuation') is not None or request.get('_generation_params')
+                or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')
+                or phase in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}):
+            return 'V1 activation directives support plain forwards only'
+        return None
 
     def _v1_deadline(self, request: Dict) -> float:
         default_ms = int(os.environ.get(

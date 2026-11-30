@@ -1,0 +1,118 @@
+"""Architecture step 4b: activation directives under V1 (opt-in, own session only)."""
+import contextlib
+
+import pytest
+
+from djinn.core.deployment_profile import V1_ACTIVATION_ENV, configured_profile, configure_launch_profile
+from djinn.server.server import DjinnServer
+
+
+def _server(monkeypatch, enabled):
+    env = {}
+    configure_launch_profile("model-v1", env)
+    for key in list(env) + [V1_ACTIVATION_ENV]:
+        monkeypatch.delenv(key, raising=False)
+    if enabled:
+        env[V1_ACTIVATION_ENV] = "1"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    server = object.__new__(DjinnServer)
+    server._deployment_profile = configured_profile(env)
+    return server
+
+
+def _request(directives, **extra):
+    return dict(session_id="s", epoch=1, _activation_directives=directives, **extra)
+
+
+CAPTURE = {"capture": [{"module": "0", "state_id": "a", "session_id": "s"}]}
+
+
+def test_flag_off_keeps_the_refusal_and_flag_is_in_the_manifest(monkeypatch):
+    server = _server(monkeypatch, enabled=False)
+    assert server._route_profile().manifest()["v1_activation_directives"] is False
+    _, _, error = server._validate_v1_request(_request(CAPTURE))
+    assert error["code"] == "REQUEST_LIFETIME_UNSUPPORTED"
+    server = _server(monkeypatch, enabled=True)
+    assert server._route_profile().manifest()["v1_activation_directives"] is True
+
+
+def test_flag_on_accepts_own_session_plain_forwards_only(monkeypatch):
+    server = _server(monkeypatch, enabled=True)
+    session, epoch, error = server._validate_v1_request(_request(CAPTURE))
+    assert (session, epoch, error) == ("s", 1, None)
+    patch = {"patch": [{"module": "0", "state_id": "a", "session_id": "s"}]}
+    assert server._validate_v1_request(_request(patch))[2] is None
+    refused = [
+        _request({"capture": [{"module": "0", "state_id": "a", "session_id": "other"}]}),
+        _request({"capture": [{"module": "0", "state_id": "a"}]}),
+        _request({"capture": []}),
+        _request({"stage": []}),
+        _request(CAPTURE, _execution_phase="decode"),
+        _request(CAPTURE, _generation_params={"max_new_tokens": 2}),
+    ]
+    for request in refused:
+        _, _, error = server._validate_v1_request(request)
+        assert error is not None and error["code"] == "REQUEST_LIFETIME_UNSUPPORTED", request
+
+
+def test_executor_lends_the_request_hold_to_the_store(monkeypatch):
+    import djinn.server.persistent_state_store as stores
+    from djinn.server.hybrid_executor import HybridExecutor
+    lent = []
+
+    class Store:
+        @contextlib.contextmanager
+        def request_scope(self, hold):
+            lent.append(hold)
+            yield
+
+    monkeypatch.setattr(stores, "get_persistent_state_store", lambda: Store())
+    with HybridExecutor._activation_request_scope(None):
+        pass
+    hold = object()
+    with HybridExecutor._activation_request_scope(hold):
+        pass
+    assert lent == [hold]
+
+
+@pytest.mark.asyncio
+async def test_v1_capture_persists_only_under_the_request_hold(monkeypatch):
+    """A real capture on a V1 session: refused without the request scope (the
+    store will not mint state for a lease-bound V1 session), persisted under
+    the hold's authority with it, and the hold's session only."""
+    import time
+    import torch
+    import djinn.server.persistent_state_store as stores
+    from djinn.server.activation_hooks import ActivationSession
+    from djinn.server.hybrid_executor import HybridExecutor
+    from djinn.server.persistent_state_store import PersistentStateStore
+    from tests.request_lifetime_harness import build_harness
+    monkeypatch.setenv("DJINN_OFFLOOP_MODEL_LAUNCH", "0")
+    harness = build_harness(monkeypatch)
+    store = PersistentStateStore(device="cpu", host_capacity_bytes=1024 ** 2,
+                                 session_manager=harness.manager)
+    monkeypatch.setattr(stores, "get_persistent_state_store", lambda: store)
+    model = torch.nn.Sequential(torch.nn.Identity())
+    value = torch.arange(8.).reshape(1, 2, 4)
+    hold = harness.manager.admit_request("s", 1, "capture", time.monotonic() + 60)
+    hold.grant_started()
+    try:
+        with pytest.raises(Exception):
+            with ActivationSession(model, CAPTURE, store=store):
+                model(value)
+        assert not store._entries
+        with HybridExecutor._activation_request_scope(hold), ActivationSession(model, CAPTURE):
+            model(value)
+        assert set(store._entries) == {"a"} and store._entries["a"].session_id == "s"
+        assert torch.equal(store.read(state_id="a", session_id="s"), value)
+        foreign = {"capture": [{"module": "0", "state_id": "b", "session_id": "other"}]}
+        with pytest.raises(Exception):
+            with HybridExecutor._activation_request_scope(hold), ActivationSession(model, foreign):
+                model(value)
+        assert set(store._entries) == {"a"}
+    finally:
+        store.release_session("s")
+        hold.release()
+        harness.manager.discharge_terminal_obligation(hold)
+        harness.shutdown()

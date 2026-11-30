@@ -465,6 +465,7 @@ class HybridExecutor:
             continuation_capture_observer = prepared_inputs.pop(
                 '_continuation_capture_observer', None)
             continuation_request_hold = prepared_inputs.pop('_continuation_request_hold', None)
+            activation_request_hold = prepared_inputs.pop('_activation_request_hold', None)
             if continuation_request is not None:
                 from .continuation_contract import validate_request
                 from .continuation_executor import get_continuation_executor
@@ -553,7 +554,8 @@ class HybridExecutor:
                 nonlocal compact_host_lease, compact_original_length
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
-                    with activation_session, torch.no_grad():
+                    with self._activation_request_scope(activation_request_hold), \
+                            activation_session, torch.no_grad():
                         # OSDI FIX: Support token-by-token generation with KV cache tracking
                         # For semantic scheduler, we need KV caches to be extracted and stored
                         generation_params = gpu_inputs.pop('_generation_params', None)
@@ -1181,6 +1183,14 @@ class HybridExecutor:
         except Exception as e:
             logger.error(f"Operation execution failed: {op_name}: {e}")
             raise
+
+    @staticmethod
+    def _activation_request_scope(hold):
+        """Lend a V1 request hold to the store for this forward's hooks (step 4b)."""
+        if hold is None:
+            return contextlib.nullcontext()
+        from .persistent_state_store import get_persistent_state_store
+        return get_persistent_state_store().request_scope(hold)
 
     def _resolve_phase(self, execution_phase: Optional[str], inputs: Dict[str, Any]) -> Optional[ExecutionPhase]:
         """Resolve execution phase from explicit hint or heuristics."""
