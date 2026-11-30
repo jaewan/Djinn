@@ -56,6 +56,13 @@ logger = logging.getLogger(__name__)
 # reports completed captures under.
 DIRECTIVES_HINT_KEY = "activation_directives"
 CAPTURES_METRICS_KEY = "activation_captures"
+# Wire names for inline patch values and returned captures (step 4b, D6). Must
+# equal djinn.server.activation_hooks.VALUE_INPUT_PREFIX and the server's
+# "activation:<state_id>" result keys; a test pins both.
+VALUE_INPUT_PREFIX = "__djinn_activation_value__:"
+RETURNED_KEY_PREFIX = "activation:"
+RESULT_OUTPUT_KEY = "output"
+OMITTED_METRICS_KEY = "activation_values_omitted"
 
 
 class ActivationPatchError(DjinnError):
@@ -68,6 +75,8 @@ class _State(threading.local):
     def __init__(self) -> None:
         self.captures: List["ActivationCapture"] = []
         self.patches: List[Dict[str, Any]] = []
+        # Inline patch sources (D6b): wire name -> tensor, sent with the request.
+        self.values: Dict[str, Any] = {}
 
 
 _state = _State()
@@ -191,7 +200,7 @@ class ActivationCapture:
     """
 
     __slots__ = ("_module", "_state_id", "_session_id", "_name", "_positions",
-                 "_output_index", "_handle", "_worker_report")
+                 "_output_index", "_handle", "_worker_report", "_return_value", "_value")
 
     def __init__(
         self,
@@ -202,7 +211,10 @@ class ActivationCapture:
         name: Optional[str],
         positions: Optional[List[int]],
         output_index: int,
+        return_value: bool = False,
     ) -> None:
+        self._return_value = bool(return_value)
+        self._value = None
         self._module = module
         self._state_id = state_id
         self._session_id = session_id
@@ -247,8 +259,27 @@ class ActivationCapture:
             )
         return self._handle
 
+    @property
+    def value(self):
+        """The captured tensor, when requested with ``return_value=True`` (D6a).
+
+        Raises:
+            ActivationPatchError: if the value was not requested, no forward ran,
+                or the worker omitted it (e.g. over its byte cap).
+        """
+        if not self._return_value:
+            raise ActivationPatchError(
+                "this capture did not request its value; pass return_value=True, "
+                "or read it through capture.handle"
+            )
+        if self._value is None:
+            raise ActivationPatchError(
+                f"no value was returned for the capture from {self._module!r}"
+            )
+        return self._value
+
     def as_directive(self) -> Dict[str, Any]:
-        return {
+        directive = {
             "module": self._module,
             "state_id": self._state_id,
             "session_id": self._session_id,
@@ -256,6 +287,9 @@ class ActivationCapture:
             "positions": self._positions,
             "output_index": self._output_index,
         }
+        if self._return_value:
+            directive["return"] = True
+        return directive
 
     def _settle(self, report: Dict[str, Any]) -> None:
         """Build the handle from the worker's report of what it stored."""
@@ -301,6 +335,7 @@ def capture_activation(
     name: Optional[str] = None,
     positions: Optional[Sequence[int]] = None,
     output_index: int = 0,
+    return_value: bool = False,
 ) -> Iterator[ActivationCapture]:
     """Keep ``module``'s activation on the worker for later reuse.
 
@@ -313,6 +348,9 @@ def capture_activation(
             Keeping only the positions to be patched is cheaper worker-side state.
         output_index: Which element of a tuple output holds the activation.
             Transformer blocks put the residual stream at 0.
+        return_value: Also send the captured tensor back with the response
+            (``capture.value``); the worker still keeps it as session state.
+            Bounded by the worker's byte cap.
 
     Yields:
         An :class:`ActivationCapture` whose ``handle`` becomes available once a
@@ -331,6 +369,7 @@ def capture_activation(
         name=name,
         positions=_normalize_positions(positions),
         output_index=int(output_index),
+        return_value=return_value,
     )
     _state.captures.append(capture)
     try:
@@ -351,6 +390,7 @@ def patch_activation(
     *,
     positions: Optional[Sequence[int]] = None,
     output_index: int = 0,
+    inline: bool = False,
 ) -> Iterator[None]:
     """Substitute worker-resident state into ``module``'s activation.
 
@@ -364,6 +404,9 @@ def patch_activation(
             used in order; when it holds a full activation the same positions are
             taken from it.
         output_index: Which element of a tuple output holds the activation.
+        inline: ``source`` is a local tensor sent with the request and used
+            once, without being stored on the worker. Explicit, so a tensor
+            passed by mistake for a handle is still refused.
 
     The forward pass fails loudly rather than running unpatched if the worker
     refuses the directive -- a wrong dtype, a shape mismatch, or state owned by
@@ -371,14 +414,44 @@ def patch_activation(
     """
     _validate_module_path(model, module)
 
+    import torch
+
+    if inline:
+        if not torch.is_tensor(source):
+            raise ActivationPatchError(
+                f"inline=True needs a tensor source, got {type(source).__name__}")
+        # D6b: an inline source travels with the request; nothing is stored.
+        from ...core.persistent_state import current_session_id
+
+        value_name = f"value-{uuid.uuid4().hex}"
+        directive = {
+            "module": module,
+            "value": value_name,
+            "session_id": current_session_id(),
+            "positions": _normalize_positions(positions),
+            "output_index": int(output_index),
+        }
+        _state.values[VALUE_INPUT_PREFIX + value_name] = source.detach()
+        _state.patches.append(directive)
+        try:
+            yield
+        finally:
+            _state.values.pop(VALUE_INPUT_PREFIX + value_name, None)
+            try:
+                _state.patches.remove(directive)
+            except ValueError:  # pragma: no cover - defensive
+                logger.debug("Patch directive for %s was already removed", module)
+        return
+
     if isinstance(source, ActivationCapture):
         source = source.handle
     state_id = getattr(source, "state_id", None)
     session_id = getattr(source, "session_id", None)
     if not state_id or not session_id:
+        hint = " (pass inline=True to send a local tensor with the request)" if torch.is_tensor(source) else ""
         raise ActivationPatchError(
             "patch source must be a PersistentTensor or a completed "
-            f"ActivationCapture, got {type(source).__name__}"
+            f"ActivationCapture, got {type(source).__name__}{hint}"
         )
     if getattr(source, "is_closed", False):
         raise ActivationPatchError(
@@ -414,6 +487,31 @@ def pending_directives() -> Optional[Dict[str, Any]]:
     if not captures and not patches:
         return None
     return {"capture": captures, "patch": patches}
+
+
+def pending_values() -> Dict[str, Any]:
+    """Inline patch sources to send as extra request tensors (D6b)."""
+    return dict(_state.values)
+
+
+def settle_returned_values(result: Any, metrics: Any) -> Any:
+    """Hand returned capture values to their captures; return the model output.
+
+    Only when some capture asked for its value does the worker send a dict of
+    {"output": ..., "activation:<state_id>": ...}; anything else is returned
+    unchanged. A requested value the worker omitted stays unset, so
+    ``capture.value`` raises with the worker's reason instead of returning None.
+    """
+    wanted = [capture for capture in _state.captures if capture._return_value]
+    if not wanted or not isinstance(result, dict) or RESULT_OUTPUT_KEY not in result:
+        if wanted and isinstance(metrics, dict) and metrics.get(OMITTED_METRICS_KEY):
+            logger.warning("worker omitted returned activations: %s", metrics[OMITTED_METRICS_KEY])
+        return result
+    for capture in wanted:
+        value = result.get(RETURNED_KEY_PREFIX + capture.state_id)
+        if value is not None:
+            capture._value = value
+    return result[RESULT_OUTPUT_KEY]
 
 
 def settle_captures(metrics: Any) -> None:
