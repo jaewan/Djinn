@@ -347,6 +347,9 @@ class ExecutionMetrics:
     # What djinn.capture_activation stored during this pass, so the client can
     # build a handle for state whose shape only the worker knew.
     activation_captures: Optional[List[Dict[str, Any]]] = None
+    # D6a: returned capture values (CPU tensors) and why they were omitted, if so.
+    activation_values: Optional[Dict[str, Any]] = None
+    activation_values_omitted: Optional[str] = None
     continuation: Optional[Dict[str, Any]] = None
 
 
@@ -501,9 +504,10 @@ class HybridExecutor:
             # forward pass, not inputs to it, so they are popped before the model
             # is called. Hook installation lives in activation_hooks so this
             # module keeps only the seam.
-            from .activation_hooks import ActivationSession, directives_from_inputs
+            from .activation_hooks import ActivationSession, directives_from_inputs, values_from_inputs
 
             activation_directives = directives_from_inputs(gpu_inputs)
+            activation_values = values_from_inputs(gpu_inputs) if activation_directives else {}
             if gpu_inputs.get('_generation_params'):
                 from .generation_projection import validate_generation_projection_request
                 projection_mode = validate_generation_projection_request(
@@ -548,7 +552,8 @@ class HybridExecutor:
             # Hooks are installed for the duration of the model call and removed
             # on every exit path: a leaked hook would silently alter every later
             # request that reuses this cached model.
-            activation_session = ActivationSession(gpu_model, activation_directives)
+            activation_session = ActivationSession(gpu_model, activation_directives,
+                                                   values=activation_values)
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
                 nonlocal compact_host_lease, compact_original_length
@@ -670,6 +675,11 @@ class HybridExecutor:
                         session_id, continuation_result['handle'], proof,
                         request_hold=continuation_request_hold)
 
+            # D6a: captures the client asked to receive, read back under the
+            # same request authority after the execution fence was joined.
+            activation_values_out, activation_values_omitted = self._returned_captures(
+                activation_session.returned_states, activation_request_hold)
+
             cleanup_start = time.perf_counter()
             with self.vmu.lock:
                 self.vmu.reset_stack()
@@ -693,6 +703,8 @@ class HybridExecutor:
                 plan_summary=plan.semantic_summary if plan else None,
                 timing_breakdown=dict(timing_breakdown),
                 activation_captures=activation_session.captures or None,
+                activation_values=activation_values_out or None,
+                activation_values_omitted=activation_values_omitted,
                 continuation=continuation_result,
             )
             # Private producer proof for worker-side state publication. The
@@ -1183,6 +1195,28 @@ class HybridExecutor:
         except Exception as e:
             logger.error(f"Operation execution failed: {op_name}: {e}")
             raise
+
+    def _returned_captures(self, returned, hold):
+        """Host copies of captures marked "return" (D6a), within a byte cap.
+
+        Over the cap (DJINN_V1_CAPTURE_RETURN_MAX_BYTES, default 64 MiB) no
+        value is returned and the reason is reported: the state itself stays
+        persisted and owned by the session.
+        """
+        if not returned:
+            return None, None
+        from .persistent_state_store import get_persistent_state_store
+        cap = int(os.environ.get("DJINN_V1_CAPTURE_RETURN_MAX_BYTES", 64 * 1024 * 1024))
+        store = get_persistent_state_store()
+        values, total = {}, 0
+        with self._activation_request_scope(hold):
+            for state_id, session_id in returned:
+                value = store.read(state_id=state_id, session_id=session_id)
+                total += value.numel() * value.element_size()
+                if total > cap:
+                    return None, f"returned captures exceed {cap} bytes"
+                values[state_id] = value.detach().to("cpu")
+        return values, None
 
     @staticmethod
     def _activation_request_scope(hold):

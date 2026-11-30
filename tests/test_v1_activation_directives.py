@@ -116,3 +116,82 @@ async def test_v1_capture_persists_only_under_the_request_hold(monkeypatch):
         hold.release()
         harness.manager.discharge_terminal_obligation(hold)
         harness.shutdown()
+
+
+# -- D6: inline patch values and returned captures -----------------------------
+
+def test_v1_validator_accepts_inline_values_and_returns(monkeypatch):
+    server = _server(monkeypatch, enabled=True)
+    ok = {"capture": [{"module": "0", "state_id": "a", "session_id": "s", "return": True}],
+          "patch": [{"module": "1", "value": "v", "session_id": "s"}]}
+    assert server._validate_v1_request(_request(ok))[2] is None
+    for bad in ({"patch": [{"module": "0", "value": "v", "state_id": "a", "session_id": "s"}]},
+                {"patch": [{"module": "0", "session_id": "s"}]},
+                {"capture": [{"module": "0", "state_id": "a", "session_id": "s", "return": "yes"}]}):
+        assert server._validate_v1_request(_request(bad))[2]["code"] == "REQUEST_LIFETIME_UNSUPPORTED"
+
+
+def test_inline_patch_value_equals_state_patch_and_values_are_popped():
+    import torch
+    from djinn.server.activation_hooks import ActivationSession, VALUE_INPUT_PREFIX, values_from_inputs
+    from djinn.server.persistent_state_store import PersistentStateStore
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    x, source = torch.randn(1, 3, 4), torch.randn(1, 3, 4)
+    store = PersistentStateStore(device="cpu")
+    store.persist(state_id="p", session_id="s", tensor=source)
+    with torch.no_grad():
+        with ActivationSession(model, {"patch": [{"module": "0", "state_id": "p", "session_id": "s"}]},
+                               store=store):
+            via_state = model(x)
+        inputs = {"input_ids": x, VALUE_INPUT_PREFIX + "v": source.clone()}
+        values = values_from_inputs(inputs)
+        assert list(inputs) == ["input_ids"] and set(values) == {"v"}
+        with ActivationSession(model, {"patch": [{"module": "0", "value": "v", "session_id": "s"}]},
+                               store=store, values=values):
+            via_value = model(x)
+    assert torch.equal(via_state, via_value)
+
+
+def test_returned_captures_are_read_back_within_the_cap(monkeypatch):
+    import torch
+    import djinn.server.persistent_state_store as stores
+    from djinn.server.activation_hooks import ActivationSession
+    from djinn.server.hybrid_executor import HybridExecutor
+    from djinn.server.server import DjinnServer
+    from djinn.server.persistent_state_store import PersistentStateStore
+    store = PersistentStateStore(device="cpu")
+    monkeypatch.setattr(stores, "get_persistent_state_store", lambda: store)
+    model = torch.nn.Sequential(torch.nn.Identity())
+    value = torch.arange(8.).reshape(1, 2, 4)
+    directives = {"capture": [{"module": "0", "state_id": "a", "session_id": "s", "return": True}]}
+    session = ActivationSession(model, directives, store=store)
+    with session:
+        model(value)
+    assert session.returned_states == [("a", "s")]
+    executor = object.__new__(HybridExecutor)
+    values, omitted = executor._returned_captures(session.returned_states, None)
+    assert omitted is None and torch.equal(values["a"], value)
+    monkeypatch.setenv("DJINN_V1_CAPTURE_RETURN_MAX_BYTES", "16")
+    assert executor._returned_captures(session.returned_states, None) == (None, "returned captures exceed 16 bytes")
+    merged = DjinnServer._attach_returned_activations(torch.ones(2), values)
+    assert set(merged) == {"output", "activation:a"}
+    assert DjinnServer._attach_returned_activations(torch.ones(2), None).shape == (2,)
+
+
+def test_d6_tensors_round_trip_over_the_execution_wire():
+    """Inline values ride as request tensors; returned captures as response tensors."""
+    import torch
+    from djinn.core.model_execution_serializer import ModelExecutionSerializer as wire
+    from djinn.server.activation_hooks import VALUE_INPUT_PREFIX
+    directives = {"patch": [{"module": "0", "value": "v", "session_id": "s"}]}
+    value = torch.randn(1, 3, 4)
+    data = wire.serialize_execute_request(
+        "fp", {"input_ids": torch.ones(1, 3, dtype=torch.long), VALUE_INPUT_PREFIX + "v": value},
+        extra_metadata={"activation_directives": directives, "session_id": "s", "epoch": 1})
+    fingerprint, inputs, _profile, extras = wire.deserialize_execute_request(data)
+    assert torch.equal(inputs[VALUE_INPUT_PREFIX + "v"], value) and extras["activation_directives"] == directives
+    result = {"output": torch.ones(2), "activation:a": torch.arange(4.)}
+    decoded, _metrics, status, _message = wire.deserialize_execute_response(wire.serialize_execute_response(result))
+    assert status == "success" and set(decoded) == set(result)
+    assert torch.equal(decoded["activation:a"], result["activation:a"])

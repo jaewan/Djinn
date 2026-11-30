@@ -32,6 +32,7 @@ Deliberate limits:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from typing import Any, Dict, List, Optional, Sequence
@@ -190,10 +191,15 @@ class ActivationSession:
         directives: Optional[Dict[str, Any]],
         *,
         store: Any = None,
+        values: Optional[Dict[str, torch.Tensor]] = None,
     ) -> None:
         self._model = model
         self._directives = directives or {}
         self._store = store
+        # Inline patch sources carried with the request (step 4b, D6b); transient.
+        self._values = dict(values or {})
+        # (state_id, session_id) of captures the client asked to receive back (D6a).
+        self._returns: List[tuple] = []
         self._handles: List[Any] = []
         self._captures: List[Dict[str, Any]] = []
         # Modules this session has claimed, so __exit__ releases exactly those.
@@ -207,6 +213,11 @@ class ActivationSession:
         know in advance, and the client needs them to build a usable handle.
         """
         return list(self._captures)
+
+    @property
+    def returned_states(self) -> List[tuple]:
+        """Captures whose values go back in the response (D6a)."""
+        return list(self._returns)
 
     @property
     def active(self) -> bool:
@@ -354,12 +365,33 @@ class ActivationSession:
             return None
 
         self._handles.append(module.register_forward_hook(hook))
+        if directive.get("return"):
+            self._returns.append((state_id, session_id))
+
+    @contextlib.contextmanager
+    def _patch_source(self, store, state_id, session_id, value_name):
+        if value_name is not None:
+            yield self._values[value_name]
+            return
+        # borrow_for_execution restores a parked value on the worker and
+        # returns the live tensor, so no bytes travel to the client.
+        with store.borrow_for_execution(state_id=state_id, session_id=session_id) as source:
+            yield source
 
     def _install_patch(self, store: Any, directive: Dict[str, Any]) -> None:
         module_path = str(directive.get("module"))
         state_id = directive.get("state_id")
         session_id = directive.get("session_id")
-        if not state_id or not session_id:
+        value_name = directive.get("value")
+        if value_name is not None:
+            # D6b: an inline source sent with this request instead of a state id.
+            if state_id is not None or value_name not in self._values or not session_id:
+                raise ActivationDirectiveError(
+                    f"patch directive for {module_path!r} needs session_id and exactly one "
+                    "of state_id or a value carried in this request"
+                )
+            state_id = f"<inline:{value_name}>"
+        elif not state_id or not session_id:
             raise ActivationDirectiveError(
                 f"patch directive for {module_path!r} needs both state_id and session_id"
             )
@@ -377,11 +409,7 @@ class ActivationSession:
             positions = _normalize_positions(
                 positions_spec, activation.shape[-2], f"patch {module_path}"
             )
-            # borrow_for_execution restores a parked value on the worker and
-            # returns the live tensor, so no bytes travel to the client.
-            with store.borrow_for_execution(
-                state_id=state_id, session_id=session_id
-            ) as source:
+            with self._patch_source(store, state_id, session_id, value_name) as source:
                 if source.dtype != activation.dtype:
                     raise ActivationDirectiveError(
                         f"patch source for {module_path} is {source.dtype} but the live "
@@ -464,6 +492,26 @@ class ActivationSession:
                 for key in self._claimed:
                     _ACTIVE_HOOKS.pop(key, None)
             self._claimed.clear()
+
+
+VALUE_INPUT_PREFIX = "__djinn_activation_value__:"
+
+
+def values_from_inputs(inputs: Dict[str, Any]) -> Dict[str, torch.Tensor]:
+    """Pop inline patch sources (D6b) out of an executor input dict.
+
+    They travel as ordinary request tensors named VALUE_INPUT_PREFIX + name
+    and are referenced by a patch directive's "value": name. Popped so the
+    model's forward never sees them.
+    """
+    if not isinstance(inputs, dict):
+        return {}
+    keys = [k for k in inputs if isinstance(k, str) and k.startswith(VALUE_INPUT_PREFIX)]
+    values = {k[len(VALUE_INPUT_PREFIX):]: inputs.pop(k) for k in keys}
+    for name, value in values.items():
+        if not torch.is_tensor(value):
+            raise ActivationDirectiveError(f"inline activation value {name!r} must be a tensor")
+    return values
 
 
 def directives_from_inputs(inputs: Dict[str, Any]) -> Optional[Dict[str, Any]]:

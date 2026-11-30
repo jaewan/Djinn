@@ -6470,6 +6470,14 @@ class DjinnServer:
             )
             if activation_captures:
                 response_metrics['activation_captures'] = activation_captures
+            # D6a: values of captures the client marked "return" travel as extra
+            # tensors keyed "activation:<state_id>" next to the model output
+            # ("output"); only when asked, so other responses keep their shape.
+            result_payload = self._attach_returned_activations(
+                result_payload, getattr(execution_metrics, 'activation_values', None))
+            omitted = getattr(execution_metrics, 'activation_values_omitted', None)
+            if omitted:
+                response_metrics['activation_values_omitted'] = omitted
             continuation_result = getattr(execution_metrics, 'continuation', None)
             if continuation_result is not None:
                 response_metrics['continuation'] = continuation_result
@@ -6541,6 +6549,16 @@ class DjinnServer:
                 except Exception as cleanup_exc:
                     logger.warning(f"Failed to finalize session {session_id}: {cleanup_exc}")
     
+    @staticmethod
+    def _attach_returned_activations(payload, returned):
+        """D6a: returned captures as "activation:<state_id>" tensors beside "output"."""
+        if not returned:
+            return payload
+        merged = dict(payload) if isinstance(payload, dict) else {'output': payload}
+        for state_id, value in returned.items():
+            merged[f'activation:{state_id}'] = value
+        return merged
+
     def _describe_result_payload(self, result, payload):
         """Describe what the sanitized payload represents.
 
@@ -7033,6 +7051,12 @@ class DjinnServer:
             return 'activation directives are empty'
         if any(not isinstance(item, dict) or item.get('session_id') != session_id for item in items):
             return 'activation directives must name this request\'s own session'
+        for item in directives.get('patch') or []:
+            if (item.get('state_id') is None) == (item.get('value') is None):
+                return 'a patch directive names exactly one of state_id or an inline value'
+        for item in directives.get('capture') or []:
+            if not isinstance(item.get('return', False), bool):
+                return 'capture "return" must be a boolean'
         phase = (request.get('_execution_phase') or '').strip().lower()
         if (request.get('_continuation') is not None or request.get('_generation_params')
                 or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')
