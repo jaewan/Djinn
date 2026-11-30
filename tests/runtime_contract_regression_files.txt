@@ -67,3 +67,4 @@ tests/test_copy2d.py
 tests/test_ledger_redteam_fixes.py
 tests/test_guard_fast_path.py
 tests/test_chunked_kv_transfer.py
+tests/test_redteam_admission.py

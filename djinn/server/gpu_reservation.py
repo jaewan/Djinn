@@ -183,6 +183,7 @@ class GpuReservationController:
         self._interval_rejected = 0
         self._cache_reclaim_attempts = 0
         self._cache_reclaim_errors = 0
+        self._cache_reclaim_skipped = 0
 
     @staticmethod
     def normalize_phase(phase: Optional[str]) -> str:
@@ -659,7 +660,24 @@ class GpuReservationController:
                     or (need_after is not None
                         and int(free) - persistent - self.safety_margin_bytes < need_after))
 
-        if insufficient(free_bytes):
+        def flush_could_help(free):
+            # A flush returns at most the allocator's cached-but-unused bytes.
+            # Used only as an upper bound to skip a flush that cannot make the
+            # request fit (it synchronizes the device and drops the cached
+            # forward workspace before a certain refusal); admission itself
+            # still counts observed driver bytes only. Unobservable -> flush.
+            try:
+                if not torch.cuda.is_initialized():
+                    return True
+                cached = int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
+            except Exception:
+                return True
+            return not insufficient(int(free) + max(0, cached))
+
+        if insufficient(free_bytes) and not flush_could_help(free_bytes):
+            with self._lock:
+                self._cache_reclaim_skipped += 1
+        elif insufficient(free_bytes):
             # The live state may have been parked into PyTorch's unused cache.
             # Do not flush on ordinary requests and do not count fragmented,
             # graph-private or pending-stream blocks as available optimistically.
@@ -805,6 +823,7 @@ class GpuReservationController:
                 "telemetry_errors": self._telemetry_errors,
                 "cache_reclaim_attempts": self._cache_reclaim_attempts,
                 "cache_reclaim_errors": self._cache_reclaim_errors,
+                "cache_reclaim_skipped": self._cache_reclaim_skipped,
                 "last_sample": (
                     {
                         "phase": last.phase,

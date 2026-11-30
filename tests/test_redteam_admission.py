@@ -74,3 +74,35 @@ def test_real_allocator_cache_is_reclaimable_on_pressure():
     with controller.reservation(phase="restore", required_bytes=free_before + 32 * 1024**2):
         free_after, _ = torch.cuda.mem_get_info(device)
         assert free_after >= free_before + 32 * 1024**2
+
+
+@pytest.mark.parametrize("cached,flushes,allowed", [(50, 0, False), (400, 1, True)])
+def test_flush_is_skipped_when_even_the_whole_cache_cannot_fit(monkeypatch, cached, flushes, allowed):
+    # P2.0 F3: a flush returns at most reserved - allocated bytes. When free
+    # plus that is still short, the flush (a device sync that drops the
+    # cached workspace) cannot help: skip it and refuse.
+    free = [100]
+    calls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free[0], 1000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 10 + cached)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 10)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda device: 1)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: 1)
+
+    def reclaim():
+        calls.append(True)
+        free[0] += cached
+    monkeypatch.setattr(torch.cuda, "empty_cache", reclaim)
+    controller = GpuReservationController(safety_margin_bytes=50)
+    launched = False
+    try:
+        with controller.reservation(phase="restore", required_bytes=200):
+            launched = True
+    except GpuReservationRejected:
+        pass
+    assert launched is allowed and len(calls) == flushes
+    stats = controller.stats()
+    assert stats["cache_reclaim_skipped"] == 1 - flushes
