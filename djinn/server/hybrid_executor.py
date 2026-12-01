@@ -367,6 +367,45 @@ class StageExecutionResult:
     outputs: Optional[Any] = None
 
 
+def _last_position_head(model, inputs, compact_last_logits, directives):
+    # Off by default: the documented contract is that reduced logits are bit-identical to the
+    # corresponding rows of the full result; a one-row head matmul may differ in the last bits.
+    if os.environ.get('DJINN_LAST_POSITION_HEAD', '0') != '1':
+        return None, None
+    return _last_position_head_enabled(model, inputs, compact_last_logits, directives)
+
+
+def _last_position_head_enabled(model, inputs, compact_last_logits, directives):
+    """Install a pre-hook slicing the output head's input to the last position.
+
+    Only for a plain forward whose caller asked for last-token logits, a batch
+    of one sequence longer than one token, a model with an ``lm_head`` module,
+    and no activation directive on the head itself. Returns (hook or None,
+    original sequence length or None). The kept row is computed from the same
+    final hidden state; the head's matmul runs with one row instead of L, so
+    the value may differ from the full computation in the last bits.
+    """
+    if not compact_last_logits:
+        return None, None
+    head = getattr(model, 'lm_head', None)
+    ids = inputs.get('input_ids') if isinstance(inputs, dict) else None
+    if (not isinstance(head, torch.nn.Module) or not torch.is_tensor(ids) or ids.dim() != 2
+            or ids.shape[0] != 1 or ids.shape[1] <= 1):
+        return None, None
+    named = [d.get('module') for group in ('capture', 'patch')
+             for d in ((directives or {}).get(group) or []) if isinstance(d, dict)]
+    if any(str(name) == 'lm_head' or str(name).startswith('lm_head.') for name in named):
+        return None, None
+
+    def last_only(_module, args):
+        hidden = args[0]
+        if torch.is_tensor(hidden) and hidden.dim() == 3 and hidden.shape[1] > 1:
+            return (hidden[:, -1:, :],) + tuple(args[1:])
+        return None
+
+    return head.register_forward_pre_hook(last_only), int(ids.shape[1])
+
+
 class HybridExecutor:
     """
     Unified executor for graph and model cache execution.
@@ -554,9 +593,10 @@ class HybridExecutor:
             # request that reuses this cached model.
             activation_session = ActivationSession(gpu_model, activation_directives,
                                                    values=activation_values)
+            head_length = None
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
-                nonlocal compact_host_lease, compact_original_length
+                nonlocal compact_host_lease, compact_original_length, head_length
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
                     with self._activation_request_scope(activation_request_hold), \
@@ -583,8 +623,19 @@ class HybridExecutor:
                             execution_output = run_generation_with_projection(
                                 gpu_model, gpu_inputs, generation_params)
                         else:
-                            # Standard forward pass
-                            execution_output = gpu_model(**gpu_inputs)
+                            # Standard forward pass. With last-token logits
+                            # requested, run the output head on the last
+                            # position only: a 7,168-token Llama-3 prefill
+                            # otherwise materialises 3.4 GiB of float32 logits
+                            # that are discarded (statetenant v-* runs).
+                            head_hook, head_length = _last_position_head(
+                                gpu_model, gpu_inputs, compact_last_logits, activation_directives)
+                            try:
+                                execution_output = gpu_model(**gpu_inputs)
+                            finally:
+                                if head_hook is not None:
+                                    head_hook.remove()
+
                     timing_breakdown['execution'] = (time.perf_counter() - exec_start) * 1000
 
                     # TIER 3 OPTIMIZATION: Skip SRG analysis for decode phase (expensive and unnecessary)
@@ -624,13 +675,15 @@ class HybridExecutor:
                     if return_lazy:
                         prepared_output = self._skeletonize(execution_output, session_id)
                     else:
-                        selected = (self._compact_logits_candidate(execution_output)
+                        selected = (self._compact_logits_candidate(
+                                        execution_output, single_row=head_length is not None)
                                     if compact_last_logits else None)
                         if selected is None:
                             prepared_output = self._materialize_to_cpu(execution_output)
                         else:
                             from djinn.backend.runtime.host_memory import get_host_memory_budget
-                            compact_original_length = int(selected.shape[1])
+                            compact_original_length = (head_length if head_length is not None
+                                                       else int(selected.shape[1]))
                             nbytes = int(selected.shape[0] * selected.shape[2] * selected.element_size())
                             compact_host_lease = get_host_memory_budget().reserve(
                                 'model_step', 'compact_model_output', nbytes)
@@ -1047,8 +1100,11 @@ class HybridExecutor:
         return {key: _move(value) for key, value in inputs.items()}
 
     @staticmethod
-    def _compact_logits_candidate(output):
-        """Select only an unambiguous native mapping's dense final logits row."""
+    def _compact_logits_candidate(output, single_row=False):
+        """Select only an unambiguous native mapping's dense final logits row.
+
+        ``single_row``: the output head already ran on the last position only
+        (_last_position_head), so a one-row logits tensor is the final row."""
         if not isinstance(output, dict):
             return None
         if type(output) is not dict and not type(output).__module__.startswith('transformers.'):
@@ -1056,7 +1112,7 @@ class HybridExecutor:
         logits = output.get('logits')
         if (not torch.is_tensor(logits) or logits.layout != torch.strided
                 or logits.ndim != 3 or logits.shape[0] != 1
-                or logits.shape[1] <= 1 or logits.shape[2] <= 0
+                or logits.shape[1] < (1 if single_row else 2) or logits.shape[2] <= 0
                 or not logits[:, -1:, :].is_contiguous()
                 or logits.is_conj() or logits.is_neg()
                 or any(key != 'logits' and value is logits for key, value in output.items())):

@@ -51,3 +51,43 @@ def test_ambiguous_or_noneligible_outputs_keep_existing_path():
     assert HybridExecutor._compact_logits_candidate({'logits': torch.randn(2, 4, 9)}) is None
     assert HybridExecutor._compact_logits_candidate({'logits': None}) is None
     assert HybridExecutor._materialize_to_cpu(None, {'logits': None}) == {'logits': None}
+
+
+def test_last_position_head_avoids_full_logits_when_enabled(monkeypatch):
+    """statetenant v-* runs: a long prefill materialised full-sequence float32 logits only to keep
+    the last row. With DJINN_LAST_POSITION_HEAD=1 the head runs on the last position only."""
+    import djinn.backend.runtime.host_memory as host_memory
+    budget = HostMemoryBudget(1 << 20)
+    monkeypatch.setattr(host_memory, 'get_host_memory_budget', lambda: budget)
+    monkeypatch.setenv('DJINN_LAST_POSITION_HEAD', '1')
+    model = tiny()
+    seen = []
+    model.lm_head.register_forward_hook(lambda m, a, out: seen.append(tuple(a[0].shape)))
+    instance = executor(monkeypatch)
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 6, 7]])
+    with torch.inference_mode():
+        native = model(tokens).logits
+    seen.clear()
+    output, metrics = asyncio.run(instance.execute_with_lazy_outputs(
+        model, {'input_ids': tokens}, return_lazy=False, compact_last_logits=True))
+    assert seen and seen[0][1] == 1                       # the head saw one position, not seven
+    assert metrics.success and metrics._compact_original_sequence_length == 7
+    assert output['logits'].shape == (1, 1, 32)
+    torch.testing.assert_close(output['logits'], native[:, -1:, :], atol=1e-5, rtol=1e-5)
+    assert output['past_key_values'] is not None
+    metrics._compact_output_lease.release()
+
+
+def test_last_position_head_is_off_by_default_and_skips_hooked_heads(monkeypatch):
+    from djinn.server.hybrid_executor import _last_position_head
+    model, ids = tiny(), {'input_ids': torch.tensor([[1, 2, 3]])}
+    monkeypatch.delenv('DJINN_LAST_POSITION_HEAD', raising=False)
+    assert _last_position_head(model, ids, True, None) == (None, None)
+    monkeypatch.setenv('DJINN_LAST_POSITION_HEAD', '1')
+    assert _last_position_head(model, ids, False, None) == (None, None)
+    assert _last_position_head(model, {'input_ids': torch.tensor([[1]])}, True, None) == (None, None)
+    hooked = {'capture': [{'module': 'lm_head', 'state_id': 'a', 'session_id': 's'}]}
+    assert _last_position_head(model, ids, True, hooked) == (None, None)
+    hook, length = _last_position_head(model, ids, True, None)
+    assert length == 3
+    hook.remove()
