@@ -6327,6 +6327,11 @@ class DjinnServer:
                                                     'probe' if kv_probe else execution_phase,
                                                     fingerprint, gpu_index,
                                                     last_token_only=last_token_only)
+                        if _capture_persistent_bytes(model, inputs, plan.step_tokens, plan.batch_size):
+                            # The step's admission already covered the captures'
+                            # persistent growth (with the session's own guarantee);
+                            # the capture site then checks only the physical copy.
+                            inputs['_activation_capture_admitted'] = True
                         step_tokens, step_context = plan.step_tokens, plan.step_context
                         step_kv, next_tokens = plan.step_kv, plan.next_tokens
                         batch_size = plan.batch_size

@@ -216,3 +216,66 @@ async def test_a_refusal_from_inside_the_forward_is_not_retried(monkeypatch, mod
         assert out["status"] == "error" and state["parks"] == 0, out
     finally:
         harness.shutdown()
+
+
+def test_an_admitted_capture_is_checked_only_physically_at_its_site(monkeypatch):
+    """preflight pp-r3: a capture the step's admission already covered was refused mid-forward
+    by a second, session-less check of every guarantee (against memory the step itself uses)."""
+    import djinn.server.activation_hooks as hooks
+    seen = []
+
+    import contextlib as _c
+
+    @_c.contextmanager
+    def preflight(device, nbytes, *, phase, persistent_bytes=0):
+        seen.append((phase, nbytes, persistent_bytes))
+        yield
+    monkeypatch.setattr(hooks, "device_allocation_preflight", preflight)
+    net = torch.nn.Sequential(torch.nn.Linear(4, 4))
+
+    class Store:
+        _entries = {}
+
+        def persist(self, **kw):
+            return SimpleNamespace(nbytes=64)
+    for admitted, expect in ((False, (0, 64)), (True, (64, 0))):
+        seen.clear()
+        directives = {"capture": [{"module": "0", "state_id": "a", "session_id": "s"}]}
+        with hooks.ActivationSession(net, directives, store=Store(), capture_admitted=admitted):
+            net(torch.ones(4, 4))
+        assert [(n, p) for ph, n, p in seen if ph == "activation_capture"] == [expect]
+
+
+@pytest.mark.asyncio
+async def test_the_server_marks_captures_it_admitted(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    import djinn.server.hybrid_executor as executor_module
+    real = executor_module.get_hybrid_executor()
+    seen = []
+
+    class Spy:
+        async def execute_with_lazy_outputs(self, *, inputs, **kw):
+            seen.append(bool(inputs.get("_activation_capture_admitted")))
+            return await real.execute_with_lazy_outputs(inputs=inputs, **kw)
+    import djinn.server.persistent_state_store as store_module
+
+    class Store:
+        _entries = {}
+
+        def persist(self, **kw):
+            return SimpleNamespace(nbytes=64)
+
+        def release(self, **kw):
+            pass
+
+        def release_session(self, sid):
+            return 0
+    monkeypatch.setattr(store_module, "get_persistent_state_store", lambda: Store())
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        monkeypatch.setattr(executor_module, "get_hybrid_executor", lambda: Spy())
+        out = await request("owner", [4, 5], probe=True, _activation_directives={
+            "capture": [{"module": "transformer.h.0", "state_id": "c", "session_id": "owner"}]})
+        assert out["status"] == "success" and seen == [True], out
+    finally:
+        harness.shutdown()

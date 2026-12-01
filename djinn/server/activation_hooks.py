@@ -192,6 +192,7 @@ class ActivationSession:
         *,
         store: Any = None,
         values: Optional[Dict[str, torch.Tensor]] = None,
+        capture_admitted: bool = False,
     ) -> None:
         self._model = model
         self._directives = directives or {}
@@ -206,6 +207,9 @@ class ActivationSession:
         self._claimed: List[int] = []
         # Captures taken during the forward, published only if it succeeds.
         self._staged: List[Dict[str, Any]] = []
+        # The request's admission already reserved the captures' persistent
+        # growth: the capture site checks only the physical allocation.
+        self._capture_admitted = bool(capture_admitted)
 
     @property
     def captures(self) -> List[Dict[str, Any]]:
@@ -379,8 +383,11 @@ class ActivationSession:
             # The indexed slice (if any) is transient; the store's snapshot is
             # persistent state and must keep guaranteed sessions covered (I3).
             with device_allocation_preflight(
-                activation.device, 0 if positions is None else selected_bytes,
-                phase="activation_capture", persistent_bytes=selected_bytes,
+                activation.device,
+                (0 if positions is None else selected_bytes)
+                + (selected_bytes if self._capture_admitted else 0),
+                phase="activation_capture",
+                persistent_bytes=0 if self._capture_admitted else selected_bytes,
             ):
                 snapshot = activation if positions is None else activation[:, positions, :]
             # Staged, not persisted: the reference keeps the values alive until
