@@ -6243,11 +6243,17 @@ class DjinnServer:
                 """Raised inside _run_forward when free HBM is below the
                 safety margin -- see the note at _run_forward for why this
                 check must live INSIDE the GPU execution lock."""
-                def __init__(self, response: Dict):
+                def __init__(self, response: Dict, before_launch: bool = False):
                     self.response = response
+                    # True only when refused at admission, before any GPU work
+                    # of this attempt (pressure parking may then retry it).
+                    self.before_launch = before_launch
+
+            launch_state = {'started': False}
 
             async def _run_forward():
                 nonlocal completed_kv_state, provisional_controller, provisional_step
+                launch_state['started'] = False
                 cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
                 if cohort is not None:
                     return cohort
@@ -6305,6 +6311,7 @@ class DjinnServer:
                         reservation_kwargs = plan.reservation_kwargs
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
                                 controller.reservation(**reservation_kwargs):
+                            launch_state['started'] = True
                             result, measured = await executor.execute_with_lazy_outputs(
                                 model=model,
                                 inputs=inputs,
@@ -6395,7 +6402,9 @@ class DjinnServer:
                                     generation_steps=plan.generation_steps)
                         return result, measured
                 except GpuReservationRejected as rejection:
-                    raise _HbmSafetyRejection(rejection.response()) from rejection
+                    raise _HbmSafetyRejection(
+                        rejection.response(),
+                        before_launch=not launch_state['started']) from rejection
 
             # One guard is the admission queue for every GPU-bearing phase.
             # A separate prefill semaphore would be redundant and its private
@@ -6413,7 +6422,19 @@ class DjinnServer:
                 # other tenants (LRU, exact IO_WAIT transition) and retry.
                 from .owned_phase import _capacity_refusal
                 refusal, admitted = _rej, False
-                while (_capacity_refusal(refusal.__cause__)
+
+                def retriable(rejection):
+                    # Only a capacity refusal at admission, before this attempt's
+                    # GPU work (a refusal from inside the forward, e.g. a capture's
+                    # own check, is final). Its frames hold nothing worth keeping;
+                    # drop them so the retry does not pin memory.
+                    ok = rejection.before_launch and _capacity_refusal(rejection.__cause__)
+                    if ok:
+                        rejection.__traceback__ = None
+                        if rejection.__cause__ is not None:
+                            rejection.__cause__.__traceback__ = None
+                    return ok
+                while (retriable(refusal)
                        and await self._pressure_park(exclude_session=session_id, record=request)):
                     try:
                         execution_result, execution_metrics = await _run_forward()

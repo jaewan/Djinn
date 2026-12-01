@@ -189,3 +189,30 @@ async def test_park_origin_is_client_from_the_start_of_io_wait_and_cleared_on_re
     from djinn.server.multi_tenant import kv_session_manager as kvm
     import inspect
     assert "sess.park_origin = None" in inspect.getsource(kvm.KVSessionManager.restore_kv_from_host)
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_from_inside_the_forward_is_not_retried(monkeypatch, model):
+    """preflight pp-r1/pp-r2: a capture's own capacity check refused mid-forward, the loop parked
+    other sessions and re-ran the forward; the held refusal also pinned the failed attempt's
+    GPU temporaries. Only admission-time refusals may be retried."""
+    harness, caches, request = _handler(monkeypatch, model)
+    state = {"parks": 0}
+
+    async def pressure(*, exclude_session, record=None):
+        state["parks"] += 1
+        return "victim"
+    monkeypatch.setattr(harness.server, "_pressure_park", pressure)
+    import djinn.server.hybrid_executor as executor_module
+    real = executor_module.get_hybrid_executor()
+
+    class Failing:
+        async def execute_with_lazy_outputs(self, **kw):
+            raise _rejection()                     # raised by a hook during the forward
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        monkeypatch.setattr(executor_module, "get_hybrid_executor", lambda: Failing())
+        out = await request("owner", [4])
+        assert out["status"] == "error" and state["parks"] == 0, out
+    finally:
+        harness.shutdown()
