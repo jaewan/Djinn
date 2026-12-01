@@ -33,6 +33,14 @@ def _error(code, message, **details):
     return dict(status="error", code=code, message=message, **details)
 
 
+def server_park_holds(server):
+    """The live request holds taken by server-initiated parks (pressure, idle)."""
+    holds = getattr(server, "_server_park_holds", None)
+    if holds is None:
+        holds = server._server_park_holds = set()
+    return holds
+
+
 async def handle_owned_phase(server, request, *, origin="client"):
     """``origin``: who asked for an IO_WAIT park. "client" for every wire
     request; a server-initiated idle park passes "idle", which is labelled
@@ -84,6 +92,11 @@ async def handle_owned_phase(server, request, *, origin="client"):
             # borrow the same protected session authority as its model route.
             hold = manager.admit_request(sid, epoch, "phase:" + uuid.uuid4().hex, deadline,
                                          model_step=lease.model_step_protocol)
+            if origin != "client":
+                # A server-initiated park: registered by hold object (never by a
+                # client-chosen id), so a returning request waits for it instead
+                # of being refused BUSY (busywait_20261201).
+                server_park_holds(server).add(hold)
     except Exception as exc:
         return _error("REQUEST_ADMISSION_REFUSED", str(exc))
 
@@ -127,9 +140,14 @@ async def handle_owned_phase(server, request, *, origin="client"):
     except Exception as exc:
         return _error("PHASE_TRANSITION_FAILED", str(exc), phase=phase, session_id=sid)
     finally:
-        from .completion_safe_launch import quarantine_if_completion_unknown
-        if not quarantine_if_completion_unknown(hold):
-            hold.release()
+        try:
+            from .completion_safe_launch import quarantine_if_completion_unknown
+            if not quarantine_if_completion_unknown(hold):
+                hold.release()
+        finally:
+            # Always unregistered, even if the release raised: a stale entry would
+            # make every returning request wait out the full bound.
+            server_park_holds(server).discard(hold)
         if record is not None:
             owners.pop(hold.request_id, None)
             if not record[1].done():

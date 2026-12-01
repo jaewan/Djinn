@@ -3935,6 +3935,7 @@ class DjinnServer:
         report['refusals'] = get_gpu_reservation_controller().refusal_log()[-60:]
         # Idle parks (G2) ride in this report so existing collectors keep them.
         report['idle_park'] = dict(getattr(self, '_idle_park_stats', None) or {})
+        report['server_park_waits'] = dict(getattr(self, '_server_park_waits', None) or {})
         return report
 
     async def _handle_export_state(self, request: Dict) -> Dict:
@@ -7385,8 +7386,15 @@ class DjinnServer:
             # and outlives a later restore, so it never means "in flight" (G2).
             return (getattr(sess, 'kv_cache', None) is not None and not getattr(sess, 'is_swapped', False)
                     and not kv.session_operation_busy(sid) and not _client_ticket_outstanding(sess))
+        # Least recently ACTIVE first: KV last_access is set when a request starts,
+        # so a session whose long request just ended looked idle (busywait_20261201).
+        activity = getattr(self, '_session_activity', None) or {}
+        min_idle = float(os.environ.get('DJINN_IDLE_PARK_MIN_IDLE_MS', '100')) / 1000.0
+
+        def last_active(sid, sess):
+            return max(getattr(sess, 'last_access', 0.0) or 0.0, activity.get(sid, 0.0))
         candidates = sorted(
-            (getattr(sess, 'last_access', 0.0), sid) for sid, sess in list(sessions.items())
+            (last_active(sid, sess), sid) for sid, sess in list(sessions.items())
             if sid != exclude_session and sid not in parked and resident(sid, sess))
         stats = self.__dict__.setdefault('_pressure_park_stats',
                                          {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
@@ -7409,9 +7417,27 @@ class DjinnServer:
             elif (sid != exclude_session and sid not in parked and getattr(sess, 'kv_cache', None) is not None
                     and not getattr(sess, 'is_swapped', False) and _client_ticket_outstanding(sess)):
                 skip('client_ticket_outstanding')
-        for _last, sid in candidates:
+        waiters = getattr(self, '_server_park_waiters', None) or {}
+
+        def ordered():
+            # Recency is a preference, not a filter: sessions active within min_idle
+            # (judged now, per candidate) are tried only after every longer-idle one,
+            # so pressure is still relieved.
+            recent = []
+            for _last, sid in candidates:
+                sess = sessions.get(sid)
+                if sess is not None and time.time() - last_active(sid, sess) < min_idle:
+                    skip('recently_active')
+                    recent.append(sid)
+                    continue
+                yield sid
+            yield from recent
+        for sid in ordered():
             if sessions.get(sid) is None or not resident(sid, sessions[sid]):
                 continue          # the candidate list is a snapshot; re-check before acting
+            if sid in waiters:
+                skip('request_waiting')         # its client's request is waiting for a park
+                continue
             reason, epoch = _lease_park_check(manager, sid)
             if reason is not None:
                 skip(reason)
@@ -7437,6 +7463,58 @@ class DjinnServer:
             return sid
         stats['unrelieved'] += 1          # a refusal nothing more could be parked for
         return None
+
+    async def _wait_out_server_parks(self, session_id, request):
+        """Wait (holding nothing) while this session is held only by server parks.
+
+        A server-initiated park (pressure or idle) holds the session briefly, or
+        while it waits for the GPU lock; a client whose request arrives then did
+        nothing wrong. Runs BEFORE de-duplication and admission, so both see the
+        state after the park. Bounded by the request's deadline and by
+        DJINN_SERVER_PARK_WAIT_MS; stops at shutdown. Any other holder (another
+        request of the session, a client phase) is left to admission, which
+        refuses BUSY at once as before. While waiting, and until the caller
+        calls the returned function after admission, the session is marked so
+        neither parker picks it (busywait_20261201).
+        """
+        from .owned_phase import server_park_holds
+        manager = get_session_manager()
+        bound = float(os.environ.get('DJINN_SERVER_PARK_WAIT_MS', '5000')) / 1000.0
+        try:
+            give_up = min(self._v1_deadline(request), time.monotonic() + bound)
+        except Exception:
+            give_up = time.monotonic() + bound      # admission reports the bad timeout
+        waiters = self.__dict__.setdefault('_server_park_waiters', {})
+        stats = self.__dict__.setdefault('_server_park_waits', {'waits': 0, 'seconds': 0.0})
+        started, waited = time.monotonic(), False
+
+        def done():
+            if waited:
+                waiters[session_id] = waiters.get(session_id, 1) - 1
+                if waiters[session_id] <= 0:
+                    waiters.pop(session_id, None)
+        try:
+            while not getattr(self, '_v1_stopping', False) and time.monotonic() < give_up:
+                parks = server_park_holds(self)
+                with manager.lock:
+                    lease = manager.sessions.get(session_id)
+                    live = [hold for hold in (lease.request_holds.values() if lease is not None else ())
+                            if not hold.released]
+                    server_only = bool(live) and all(hold in parks for hold in live)
+                if not server_only:
+                    break
+                if not waited:
+                    waited = True
+                    stats['waits'] += 1
+                    waiters[session_id] = waiters.get(session_id, 0) + 1
+                await asyncio.sleep(0.005)
+        except BaseException:
+            done()
+            raise
+        finally:
+            if waited:
+                stats['seconds'] += time.monotonic() - started
+        return done
 
     def _note_session_activity(self, request) -> None:
         """When a session last had a request or phase signal start or end.
@@ -7611,6 +7689,7 @@ class DjinnServer:
                                              for sid, sess in resident.items()):
                         sess = resident[sid]
                         if (sid in tried or sid in pending or _client_ticket_outstanding(sess)
+                                or sid in (getattr(self, '_server_park_waiters', None) or {})
                                 or now - _last < min_idle
                                 or backoff.get(sid, 0.0) > now
                                 or kv.session_operation_busy(sid)):
@@ -8034,45 +8113,54 @@ class DjinnServer:
         if not hasattr(self, '_execution_tombstones'):
             self._execution_tombstones = {}
 
-        # Deduplication is historical and therefore precedes lease admission.
-        async with self._task_lock:
-            if async_mode and key in self._task_results:
-                return self._task_results[key]
-            existing = self._v1_requests.get(key)
-            if async_mode and existing is not None:
-                return {'status': 'queued', 'execution_id': execution_id,
-                        'metrics': {'execution_id': execution_id}}
-            if async_mode and key in self._execution_tombstones:
-                return self._v1_error(
-                    'EXECUTION_RESULT_EXPIRED',
-                    'execution already completed and its retained payload expired',
-                    execution_id=execution_id)
-            replay_limit = int(os.environ.get(
-                'DJINN_EXECUTION_REPLAY_MAX_ENTRIES', '4096'))
-            reclaimable_tombstones = sum(
-                1 for marker in self._execution_tombstones
-                if len(marker) == 3 and marker[0] == session_id
-                and marker[1] < epoch
-            )
-            if async_mode and replay_limit >= 0 and (
-                len(self._execution_tombstones) + len(self._task_results)
-                + len(self._pending_tasks) - reclaimable_tombstones >= replay_limit
-            ):
-                return self._v1_error(
-                    'EXECUTION_REPLAY_CAPACITY',
-                    'execution replay metadata capacity is exhausted')
-
+        # A server park of this session is waited out first, so de-duplication
+        # and admission below see the state after it (busywait_20261201).
+        release_wait_marker = await self._wait_out_server_parks(session_id, request)
         try:
-            deadline = self._v1_deadline(request)
-            hold = get_session_manager().admit_request(
-                session_id, epoch, logical_id, deadline,
-                **({'model_step': True} if step_identity is not None else
-                   {'probe': True} if request.get('_kv_probe') else {}))
-        except Exception as exc:
-            code = ('STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError'
-                    else 'PROBE_REQUIRES_SESSION_KV' if str(exc) == 'PROBE_REQUIRES_SESSION_KV'
-                    else 'REQUEST_ADMISSION_REFUSED')
-            return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
+            if getattr(self, '_v1_stopping', False):
+                return self._v1_error('SERVER_DRAINING', 'server is draining V1 requests')
+
+            # Deduplication is historical and therefore precedes lease admission.
+            async with self._task_lock:
+                if async_mode and key in self._task_results:
+                    return self._task_results[key]
+                existing = self._v1_requests.get(key)
+                if async_mode and existing is not None:
+                    return {'status': 'queued', 'execution_id': execution_id,
+                            'metrics': {'execution_id': execution_id}}
+                if async_mode and key in self._execution_tombstones:
+                    return self._v1_error(
+                        'EXECUTION_RESULT_EXPIRED',
+                        'execution already completed and its retained payload expired',
+                        execution_id=execution_id)
+                replay_limit = int(os.environ.get(
+                    'DJINN_EXECUTION_REPLAY_MAX_ENTRIES', '4096'))
+                reclaimable_tombstones = sum(
+                    1 for marker in self._execution_tombstones
+                    if len(marker) == 3 and marker[0] == session_id
+                    and marker[1] < epoch
+                )
+                if async_mode and replay_limit >= 0 and (
+                    len(self._execution_tombstones) + len(self._task_results)
+                    + len(self._pending_tasks) - reclaimable_tombstones >= replay_limit
+                ):
+                    return self._v1_error(
+                        'EXECUTION_REPLAY_CAPACITY',
+                        'execution replay metadata capacity is exhausted')
+
+            try:
+                deadline = self._v1_deadline(request)
+                hold = get_session_manager().admit_request(
+                    session_id, epoch, logical_id, deadline,
+                    **({'model_step': True} if step_identity is not None else
+                       {'probe': True} if request.get('_kv_probe') else {}))
+            except Exception as exc:
+                code = ('STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError'
+                        else 'PROBE_REQUIRES_SESSION_KV' if str(exc) == 'PROBE_REQUIRES_SESSION_KV'
+                        else 'REQUEST_ADMISSION_REFUSED')
+                return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
+        finally:
+            release_wait_marker()     # kept through admission: no park can slip in between
         record = _V1RequestRecord(key=key, hold=hold)
         request['_v1_record_key'] = key
         if step_identity is not None:
