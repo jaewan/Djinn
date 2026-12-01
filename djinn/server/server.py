@@ -7503,7 +7503,8 @@ class DjinnServer:
             deadline = self._v1_deadline(request)
             hold = get_session_manager().admit_request(
                 session_id, epoch, logical_id, deadline,
-                **({'model_step': True} if step_identity is not None else {}))
+                **({'model_step': True} if step_identity is not None else
+                   {'probe': True} if request.get('_kv_probe') else {}))
         except Exception as exc:
             code = 'STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError' else 'REQUEST_ADMISSION_REFUSED'
             return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)

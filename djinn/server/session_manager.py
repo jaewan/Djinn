@@ -748,7 +748,7 @@ class SessionManager:
     def admit_request(
         self, session_id: str, epoch: int, request_id: str,
         deadline_monotonic: float,
-        *, uses_vmu_arena: bool = True, model_step: bool = False,
+        *, uses_vmu_arena: bool = True, model_step: bool = False, probe: bool = False,
     ) -> RequestResourceHold:
         """Atomically admit one V1 mutation and take its resource hold.
 
@@ -760,6 +760,10 @@ class SessionManager:
             raise ValueError("uses_vmu_arena must be boolean")
         if type(model_step) is not bool:
             raise ValueError("model_step must be boolean")
+        if type(probe) is not bool or (probe and model_step):
+            # Step 4c: a probe never publishes, so it is admitted under either
+            # session protocol and changes neither; it is never a model step.
+            raise ValueError("probe must be boolean and excludes model_step")
         epoch = self._validate_epoch(epoch)
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("V1 requests require a non-empty session_id")
@@ -791,7 +795,8 @@ class SessionManager:
                         f"session {session_id} epoch {epoch} does not match current "
                         f"epoch {lease.epoch}"
                     )
-                if lease.protected_v1 and lease.model_step_protocol != model_step:
+                if (lease.protected_v1 and not probe
+                        and lease.model_step_protocol != model_step):
                     raise RuntimeError("MODEL_STEP_PROTOCOL_MISMATCH")
 
         if lease is None or reopen:
@@ -803,7 +808,8 @@ class SessionManager:
                 raise SessionLeaseInvalid(session_id, "session_admission_closed")
             if lease.uses_vmu_arena != uses_vmu_arena:
                 raise RuntimeError("session storage ownership mismatch")
-            if lease.protected_v1 and lease.model_step_protocol != model_step:
+            if (lease.protected_v1 and not probe
+                    and lease.model_step_protocol != model_step):
                 raise RuntimeError("MODEL_STEP_PROTOCOL_MISMATCH")
             if reopen:
                 lease.epoch = epoch
@@ -823,7 +829,8 @@ class SessionManager:
                 manager=self, lease=lease, epoch=epoch, request_id=request_id,
                 deadline_monotonic=deadline_monotonic,
             )
-            lease.model_step_protocol = model_step
+            if not (probe and lease.protected_v1):
+                lease.model_step_protocol = model_step
             lease.protected_v1 = True
             lease.request_holds[request_id] = hold
             lease.resource_borrows += 1

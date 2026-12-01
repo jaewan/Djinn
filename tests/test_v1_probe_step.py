@@ -321,3 +321,32 @@ def test_probe_mark_survives_the_wire_serializer():
     absent = wire.deserialize_execute_request(wire.serialize_execute_request(
         "fp", {"input_ids": torch.tensor([[1]])}, extra_metadata={"session_id": "s"}))[3]
     assert "kv_probe" not in absent
+
+
+def test_probe_is_admitted_on_a_model_step_session_without_changing_its_protocol():
+    """GPU check g-r3: probes were refused with MODEL_STEP_PROTOCOL_MISMATCH on a session opened by
+    the model-step client; admitting them as plain requests would also have flipped the session's
+    protocol. A probe never publishes, so it is admitted under either protocol and changes neither."""
+    import time
+    from djinn.server.session_manager import SessionManager
+    owners = SessionManager(vmu=None, heartbeat_timeout_secs=300, monitor_interval_secs=3600)
+    try:
+        step = owners.admit_request("s", 1, "model-step-1", time.monotonic() + 30,
+                                    uses_vmu_arena=False, model_step=True)
+        step.release()
+        with pytest.raises(RuntimeError, match="MODEL_STEP_PROTOCOL_MISMATCH"):
+            owners.admit_request("s", 1, "plain", time.monotonic() + 30, uses_vmu_arena=False)
+        probe = owners.admit_request("s", 1, "probe-1", time.monotonic() + 30,
+                                     uses_vmu_arena=False, probe=True)
+        probe.release()
+        assert owners.sessions["s"].model_step_protocol is True
+        again = owners.admit_request("s", 1, "model-step-2", time.monotonic() + 30,
+                                     uses_vmu_arena=False, model_step=True)
+        again.release()
+        # A probe never opens a session by itself in the handler (PROBE_REQUIRES_SESSION_KV), but the
+        # manager rule is protocol-neutral either way.
+        with pytest.raises(ValueError):
+            owners.admit_request("s", 1, "bad", time.monotonic() + 30, uses_vmu_arena=False,
+                                 model_step=True, probe=True)
+    finally:
+        owners.stop() if hasattr(owners, "stop") else None
