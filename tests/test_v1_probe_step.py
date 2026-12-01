@@ -304,3 +304,20 @@ async def test_refused_probe_creates_no_session_and_a_probe_claims_no_owner(monk
         session._v1_model_owner = owner
     finally:
         harness.shutdown()
+
+
+def test_probe_mark_survives_the_wire_serializer():
+    """GPU check g-r2: the request decoder is an allowlist and dropped kv_probe, so the server saw a
+    hooked publishing prefill and refused it. The mark must reach _attach_stage_metadata."""
+    from djinn.core.model_execution_serializer import ModelExecutionSerializer as wire
+    data = wire.serialize_execute_request("fp", {"input_ids": torch.tensor([[1, 2]])}, extra_metadata={
+        "session_id": "s", "epoch": 1, "execution_phase": "prefill", "kv_probe": True,
+        "activation_directives": CAPTURE})
+    _fingerprint, _inputs, _profile, extras = wire.deserialize_execute_request(data)
+    assert extras.get("kv_probe") is True
+    server, request = object.__new__(DjinnServer), {}
+    server._attach_stage_metadata(request, extras)
+    assert request["_kv_probe"] is True and extras["execution_phase"] == "prefill"
+    absent = wire.deserialize_execute_request(wire.serialize_execute_request(
+        "fp", {"input_ids": torch.tensor([[1]])}, extra_metadata={"session_id": "s"}))[3]
+    assert "kv_probe" not in absent
