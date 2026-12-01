@@ -3827,7 +3827,11 @@ class DjinnServer:
         runtime = getattr(self, '_remote_tensor_runtime', None)
         if runtime is not None:
             self._resource_reporter.register_provider('remote_tensor', runtime.inventory)
-        return self._resource_reporter.sample(self)
+        sample = self._resource_reporter.sample(self)
+        if isinstance(sample, dict):
+            sample['pressure_park'] = dict(getattr(self, '_pressure_park_stats', None)
+                                           or {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
+        return sample
 
     async def _handle_export_state(self, request: Dict) -> Dict:
         """Export explicit state without changing source ownership."""
@@ -6039,8 +6043,10 @@ class DjinnServer:
                     else:
                         # Pressure-driven parking (design_pressure_park): park
                         # idle resident sessions of other tenants, then retry.
+                        from .owned_phase import _capacity_refusal
                         refusal, restored = restore_exc, False
-                        while await self._pressure_park(exclude_session=session_id, record=request):
+                        while (_capacity_refusal(refusal)
+                               and await self._pressure_park(exclude_session=session_id, record=request)):
                             try:
                                 bytes_restored = await kv_manager.restore_kv_from_host(
                                     session_id, publication_guard=session_publication_guard)
@@ -6050,6 +6056,8 @@ class DjinnServer:
                                 refusal = again
                         if not restored:
                             return refusal.response()
+                        if bytes_restored == 0:
+                            restore_failed = True
                 if restore_failed:
                     return {
                         'status': 'error',
@@ -6403,8 +6411,10 @@ class DjinnServer:
                 # Pressure-driven parking (design_pressure_park): the refusal
                 # happened before any GPU work; park idle resident sessions of
                 # other tenants (LRU, exact IO_WAIT transition) and retry.
+                from .owned_phase import _capacity_refusal
                 refusal, admitted = _rej, False
-                while await self._pressure_park(exclude_session=session_id, record=request):
+                while (_capacity_refusal(refusal.__cause__)
+                       and await self._pressure_park(exclude_session=session_id, record=request)):
                     try:
                         execution_result, execution_metrics = await _run_forward()
                         if kv_probe:
@@ -6560,6 +6570,8 @@ class DjinnServer:
                 # Sum of disjoint scheduler and forward-GPU admission waits.
                 # Excludes ingress, restore and response publication/transport.
                 'queue_latency_ms': queue_latency_ms,
+                # Sessions of other tenants this request parked to fit (design_pressure_park P5).
+                'pressure_parked': list(request.get('_pressure_parked') or []),
                 'scheduler_queue_latency_ms': request.get('_scheduler_queue_latency_ms', 0.0),
                 'gpu_guard_queue_latency_ms': request.get('_gpu_guard_queue_latency_ms', 0.0),
                 'memory_peak_mb': getattr(execution_metrics, 'memory_peak_mb', 0.0),
@@ -7217,12 +7229,19 @@ class DjinnServer:
         from .session_manager import SessionState
         kv, manager = get_kv_session_manager(), get_session_manager()   # module-level binding
         sessions = getattr(kv, '_sessions', {}) or {}
+        def resident(sess):
+            # Resident and not being parked (a client's background park keeps
+            # kv_cache set until it commits).
+            return (getattr(sess, 'kv_cache', None) is not None and not getattr(sess, 'is_swapped', False)
+                    and getattr(sess, 'background_park', None) is None)
         candidates = sorted(
             (getattr(sess, 'last_access', 0.0), sid) for sid, sess in list(sessions.items())
-            if sid != exclude_session and sid not in parked
-            and getattr(sess, 'kv_cache', None) is not None and not getattr(sess, 'is_swapped', False))
-        stats = self.__dict__.setdefault('_pressure_park_stats', {'parks': 0, 'bytes': 0, 'failed': 0})
+            if sid != exclude_session and sid not in parked and resident(sess))
+        stats = self.__dict__.setdefault('_pressure_park_stats',
+                                         {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
         for _last, sid in candidates:
+            if sessions.get(sid) is None or not resident(sessions[sid]):
+                continue          # the candidate list is a snapshot; re-check before acting
             with manager.lock:
                 lease = manager.sessions.get(sid)
                 if (lease is None or lease.state is not SessionState.ACTIVE or not lease.protected_v1
@@ -7231,17 +7250,22 @@ class DjinnServer:
                     continue
                 epoch = lease.epoch
             result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'})
-            if not isinstance(result, dict) or result.get('status') != 'ok':
+            moved = int((result or {}).get('kv_bytes') or 0) if isinstance(result, dict) else 0
+            if (not isinstance(result, dict) or result.get('status') != 'ok'
+                    or result.get('kv_action') != 'evicted' or moved <= 0):
+                # Not a park this request caused (already parked by its client,
+                # refused, partial): neither counted nor labelled 'pressure'.
                 stats['failed'] += 1
                 continue
             session = sessions.get(sid)
             if session is not None:
                 session.park_origin = 'pressure'
             stats['parks'] += 1
-            stats['bytes'] += int(result.get('kv_bytes') or 0)
+            stats['bytes'] += moved
             parked.append(sid)
             logger.info("Pressure park: %s (for %s)", sid[:12], str(exclude_session)[:12])
             return sid
+        stats['unrelieved'] += 1          # a refusal nothing more could be parked for
         return None
 
     def _v1_probe_error(self, request: Dict):

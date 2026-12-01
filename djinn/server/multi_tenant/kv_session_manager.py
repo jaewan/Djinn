@@ -1517,6 +1517,8 @@ class KVSessionManager:
                                         sess.kv_cache = restored
                                         sess.had_authoritative_kv = True
                                         sess.is_swapped = False
+                                        # Resident again: whoever parked it last no longer matters.
+                                        sess.park_origin = None
                                         sess.bytes_used = size_bytes
                                         self.stats['kv_bytes_pinned'] += size_bytes
                                         sess.last_restored_park_id = (sess.park_ticket.park_id

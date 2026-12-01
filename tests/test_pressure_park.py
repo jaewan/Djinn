@@ -22,7 +22,7 @@ async def test_victims_are_quiescent_resident_other_sessions_least_recently_used
 
     async def fake_phase(server, req):
         calls.append(req["session_id"])
-        return {"status": "ok", "kv_bytes": 7}
+        return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
     import djinn.server.owned_phase as owned_phase
     monkeypatch.setattr(owned_phase, "handle_owned_phase", fake_phase)
     try:
@@ -98,3 +98,94 @@ async def test_a_probe_restores_a_pressure_parked_session_but_not_a_client_parke
         assert calls == ["owner"]
     finally:
         harness.shutdown()
+
+
+# --- review (pp_review): each test below failed at aeb0158 ---
+
+@pytest.mark.asyncio
+async def test_a_park_this_request_did_not_cause_is_neither_counted_nor_labelled(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+
+    async def already(server, req):              # e.g. the client's own background park committed first
+        return {"status": "ok", "kv_action": "already_parked", "kv_bytes": 0}
+    import djinn.server.owned_phase as owned_phase
+    monkeypatch.setattr(owned_phase, "handle_owned_phase", already)
+    try:
+        for sid in ("victim", "me"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        caches._sessions["victim"].park_origin = "client"
+        assert await harness.server._pressure_park(exclude_session="me", record={}) is None
+        assert caches._sessions["victim"].park_origin == "client"
+        assert harness.server._pressure_park_stats["parks"] == 0
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_session_being_background_parked_is_not_a_victim(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    calls = []
+
+    async def fake_phase(server, req):
+        calls.append(req["session_id"])
+        return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
+    import djinn.server.owned_phase as owned_phase
+    monkeypatch.setattr(owned_phase, "handle_owned_phase", fake_phase)
+    try:
+        for sid in ("parking", "me"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        caches._sessions["parking"].background_park = object()
+        assert await harness.server._pressure_park(exclude_session="me", record={}) is None and calls == []
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_queue_deadline_refusal_does_not_trigger_pressure_parking(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    from djinn.server.gpu_reservation import GpuQueueRejected, GpuReservationController
+    real = GpuReservationController.reservation
+    state = {"refuse": 0, "parks": 0}
+
+    def reservation(self, **kwargs):
+        if state["refuse"]:
+            state["refuse"] -= 1
+            raise GpuQueueRejected(phase="prefill", deadline_seconds=1.0, waited_seconds=2.0)
+        return real(self, **kwargs)
+    monkeypatch.setattr(GpuReservationController, "reservation", reservation)
+
+    async def pressure(*, exclude_session, record=None):
+        state["parks"] += 1
+        return "victim"
+    monkeypatch.setattr(harness.server, "_pressure_park", pressure)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        state["refuse"] = 1
+        out = await request("owner", [4])
+        assert out["status"] == "error" and state["parks"] == 0, out
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_park_origin_is_client_from_the_start_of_io_wait_and_cleared_on_restore(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    import djinn.server.owned_phase as owned_phase
+
+    async def failing_transition(*a, **k):
+        raise RuntimeError("persistent mover failed after the KV park")
+    monkeypatch.setattr(owned_phase, "_transition", failing_transition)
+    import djinn.server.session_manager as session_manager_module
+    monkeypatch.setattr(session_manager_module, "get_session_manager", lambda: harness.manager)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["owner"]
+        session.park_origin = "pressure"                # stale label from an earlier pressure park
+        out = await owned_phase.handle_owned_phase(harness.server, {"session_id": "owner", "epoch": 1,
+                                                                    "phase": "IO_WAIT"})
+        assert out["status"] == "error" and session.park_origin == "client", out
+    finally:
+        harness.shutdown()
+    from djinn.server.multi_tenant import kv_session_manager as kvm
+    import inspect
+    assert "sess.park_origin = None" in inspect.getsource(kvm.KVSessionManager.restore_kv_from_host)
