@@ -385,3 +385,143 @@ async def test_why_sessions_were_not_victims_is_counted_and_reported(monkeypatch
         assert report["parks"] == 0 and isinstance(report["refusals"], list)
     finally:
         harness.shutdown()
+
+
+# --- gap_20261201 d-gap2..6: a held refusal made the request frame cyclic garbage ---
+import gc
+import types
+
+
+async def _request_frames_left_as_garbage(send):
+    """Run send() with the cyclic GC off; return how many _execute_model_impl
+    frames only the cyclic GC could free (they pin the request's outputs:
+    d-gap6 found 5 such frames holding 5 GB of KV through execution_result)."""
+    gc.collect()
+    gc.disable()
+    gc.set_debug(gc.DEBUG_SAVEALL)
+    try:
+        out = await send()
+        gc.collect()
+        frames = [g for g in gc.garbage if isinstance(g, types.FrameType)
+                  and g.f_code.co_name == "_execute_model_impl"]
+        return out, len(frames)
+    finally:
+        gc.set_debug(0)
+        gc.garbage.clear()
+        gc.enable()
+
+
+@pytest.mark.asyncio
+async def test_a_retried_restore_leaves_no_request_frame_in_a_cycle(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["owner"]
+        host = session.kv_cache
+        state = {"refuse": 1}
+
+        async def restore(session_id, *, publication_guard=None, expected_ticket=None):
+            if state["refuse"]:
+                state["refuse"] -= 1
+                raise _rejection()
+            s = caches._sessions[session_id]
+            s.kv_cache, s.is_swapped = host, False
+            return 1
+        monkeypatch.setattr(caches, "restore_kv_from_host", restore)
+
+        async def pressure(*, exclude_session, record=None):
+            return "victim"
+        monkeypatch.setattr(harness.server, "_pressure_park", pressure)
+        session.kv_cache, session.is_swapped, session.park_origin = None, True, "pressure"
+        out, frames = await _request_frames_left_as_garbage(lambda: request("owner", [4], probe=True))
+        assert out["status"] == "success" and state["refuse"] == 0, out
+        assert frames == 0
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusals", [1, 99])           # retried then admitted / finally refused
+async def test_a_refused_admission_leaves_no_request_frame_in_a_cycle(monkeypatch, model, refusals):
+    harness, caches, request = _handler(monkeypatch, model)
+    from djinn.server.gpu_reservation import GpuReservationController
+    real = GpuReservationController.reservation
+    state = {"refuse": 0}
+
+    def reservation(self, **kwargs):
+        if state["refuse"] > 0:
+            state["refuse"] -= 1
+            raise _rejection()
+        return real(self, **kwargs)
+    monkeypatch.setattr(GpuReservationController, "reservation", reservation)
+    parks = []
+
+    async def pressure(*, exclude_session, record=None):
+        parks.append(1)
+        return "victim" if len(parks) < 3 else None
+    monkeypatch.setattr(harness.server, "_pressure_park", pressure)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        state["refuse"] = refusals
+        out, frames = await _request_frames_left_as_garbage(lambda: request("owner", [4, 5]))
+        assert out["status"] == ("success" if refusals == 1 else "error"), out
+        assert frames == 0
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_final_refusal_from_inside_the_forward_leaves_no_request_frame_in_a_cycle(monkeypatch, model):
+    """Red team: the forward path's change that matters is a final, non-retriable refusal."""
+    harness, caches, request = _handler(monkeypatch, model)
+    import djinn.server.hybrid_executor as executor_module
+
+    class Failing:
+        async def execute_with_lazy_outputs(self, **kw):
+            raise _rejection()                     # raised by a hook during the forward
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        monkeypatch.setattr(executor_module, "get_hybrid_executor", lambda: Failing())
+        out, frames = await _request_frames_left_as_garbage(lambda: request("owner", [4]))
+        assert out["status"] == "error" and frames == 0, out
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_loses_its_lease_leaves_no_request_frame_in_a_cycle(monkeypatch, model):
+    """Red team: the restore task keeps its exception, whose traceback holds the frame."""
+    from djinn.server.server import SessionLeaseInvalid       # the class the handler catches
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["owner"]
+        calls = []
+
+        async def restore(session_id, *, publication_guard=None, expected_ticket=None):
+            calls.append(session_id)
+            raise SessionLeaseInvalid(session_id, "lease revoked during restore")
+        monkeypatch.setattr(caches, "restore_kv_from_host", restore)
+        session.kv_cache, session.is_swapped, session.park_origin = None, True, "pressure"
+        out, frames = await _request_frames_left_as_garbage(lambda: request("owner", [4], probe=True))
+        assert out["status"] == "error" and calls == ["owner"] and frames == 0, out
+    finally:
+        harness.shutdown()
+
+
+def test_forget_frames_clears_the_whole_cause_and_context_graph():
+    from djinn.server.server import _forget_frames
+
+    def raised(exc, cause=None):
+        try:
+            raise exc from cause
+        except BaseException as e:      # noqa: BLE001
+            return e
+    root = raised(ValueError("root"))
+    middle = raised(KeyError("middle"), root)
+    top = raised(RuntimeError("top"), middle)
+    top.__context__ = raised(OSError("context"))
+    top.__context__.__context__ = top            # a cycle in the context chain
+    _forget_frames(top)
+    for e in (top, middle, root, top.__context__):
+        assert e.__traceback__ is None

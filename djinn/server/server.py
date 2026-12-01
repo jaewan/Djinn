@@ -661,6 +661,33 @@ def _request_private_session_kv(cache_obj, lend_append: bool = True):
     return private
 
 
+def _forget_frames(exc):
+    """Drop the traceback of an exception that outlives its ``except``, and of
+    every exception reachable from it through ``__cause__`` / ``__context__``.
+
+    A refusal kept in a local (to retry, or to answer with later) references
+    its traceback, whose frames include the very frame that holds it: a cycle
+    only the cyclic GC can free, which pins everything that frame holds (the
+    request's inputs and its forward's output, i.e. a session's whole KV).
+    gap_20261201 d-gap6: five such frames pinned 5 GB while admission refused
+    for want of that memory. The refusal's data (code, sizes) is kept.
+    """
+    pending, seen = [exc], set()
+    while pending:
+        item = pending.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        item.__traceback__ = None
+        pending.extend((item.__cause__, item.__context__))
+        pending.extend(getattr(item, 'exceptions', ()) or ())     # exception groups
+    return None
+
+
+#: Stands in for a finished restore task (see _execute_model_impl).
+_RESTORE_ATTEMPTED = object()
+
+
 def _drop_probe_kv(result) -> None:
     """Release a probe's unpublished KV copy held by the model output (step 4c)."""
     if isinstance(result, dict) and 'past_key_values' in result:
@@ -6083,6 +6110,7 @@ class DjinnServer:
                         # idle resident sessions of other tenants, then retry.
                         from .owned_phase import _capacity_refusal
                         refusal, restored = restore_exc, False
+                        _forget_frames(refusal)
                         while (_capacity_refusal(refusal)
                                and await self._pressure_park(exclude_session=session_id, record=request)):
                             try:
@@ -6092,10 +6120,16 @@ class DjinnServer:
                                 break
                             except GpuReservationRejected as again:
                                 refusal = again
+                                _forget_frames(refusal)
                         if not restored:
                             return refusal.response()
                         if bytes_restored == 0:
                             restore_failed = True
+                finally:
+                    # The awaited task keeps its exception, whose traceback
+                    # holds this frame: drop the task (later code only asks
+                    # whether a restore was attempted).
+                    restore_task = _RESTORE_ATTEMPTED
                 if restore_failed:
                     return {
                         'status': 'error',
@@ -6472,12 +6506,10 @@ class DjinnServer:
                     # Only a capacity refusal at admission, before this attempt's
                     # GPU work (a refusal from inside the forward, e.g. a capture's
                     # own check, is final). Its frames hold nothing worth keeping;
-                    # drop them so the retry does not pin memory.
+                    # drop them (also for a final refusal, which is answered from
+                    # this frame) so neither pins memory.
                     ok = rejection.before_launch and _capacity_refusal(rejection.__cause__)
-                    if ok:
-                        rejection.__traceback__ = None
-                        if rejection.__cause__ is not None:
-                            rejection.__cause__.__traceback__ = None
+                    _forget_frames(rejection)
                     return ok
                 while (retriable(refusal)
                        and await self._pressure_park(exclude_session=session_id, record=request)):
