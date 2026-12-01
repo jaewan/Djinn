@@ -398,6 +398,11 @@ class ActivationSession:
             admitted = selected_bytes <= self._capture_budget
             if admitted:
                 self._capture_budget -= selected_bytes
+            else:
+                # An under-estimated capture is admitted in full at its site and
+                # may use the slack admission set aside for the budget; no later
+                # capture may then rely on that budget (review adm_review F2').
+                self._capture_budget = 0
             with self._admitted_scope(admitted), device_allocation_preflight(
                 activation.device, 0 if positions is None else selected_bytes,
                 phase="activation_capture", persistent_bytes=selected_bytes,

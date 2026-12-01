@@ -336,3 +336,31 @@ def test_durable_capture_growth_never_consumes_a_guarantee_and_keeps_all_covered
     max_t, sum_g = c._ledger()
     assert device.free - 500 * MB >= max_t + sum_g       # every guarantee still covered
     assert admitted < 20
+
+
+def test_after_a_capture_exceeds_the_budget_no_later_capture_is_relaxed(monkeypatch):
+    """Review (adm_review F2'): an over-budget capture checked in full could take the slack reserved
+    for the budget, and a later within-budget capture was then checked physically only."""
+    import contextlib as _c
+    import djinn.server.gpu_reservation as gr
+    import djinn.server.activation_hooks as hooks
+    states = []
+
+    @_c.contextmanager
+    def preflight(device, nbytes, *, phase, persistent_bytes=0):
+        states.append(gr._PERSISTENT_ADMITTED.get())
+        yield
+    monkeypatch.setattr(hooks, "device_allocation_preflight", preflight)
+    net = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Linear(8, 4))
+
+    class Store:
+        _entries = {}
+
+        def persist(self, **kw):
+            return SimpleNamespace(nbytes=1)
+    # layer 0 output: 4 x 8 fp32 = 128 B (over a 100 B budget); layer 1 output: 64 B (would fit)
+    directives = {"capture": [{"module": "0", "state_id": "a", "session_id": "s"},
+                              {"module": "1", "state_id": "b", "session_id": "s"}]}
+    with hooks.ActivationSession(net, directives, store=Store(), capture_budget=100):
+        net(torch.ones(4, 4))
+    assert states == [False, False]
