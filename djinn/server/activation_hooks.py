@@ -263,22 +263,8 @@ class ActivationSession:
         store = self._resolved_store()
         committed = []
         try:
-            for item in self._staged:
-                entry = store.persist(
-                    state_id=item["state_id"],
-                    session_id=item["session_id"],
-                    tensor=item["tensor"],
-                    name=item["name"],
-                )
-                committed.append(item)
-                record = {k: v for k, v in item.items() if k not in ("tensor", "existed")}
-                record["nbytes"] = int(entry.nbytes)
-                self._captures.append(record)
-                logger.info(
-                    "Captured activation %s from %s for session %s (%s, %d bytes)",
-                    item["state_id"], item["module"], item["session_id"],
-                    tuple(item["shape"]), entry.nbytes,
-                )
+            with self._admitted_scope():
+                self._commit_staged(store, committed)
         except BaseException:
             for item in committed:
                 if not item["existed"]:
@@ -288,6 +274,31 @@ class ActivationSession:
                         logger.exception("Could not release a partially committed capture")
             self._captures.clear()
             raise
+
+    def _admitted_scope(self):
+        """When the step's admission covered the captures, allocation sites check physically only."""
+        if self._capture_admitted:
+            from .gpu_reservation import persistent_growth_admitted
+            return persistent_growth_admitted()
+        return contextlib.nullcontext()
+
+    def _commit_staged(self, store, committed) -> None:
+        for item in self._staged:
+            entry = store.persist(
+                state_id=item["state_id"],
+                session_id=item["session_id"],
+                tensor=item["tensor"],
+                name=item["name"],
+            )
+            committed.append(item)
+            record = {k: v for k, v in item.items() if k not in ("tensor", "existed")}
+            record["nbytes"] = int(entry.nbytes)
+            self._captures.append(record)
+            logger.info(
+                "Captured activation %s from %s for session %s (%s, %d bytes)",
+                item["state_id"], item["module"], item["session_id"],
+                tuple(item["shape"]), entry.nbytes,
+            )
 
     def _resolved_store(self):
         if self._store is not None:
@@ -382,12 +393,9 @@ class ActivationSession:
             # only the store's independent snapshot. This is not model workspace.
             # The indexed slice (if any) is transient; the store's snapshot is
             # persistent state and must keep guaranteed sessions covered (I3).
-            with device_allocation_preflight(
-                activation.device,
-                (0 if positions is None else selected_bytes)
-                + (selected_bytes if self._capture_admitted else 0),
-                phase="activation_capture",
-                persistent_bytes=0 if self._capture_admitted else selected_bytes,
+            with self._admitted_scope(), device_allocation_preflight(
+                activation.device, 0 if positions is None else selected_bytes,
+                phase="activation_capture", persistent_bytes=selected_bytes,
             ):
                 snapshot = activation if positions is None else activation[:, positions, :]
             # Staged, not persisted: the reference keeps the values alive until

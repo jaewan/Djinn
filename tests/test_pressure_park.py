@@ -218,17 +218,34 @@ async def test_a_refusal_from_inside_the_forward_is_not_retried(monkeypatch, mod
         harness.shutdown()
 
 
-def test_an_admitted_capture_is_checked_only_physically_at_its_site(monkeypatch):
-    """preflight pp-r3: a capture the step's admission already covered was refused mid-forward
-    by a second, session-less check of every guarantee (against memory the step itself uses)."""
+def test_admitted_persistent_growth_is_checked_physically_at_allocation_sites(monkeypatch):
+    """preflight pp-r3/pp-r4: captures the step's admission already covered were refused mid-forward
+    (capture site) and at commit (the store's copy) by a second, session-less check of every
+    guarantee against memory the step itself uses."""
+    import contextlib as _c
+    import djinn.server.gpu_reservation as gr
     import djinn.server.activation_hooks as hooks
     seen = []
 
-    import contextlib as _c
+    class Controller:
+        @_c.contextmanager
+        def reservation(self, *, phase, required_bytes, device, persistent_bytes=0):
+            seen.append((phase, required_bytes, persistent_bytes))
+            yield
+    monkeypatch.setattr(gr, "get_gpu_reservation_controller", lambda: Controller())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with gr.device_allocation_preflight("cuda:0", 10, phase="x", persistent_bytes=64):
+        pass
+    with gr.persistent_growth_admitted():
+        with gr.device_allocation_preflight("cuda:0", 10, phase="y", persistent_bytes=64):
+            pass
+    assert seen == [("x", 10, 64), ("y", 74, 0)]
+
+    states = []
 
     @_c.contextmanager
     def preflight(device, nbytes, *, phase, persistent_bytes=0):
-        seen.append((phase, nbytes, persistent_bytes))
+        states.append(gr._PERSISTENT_ADMITTED.get())
         yield
     monkeypatch.setattr(hooks, "device_allocation_preflight", preflight)
     net = torch.nn.Sequential(torch.nn.Linear(4, 4))
@@ -237,13 +254,14 @@ def test_an_admitted_capture_is_checked_only_physically_at_its_site(monkeypatch)
         _entries = {}
 
         def persist(self, **kw):
+            states.append(("commit", gr._PERSISTENT_ADMITTED.get()))
             return SimpleNamespace(nbytes=64)
-    for admitted, expect in ((False, (0, 64)), (True, (64, 0))):
-        seen.clear()
-        directives = {"capture": [{"module": "0", "state_id": "a", "session_id": "s"}]}
-        with hooks.ActivationSession(net, directives, store=Store(), capture_admitted=admitted):
+    for admitted in (False, True):
+        states.clear()
+        with hooks.ActivationSession(net, {"capture": [{"module": "0", "state_id": "a", "session_id": "s"}]},
+                                     store=Store(), capture_admitted=admitted):
             net(torch.ones(4, 4))
-        assert [(n, p) for ph, n, p in seen if ph == "activation_capture"] == [expect]
+        assert states == [admitted, ("commit", admitted)]
 
 
 @pytest.mark.asyncio

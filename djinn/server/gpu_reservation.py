@@ -9,6 +9,8 @@ actual free bytes; reserved-minus-allocated is not guaranteed reusable capacity.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 import threading
 from contextlib import contextmanager
@@ -862,6 +864,25 @@ def reset_gpu_reservation_controller_for_tests() -> None:
         _controller = None
 
 
+_PERSISTENT_ADMITTED = contextvars.ContextVar("djinn_persistent_admitted", default=False)
+
+
+@contextlib.contextmanager
+def persistent_growth_admitted():
+    """Scope in which persistent growth was already admitted by the enclosing step.
+
+    The V1 step admission counts the request's capture bytes as persistent
+    growth (consuming the session's own guarantee). Allocation-site checks
+    inside the scope then check the allocation physically only, instead of
+    re-admitting it without the session against memory the step itself uses.
+    """
+    token = _PERSISTENT_ADMITTED.set(True)
+    try:
+        yield
+    finally:
+        _PERSISTENT_ADMITTED.reset(token)
+
+
 @contextmanager
 def device_allocation_preflight(device, nbytes: int, *, phase: str, persistent_bytes: int = 0):
     """Check one known additional allocation at its allocation site.
@@ -884,6 +905,8 @@ def device_allocation_preflight(device, nbytes: int, *, phase: str, persistent_b
     if not torch.cuda.is_available():
         raise RuntimeError(f"cannot allocate on unavailable {device}")
     index = device.index if device.index is not None else torch.cuda.current_device()
+    if _PERSISTENT_ADMITTED.get():
+        nbytes, persistent_bytes = int(nbytes) + max(0, int(persistent_bytes)), 0
     with get_gpu_reservation_controller().reservation(
         phase=phase, required_bytes=nbytes, device=index,
         persistent_bytes=max(0, int(persistent_bytes)),
