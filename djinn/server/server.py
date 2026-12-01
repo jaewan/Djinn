@@ -495,16 +495,17 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
             # A request-shaped lower bound prevents obvious full-logit
             # underestimates, but cannot prove the total forward fits.
             required_workspace = max(required_workspace, known_logits)
-    # Activation captures become persistent state during the forward; admit
-    # their bytes here too, so a refusal happens before launch (where pressure
-    # parking can help) rather than inside the forward. The in-forward check
-    # at the capture site remains authoritative.
+    # Activation captures become durable state during the forward; admit their
+    # bytes here as durable growth (never part of, or consuming, a guarantee;
+    # every guaranteed session stays covered), so a refusal happens before
+    # launch, where pressure parking can help. The capture sites draw on this
+    # admitted budget and check anything beyond it in full.
     capture_bytes = _capture_persistent_bytes(model, inputs, step_tokens, batch_size)
     reservation_kwargs = dict(phase=execution_phase or "unknown",
                               required_bytes=required_workspace
                               + (0 if step_kv is None else step_kv.transient),
-                              persistent_bytes=(0 if step_kv is None else max(0, step_kv.persistent))
-                              + capture_bytes,
+                              persistent_bytes=0 if step_kv is None else max(0, step_kv.persistent),
+                              durable_bytes=capture_bytes,
                               device=device, session_id=session_id)
     if step_kv is not None:
         # What a guaranteed session's consumption is judged on: this request's
@@ -6327,11 +6328,13 @@ class DjinnServer:
                                                     'probe' if kv_probe else execution_phase,
                                                     fingerprint, gpu_index,
                                                     last_token_only=last_token_only)
-                        if _capture_persistent_bytes(model, inputs, plan.step_tokens, plan.batch_size):
-                            # The step's admission already covered the captures'
-                            # persistent growth (with the session's own guarantee);
-                            # the capture site then checks only the physical copy.
-                            inputs['_activation_capture_admitted'] = True
+                        # Never trust a client-supplied budget (review: an input key).
+                        inputs.pop('_activation_capture_budget', None)
+                        budget = plan.reservation_kwargs.get('durable_bytes', 0)
+                        if budget:
+                            # The step's admission covered this many capture bytes
+                            # as durable growth; capture sites draw on it.
+                            inputs['_activation_capture_budget'] = int(budget)
                         step_tokens, step_context = plan.step_tokens, plan.step_context
                         step_kv, next_tokens = plan.step_kv, plan.next_tokens
                         batch_size = plan.batch_size

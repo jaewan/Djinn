@@ -192,7 +192,7 @@ class ActivationSession:
         *,
         store: Any = None,
         values: Optional[Dict[str, torch.Tensor]] = None,
-        capture_admitted: bool = False,
+        capture_budget: int = 0,
     ) -> None:
         self._model = model
         self._directives = directives or {}
@@ -207,9 +207,10 @@ class ActivationSession:
         self._claimed: List[int] = []
         # Captures taken during the forward, published only if it succeeds.
         self._staged: List[Dict[str, Any]] = []
-        # The request's admission already reserved the captures' persistent
-        # growth: the capture site checks only the physical allocation.
-        self._capture_admitted = bool(capture_admitted)
+        # Capture bytes the request's admission already reserved as durable
+        # growth; captures within it are checked physically only, anything
+        # beyond it is admitted in full at its site.
+        self._capture_budget = max(0, int(capture_budget))
 
     @property
     def captures(self) -> List[Dict[str, Any]]:
@@ -263,8 +264,7 @@ class ActivationSession:
         store = self._resolved_store()
         committed = []
         try:
-            with self._admitted_scope():
-                self._commit_staged(store, committed)
+            self._commit_staged(store, committed)
         except BaseException:
             for item in committed:
                 if not item["existed"]:
@@ -275,23 +275,25 @@ class ActivationSession:
             self._captures.clear()
             raise
 
-    def _admitted_scope(self):
-        """When the step's admission covered the captures, allocation sites check physically only."""
-        if self._capture_admitted:
+    @staticmethod
+    def _admitted_scope(admitted: bool):
+        """Inside, allocation sites check an admitted capture's bytes physically only."""
+        if admitted:
             from .gpu_reservation import persistent_growth_admitted
             return persistent_growth_admitted()
         return contextlib.nullcontext()
 
     def _commit_staged(self, store, committed) -> None:
         for item in self._staged:
-            entry = store.persist(
-                state_id=item["state_id"],
-                session_id=item["session_id"],
-                tensor=item["tensor"],
-                name=item["name"],
-            )
+            with self._admitted_scope(item["admitted"]):
+                entry = store.persist(
+                    state_id=item["state_id"],
+                    session_id=item["session_id"],
+                    tensor=item["tensor"],
+                    name=item["name"],
+                )
             committed.append(item)
-            record = {k: v for k, v in item.items() if k not in ("tensor", "existed")}
+            record = {k: v for k, v in item.items() if k not in ("tensor", "existed", "admitted")}
             record["nbytes"] = int(entry.nbytes)
             self._captures.append(record)
             logger.info(
@@ -393,7 +395,10 @@ class ActivationSession:
             # only the store's independent snapshot. This is not model workspace.
             # The indexed slice (if any) is transient; the store's snapshot is
             # persistent state and must keep guaranteed sessions covered (I3).
-            with self._admitted_scope(), device_allocation_preflight(
+            admitted = selected_bytes <= self._capture_budget
+            if admitted:
+                self._capture_budget -= selected_bytes
+            with self._admitted_scope(admitted), device_allocation_preflight(
                 activation.device, 0 if positions is None else selected_bytes,
                 phase="activation_capture", persistent_bytes=selected_bytes,
             ):
@@ -412,6 +417,7 @@ class ActivationSession:
                     "name": name,
                     "tensor": snapshot.detach(),
                     "existed": _state_exists(store, state_id, session_id),
+                    "admitted": admitted,
                 }
             )
             # Capture observes; it must not alter the forward pass.

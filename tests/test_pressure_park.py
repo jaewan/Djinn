@@ -256,12 +256,12 @@ def test_admitted_persistent_growth_is_checked_physically_at_allocation_sites(mo
         def persist(self, **kw):
             states.append(("commit", gr._PERSISTENT_ADMITTED.get()))
             return SimpleNamespace(nbytes=64)
-    for admitted in (False, True):
+    for budget, admitted in ((0, False), (63, False), (64, True)):     # the capture is 4 x 4 fp32 = 64 B
         states.clear()
         with hooks.ActivationSession(net, {"capture": [{"module": "0", "state_id": "a", "session_id": "s"}]},
-                                     store=Store(), capture_admitted=admitted):
+                                     store=Store(), capture_budget=budget):
             net(torch.ones(4, 4))
-        assert states == [admitted, ("commit", admitted)]
+        assert states == [admitted, ("commit", admitted)], budget
 
 
 @pytest.mark.asyncio
@@ -273,7 +273,7 @@ async def test_the_server_marks_captures_it_admitted(monkeypatch, model):
 
     class Spy:
         async def execute_with_lazy_outputs(self, *, inputs, **kw):
-            seen.append(bool(inputs.get("_activation_capture_admitted")))
+            seen.append(inputs.get("_activation_capture_budget"))
             return await real.execute_with_lazy_outputs(inputs=inputs, **kw)
     import djinn.server.persistent_state_store as store_module
 
@@ -292,8 +292,47 @@ async def test_the_server_marks_captures_it_admitted(monkeypatch, model):
     try:
         assert (await request("owner", [1, 2, 3]))["status"] == "success"
         monkeypatch.setattr(executor_module, "get_hybrid_executor", lambda: Spy())
-        out = await request("owner", [4, 5], probe=True, _activation_directives={
-            "capture": [{"module": "transformer.h.0", "state_id": "c", "session_id": "owner"}]})
-        assert out["status"] == "success" and seen == [True], out
+        cap = {"capture": [{"module": "transformer.h.0", "state_id": "c", "session_id": "owner"}]}
+        out = await request("owner", [4, 5], probe=True, _activation_directives=cap)
+        # rows x hidden x element size of the tiny model (16 wide, fp32)
+        assert out["status"] == "success" and seen == [2 * 16 * 4], (out, seen)
+        seen.clear()
+        forged = await request("owner", [4, 5], probe=True, _activation_directives=cap,
+                               **{"inputs": {"input_ids": torch.tensor([[4, 5]]),
+                                             "_activation_capture_budget": 10 ** 12}})
+        # A client-supplied budget never reaches the executor (refused or replaced).
+        assert all(v != 10 ** 12 for v in seen), (forged, seen)
     finally:
         harness.shutdown()
+
+
+
+def test_durable_capture_growth_never_consumes_a_guarantee_and_keeps_all_covered(monkeypatch):
+    """Review (adm_review F1): captures admitted as consumption of the requester's guarantee wore
+    away another session's guaranteed headroom over repeated probes."""
+    import contextlib as _c
+    from djinn.server.gpu_reservation import GpuReservationController
+    MB = 10 ** 6
+    device = SimpleNamespace(free=3000 * MB)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *_: (device.free, 48 * 10 ** 9))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda *_: _c.nullcontext())
+    c = GpuReservationController(safety_margin_bytes=500 * MB)
+    c._observe_boundary = lambda *a, **k: None
+    for sid, (t, g) in (("A", (100, 100)), ("B", (800, 1000))):
+        with c.reservation(phase="prefill", required_bytes=0, session_id=sid, require_next=True,
+                           next_turn=(t * MB, g * MB, 0, 1 << 30)):
+            pass
+    admitted = 0
+    for _ in range(20):
+        try:
+            with c.reservation(phase="probe", required_bytes=10 * MB, session_id="A",
+                               step_shape=(0, 1), durable_bytes=90 * MB):
+                admitted += 1
+            device.free -= 90 * MB                       # the capture stays allocated
+        except GpuReservationRejected:
+            break
+    max_t, sum_g = c._ledger()
+    assert device.free - 500 * MB >= max_t + sum_g       # every guarantee still covered
+    assert admitted < 20

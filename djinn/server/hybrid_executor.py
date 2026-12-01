@@ -554,7 +554,8 @@ class HybridExecutor:
             # module keeps only the seam.
             from .activation_hooks import ActivationSession, directives_from_inputs, values_from_inputs
 
-            capture_admitted = bool(gpu_inputs.pop('_activation_capture_admitted', False))
+            capture_budget = gpu_inputs.pop('_activation_capture_budget', 0)
+            capture_budget = capture_budget if type(capture_budget) is int and capture_budget > 0 else 0
             activation_directives = directives_from_inputs(gpu_inputs)
             activation_values = values_from_inputs(gpu_inputs) if activation_directives else {}
             if gpu_inputs.get('_generation_params'):
@@ -602,7 +603,7 @@ class HybridExecutor:
             # on every exit path: a leaked hook would silently alter every later
             # request that reuses this cached model.
             activation_session = ActivationSession(gpu_model, activation_directives,
-                                                   capture_admitted=capture_admitted,
+                                                   capture_budget=capture_budget,
                                                    values=activation_values)
             head_length = None
             def launch():

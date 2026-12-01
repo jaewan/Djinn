@@ -584,6 +584,7 @@ class GpuReservationController:
         next_turn: Optional[tuple] = None,
         require_next: bool = False,
         step_shape: Optional[tuple] = None,
+        durable_bytes: int = 0,
     ) -> Iterator[ReservationSample]:
         """Admit an operation needing ``required_bytes`` transient plus
         ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
@@ -606,8 +607,12 @@ class GpuReservationController:
         if required_bytes is None:
             required_bytes = self.workspace_bytes(phase)
         persistent = max(0, int(persistent_bytes))
+        # Durable growth (activation captures): stays allocated, is never part
+        # of a session's next-turn guarantee and never consumes one; it must
+        # leave EVERY guaranteed session covered, the requester's own included.
+        durable = max(0, int(durable_bytes))
         transient = max(0, int(required_bytes))
-        required = transient + persistent
+        required = transient + persistent + durable
         if next_turn is None and own_turn_workspace:
             next_turn, require_next = (int(own_turn_workspace), 0), True
         # The caller holds the GPU guard: no other step is in flight, so queued
@@ -661,10 +666,17 @@ class GpuReservationController:
 
         free_bytes, _ = torch.cuda.mem_get_info(device)
 
+        need_all = None
+        if durable:
+            all_t, all_g = self._ledger()
+            need_all = all_t + all_g
+
         def insufficient(free):
             return (required + self.safety_margin_bytes > int(free)
                     or (need_after is not None
-                        and int(free) - persistent - self.safety_margin_bytes < need_after))
+                        and int(free) - persistent - durable - self.safety_margin_bytes < need_after)
+                    or (need_all is not None
+                        and int(free) - persistent - durable - self.safety_margin_bytes < need_all))
 
         def flush_could_help(free):
             # A flush returns at most the allocator's cached-but-unused bytes.
