@@ -112,9 +112,14 @@ def _handler(monkeypatch, model):
 
     class CpuExecutor:
         async def execute_with_lazy_outputs(self, *, model, inputs, **_kwargs):
-            inputs = {k: v for k, v in inputs.items() if not k.startswith("_")}
-            with torch.inference_mode():
-                result = model(**inputs)
+            # Like HybridExecutor: directives and their inline values become hooks; everything
+            # else private is dropped before the model call.
+            from djinn.server.activation_hooks import ActivationSession, values_from_inputs
+            directives = inputs.get("_activation_directives")
+            values = values_from_inputs(dict(inputs)) if directives else {}
+            plain = {k: v for k, v in inputs.items() if not k.startswith("_")}
+            with ActivationSession(model, directives, values=values), torch.inference_mode():
+                result = model(**plain)
             return result, SimpleNamespace(memory_peak_mb=0.0, duration_ms=0.0, success=True)
 
     monkeypatch.setattr(model_cache_module, "get_model_cache_v23", lambda: Cache())
@@ -353,19 +358,86 @@ def test_probe_is_admitted_on_a_model_step_session_without_changing_its_protocol
 
 
 @pytest.mark.asyncio
-async def test_patched_probe_with_an_inline_value_passes_the_strict_prompt_check(monkeypatch, model):
-    """GPU check g-r4: a probe carrying an inline patch value (an extra request input) was refused by
-    the strict semantic-KV prompt check (SESSION_CONTEXT_UNSUPPORTED). The value is a hook source,
-    not model conditioning: set aside during the check, delivered to the executor."""
+async def test_patched_probe_with_an_inline_value_applies_the_patch_and_leaves_the_session(monkeypatch, model):
+    """GPU check g-r4: an inline patch value (an extra request input) was refused by the strict
+    semantic-KV prompt check. Red team: the earlier test ran no patch. Now a real patch directive:
+    the probe succeeds, the patch changes the logits, and the session is unchanged."""
     from djinn.server.activation_hooks import VALUE_INPUT_PREFIX
     harness, caches, request = _handler(monkeypatch, model)
     try:
         assert (await request("owner", [1, 2, 3]))["status"] == "success"
         session = caches._sessions["owner"]
         before = (session.kv_cache, session.token_ids, session.content_version)
-        patched = await request("owner", [4, 5], probe=True, **{"inputs": {
-            "input_ids": torch.tensor([[4, 5]]), VALUE_INPUT_PREFIX + "v": torch.zeros(1, 2, 16)}})
-        assert patched["status"] == "success", patched
+        plain = await request("owner", [4, 5], probe=True)
+        value = torch.full((1, 2, 16), 3.0)
+        patched = await request("owner", [4, 5], probe=True, _activation_directives={"patch": [
+            {"module": "transformer.h.0", "value": "v", "session_id": "owner"}]}, **{"inputs": {
+            "input_ids": torch.tensor([[4, 5]]), VALUE_INPUT_PREFIX + "v": value}})
+        assert plain["status"] == "success" and patched["status"] == "success", patched
+        assert not torch.equal(_logits(plain), _logits(patched))
         assert (session.kv_cache, session.token_ids, session.content_version) == before
+    finally:
+        harness.shutdown()
+
+
+
+# --- red team redteam_20261201 (R1): each test below failed at d73bfc2 ---
+
+@pytest.mark.asyncio
+async def test_refused_probe_creates_no_session_lease(monkeypatch, model):
+    import time
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        refused = await request("ghost", [1], probe=True)
+        assert refused["status"] == "error" and refused["code"] == "PROBE_REQUIRES_SESSION_KV", refused
+        assert "ghost" not in harness.manager.sessions and "ghost" not in caches._sessions
+        hold = harness.manager.admit_request("ghost", 1, "model-step-1", time.monotonic() + 30,
+                                             model_step=True)
+        hold.release()
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [{"_session_finalize": True},
+                                   {"_session_finalize": True, "fingerprint": "other", "tenant_id": "m"},
+                                   {"_async_mode": True, "execution_id": "x1"}])
+async def test_probe_refuses_finalize_and_async_and_never_closes_the_session(monkeypatch, model, extra):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        lease, session = harness.manager.sessions["owner"], caches._sessions["owner"]
+        before = (session.kv_cache, session.token_ids, session.content_version)
+        out = await request("owner", [4], probe=True, **extra)
+        assert out["status"] == "error" and out["code"] == "REQUEST_LIFETIME_UNSUPPORTED", out
+        assert lease.state.name == "ACTIVE"
+        assert (session.kv_cache, session.token_ids, session.content_version) == before
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_handler_admits_a_probe_on_a_model_step_session(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        lease = harness.manager.sessions["owner"]
+        lease.model_step_protocol = True              # as if opened by the model-step client
+        out = await request("owner", [4], probe=True)
+        assert out["status"] == "success", out
+        assert lease.model_step_protocol is True
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_probe_on_a_kv_session_without_a_cache_is_refused(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("empty", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["empty"]
+        session.kv_cache, session.had_authoritative_kv = None, False
+        out = await request("empty", [4], probe=True)
+        assert out["status"] == "error" and out["code"] == "PROBE_REQUIRES_SESSION_KV", out
     finally:
         harness.shutdown()

@@ -782,6 +782,10 @@ class SessionManager:
                     >= metadata_limit):
                 raise RuntimeError("REQUEST_LIFETIME_SESSION_CAPACITY")
             reopen = lease is not None and lease.state == SessionState.CLEANED
+            if probe and (lease is None or reopen or not lease.protected_v1):
+                # Red team R1: a probe continues an existing V1 session's state;
+                # it must never create, reopen or first-protect a session.
+                raise RuntimeError("PROBE_REQUIRES_SESSION_KV")
             if reopen and (lease.epoch is None or epoch <= lease.epoch):
                 raise StaleEpochError(
                     f"session {session_id} epoch {epoch} must exceed cleaned high-water "
@@ -829,7 +833,7 @@ class SessionManager:
                 manager=self, lease=lease, epoch=epoch, request_id=request_id,
                 deadline_monotonic=deadline_monotonic,
             )
-            if not (probe and lease.protected_v1):
+            if not probe:
                 lease.model_step_protocol = model_step
             lease.protected_v1 = True
             lease.request_holds[request_id] = hold
