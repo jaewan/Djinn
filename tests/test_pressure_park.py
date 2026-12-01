@@ -20,7 +20,10 @@ async def test_victims_are_quiescent_resident_other_sessions_least_recently_used
     harness, caches, request = _handler(monkeypatch, model)
     calls = []
 
-    async def fake_phase(server, req):
+    async def fake_phase(server, req, *, origin="client"):
+        # G2 review: never the client origin (it would label an idle park's
+        # unmoved record 'client' and block the session until it publishes).
+        assert origin == "pressure"
         calls.append(req["session_id"])
         return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
     import djinn.server.owned_phase as owned_phase
@@ -106,7 +109,7 @@ async def test_a_probe_restores_a_pressure_parked_session_but_not_a_client_parke
 async def test_a_park_this_request_did_not_cause_is_neither_counted_nor_labelled(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
 
-    async def already(server, req):              # e.g. the client's own background park committed first
+    async def already(server, req, *, origin="client"):              # e.g. the client's own background park committed first
         return {"status": "ok", "kv_action": "already_parked", "kv_bytes": 0}
     import djinn.server.owned_phase as owned_phase
     monkeypatch.setattr(owned_phase, "handle_owned_phase", already)
@@ -126,7 +129,7 @@ async def test_a_session_being_background_parked_is_not_a_victim(monkeypatch, mo
     harness, caches, request = _handler(monkeypatch, model)
     calls = []
 
-    async def fake_phase(server, req):
+    async def fake_phase(server, req, *, origin="client"):
         calls.append(req["session_id"])
         return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
     import djinn.server.owned_phase as owned_phase
@@ -134,7 +137,7 @@ async def test_a_session_being_background_parked_is_not_a_victim(monkeypatch, mo
     try:
         for sid in ("parking", "me"):
             assert (await request(sid, [1, 2, 3]))["status"] == "success"
-        caches._sessions["parking"].background_park = object()
+        caches._operation_gates["parking"] = [None, 1]     # its copy holds the session gate (G2: not the record)
         assert await harness.server._pressure_park(exclude_session="me", record={}) is None and calls == []
     finally:
         harness.shutdown()
@@ -370,18 +373,18 @@ def test_after_a_capture_exceeds_the_budget_no_later_capture_is_relaxed(monkeypa
 async def test_why_sessions_were_not_victims_is_counted_and_reported(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     import djinn.server.owned_phase as owned_phase
-    async def fake_phase(server, req):
+    async def fake_phase(server, req, *, origin="client"):
         raise AssertionError("no session is a valid victim")
     monkeypatch.setattr(owned_phase, "handle_owned_phase", fake_phase)
     try:
         for sid in ("busy", "parking", "me"):
             assert (await request(sid, [1, 2, 3]))["status"] == "success"
-        caches._sessions["parking"].background_park = object()
+        caches._operation_gates["parking"] = [None, 1]
         hold = harness.manager.admit_request("busy", 1, "inflight", time.monotonic() + 30)
         assert await harness.server._pressure_park(exclude_session="me", record={}) is None
         hold.release()
         report = harness.server._pressure_park_report()
-        assert report["skipped"] == {"request_in_flight": 1, "background_park": 1}
+        assert report["skipped"] == {"request_in_flight": 1, "operation_in_progress": 1}
         assert report["parks"] == 0 and isinstance(report["refusals"], list)
     finally:
         harness.shutdown()
@@ -674,7 +677,7 @@ async def test_pressure_parking_skips_a_session_whose_idle_park_is_in_flight(mon
     harness, caches, request = _handler(monkeypatch, model)
     calls = []
 
-    async def fake_phase(server, req):
+    async def fake_phase(server, req, *, origin="client"):
         calls.append(req["session_id"])
         return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
     import djinn.server.owned_phase as owned_phase
@@ -738,3 +741,71 @@ def test_refused_admissions_do_not_raise_the_idle_park_target(monkeypatch):
         with c.reservation(phase="prefill", required_bytes=5000):
             pass
     assert c.recent_demand() == 110
+
+
+# --- G2 failure (gap_20261201 RESULTS G2): finished park records made sessions unparkable ---
+
+@pytest.mark.asyncio
+async def test_a_session_with_a_finished_background_park_record_is_a_victim_again(monkeypatch, model):
+    """A committed background park leaves its outcome record; a restore keeps it
+    (only a publishing step clears it, and probes never publish). Failed at ef9b1d3:
+    neither parker would ever choose the session again."""
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("restored", "me"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["restored"]
+        session.last_access = time.time() - 60
+        session.bytes_used = 100
+        session.background_park = ("p1", "moved", None)    # parked in the background, then restored
+        import djinn.server.owned_phase as owned_phase
+        pressure_calls = []
+
+        async def evict(server, req, *, origin="client"):
+            pressure_calls.append(req["session_id"])
+            return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
+        monkeypatch.setattr(owned_phase, "handle_owned_phase", evict)
+        assert await harness.server._pressure_park(exclude_session="me", record={}) == "restored"
+        session.is_swapped = False
+        calls = _idle_rig(monkeypatch, harness, free=[0], demand=10_000)
+        caches._sessions["me"].last_access = time.time()   # not idle
+        await _idle_pass(harness.server)
+        assert [c[0] for c in calls] == ["restored"], calls
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome,origin,victim", [
+    ("refused", "client", False),     # the client still holds a ticket its COMPUTE answers for
+    ("failed", "client", False),
+    ("stale", "client", False),
+    ("refused", "idle", True),        # a server park's ticket is held by no client
+    ("moved", "client", True),        # committed and restored since: certifies nothing
+])
+async def test_a_client_ticket_still_outstanding_keeps_its_session_from_server_parks(
+        monkeypatch, model, outcome, origin, victim):
+    """G2 review: parking over a client's unmoved background park would make its
+    valid COMPUTE STALE_PARK_TICKET."""
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("s", "me"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["s"]
+        session.last_access, session.bytes_used = time.time() - 60, 100
+        session.background_park, session.park_origin = ("p1", outcome, None), origin
+        import djinn.server.owned_phase as owned_phase
+        pressure_calls = []
+
+        async def evict(server, req, *, origin="client"):
+            pressure_calls.append(req["session_id"])
+            return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
+        monkeypatch.setattr(owned_phase, "handle_owned_phase", evict)
+        chosen = await harness.server._pressure_park(exclude_session="me", record={})
+        assert (chosen == "s") is victim
+        calls = _idle_rig(monkeypatch, harness, free=[0], demand=10_000)
+        caches._sessions["me"].last_access = time.time()
+        await _idle_pass(harness.server)
+        assert ([c[0] for c in calls] == ["s"]) is victim, calls
+    finally:
+        harness.shutdown()

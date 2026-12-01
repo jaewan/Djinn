@@ -37,7 +37,10 @@ async def handle_owned_phase(server, request, *, origin="client"):
     """``origin``: who asked for an IO_WAIT park. "client" for every wire
     request; a server-initiated idle park passes "idle", which is labelled
     on the session only when this transition mints its own background park
-    (never on a park the client already asked for). Python argument only."""
+    (never on a park the client already asked for); pressure parking passes
+    "pressure" and labels the session itself once bytes moved. Any origin
+    other than "client" leaves the label untouched up front. Python argument
+    only."""
     from .session_manager import get_session_manager, SessionState
     from .completion_safe_launch import await_uninterruptibly
 

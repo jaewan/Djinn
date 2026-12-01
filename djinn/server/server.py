@@ -693,6 +693,19 @@ def _server_parked(session) -> bool:
     return getattr(session, 'park_origin', None) in ('pressure', 'idle')
 
 
+def _client_ticket_outstanding(session) -> bool:
+    """A client's background park that did not move the KV (refused, failed,
+    stale, cancelled, indeterminate) left the client holding a ticket its next
+    COMPUTE presents and gets an explicit answer for. A server park would
+    supersede that ticket (STALE_PARK_TICKET on a valid client flow), so such a
+    session is not a server-park victim until its next publish clears the record.
+    A 'moved' record, or one from a server-initiated park, certifies nothing a
+    client holds."""
+    record = getattr(session, 'background_park', None)
+    return (record is not None and record[1] != 'moved'
+            and getattr(session, 'park_origin', None) == 'client')
+
+
 def _lease_park_check(manager, sid):
     """(reason, epoch): why ``sid``'s lease forbids a server-initiated park now
     (reason None: an ACTIVE protected session with no live hold, borrow or
@@ -7350,14 +7363,16 @@ class DjinnServer:
         from .owned_phase import handle_owned_phase
         kv, manager = get_kv_session_manager(), get_session_manager()   # module-level binding
         sessions = getattr(kv, '_sessions', {}) or {}
-        def resident(sess):
-            # Resident and not being parked (a client's background park keeps
-            # kv_cache set until it commits).
+        def resident(sid, sess):
+            # Resident and not being parked. A background park keeps kv_cache set
+            # until it commits and holds the session's operation gate until then;
+            # its outcome record (background_park) is written only when it finishes
+            # and outlives a later restore, so it never means "in flight" (G2).
             return (getattr(sess, 'kv_cache', None) is not None and not getattr(sess, 'is_swapped', False)
-                    and getattr(sess, 'background_park', None) is None)
+                    and not kv.session_operation_busy(sid) and not _client_ticket_outstanding(sess))
         candidates = sorted(
             (getattr(sess, 'last_access', 0.0), sid) for sid, sess in list(sessions.items())
-            if sid != exclude_session and sid not in parked and resident(sess))
+            if sid != exclude_session and sid not in parked and resident(sid, sess))
         stats = self.__dict__.setdefault('_pressure_park_stats',
                                          {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
         skipped = stats.setdefault('skipped', {})
@@ -7368,25 +7383,28 @@ class DjinnServer:
         # Counted per victim search, not per distinct session: a session that
         # stays busy is counted again by every search, and sessions after the
         # chosen victim in LRU order are not inspected.
+        idle_parking = getattr(self, '_idle_parking', None) or {}
         for sid, sess in list(sessions.items()):
             if (sid != exclude_session and sid not in parked and getattr(sess, 'kv_cache', None) is not None
-                    and not getattr(sess, 'is_swapped', False)
-                    and getattr(sess, 'background_park', None) is not None):
-                skip('background_park')
-        idle_parking = getattr(self, '_idle_parking', None) or {}
+                    and not getattr(sess, 'is_swapped', False) and kv.session_operation_busy(sid)):
+                # An idle park's copy in flight is never a victim (G2 review: a
+                # second park here would relabel it 'client'); nor is any other
+                # session whose KV operation runs or waits.
+                skip('idle_parking' if sid in idle_parking else 'operation_in_progress')
+            elif (sid != exclude_session and sid not in parked and getattr(sess, 'kv_cache', None) is not None
+                    and not getattr(sess, 'is_swapped', False) and _client_ticket_outstanding(sess)):
+                skip('client_ticket_outstanding')
         for _last, sid in candidates:
-            if sessions.get(sid) is None or not resident(sessions[sid]):
+            if sessions.get(sid) is None or not resident(sid, sessions[sid]):
                 continue          # the candidate list is a snapshot; re-check before acting
-            if sid in idle_parking and kv.session_operation_busy(sid):
-                # An idle park's copy is in flight (G2 review): its KV is leaving
-                # already, and a second park here would relabel it 'client'.
-                skip('idle_parking')
-                continue
             reason, epoch = _lease_park_check(manager, sid)
             if reason is not None:
                 skip(reason)
                 continue
-            result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'})
+            # origin='pressure': the handler must not label the session 'client' up
+            # front (G2 review: on a refused park that label would block it).
+            result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'},
+                                              origin='pressure')
             moved = int((result or {}).get('kv_bytes') or 0) if isinstance(result, dict) else 0
             if (not isinstance(result, dict) or result.get('status') != 'ok'
                     or result.get('kv_action') != 'evicted' or moved <= 0):
@@ -7495,7 +7513,7 @@ class DjinnServer:
                     for _last, sid in sorted((getattr(sess, 'last_access', 0.0), sid)
                                              for sid, sess in resident.items()):
                         sess = resident[sid]
-                        if (sid in tried or sid in pending or getattr(sess, 'background_park', None) is not None
+                        if (sid in tried or sid in pending or _client_ticket_outstanding(sess)
                                 or now - getattr(sess, 'last_access', now) < min_idle
                                 or backoff.get(sid, 0.0) > now
                                 or kv.session_operation_busy(sid)
