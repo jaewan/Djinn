@@ -3858,9 +3858,18 @@ class DjinnServer:
             self._resource_reporter.register_provider('remote_tensor', runtime.inventory)
         sample = self._resource_reporter.sample(self)
         if isinstance(sample, dict):
-            sample['pressure_park'] = dict(getattr(self, '_pressure_park_stats', None)
-                                           or {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
+            sample['pressure_park'] = self._pressure_park_report()
         return sample
+
+    def _pressure_park_report(self) -> Dict:
+        """Pressure-park counters, why sessions were not victims, and the most
+        recent admission refusals (observability for unrelieved refusals)."""
+        from .gpu_reservation import get_gpu_reservation_controller
+        stats = getattr(self, '_pressure_park_stats', None) or {}
+        report = {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0, **stats}
+        report['skipped'] = dict(stats.get('skipped') or {})
+        report['refusals'] = get_gpu_reservation_controller().refusal_log()[-60:]
+        return report
 
     async def _handle_export_state(self, request: Dict) -> Dict:
         """Export explicit state without changing source ownership."""
@@ -7296,14 +7305,31 @@ class DjinnServer:
             if sid != exclude_session and sid not in parked and resident(sess))
         stats = self.__dict__.setdefault('_pressure_park_stats',
                                          {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
+        skipped = stats.setdefault('skipped', {})
+
+        def skip(reason):
+            skipped[reason] = skipped.get(reason, 0) + 1
+        # Why other resident sessions were not victims (observability only).
+        # Counted per victim search, not per distinct session: a session that
+        # stays busy is counted again by every search, and sessions after the
+        # chosen victim in LRU order are not inspected.
+        for sid, sess in list(sessions.items()):
+            if (sid != exclude_session and sid not in parked and getattr(sess, 'kv_cache', None) is not None
+                    and not getattr(sess, 'is_swapped', False)
+                    and getattr(sess, 'background_park', None) is not None):
+                skip('background_park')
         for _last, sid in candidates:
             if sessions.get(sid) is None or not resident(sessions[sid]):
                 continue          # the candidate list is a snapshot; re-check before acting
             with manager.lock:
                 lease = manager.sessions.get(sid)
-                if (lease is None or lease.state is not SessionState.ACTIVE or not lease.protected_v1
-                        or lease.resource_borrows or lease.terminal_obligations
-                        or any(not hold.released for hold in lease.request_holds.values())):
+                reason = ('lease_inactive' if lease is None or lease.state is not SessionState.ACTIVE
+                          else 'unprotected' if not lease.protected_v1
+                          else 'request_in_flight' if any(not hold.released for hold in lease.request_holds.values())
+                          else 'borrows_or_obligations' if lease.resource_borrows or lease.terminal_obligations
+                          else None)
+                if reason is not None:
+                    skip(reason)
                     continue
                 epoch = lease.epoch
             result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'})

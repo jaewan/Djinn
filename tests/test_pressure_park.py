@@ -364,3 +364,24 @@ def test_after_a_capture_exceeds_the_budget_no_later_capture_is_relaxed(monkeypa
     with hooks.ActivationSession(net, directives, store=Store(), capture_budget=100):
         net(torch.ones(4, 4))
     assert states == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_why_sessions_were_not_victims_is_counted_and_reported(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    import djinn.server.owned_phase as owned_phase
+    async def fake_phase(server, req):
+        raise AssertionError("no session is a valid victim")
+    monkeypatch.setattr(owned_phase, "handle_owned_phase", fake_phase)
+    try:
+        for sid in ("busy", "parking", "me"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        caches._sessions["parking"].background_park = object()
+        hold = harness.manager.admit_request("busy", 1, "inflight", time.monotonic() + 30)
+        assert await harness.server._pressure_park(exclude_session="me", record={}) is None
+        hold.release()
+        report = harness.server._pressure_park_report()
+        assert report["skipped"] == {"request_in_flight": 1, "background_park": 1}
+        assert report["parks"] == 0 and isinstance(report["refusals"], list)
+    finally:
+        harness.shutdown()

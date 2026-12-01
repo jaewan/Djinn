@@ -9,6 +9,7 @@ actual free bytes; reserved-minus-allocated is not guaranteed reusable capacity.
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import contextvars
 import os
@@ -186,6 +187,8 @@ class GpuReservationController:
         self._cache_reclaim_attempts = 0
         self._cache_reclaim_errors = 0
         self._cache_reclaim_skipped = 0
+        # Why recent admissions were refused (bounded; observability only).
+        self._refusal_log = collections.deque(maxlen=200)
 
     @staticmethod
     def normalize_phase(phase: Optional[str]) -> str:
@@ -692,6 +695,17 @@ class GpuReservationController:
                 return True
             return not insufficient(int(free) + max(0, cached))
 
+        refusal = None
+        if insufficient(free_bytes):
+            # Built only on the refusal path: the admitted fast path is unchanged.
+            refusal = {"phase": phase, "required": int(required), "persistent": int(persistent),
+                       "durable": int(durable), "need_after": need_after, "need_all": need_all,
+                       "free_before": int(free_bytes), "cached_before": None, "flushed": False}
+            try:
+                refusal["cached_before"] = (int(torch.cuda.memory_reserved(device))
+                                            - int(torch.cuda.memory_allocated(device)))
+            except Exception:
+                pass
         if insufficient(free_bytes) and not flush_could_help(free_bytes):
             # Still one reclaim attempt per short admission (evaluation audits
             # count attempts per refusal); the skipped subset is counted apart.
@@ -708,6 +722,7 @@ class GpuReservationController:
                 with torch.cuda.device(device):
                     torch.cuda.empty_cache()
                 free_bytes, _ = torch.cuda.mem_get_info(device)
+                refusal["flushed"] = True
             except Exception:
                 with self._lock:
                     self._cache_reclaim_errors += 1
@@ -721,6 +736,9 @@ class GpuReservationController:
         with self._lock:
             self._last_sample = sample
             if insufficient(free_bytes):
+                if refusal is not None:
+                    refusal.update(free_after=int(free_bytes), safety_margin=self.safety_margin_bytes)
+                    self._refusal_log.append(refusal)
                 self._rejected += 1
                 self._interval_rejected += 1
                 raise GpuReservationRejected(
@@ -826,6 +844,11 @@ class GpuReservationController:
             self._interval_minimum_free_bytes = None
             self._interval_telemetry_errors = 0
             return result
+
+    def refusal_log(self) -> list:
+        """The most recent refusals (oldest first) with what admission saw."""
+        with self._lock:
+            return [dict(entry) for entry in getattr(self, "_refusal_log", ())]
 
     def stats(self) -> Dict[str, object]:
         with self._lock:
