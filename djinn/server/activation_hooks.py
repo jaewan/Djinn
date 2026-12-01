@@ -204,6 +204,8 @@ class ActivationSession:
         self._captures: List[Dict[str, Any]] = []
         # Modules this session has claimed, so __exit__ releases exactly those.
         self._claimed: List[int] = []
+        # Captures taken during the forward, published only if it succeeds.
+        self._staged: List[Dict[str, Any]] = []
 
     @property
     def captures(self) -> List[Dict[str, Any]]:
@@ -234,7 +236,54 @@ class ActivationSession:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self._remove()
+        try:
+            if exc_type is None:
+                self._commit_captures()
+        finally:
+            self._staged.clear()
+            self._remove()
+
+    def _commit_captures(self) -> None:
+        """Publish the captures staged during the forward, only after it succeeded.
+
+        Review 2 (F1): persisting inside the hook left an earlier capture in
+        place when a later hook, the deadline or the forward failed - and with
+        a reused state id silently replaced the previous good value under an
+        error response. A capture whose state id is new is released again if a
+        later commit in the same request fails; a replaced value cannot be
+        restored (documented residual: commits only fail on lease/deadline
+        loss or allocation failure, after the whole forward succeeded).
+        """
+        if not self._staged:
+            return
+        store = self._resolved_store()
+        committed = []
+        try:
+            for item in self._staged:
+                entry = store.persist(
+                    state_id=item["state_id"],
+                    session_id=item["session_id"],
+                    tensor=item["tensor"],
+                    name=item["name"],
+                )
+                committed.append(item)
+                record = {k: v for k, v in item.items() if k not in ("tensor", "existed")}
+                record["nbytes"] = int(entry.nbytes)
+                self._captures.append(record)
+                logger.info(
+                    "Captured activation %s from %s for session %s (%s, %d bytes)",
+                    item["state_id"], item["module"], item["session_id"],
+                    tuple(item["shape"]), entry.nbytes,
+                )
+        except BaseException:
+            for item in committed:
+                if not item["existed"]:
+                    try:
+                        store.release(state_id=item["state_id"], session_id=item["session_id"])
+                    except Exception:  # pragma: no cover - best effort
+                        logger.exception("Could not release a partially committed capture")
+            self._captures.clear()
+            raise
 
     def _resolved_store(self):
         if self._store is not None:
@@ -334,13 +383,9 @@ class ActivationSession:
                 phase="activation_capture", persistent_bytes=selected_bytes,
             ):
                 snapshot = activation if positions is None else activation[:, positions, :]
-                entry = store.persist(
-                    state_id=state_id,
-                    session_id=session_id,
-                    tensor=snapshot.detach(),
-                    name=name,
-                )
-            self._captures.append(
+            # Staged, not persisted: the reference keeps the values alive until
+            # the forward has succeeded (_commit_captures publishes them).
+            self._staged.append(
                 {
                     "module": module_path,
                     "state_id": state_id,
@@ -349,17 +394,10 @@ class ActivationSession:
                     "positions": positions,
                     "shape": list(snapshot.shape),
                     "dtype": str(snapshot.dtype),
-                    "nbytes": int(entry.nbytes),
                     "name": name,
+                    "tensor": snapshot.detach(),
+                    "existed": _state_exists(store, state_id, session_id),
                 }
-            )
-            logger.info(
-                "Captured activation %s from %s for session %s (%s, %d bytes)",
-                state_id,
-                module_path,
-                session_id,
-                tuple(snapshot.shape),
-                entry.nbytes,
             )
             # Capture observes; it must not alter the forward pass.
             return None
@@ -492,6 +530,15 @@ class ActivationSession:
                 for key in self._claimed:
                     _ACTIVE_HOOKS.pop(key, None)
             self._claimed.clear()
+
+
+def _state_exists(store: Any, state_id: str, session_id: str) -> bool:
+    """Whether a capture would replace an existing entry (best effort, for rollback)."""
+    entries = getattr(store, "_entries", None)
+    if isinstance(entries, dict):
+        entry = entries.get(state_id)
+        return entry is not None and getattr(entry, "session_id", None) == session_id
+    return True        # unknown store: never release on rollback
 
 
 VALUE_INPUT_PREFIX = "__djinn_activation_value__:"

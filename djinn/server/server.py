@@ -617,6 +617,17 @@ def _request_private_session_kv(cache_obj, lend_append: bool = True):
     return private
 
 
+def _drop_probe_kv(result) -> None:
+    """Release a probe's unpublished KV copy held by the model output (step 4c)."""
+    if isinstance(result, dict) and 'past_key_values' in result:
+        result['past_key_values'] = None
+    elif hasattr(result, 'past_key_values'):
+        try:
+            result.past_key_values = None
+        except Exception:  # pragma: no cover - immutable output types
+            pass
+
+
 def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
                      prompt_mode: str = "delta", strict_session: bool = False,
                      lend_append: bool = True):
@@ -5932,6 +5943,14 @@ class DjinnServer:
                 # with "no authoritative KV cache for a continuation" -- state
                 # parked and then unreachable.
                 if phase_alias in decode_phases.union(prefill_phases):
+                    if kv_session.is_swapped and request.get('_kv_probe'):
+                        # Review 2 (F1): restoring here would make a parked
+                        # session resident (ticket consumed, guarantee held)
+                        # behind the client's back - even for a probe refused
+                        # later. A probe needs resident KV: COMPUTE first.
+                        return self._v1_error(
+                            'PROBE_REQUIRES_RESIDENT_KV',
+                            'a probe runs on resident session KV; send COMPUTE first')
                     if kv_session.is_swapped:
                         logger.debug(
                             "Continuation (%s): session %s KV cache swapped out; "
@@ -6340,6 +6359,11 @@ class DjinnServer:
             # ``_value`` was not a stable or authoritative safety signal.
             try:
                 execution_result, execution_metrics = await _run_forward()
+                if kv_probe:
+                    # Review 2 (F1): the probe's (prefix + new) KV copy is never
+                    # published; drop it now instead of at request exit, so it
+                    # does not hold GPU memory the ledger no longer accounts for.
+                    _drop_probe_kv(execution_result)
             except _HbmSafetyRejection as _rej:
                 return _rej.response
             except StatePublicationConflict as exc:
@@ -6430,7 +6454,8 @@ class DjinnServer:
             # ✅ CRITICAL FIX: Register activity REGARDLESS of KV extraction success
             # Activity tracking (idle detection) is orthogonal to KV caching
             # Sessions must be registered even if KV extraction failed
-            if activity_tracker_temp and session_id_from_client and execution_phase:
+            if (activity_tracker_temp and session_id_from_client and execution_phase
+                    and not request.get('_kv_probe')):   # a probe is not tenant activity
                 try:
                     # record_operation auto-registers first-seen sessions (inline,
                     # under its own lock), so an explicit register_session is redundant.
@@ -6557,6 +6582,12 @@ class DjinnServer:
             from djinn.backend.runtime.host_memory import HostMemoryRejected
             if isinstance(e, HostMemoryRejected):
                 return self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(e))
+            from .activation_hooks import ActivationDirectiveError
+            if isinstance(e, ActivationDirectiveError):
+                # Review 2 (F1): a directive the model cannot satisfy (unknown
+                # module, shape/dtype mismatch, missing value) is a typed
+                # refusal of this request; nothing it captured was published.
+                return {'status': 'error', 'code': 'ACTIVATION_DIRECTIVE_INVALID', 'message': str(e)}
             logger.error(f"Model execution failed: {e}")
             import traceback
             logger.error(f"Traceback:\n{traceback.format_exc()}")

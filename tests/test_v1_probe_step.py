@@ -441,3 +441,98 @@ async def test_probe_on_a_kv_session_without_a_cache_is_refused(monkeypatch, mod
         assert out["status"] == "error" and out["code"] == "PROBE_REQUIRES_SESSION_KV", out
     finally:
         harness.shutdown()
+
+
+# --- second review (review2_20261201, F1): each test below failed at f6de806 ---
+
+@pytest.mark.asyncio
+async def test_probe_on_a_parked_session_is_refused_and_does_not_restore_it(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["owner"]
+        host = session.kv_cache
+        session.kv_cache, session.is_swapped, session.park_ticket = None, True, "T"   # as after IO_WAIT
+        calls = []
+
+        async def restore(session_id, *, publication_guard=None, expected_ticket=None):
+            calls.append(session_id)
+            s = caches._sessions[session_id]
+            s.kv_cache, s.is_swapped, s.park_ticket = host, False, None
+            return 1
+        monkeypatch.setattr(caches, "restore_kv_from_host", restore)
+        out = await request("owner", [4], probe=True)
+        assert out["status"] == "error" and out["code"] == "PROBE_REQUIRES_RESIDENT_KV", out
+        assert calls == [] and session.is_swapped is True and session.park_ticket == "T"
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe", [True, False])
+async def test_a_failed_hooked_forward_publishes_none_of_its_captures(monkeypatch, model, probe):
+    """A capture taken before a later hook fails must not be persisted (or replace an old value)."""
+    from djinn.server.activation_hooks import VALUE_INPUT_PREFIX
+    import djinn.server.persistent_state_store as store_module
+    persisted = []
+
+    class Store:
+        _entries = {}
+
+        def persist(self, *, state_id, session_id, tensor, name=None):
+            persisted.append(state_id)
+            return SimpleNamespace(nbytes=tensor.numel() * tensor.element_size())
+
+        def release(self, **kw):
+            pass
+
+        def release_session(self, sid):
+            return 0
+    harness, caches, request = _handler(monkeypatch, model)
+    monkeypatch.setattr(store_module, "get_persistent_state_store", lambda: Store())
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        directives = {"capture": [{"module": "transformer.h.0", "state_id": "cap", "session_id": "owner"}],
+                      "patch": [{"module": "transformer.h.1", "value": "v", "session_id": "owner"}]}
+        bad = torch.zeros((1, 2, 7))        # wrong hidden size: the patch hook raises after the capture ran
+        extra = {"_activation_directives": directives,
+                 "inputs": {"input_ids": torch.tensor([[4, 5]]), VALUE_INPUT_PREFIX + "v": bad}}
+        try:
+            out = await request("owner", [4, 5], probe=probe, **extra) if probe else \
+                await harness.server._handle_execute_model({
+                    "session_id": "owner", "_session_id": "owner", "epoch": 1, "fingerprint": "fp", **extra})
+        except Exception as exc:          # noqa: BLE001 - an untyped failure still must not publish
+            out = {"status": "raised", "error": repr(exc)}
+        assert out.get("status") != "success"
+        assert persisted == []
+        good = await request("owner", [4, 5], probe=True, _activation_directives={
+            "capture": [{"module": "transformer.h.0", "state_id": "cap", "session_id": "owner"}]})
+        assert good["status"] == "success" and persisted == ["cap"]
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_invalid_directive_is_a_typed_refusal_and_a_probe_is_not_activity(monkeypatch, model):
+    from djinn.server.activation_hooks import VALUE_INPUT_PREFIX
+    harness, caches, request = _handler(monkeypatch, model)
+    seen = []
+    harness.tracker.record_operation = lambda sid, **kw: seen.append(sid)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        seen.clear()
+        assert (await request("owner", [4], probe=True))["status"] == "success"
+        assert seen == []
+        bad = await request("owner", [4, 5], probe=True, _activation_directives={
+            "patch": [{"module": "transformer.h.1", "value": "v", "session_id": "owner"}]},
+            **{"inputs": {"input_ids": torch.tensor([[4, 5]]), VALUE_INPUT_PREFIX + "v": torch.zeros(1, 2, 7)}})
+        assert bad["status"] == "error" and bad.get("code") == "ACTIVATION_DIRECTIVE_INVALID", bad
+    finally:
+        harness.shutdown()
+
+
+def test_probe_kv_copy_is_dropped_from_the_model_output():
+    from djinn.server.server import _drop_probe_kv
+    out = {"logits": torch.ones(1), "past_key_values": ((torch.ones(1), torch.ones(1)),)}
+    _drop_probe_kv(out)
+    assert out["past_key_values"] is None and torch.equal(out["logits"], torch.ones(1))
