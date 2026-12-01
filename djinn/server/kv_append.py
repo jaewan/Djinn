@@ -413,10 +413,27 @@ def _replay_state(cache, model=None, batch_size: int = 1):
 
 
 def _replay(state, extents, appends, append_path):
-    """Advance ``state`` through ``appends``; return (peak, live, first) bytes."""
+    """Advance ``state`` through ``appends``; return (peak, live, first) bytes.
+
+    A forward in which every item appends in place changes no byte count, so
+    a run of such one-token forwards is advanced in one jump (lengths and
+    extents move together); per-forward work then scales with regrowths, not
+    with generation steps. Items sharing a buffer record are stepped one
+    forward at a time, exactly as before.
+    """
     chunk = chunk_tokens() if append_path else 0
     live = peak = first = 0
-    for forward, n in enumerate(appends):
+    forward, total = 0, len(appends)
+    while forward < total:
+        n = appends[forward]
+        if forward > 0 and n == 1:
+            jump = _inplace_run(state, extents, appends, forward)
+            if jump > 0:
+                for item in state:
+                    item[0] += jump
+                    extents[item[2]] = item[0]
+                forward += jump
+                continue
         for item in state:
             length, capacity, key, per_token, orig, intermediate = item
             if (key is not None and capacity is not None and extents.get(key) == length
@@ -439,7 +456,27 @@ def _replay(state, extents, appends, append_path):
         peak = max(peak, live)
         if forward == 0:
             first = live
+        forward += 1
     return peak, live, first
+
+
+def _inplace_run(state, extents, appends, forward):
+    """How many one-token forwards from ``forward`` on append in place for
+    every item (0 when any item must regrow next, or items share a record)."""
+    room, keys = None, set()
+    for length, capacity, key, _per_token, _orig, _intermediate in state:
+        if key is None or capacity is None or extents.get(key) != length or key in keys:
+            return 0
+        keys.add(key)
+        free = capacity - length
+        room = free if room is None else min(room, free)
+    if not room:
+        return 0
+    run = 0
+    limit = min(room, len(appends) - forward)
+    while run < limit and appends[forward + run] == 1:
+        run += 1
+    return run
 
 
 def _appends(new_tokens, generation_steps):

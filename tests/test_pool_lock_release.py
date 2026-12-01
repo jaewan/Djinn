@@ -105,7 +105,6 @@ def test_staging_placeholder_is_unavailable_to_every_other_path(rig):
         with pytest.raises(RuntimeError):
             pool.release_session('s')
         assert pool.release_idle_session('s') == 0
-        assert pool.force_evict_oldest(10) == 0
         with pool._lock:
             time.sleep(0.01)
             assert pool._cleanup_stale_swaps() == 0  # expired TTL, still not reaped
@@ -170,7 +169,7 @@ def test_legacy_restore_pins_source_without_holding_lock(rig):
         _fast(pool.get_stats)
         with pytest.raises(RuntimeError):
             pool.release_session('r')
-        assert pool.release_idle_session('r') == 0 and pool.force_evict_oldest(10) == 0
+        assert pool.release_idle_session('r') == 0
         assert pool.swapped_sessions['r'].cpu_data is source
     finally:
         rig.gate.release.set()

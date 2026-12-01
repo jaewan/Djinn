@@ -258,7 +258,7 @@ async def test_actual_server_restore_publication_and_stale_refusal(system, monke
             return 16
         def begin_managed_restore(self, sid):
             return object()
-        def restore_and_copy(self, sid, device, copy_events, *, retain_mapping, restore_token):
+        def restore_and_copy(self, sid, device, copy_events, *, retain_mapping, restore_token, chunk_hook=None):
             assert retain_mapping and restore_token is not None
             copy_events.append(Event())
             if stale:

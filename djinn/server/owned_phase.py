@@ -22,6 +22,13 @@ import asyncio
 import uuid
 
 
+def _capacity_refusal(exc) -> bool:
+    """Only an HBM capacity refusal may trigger pressure parking (not a queue deadline)."""
+    from .gpu_reservation import GpuReservationRejected
+    return (type(exc) is GpuReservationRejected
+            and getattr(exc, "reason", "physical_hbm_reservation") == "physical_hbm_reservation")
+
+
 def _error(code, message, **details):
     return dict(status="error", code=code, message=message, **details)
 
@@ -84,6 +91,15 @@ async def handle_owned_phase(server, request):
         record = (hold.lease, asyncio.get_running_loop().create_future())
         owners[hold.request_id] = record
         hold.grant_started()
+        if phase == "IO_WAIT":
+            # Recorded before the transition, so every outcome (committed,
+            # partial, cancelled after commit, background) leaves "client": a
+            # probe must never restore a park the client asked for. Only a
+            # pressure park that actually moved bytes overrides it.
+            from .multi_tenant.kv_session_manager import get_kv_session_manager
+            session = getattr(get_kv_session_manager(), "_sessions", {}).get(sid)
+            if session is not None:
+                session.park_origin = "client"
         coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server)
         try:
             task = asyncio.create_task(coroutine)
@@ -266,12 +282,30 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                 progress["kv_bytes"] = await kv.restore_kv_from_host(
                     sid, publication_guard=publication_guard, **ticket_kwargs)
             except GpuReservationRejected as refused:
-                # Refused before any copy: the session stays parked and its
-                # ticket stays valid; the client may retry the same COMPUTE.
-                progress["kv_action"] = "restore_refused_capacity"
-                progress["kv_residency"] = "swapped"
-                return _error("RESOURCE_EXHAUSTED", str(refused), phase=phase,
-                              session_id=sid, progress=progress)
+                # Pressure-driven parking (design_pressure_park): park idle
+                # resident sessions of other tenants and retry the restore.
+                restored = False
+                pressure = getattr(server, "_pressure_park", None)
+                record = {}
+                while (callable(pressure) and _capacity_refusal(refused)
+                       and await pressure(exclude_session=sid, record=record)):
+                    try:
+                        progress["kv_bytes"] = await kv.restore_kv_from_host(
+                            sid, publication_guard=publication_guard, **ticket_kwargs)
+                        restored = True
+                        progress["pressure_parked"] = list(record.get("_pressure_parked", []))
+                        break
+                    except GpuReservationRejected as again:
+                        refused = again
+                        if not _capacity_refusal(again):
+                            break
+                if not restored:
+                    # Refused before any copy: the session stays parked and its
+                    # ticket stays valid; the client may retry the same COMPUTE.
+                    progress["kv_action"] = "restore_refused_capacity"
+                    progress["kv_residency"] = "swapped"
+                    return _error("RESOURCE_EXHAUSTED", str(refused), phase=phase,
+                                  session_id=sid, progress=progress)
             except StaleKVParkTicket as stale:
                 # Reached only when the early check was skipped (no persistent
                 # state) or the park changed after it; nothing was copied.

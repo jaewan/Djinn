@@ -11,7 +11,7 @@ class _Manager:
         self.generation = 'old'
         self.events = []
 
-    async def park_kv_to_host(self, sid):
+    async def park_kv_to_host(self, sid, publication_guard=None):
         from djinn.server.multi_tenant.kv_session_manager import KVPlacementResult
         self.events.append(('park', sid, self.generation))
         return KVPlacementResult('moved', moved_bytes=16)
@@ -20,7 +20,7 @@ class _Manager:
         self.events.append(('flag', sid, self.generation, value))
         return True
 
-    async def restore_kv_from_host(self, sid):
+    async def restore_kv_from_host(self, sid, publication_guard=None):
         self.events.append(('restore', sid, self.generation))
         return 16
 

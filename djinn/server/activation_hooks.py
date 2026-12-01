@@ -32,6 +32,7 @@ Deliberate limits:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from typing import Any, Dict, List, Optional, Sequence
@@ -190,14 +191,26 @@ class ActivationSession:
         directives: Optional[Dict[str, Any]],
         *,
         store: Any = None,
+        values: Optional[Dict[str, torch.Tensor]] = None,
+        capture_budget: int = 0,
     ) -> None:
         self._model = model
         self._directives = directives or {}
         self._store = store
+        # Inline patch sources carried with the request (step 4b, D6b); transient.
+        self._values = dict(values or {})
+        # (state_id, session_id) of captures the client asked to receive back (D6a).
+        self._returns: List[tuple] = []
         self._handles: List[Any] = []
         self._captures: List[Dict[str, Any]] = []
         # Modules this session has claimed, so __exit__ releases exactly those.
         self._claimed: List[int] = []
+        # Captures taken during the forward, published only if it succeeds.
+        self._staged: List[Dict[str, Any]] = []
+        # Capture bytes the request's admission already reserved as durable
+        # growth; captures within it are checked physically only, anything
+        # beyond it is admitted in full at its site.
+        self._capture_budget = max(0, int(capture_budget))
 
     @property
     def captures(self) -> List[Dict[str, Any]]:
@@ -207,6 +220,11 @@ class ActivationSession:
         know in advance, and the client needs them to build a usable handle.
         """
         return list(self._captures)
+
+    @property
+    def returned_states(self) -> List[tuple]:
+        """Captures whose values go back in the response (D6a)."""
+        return list(self._returns)
 
     @property
     def active(self) -> bool:
@@ -223,7 +241,66 @@ class ActivationSession:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self._remove()
+        try:
+            if exc_type is None:
+                self._commit_captures()
+        finally:
+            self._staged.clear()
+            self._remove()
+
+    def _commit_captures(self) -> None:
+        """Publish the captures staged during the forward, only after it succeeded.
+
+        Review 2 (F1): persisting inside the hook left an earlier capture in
+        place when a later hook, the deadline or the forward failed - and with
+        a reused state id silently replaced the previous good value under an
+        error response. A capture whose state id is new is released again if a
+        later commit in the same request fails; a replaced value cannot be
+        restored (documented residual: commits only fail on lease/deadline
+        loss or allocation failure, after the whole forward succeeded).
+        """
+        if not self._staged:
+            return
+        store = self._resolved_store()
+        committed = []
+        try:
+            self._commit_staged(store, committed)
+        except BaseException:
+            for item in committed:
+                if not item["existed"]:
+                    try:
+                        store.release(state_id=item["state_id"], session_id=item["session_id"])
+                    except Exception:  # pragma: no cover - best effort
+                        logger.exception("Could not release a partially committed capture")
+            self._captures.clear()
+            raise
+
+    @staticmethod
+    def _admitted_scope(admitted: bool):
+        """Inside, allocation sites check an admitted capture's bytes physically only."""
+        if admitted:
+            from .gpu_reservation import persistent_growth_admitted
+            return persistent_growth_admitted()
+        return contextlib.nullcontext()
+
+    def _commit_staged(self, store, committed) -> None:
+        for item in self._staged:
+            with self._admitted_scope(item["admitted"]):
+                entry = store.persist(
+                    state_id=item["state_id"],
+                    session_id=item["session_id"],
+                    tensor=item["tensor"],
+                    name=item["name"],
+                )
+            committed.append(item)
+            record = {k: v for k, v in item.items() if k not in ("tensor", "existed", "admitted")}
+            record["nbytes"] = int(entry.nbytes)
+            self._captures.append(record)
+            logger.info(
+                "Captured activation %s from %s for session %s (%s, %d bytes)",
+                item["state_id"], item["module"], item["session_id"],
+                tuple(item["shape"]), entry.nbytes,
+            )
 
     def _resolved_store(self):
         if self._store is not None:
@@ -316,18 +393,24 @@ class ActivationSession:
             # Advanced indexing allocates a slice, then persist clones it. Price
             # both live allocations before making either; whole capture needs
             # only the store's independent snapshot. This is not model workspace.
-            with device_allocation_preflight(
-                activation.device, selected_bytes * (1 if positions is None else 2),
-                phase="activation_capture",
+            # The indexed slice (if any) is transient; the store's snapshot is
+            # persistent state and must keep guaranteed sessions covered (I3).
+            admitted = selected_bytes <= self._capture_budget
+            if admitted:
+                self._capture_budget -= selected_bytes
+            else:
+                # An under-estimated capture is admitted in full at its site and
+                # may use the slack admission set aside for the budget; no later
+                # capture may then rely on that budget (review adm_review F2').
+                self._capture_budget = 0
+            with self._admitted_scope(admitted), device_allocation_preflight(
+                activation.device, 0 if positions is None else selected_bytes,
+                phase="activation_capture", persistent_bytes=selected_bytes,
             ):
                 snapshot = activation if positions is None else activation[:, positions, :]
-                entry = store.persist(
-                    state_id=state_id,
-                    session_id=session_id,
-                    tensor=snapshot.detach(),
-                    name=name,
-                )
-            self._captures.append(
+            # Staged, not persisted: the reference keeps the values alive until
+            # the forward has succeeded (_commit_captures publishes them).
+            self._staged.append(
                 {
                     "module": module_path,
                     "state_id": state_id,
@@ -336,28 +419,43 @@ class ActivationSession:
                     "positions": positions,
                     "shape": list(snapshot.shape),
                     "dtype": str(snapshot.dtype),
-                    "nbytes": int(entry.nbytes),
                     "name": name,
+                    "tensor": snapshot.detach(),
+                    "existed": _state_exists(store, state_id, session_id),
+                    "admitted": admitted,
                 }
-            )
-            logger.info(
-                "Captured activation %s from %s for session %s (%s, %d bytes)",
-                state_id,
-                module_path,
-                session_id,
-                tuple(snapshot.shape),
-                entry.nbytes,
             )
             # Capture observes; it must not alter the forward pass.
             return None
 
         self._handles.append(module.register_forward_hook(hook))
+        if directive.get("return"):
+            self._returns.append((state_id, session_id))
+
+    @contextlib.contextmanager
+    def _patch_source(self, store, state_id, session_id, value_name):
+        if value_name is not None:
+            yield self._values[value_name]
+            return
+        # borrow_for_execution restores a parked value on the worker and
+        # returns the live tensor, so no bytes travel to the client.
+        with store.borrow_for_execution(state_id=state_id, session_id=session_id) as source:
+            yield source
 
     def _install_patch(self, store: Any, directive: Dict[str, Any]) -> None:
         module_path = str(directive.get("module"))
         state_id = directive.get("state_id")
         session_id = directive.get("session_id")
-        if not state_id or not session_id:
+        value_name = directive.get("value")
+        if value_name is not None:
+            # D6b: an inline source sent with this request instead of a state id.
+            if state_id is not None or value_name not in self._values or not session_id:
+                raise ActivationDirectiveError(
+                    f"patch directive for {module_path!r} needs session_id and exactly one "
+                    "of state_id or a value carried in this request"
+                )
+            state_id = f"<inline:{value_name}>"
+        elif not state_id or not session_id:
             raise ActivationDirectiveError(
                 f"patch directive for {module_path!r} needs both state_id and session_id"
             )
@@ -375,11 +473,7 @@ class ActivationSession:
             positions = _normalize_positions(
                 positions_spec, activation.shape[-2], f"patch {module_path}"
             )
-            # borrow_for_execution restores a parked value on the worker and
-            # returns the live tensor, so no bytes travel to the client.
-            with store.borrow_for_execution(
-                state_id=state_id, session_id=session_id
-            ) as source:
+            with self._patch_source(store, state_id, session_id, value_name) as source:
                 if source.dtype != activation.dtype:
                     raise ActivationDirectiveError(
                         f"patch source for {module_path} is {source.dtype} but the live "
@@ -462,6 +556,35 @@ class ActivationSession:
                 for key in self._claimed:
                     _ACTIVE_HOOKS.pop(key, None)
             self._claimed.clear()
+
+
+def _state_exists(store: Any, state_id: str, session_id: str) -> bool:
+    """Whether a capture would replace an existing entry (best effort, for rollback)."""
+    entries = getattr(store, "_entries", None)
+    if isinstance(entries, dict):
+        entry = entries.get(state_id)
+        return entry is not None and getattr(entry, "session_id", None) == session_id
+    return True        # unknown store: never release on rollback
+
+
+VALUE_INPUT_PREFIX = "__djinn_activation_value__:"
+
+
+def values_from_inputs(inputs: Dict[str, Any]) -> Dict[str, torch.Tensor]:
+    """Pop inline patch sources (D6b) out of an executor input dict.
+
+    They travel as ordinary request tensors named VALUE_INPUT_PREFIX + name
+    and are referenced by a patch directive's "value": name. Popped so the
+    model's forward never sees them.
+    """
+    if not isinstance(inputs, dict):
+        return {}
+    keys = [k for k in inputs if isinstance(k, str) and k.startswith(VALUE_INPUT_PREFIX)]
+    values = {k[len(VALUE_INPUT_PREFIX):]: inputs.pop(k) for k in keys}
+    for name, value in values.items():
+        if not torch.is_tensor(value):
+            raise ActivationDirectiveError(f"inline activation value {name!r} must be a tensor")
+    return values
 
 
 def directives_from_inputs(inputs: Dict[str, Any]) -> Optional[Dict[str, Any]]:

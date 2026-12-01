@@ -347,6 +347,9 @@ class ExecutionMetrics:
     # What djinn.capture_activation stored during this pass, so the client can
     # build a handle for state whose shape only the worker knew.
     activation_captures: Optional[List[Dict[str, Any]]] = None
+    # D6a: returned capture values (CPU tensors) and why they were omitted, if so.
+    activation_values: Optional[Dict[str, Any]] = None
+    activation_values_omitted: Optional[str] = None
     continuation: Optional[Dict[str, Any]] = None
 
 
@@ -362,6 +365,54 @@ class StageExecutionResult:
     stage: StageType
     state_handle: Optional['StageHandle'] = None  # Forward reference to avoid circular import
     outputs: Optional[Any] = None
+
+
+def last_position_head_enabled() -> bool:
+    """On by default (user decision, 1 Dec 2026): last-token requests compute one logit row.
+
+    Contract: a last-token response is the output head applied to the last
+    position's final hidden state. It is deterministic for a given request,
+    but not bit-identical to slicing a full-sequence head output (a one-row
+    matmul may differ in the last bits). DJINN_LAST_POSITION_HEAD=0 restores
+    the slicing behaviour."""
+    return os.environ.get('DJINN_LAST_POSITION_HEAD', '1') == '1'
+
+
+def _last_position_head(model, inputs, compact_last_logits, directives):
+    if not last_position_head_enabled():
+        return None, None
+    return _last_position_head_enabled(model, inputs, compact_last_logits, directives)
+
+
+def _last_position_head_enabled(model, inputs, compact_last_logits, directives):
+    """Install a pre-hook slicing the output head's input to the last position.
+
+    Only for a plain forward whose caller asked for last-token logits, a batch
+    of one sequence longer than one token, a model with an ``lm_head`` module,
+    and no activation directive on the head itself. Returns (hook or None,
+    original sequence length or None). The kept row is computed from the same
+    final hidden state; the head's matmul runs with one row instead of L, so
+    the value may differ from the full computation in the last bits.
+    """
+    if not compact_last_logits:
+        return None, None
+    head = getattr(model, 'lm_head', None)
+    ids = inputs.get('input_ids') if isinstance(inputs, dict) else None
+    if (not isinstance(head, torch.nn.Module) or not torch.is_tensor(ids) or ids.dim() != 2
+            or ids.shape[0] != 1 or ids.shape[1] <= 1):
+        return None, None
+    named = [d.get('module') for group in ('capture', 'patch')
+             for d in ((directives or {}).get(group) or []) if isinstance(d, dict)]
+    if any(str(name) == 'lm_head' or str(name).startswith('lm_head.') for name in named):
+        return None, None
+
+    def last_only(_module, args):
+        hidden = args[0]
+        if torch.is_tensor(hidden) and hidden.dim() == 3 and hidden.shape[1] > 1:
+            return (hidden[:, -1:, :],) + tuple(args[1:])
+        return None
+
+    return head.register_forward_pre_hook(last_only), int(ids.shape[1])
 
 
 class HybridExecutor:
@@ -388,6 +439,10 @@ class HybridExecutor:
         self.meta_simulator = meta_simulator
         self.stream_compute = torch.cuda.Stream() if torch.cuda.is_available() else None
         self.stream_transfer = torch.cuda.Stream() if torch.cuda.is_available() else None
+        # Restored KV is allocated on the pool's restore stream and consumed
+        # here: register so the pool marks it as used by this stream (I5).
+        from . import compute_streams
+        compute_streams.register(self.stream_compute)
         
         total_gpu_mb = 24000
         if torch.cuda.is_available():
@@ -461,6 +516,7 @@ class HybridExecutor:
             continuation_capture_observer = prepared_inputs.pop(
                 '_continuation_capture_observer', None)
             continuation_request_hold = prepared_inputs.pop('_continuation_request_hold', None)
+            activation_request_hold = prepared_inputs.pop('_activation_request_hold', None)
             if continuation_request is not None:
                 from .continuation_contract import validate_request
                 from .continuation_executor import get_continuation_executor
@@ -496,9 +552,12 @@ class HybridExecutor:
             # forward pass, not inputs to it, so they are popped before the model
             # is called. Hook installation lives in activation_hooks so this
             # module keeps only the seam.
-            from .activation_hooks import ActivationSession, directives_from_inputs
+            from .activation_hooks import ActivationSession, directives_from_inputs, values_from_inputs
 
+            capture_budget = gpu_inputs.pop('_activation_capture_budget', 0)
+            capture_budget = capture_budget if type(capture_budget) is int and capture_budget > 0 else 0
             activation_directives = directives_from_inputs(gpu_inputs)
+            activation_values = values_from_inputs(gpu_inputs) if activation_directives else {}
             if gpu_inputs.get('_generation_params'):
                 from .generation_projection import validate_generation_projection_request
                 projection_mode = validate_generation_projection_request(
@@ -543,13 +602,17 @@ class HybridExecutor:
             # Hooks are installed for the duration of the model call and removed
             # on every exit path: a leaked hook would silently alter every later
             # request that reuses this cached model.
-            activation_session = ActivationSession(gpu_model, activation_directives)
+            activation_session = ActivationSession(gpu_model, activation_directives,
+                                                   capture_budget=capture_budget,
+                                                   values=activation_values)
+            head_length = None
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
-                nonlocal compact_host_lease, compact_original_length
+                nonlocal compact_host_lease, compact_original_length, head_length
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
-                    with activation_session, torch.no_grad():
+                    with self._activation_request_scope(activation_request_hold), \
+                            activation_session, torch.no_grad():
                         # OSDI FIX: Support token-by-token generation with KV cache tracking
                         # For semantic scheduler, we need KV caches to be extracted and stored
                         generation_params = gpu_inputs.pop('_generation_params', None)
@@ -572,8 +635,19 @@ class HybridExecutor:
                             execution_output = run_generation_with_projection(
                                 gpu_model, gpu_inputs, generation_params)
                         else:
-                            # Standard forward pass
-                            execution_output = gpu_model(**gpu_inputs)
+                            # Standard forward pass. With last-token logits
+                            # requested, run the output head on the last
+                            # position only: a 7,168-token Llama-3 prefill
+                            # otherwise materialises 3.4 GiB of float32 logits
+                            # that are discarded (statetenant v-* runs).
+                            head_hook, head_length = _last_position_head(
+                                gpu_model, gpu_inputs, compact_last_logits, activation_directives)
+                            try:
+                                execution_output = gpu_model(**gpu_inputs)
+                            finally:
+                                if head_hook is not None:
+                                    head_hook.remove()
+
                     timing_breakdown['execution'] = (time.perf_counter() - exec_start) * 1000
 
                     # TIER 3 OPTIMIZATION: Skip SRG analysis for decode phase (expensive and unnecessary)
@@ -613,13 +687,15 @@ class HybridExecutor:
                     if return_lazy:
                         prepared_output = self._skeletonize(execution_output, session_id)
                     else:
-                        selected = (self._compact_logits_candidate(execution_output)
+                        selected = (self._compact_logits_candidate(
+                                        execution_output, single_row=head_length is not None)
                                     if compact_last_logits else None)
                         if selected is None:
                             prepared_output = self._materialize_to_cpu(execution_output)
                         else:
                             from djinn.backend.runtime.host_memory import get_host_memory_budget
-                            compact_original_length = int(selected.shape[1])
+                            compact_original_length = (head_length if head_length is not None
+                                                       else int(selected.shape[1]))
                             nbytes = int(selected.shape[0] * selected.shape[2] * selected.element_size())
                             compact_host_lease = get_host_memory_budget().reserve(
                                 'model_step', 'compact_model_output', nbytes)
@@ -664,6 +740,11 @@ class HybridExecutor:
                         session_id, continuation_result['handle'], proof,
                         request_hold=continuation_request_hold)
 
+            # D6a: captures the client asked to receive, read back under the
+            # same request authority after the execution fence was joined.
+            activation_values_out, activation_values_omitted = self._returned_captures(
+                activation_session.returned_states, activation_request_hold)
+
             cleanup_start = time.perf_counter()
             with self.vmu.lock:
                 self.vmu.reset_stack()
@@ -687,6 +768,8 @@ class HybridExecutor:
                 plan_summary=plan.semantic_summary if plan else None,
                 timing_breakdown=dict(timing_breakdown),
                 activation_captures=activation_session.captures or None,
+                activation_values=activation_values_out or None,
+                activation_values_omitted=activation_values_omitted,
                 continuation=continuation_result,
             )
             # Private producer proof for worker-side state publication. The
@@ -1029,8 +1112,11 @@ class HybridExecutor:
         return {key: _move(value) for key, value in inputs.items()}
 
     @staticmethod
-    def _compact_logits_candidate(output):
-        """Select only an unambiguous native mapping's dense final logits row."""
+    def _compact_logits_candidate(output, single_row=False):
+        """Select only an unambiguous native mapping's dense final logits row.
+
+        ``single_row``: the output head already ran on the last position only
+        (_last_position_head), so a one-row logits tensor is the final row."""
         if not isinstance(output, dict):
             return None
         if type(output) is not dict and not type(output).__module__.startswith('transformers.'):
@@ -1038,7 +1124,7 @@ class HybridExecutor:
         logits = output.get('logits')
         if (not torch.is_tensor(logits) or logits.layout != torch.strided
                 or logits.ndim != 3 or logits.shape[0] != 1
-                or logits.shape[1] <= 1 or logits.shape[2] <= 0
+                or logits.shape[1] < (1 if single_row else 2) or logits.shape[2] <= 0
                 or not logits[:, -1:, :].is_contiguous()
                 or logits.is_conj() or logits.is_neg()
                 or any(key != 'logits' and value is logits for key, value in output.items())):
@@ -1177,6 +1263,36 @@ class HybridExecutor:
         except Exception as e:
             logger.error(f"Operation execution failed: {op_name}: {e}")
             raise
+
+    def _returned_captures(self, returned, hold):
+        """Host copies of captures marked "return" (D6a), within a byte cap.
+
+        Over the cap (DJINN_V1_CAPTURE_RETURN_MAX_BYTES, default 64 MiB) no
+        value is returned and the reason is reported: the state itself stays
+        persisted and owned by the session.
+        """
+        if not returned:
+            return None, None
+        from .persistent_state_store import get_persistent_state_store
+        cap = int(os.environ.get("DJINN_V1_CAPTURE_RETURN_MAX_BYTES", 64 * 1024 * 1024))
+        store = get_persistent_state_store()
+        values, total = {}, 0
+        with self._activation_request_scope(hold):
+            for state_id, session_id in returned:
+                value = store.read(state_id=state_id, session_id=session_id)
+                total += value.numel() * value.element_size()
+                if total > cap:
+                    return None, f"returned captures exceed {cap} bytes"
+                values[state_id] = value.detach().to("cpu")
+        return values, None
+
+    @staticmethod
+    def _activation_request_scope(hold):
+        """Lend a V1 request hold to the store for this forward's hooks (step 4b)."""
+        if hold is None:
+            return contextlib.nullcontext()
+        from .persistent_state_store import get_persistent_state_store
+        return get_persistent_state_store().request_scope(hold)
 
     def _resolve_phase(self, execution_phase: Optional[str], inputs: Dict[str, Any]) -> Optional[ExecutionPhase]:
         """Resolve execution phase from explicit hint or heuristics."""

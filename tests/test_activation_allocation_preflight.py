@@ -21,8 +21,9 @@ def test_store_refusal_precedes_copy_and_preserves_authority(monkeypatch, operat
     before = store.stats()
     copies = []
     @contextmanager
-    def refuse(device, nbytes, *, phase):
-        assert nbytes == 64
+    def refuse(device, nbytes, *, phase, persistent_bytes=0):
+        # The stored copy outlives the call: priced as persistent (step 4).
+        assert (nbytes, persistent_bytes) == (0, 64)
         assert phase == "persistent_state_copy"
         raise RuntimeError("test admission refusal")
         yield
@@ -48,10 +49,11 @@ def test_capture_prices_snapshot_and_index_temporary(monkeypatch, positions, exp
     import djinn.server.activation_hooks as hooks
     model = torch.nn.Sequential(torch.nn.Identity())
     store = PersistentStateStore(device="cpu")
-    observed = []
+    observed, persisted = [], []
     @contextmanager
-    def inspect(device, nbytes, *, phase):
-        observed.append((phase, nbytes))
+    def inspect(device, nbytes, *, phase, persistent_bytes=0):
+        observed.append((phase, nbytes + persistent_bytes))
+        persisted.append(persistent_bytes)
         yield
     monkeypatch.setattr(hooks, "device_allocation_preflight", inspect)
     value = torch.arange(16.).reshape(1, 4, 4)
@@ -61,6 +63,8 @@ def test_capture_prices_snapshot_and_index_temporary(monkeypatch, positions, exp
         assert torch.equal(model(value), value)
     assert observed == [("activation_capture", expected)]
     expected_tensor = value if positions is None else value[:, positions, :]
+    # Only the snapshot is persistent; an indexed slice is transient.
+    assert persisted == [expected_tensor.numel() * expected_tensor.element_size()]
     assert torch.equal(store.read(state_id="a", session_id="s"), expected_tensor)
 
 

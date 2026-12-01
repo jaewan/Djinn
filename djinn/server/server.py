@@ -414,8 +414,30 @@ class _StepAdmission:
             setattr(self, key, value)
 
 
+def _capture_persistent_bytes(model, inputs, step_tokens, batch_size) -> int:
+    """Bytes the request's capture directives will persist (hidden-size activations)."""
+    directives = inputs.get('_activation_directives') if isinstance(inputs, dict) else None
+    captures = (directives or {}).get('capture') or [] if isinstance(directives, dict) else []
+    if not captures or not step_tokens:
+        return 0
+    config = getattr(model, 'config', None)
+    hidden = getattr(config, 'hidden_size', None)
+    try:
+        elem = next(model.parameters()).element_size()
+    except (AttributeError, StopIteration, TypeError):
+        return 0
+    if type(hidden) is not int or hidden <= 0:
+        return 0
+    total = 0
+    for item in captures:
+        positions = item.get('positions') if isinstance(item, dict) else None
+        rows = len(positions) if isinstance(positions, (list, tuple)) else step_tokens
+        total += batch_size * rows * hidden * elem
+    return total
+
+
 def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
-                         fingerprint=None, device=0) -> "_StepAdmission":
+                         fingerprint=None, device=0, last_token_only=False) -> "_StepAdmission":
     """Admission arithmetic for one model step (pure apart from floor registration).
 
     * KV: an exact replay of this request's cache updates (kv_append.growth_split):
@@ -448,14 +470,24 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
     step_kv, after = (None, None) if both is None else both
     register_floor = getattr(controller, 'register_workspace_floor', None)
     if callable(register_floor) and fingerprint is not None:
-        from .workspace_floor import eager_workspace_floor_fn
-        floor_fn = eager_workspace_floor_fn(model)
+        from .workspace_floor import workspace_floor_fn
+        floor_fn = workspace_floor_fn(model)
         if floor_fn is not None:
             register_floor(fingerprint, floor_fn)
     estimate = getattr(controller, 'workspace_estimate', None)
     required_workspace = (estimate(execution_phase, step_tokens, step_context)
                           if callable(estimate) and step_tokens
                           else controller.workspace_bytes(execution_phase))
+    # Logit rows are a property of the request, not of the shape: one row when
+    # the output head runs on the last position only, else every position.
+    from .workspace_floor import logits_bytes, sdpa_workspace_floor_fn
+    sdpa_floor = sdpa_workspace_floor_fn(model)
+    if sdpa_floor is not None and step_tokens:
+        rows = 1 if last_token_only else step_tokens
+        floor_now = sdpa_floor(step_tokens, step_context, batch_size)
+        if floor_now is not None:
+            required_workspace = max(required_workspace,
+                                     floor_now + logits_bytes(model, rows, batch_size))
     if inputs.get('_generation_params'):
         from .generation_workspace import generation_workspace_floor
         known_logits = generation_workspace_floor(model, inputs, inputs['_generation_params'])
@@ -463,10 +495,17 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
             # A request-shaped lower bound prevents obvious full-logit
             # underestimates, but cannot prove the total forward fits.
             required_workspace = max(required_workspace, known_logits)
+    # Activation captures become durable state during the forward; admit their
+    # bytes here as durable growth (never part of, or consuming, a guarantee;
+    # every guaranteed session stays covered), so a refusal happens before
+    # launch, where pressure parking can help. The capture sites draw on this
+    # admitted budget and check anything beyond it in full.
+    capture_bytes = _capture_persistent_bytes(model, inputs, step_tokens, batch_size)
     reservation_kwargs = dict(phase=execution_phase or "unknown",
                               required_bytes=required_workspace
                               + (0 if step_kv is None else step_kv.transient),
                               persistent_bytes=0 if step_kv is None else max(0, step_kv.persistent),
+                              durable_bytes=capture_bytes,
                               device=device, session_id=session_id)
     if step_kv is not None:
         # What a guaranteed session's consumption is judged on: this request's
@@ -479,6 +518,11 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
         if after is not None:
             workspace = max(estimate('decode', 1, next_context),
                             estimate('prefill', next_tokens, next_context))
+            if sdpa_floor is not None:
+                next_floor = sdpa_floor(next_tokens, next_context, batch_size)
+                if next_floor is not None:
+                    workspace = max(workspace, next_floor + logits_bytes(
+                        model, 1 if last_token_only else next_tokens, batch_size))
             reservation_kwargs['next_turn'] = (
                 workspace + after.transient, max(0, after.persistent),
                 after.transient, next_tokens + generation_steps - 1)
@@ -617,8 +661,47 @@ def _request_private_session_kv(cache_obj, lend_append: bool = True):
     return private
 
 
+def _forget_frames(exc):
+    """Drop the traceback of an exception that outlives its ``except``, and of
+    every exception reachable from it through ``__cause__`` / ``__context__``.
+
+    A refusal kept in a local (to retry, or to answer with later) references
+    its traceback, whose frames include the very frame that holds it: a cycle
+    only the cyclic GC can free, which pins everything that frame holds (the
+    request's inputs and its forward's output, i.e. a session's whole KV).
+    gap_20261201 d-gap6: five such frames pinned 5 GB while admission refused
+    for want of that memory. The refusal's data (code, sizes) is kept.
+    """
+    pending, seen = [exc], set()
+    while pending:
+        item = pending.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        item.__traceback__ = None
+        pending.extend((item.__cause__, item.__context__))
+        pending.extend(getattr(item, 'exceptions', ()) or ())     # exception groups
+    return None
+
+
+#: Stands in for a finished restore task (see _execute_model_impl).
+_RESTORE_ATTEMPTED = object()
+
+
+def _drop_probe_kv(result) -> None:
+    """Release a probe's unpublished KV copy held by the model output (step 4c)."""
+    if isinstance(result, dict) and 'past_key_values' in result:
+        result['past_key_values'] = None
+    elif hasattr(result, 'past_key_values'):
+        try:
+            result.past_key_values = None
+        except Exception:  # pragma: no cover - immutable output types
+            pass
+
+
 def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
-                     prompt_mode: str = "delta", strict_session: bool = False):
+                     prompt_mode: str = "delta", strict_session: bool = False,
+                     lend_append: bool = True):
     """Attach authoritative KV to a continuation, reconciled against its history.
 
     A tool result commonly contains several tokens and is therefore classified
@@ -675,7 +758,10 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
             return _reconcile_strict_session_prompt(inputs, kv_session, None, prompt_mode)
         return inputs, None
     try:
-        request_cache = _request_private_session_kv(cache_obj)
+        # lend_append=False (probes, step 4c): the forward gets the stock
+        # copying update, so it never claims or writes the authoritative
+        # buffers' spare capacity; admission replays that copy as transient.
+        request_cache = _request_private_session_kv(cache_obj, lend_append=lend_append)
     except (ImportError, TypeError) as exc:
         return _continuation_error(
             kv_session, "SESSION_CACHE_UNSUPPORTED", "cache_isolation_unsupported",
@@ -3797,7 +3883,20 @@ class DjinnServer:
         runtime = getattr(self, '_remote_tensor_runtime', None)
         if runtime is not None:
             self._resource_reporter.register_provider('remote_tensor', runtime.inventory)
-        return self._resource_reporter.sample(self)
+        sample = self._resource_reporter.sample(self)
+        if isinstance(sample, dict):
+            sample['pressure_park'] = self._pressure_park_report()
+        return sample
+
+    def _pressure_park_report(self) -> Dict:
+        """Pressure-park counters, why sessions were not victims, and the most
+        recent admission refusals (observability for unrelieved refusals)."""
+        from .gpu_reservation import get_gpu_reservation_controller
+        stats = getattr(self, '_pressure_park_stats', None) or {}
+        report = {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0, **stats}
+        report['skipped'] = dict(stats.get('skipped') or {})
+        report['refusals'] = get_gpu_reservation_controller().refusal_log()[-60:]
+        return report
 
     async def _handle_export_state(self, request: Dict) -> Dict:
         """Export explicit state without changing source ownership."""
@@ -4784,6 +4883,10 @@ class DjinnServer:
             request['_model_step'] = extras['model_step']
         if 'capture_attempt' in extras:
             request['_capture_attempt'] = extras['capture_attempt']
+        if extras.get('kv_probe') is True:
+            # Step 4c: a continuation on the session's stored prefix that
+            # never publishes (hooks allowed). Only a literal true marks one.
+            request['_kv_probe'] = True
         if extras.get('_worker_id') is not None:
             request['_worker_id'] = extras.get('_worker_id')
         # djinn.capture_activation / djinn.patch_activation directives. Each names
@@ -5889,6 +5992,11 @@ class DjinnServer:
                 if str(getattr(session_mgr.vmu, 'device', 'cuda:0')) == 'cpu':
                     gpu_index = -1
                 kv_manager = get_kv_session_manager()
+                if request.get('_kv_probe') and session_id not in getattr(kv_manager, '_sessions', {}):
+                    # A refused probe must not create a session or claim its owner.
+                    return self._v1_error(
+                        'PROBE_REQUIRES_SESSION_KV',
+                        'a probe continues stored session KV; this session has none')
                 kv_session = await kv_manager.get_or_create(
                     session_id, gpu_index, publication_guard=session_publication_guard)
                 if v1_hold is not None:
@@ -5902,7 +6010,8 @@ class DjinnServer:
                         if previous is not None and previous != identity:
                             return self._v1_error('KV_OWNER_MISMATCH',
                                 'session KV belongs to another model or tenant')
-                        kv_session._v1_model_owner = identity
+                        if not request.get('_kv_probe'):
+                            kv_session._v1_model_owner = identity
                 # Any continuation, not only a single-token decode. The KV
                 # BIND below was deliberately generalized to prefill-phase
                 # continuations -- "a tool result commonly contains several
@@ -5918,6 +6027,15 @@ class DjinnServer:
                 # with "no authoritative KV cache for a continuation" -- state
                 # parked and then unreachable.
                 if phase_alias in decode_phases.union(prefill_phases):
+                    if (kv_session.is_swapped and request.get('_kv_probe')
+                            and getattr(kv_session, 'park_origin', None) != 'pressure'):
+                        # Review 2 (F1): restoring here would make a parked
+                        # session resident (ticket consumed, guarantee held)
+                        # behind the client's back - even for a probe refused
+                        # later. A probe needs resident KV: COMPUTE first.
+                        return self._v1_error(
+                            'PROBE_REQUIRES_RESIDENT_KV',
+                            'a probe runs on resident session KV; send COMPUTE first')
                     if kv_session.is_swapped:
                         logger.debug(
                             "Continuation (%s): session %s KV cache swapped out; "
@@ -5979,15 +6097,39 @@ class DjinnServer:
                 except Exception as restore_exc:
                     from .gpu_reservation import GpuReservationRejected
 
-                    if isinstance(restore_exc, GpuReservationRejected):
-                        return restore_exc.response()
-                    logger.error(
-                        "[CRITICAL] Decode phase: failed to restore KV cache for session %s: %s",
-                        session_id[:12] if session_id else "unknown",
-                        restore_exc,
-                        exc_info=True,
-                    )
-                    restore_failed = True
+                    if not isinstance(restore_exc, GpuReservationRejected):
+                        logger.error(
+                            "[CRITICAL] Decode phase: failed to restore KV cache for session %s: %s",
+                            session_id[:12] if session_id else "unknown",
+                            restore_exc,
+                            exc_info=True,
+                        )
+                        restore_failed = True
+                    else:
+                        # Pressure-driven parking (design_pressure_park): park
+                        # idle resident sessions of other tenants, then retry.
+                        from .owned_phase import _capacity_refusal
+                        refusal, restored = restore_exc, False
+                        _forget_frames(refusal)
+                        while (_capacity_refusal(refusal)
+                               and await self._pressure_park(exclude_session=session_id, record=request)):
+                            try:
+                                bytes_restored = await kv_manager.restore_kv_from_host(
+                                    session_id, publication_guard=session_publication_guard)
+                                restored = True
+                                break
+                            except GpuReservationRejected as again:
+                                refusal = again
+                                _forget_frames(refusal)
+                        if not restored:
+                            return refusal.response()
+                        if bytes_restored == 0:
+                            restore_failed = True
+                finally:
+                    # The awaited task keeps its exception, whose traceback
+                    # holds this frame: drop the task (later code only asks
+                    # whether a restore was attempted).
+                    restore_task = _RESTORE_ATTEMPTED
                 if restore_failed:
                     return {
                         'status': 'error',
@@ -6007,6 +6149,11 @@ class DjinnServer:
             # concurrent publication or a close/recreated KV incarnation.
             kv_publication_identity = None
             completed_kv_state = None
+            kv_probe = bool(request.get('_kv_probe'))   # step 4c: never publishes
+            if kv_probe and (kv_manager is None or kv_session is None):
+                return self._v1_error(
+                    'PROBE_REQUIRES_SESSION_KV',
+                    'a probe continues stored session KV; this session has none')
             if kv_manager is not None and kv_session is not None:
                 kv_publication_identity = await kv_manager.capture_publication_identity(
                     session_id, publication_guard=session_publication_guard)
@@ -6049,13 +6196,26 @@ class DjinnServer:
                     'restored' if restore_task is not None
                     else 'already_resident' if kv_session.kv_cache is not None
                     else 'no_kv_state')
+                # A probe's inline patch values are hook sources, not model
+                # conditioning: set them aside for the strict prompt check and
+                # hand them back to the executor (which pops them before the
+                # model call). Publishing steps never carry them (validator).
+                probe_values = {}
+                if kv_probe and isinstance(inputs, dict):
+                    from .activation_hooks import VALUE_INPUT_PREFIX
+                    probe_values = {key: inputs[key] for key in list(inputs)
+                                    if isinstance(key, str) and key.startswith(VALUE_INPUT_PREFIX)}
+                    inputs = {k: v for k, v in inputs.items() if k not in probe_values}
                 inputs, state_error = _bind_session_kv(
                     inputs,
                     kv_session,
                     restore_attempted=restore_task is not None,
                     prompt_mode=request.get('_session_prompt', 'delta'),
                     strict_session=request_lifetime_v1_enabled(),
+                    lend_append=not kv_probe,
                 )
+                if inputs is not None and probe_values:
+                    inputs = {**inputs, **probe_values}
                 if inputs is not None:
                     # The reconciliation's own metadata must never reach the
                     # model: the forward path splats these straight into
@@ -6064,6 +6224,10 @@ class DjinnServer:
                     # aside here, where the code that needs it still can.
                     reconciliation = {key: inputs.pop(key) for key in list(inputs)
                                       if key.startswith('_djinn_')}
+                if state_error is None and kv_probe and kv_session.kv_cache is None:
+                    return self._v1_error(
+                        'PROBE_REQUIRES_SESSION_KV',
+                        'a probe continues stored session KV; this session has none')
                 if state_error is not None:
                     logger.error(
                         "[CRITICAL] Session %s has no KV cache for continuation (swapped=%s)",
@@ -6136,6 +6300,10 @@ class DjinnServer:
             if request.get('_activation_directives'):
                 inputs = dict(inputs)
                 inputs['_activation_directives'] = request['_activation_directives']
+                if v1_hold is not None:
+                    # Captures and patch reads bind to this request's lease
+                    # and epoch through the store's request scope (step 4b).
+                    inputs['_activation_request_hold'] = v1_hold
 
             # Execute via HybridExecutor
             executor = get_hybrid_executor()
@@ -6147,11 +6315,17 @@ class DjinnServer:
                 """Raised inside _run_forward when free HBM is below the
                 safety margin -- see the note at _run_forward for why this
                 check must live INSIDE the GPU execution lock."""
-                def __init__(self, response: Dict):
+                def __init__(self, response: Dict, before_launch: bool = False):
                     self.response = response
+                    # True only when refused at admission, before any GPU work
+                    # of this attempt (pressure parking may then retry it).
+                    self.before_launch = before_launch
+
+            launch_state = {'started': False}
 
             async def _run_forward():
                 nonlocal completed_kv_state, provisional_controller, provisional_step
+                launch_state['started'] = False
                 cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
                 if cohort is not None:
                     return cohort
@@ -6189,8 +6363,21 @@ class DjinnServer:
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
                         from .kv_append import kv_tokens as _kv_tokens
+                        from .hybrid_executor import last_position_head_enabled
+                        last_token_only = (request.get('_logits_reduction') == 'last_token'
+                                           and last_position_head_enabled()
+                                           and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
                         plan = _plan_step_admission(controller, model, inputs, session_id,
-                                                    execution_phase, fingerprint, gpu_index)
+                                                    'probe' if kv_probe else execution_phase,
+                                                    fingerprint, gpu_index,
+                                                    last_token_only=last_token_only)
+                        # Never trust a client-supplied budget (review: an input key).
+                        inputs.pop('_activation_capture_budget', None)
+                        budget = plan.reservation_kwargs.get('durable_bytes', 0)
+                        if budget:
+                            # The step's admission covered this many capture bytes
+                            # as durable growth; capture sites draw on it.
+                            inputs['_activation_capture_budget'] = int(budget)
                         step_tokens, step_context = plan.step_tokens, plan.step_context
                         step_kv, next_tokens = plan.step_kv, plan.next_tokens
                         batch_size = plan.batch_size
@@ -6203,6 +6390,7 @@ class DjinnServer:
                         reservation_kwargs = plan.reservation_kwargs
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
                                 controller.reservation(**reservation_kwargs):
+                            launch_state['started'] = True
                             result, measured = await executor.execute_with_lazy_outputs(
                                 model=model,
                                 inputs=inputs,
@@ -6223,6 +6411,10 @@ class DjinnServer:
                                          if getattr(measured, '_allocator_telemetry_valid', False)
                                          else None)
                         observe_shape = getattr(controller, 'observe_workspace_shape', None)
+                        # Probes learn under their own phase key ('probe'): their
+                        # peak (captures, the prefix copy) neither raises nor
+                        # inherits what publishing steps reserve.
+                        learn_phase = 'probe' if kv_probe else execution_phase
                         if callable(observe_shape) and step_tokens:
                             # Admission reserves learned workspace plus this
                             # step's forecast KV allocation (persistent). Learn
@@ -6234,19 +6426,19 @@ class DjinnServer:
                             # a regrow in a later generation forward may not be
                             # live at the measured peak, and subtracting it could
                             # learn too little workspace for this shape.
-                            observe_shape(execution_phase, step_tokens, step_context,
+                            observe_shape(learn_phase, step_tokens, step_context,
                                           _workspace_from_peak(
                                               measured_peak,
                                               None if step_kv is None else step_kv.first))
                         else:
                             if measured_peak is not None:
-                                controller.observe_workspace(execution_phase, measured_peak)
+                                controller.observe_workspace(learn_phase, measured_peak)
                         # Only the audited native producer can issue this
                         # metadata-publication capability. Cohort/custom paths
                         # retain the joined transfer fallback for now.
                         if (type(executor) is HybridExecutor
                                 and kv_publication_identity is not None
-                                and measured.success):
+                                and measured.success and not kv_probe):
                             produced_kv = self._extract_past_key_values(result)
                             vmu_overlap = state_overlaps_vmu(produced_kv, executor.vmu)
                             if vmu_overlap is True:
@@ -6266,7 +6458,7 @@ class DjinnServer:
                                     kv_publication_identity, produced_kv,
                                     owner=result, completion=proof, vmu=executor.vmu)
                         begin_step = getattr(controller, 'begin_session_step', None)
-                        if (callable(begin_step) and session_id and kv_manager
+                        if (callable(begin_step) and session_id and kv_manager and not kv_probe
                                 and phase_alias in prefill_phases.union(decode_phases)
                                 and getattr(measured, 'success', True)):
                             produced_kv = self._extract_past_key_values(result)
@@ -6289,22 +6481,58 @@ class DjinnServer:
                                     generation_steps=plan.generation_steps)
                         return result, measured
                 except GpuReservationRejected as rejection:
-                    raise _HbmSafetyRejection(rejection.response()) from rejection
+                    raise _HbmSafetyRejection(
+                        rejection.response(),
+                        before_launch=not launch_state['started']) from rejection
 
             # One guard is the admission queue for every GPU-bearing phase.
             # A separate prefill semaphore would be redundant and its private
             # ``_value`` was not a stable or authoritative safety signal.
             try:
                 execution_result, execution_metrics = await _run_forward()
+                if kv_probe:
+                    # Review 2 (F1): the probe's (prefix + new) KV copy is never
+                    # published; drop it now instead of at request exit, so it
+                    # does not hold GPU memory the ledger no longer accounts for.
+                    _drop_probe_kv(execution_result)
             except _HbmSafetyRejection as _rej:
-                return _rej.response
+                # Pressure-driven parking (design_pressure_park): the refusal
+                # happened before any GPU work; park idle resident sessions of
+                # other tenants (LRU, exact IO_WAIT transition) and retry.
+                from .owned_phase import _capacity_refusal
+                refusal, admitted = _rej, False
+
+                def retriable(rejection):
+                    # Only a capacity refusal at admission, before this attempt's
+                    # GPU work (a refusal from inside the forward, e.g. a capture's
+                    # own check, is final). Its frames hold nothing worth keeping;
+                    # drop them (also for a final refusal, which is answered from
+                    # this frame) so neither pins memory.
+                    ok = rejection.before_launch and _capacity_refusal(rejection.__cause__)
+                    _forget_frames(rejection)
+                    return ok
+                while (retriable(refusal)
+                       and await self._pressure_park(exclude_session=session_id, record=request)):
+                    try:
+                        execution_result, execution_metrics = await _run_forward()
+                        if kv_probe:
+                            _drop_probe_kv(execution_result)
+                        admitted = True
+                        break
+                    except _HbmSafetyRejection as again:
+                        refusal = again
+                if not admitted:
+                    return refusal.response
             except StatePublicationConflict as exc:
                 return self._v1_error('KV_PUBLICATION_REFUSED', str(exc))
 
             with session_publication_guard():
                 pass  # Also covers outputs without an extracted KV cache.
 
-            if kv_manager and phase_alias in prefill_phases.union(decode_phases):
+            # Step 4c (I9): a probe's candidate KV is never installed; it is
+            # dropped with the request, and the session keeps its cache,
+            # history, version and retained charge.
+            if kv_manager and phase_alias in prefill_phases.union(decode_phases) and not kv_probe:
                 kv_cache = self._extract_past_key_values(execution_result)
                 if kv_cache is not None:
                     try:
@@ -6383,7 +6611,8 @@ class DjinnServer:
             # ✅ CRITICAL FIX: Register activity REGARDLESS of KV extraction success
             # Activity tracking (idle detection) is orthogonal to KV caching
             # Sessions must be registered even if KV extraction failed
-            if activity_tracker_temp and session_id_from_client and execution_phase:
+            if (activity_tracker_temp and session_id_from_client and execution_phase
+                    and not request.get('_kv_probe')):   # a probe is not tenant activity
                 try:
                     # record_operation auto-registers first-seen sessions (inline,
                     # under its own lock), so an explicit register_session is redundant.
@@ -6439,6 +6668,8 @@ class DjinnServer:
                 # Sum of disjoint scheduler and forward-GPU admission waits.
                 # Excludes ingress, restore and response publication/transport.
                 'queue_latency_ms': queue_latency_ms,
+                # Sessions of other tenants this request parked to fit (design_pressure_park P5).
+                'pressure_parked': list(request.get('_pressure_parked') or []),
                 'scheduler_queue_latency_ms': request.get('_scheduler_queue_latency_ms', 0.0),
                 'gpu_guard_queue_latency_ms': request.get('_gpu_guard_queue_latency_ms', 0.0),
                 'memory_peak_mb': getattr(execution_metrics, 'memory_peak_mb', 0.0),
@@ -6466,6 +6697,14 @@ class DjinnServer:
             )
             if activation_captures:
                 response_metrics['activation_captures'] = activation_captures
+            # D6a: values of captures the client marked "return" travel as extra
+            # tensors keyed "activation:<state_id>" next to the model output
+            # ("output"); only when asked, so other responses keep their shape.
+            result_payload = self._attach_returned_activations(
+                result_payload, getattr(execution_metrics, 'activation_values', None))
+            omitted = getattr(execution_metrics, 'activation_values_omitted', None)
+            if omitted:
+                response_metrics['activation_values_omitted'] = omitted
             continuation_result = getattr(execution_metrics, 'continuation', None)
             if continuation_result is not None:
                 response_metrics['continuation'] = continuation_result
@@ -6502,6 +6741,12 @@ class DjinnServer:
             from djinn.backend.runtime.host_memory import HostMemoryRejected
             if isinstance(e, HostMemoryRejected):
                 return self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(e))
+            from .activation_hooks import ActivationDirectiveError
+            if isinstance(e, ActivationDirectiveError):
+                # Review 2 (F1): a directive the model cannot satisfy (unknown
+                # module, shape/dtype mismatch, missing value) is a typed
+                # refusal of this request; nothing it captured was published.
+                return {'status': 'error', 'code': 'ACTIVATION_DIRECTIVE_INVALID', 'message': str(e)}
             logger.error(f"Model execution failed: {e}")
             import traceback
             logger.error(f"Traceback:\n{traceback.format_exc()}")
@@ -6537,6 +6782,16 @@ class DjinnServer:
                 except Exception as cleanup_exc:
                     logger.warning(f"Failed to finalize session {session_id}: {cleanup_exc}")
     
+    @staticmethod
+    def _attach_returned_activations(payload, returned):
+        """D6a: returned captures as "activation:<state_id>" tensors beside "output"."""
+        if not returned:
+            return payload
+        merged = dict(payload) if isinstance(payload, dict) else {'output': payload}
+        for state_id, value in returned.items():
+            merged[f'activation:{state_id}'] = value
+        return merged
+
     def _describe_result_payload(self, result, payload):
         """Describe what the sanitized payload represents.
 
@@ -6991,9 +7246,17 @@ class DjinnServer:
                     'REQUEST_LIFETIME_UNSUPPORTED',
                     'V1 continuation supports non-generation forward/capture/resume only')
             request['_continuation'] = continuation
+        directives = request.get('_activation_directives')
+        if directives is not None:
+            error = self._v1_activation_directive_error(request, directives, session_id)
+            if error is not None:
+                return None, None, self._v1_error('REQUEST_LIFETIME_UNSUPPORTED', error)
+        if request.get('_kv_probe'):
+            error = self._v1_probe_error(request)
+            if error is not None:
+                return None, None, self._v1_error('REQUEST_LIFETIME_UNSUPPORTED', error)
         unsupported = (
             request.get('_stage') is not None
-            or request.get('_activation_directives') is not None
             or request.get('breakpoint_layer_index') is not None
         )
         if unsupported:
@@ -7002,6 +7265,149 @@ class DjinnServer:
                 'V1 supports forward/generation, semantic KV and bounded continuation')
         request['session_id'] = request['_session_id'] = session_id
         return session_id, epoch, None
+
+    def _v1_activation_directive_error(self, request: Dict, directives, session_id):
+        """Why V1 refuses these activation directives, or None (step 4b).
+
+        Allowed only with the profile's opt-in, only for this request's own
+        session, and not combined with generation, semantic KV phases or a
+        continuation. Store operations then run under the request hold
+        (request_scope), so captures bind to its lease and epoch.
+        """
+        if not self._route_profile().v1_activation_directives:
+            return 'V1 supports forward/generation, semantic KV and bounded continuation'
+        if not isinstance(directives, dict) or set(directives) - {'capture', 'patch'}:
+            return 'activation directives must be a mapping of capture/patch lists'
+        items = []
+        for group in ('capture', 'patch'):
+            listed = directives.get(group) or []
+            if not isinstance(listed, list):
+                return 'activation directives must supply lists for capture and patch'
+            items.extend(listed)
+        if not items:
+            return 'activation directives are empty'
+        if any(not isinstance(item, dict) or item.get('session_id') != session_id for item in items):
+            return 'activation directives must name this request\'s own session'
+        for item in directives.get('patch') or []:
+            if (item.get('state_id') is None) == (item.get('value') is None):
+                return 'a patch directive names exactly one of state_id or an inline value'
+            if item.get('value') is not None and not isinstance(item['value'], str):
+                return 'an inline patch value is named by a string'
+        for item in directives.get('capture') or []:
+            if not isinstance(item.get('return', False), bool):
+                return 'capture "return" must be a boolean'
+        phase = (request.get('_execution_phase') or '').strip().lower()
+        # A hooked forward must never become session state: semantic phases
+        # are allowed only on a probe (step 4c), which never publishes.
+        semantic = {'decode', 'llm_decode'} if request.get('_kv_probe') else {
+            'prefill', 'decode', 'llm_prefill', 'llm_decode'}
+        if (request.get('_continuation') is not None or request.get('_generation_params')
+                or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')
+                or phase in semantic):
+            return 'V1 activation directives support plain forwards and probes only'
+        return None
+
+    async def _pressure_park(self, *, exclude_session, record=None):
+        """Park one idle resident session of another tenant to relieve memory pressure.
+
+        design_pressure_park_20261201: least recently used first; only an
+        ACTIVE, protected, quiescent V1 session with resident KV is eligible;
+        the park is the owned IO_WAIT transition itself (exact, lease-bound).
+        Returns the parked session id, or None when nothing eligible remains or
+        this request already parked DJINN_PRESSURE_PARK_MAX sessions.
+        """
+        if os.environ.get('DJINN_PRESSURE_PARK', '1') != '1':
+            return None
+        limit = int(os.environ.get('DJINN_PRESSURE_PARK_MAX', '4'))
+        parked = record.setdefault('_pressure_parked', []) if isinstance(record, dict) else []
+        if len(parked) >= limit:
+            return None
+        from .multi_tenant.kv_session_manager import get_kv_session_manager
+        from .owned_phase import handle_owned_phase
+        from .session_manager import SessionState
+        kv, manager = get_kv_session_manager(), get_session_manager()   # module-level binding
+        sessions = getattr(kv, '_sessions', {}) or {}
+        def resident(sess):
+            # Resident and not being parked (a client's background park keeps
+            # kv_cache set until it commits).
+            return (getattr(sess, 'kv_cache', None) is not None and not getattr(sess, 'is_swapped', False)
+                    and getattr(sess, 'background_park', None) is None)
+        candidates = sorted(
+            (getattr(sess, 'last_access', 0.0), sid) for sid, sess in list(sessions.items())
+            if sid != exclude_session and sid not in parked and resident(sess))
+        stats = self.__dict__.setdefault('_pressure_park_stats',
+                                         {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
+        skipped = stats.setdefault('skipped', {})
+
+        def skip(reason):
+            skipped[reason] = skipped.get(reason, 0) + 1
+        # Why other resident sessions were not victims (observability only).
+        # Counted per victim search, not per distinct session: a session that
+        # stays busy is counted again by every search, and sessions after the
+        # chosen victim in LRU order are not inspected.
+        for sid, sess in list(sessions.items()):
+            if (sid != exclude_session and sid not in parked and getattr(sess, 'kv_cache', None) is not None
+                    and not getattr(sess, 'is_swapped', False)
+                    and getattr(sess, 'background_park', None) is not None):
+                skip('background_park')
+        for _last, sid in candidates:
+            if sessions.get(sid) is None or not resident(sessions[sid]):
+                continue          # the candidate list is a snapshot; re-check before acting
+            with manager.lock:
+                lease = manager.sessions.get(sid)
+                reason = ('lease_inactive' if lease is None or lease.state is not SessionState.ACTIVE
+                          else 'unprotected' if not lease.protected_v1
+                          else 'request_in_flight' if any(not hold.released for hold in lease.request_holds.values())
+                          else 'borrows_or_obligations' if lease.resource_borrows or lease.terminal_obligations
+                          else None)
+                if reason is not None:
+                    skip(reason)
+                    continue
+                epoch = lease.epoch
+            result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'})
+            moved = int((result or {}).get('kv_bytes') or 0) if isinstance(result, dict) else 0
+            if (not isinstance(result, dict) or result.get('status') != 'ok'
+                    or result.get('kv_action') != 'evicted' or moved <= 0):
+                # Not a park this request caused (already parked by its client,
+                # refused, partial): neither counted nor labelled 'pressure'.
+                stats['failed'] += 1
+                continue
+            session = sessions.get(sid)
+            if session is not None:
+                session.park_origin = 'pressure'
+            stats['parks'] += 1
+            stats['bytes'] += moved
+            parked.append(sid)
+            logger.info("Pressure park: %s (for %s)", sid[:12], str(exclude_session)[:12])
+            return sid
+        stats['unrelieved'] += 1          # a refusal nothing more could be parked for
+        return None
+
+    def _v1_probe_error(self, request: Dict):
+        """Why V1 refuses this probe, or None (step 4c).
+
+        A probe continues the session's stored prefix with new tokens and
+        never publishes: it is not a model step (nothing to replay), carries
+        no generation or continuation, and sends a delta prompt.
+        """
+        if not self._route_profile().v1_activation_directives:
+            return 'V1 probes need the activation-directive opt-in'
+        phase = (request.get('_execution_phase') or '').strip().lower()
+        if phase not in {'prefill', 'llm_prefill'}:
+            return 'a V1 probe is a prefill-phase continuation'
+        if (request.get('_continuation') is not None or request.get('_generation_params')
+                or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')):
+            return 'a V1 probe carries no generation or continuation'
+        if '_model_step' in request or '_capture_attempt' in request:
+            return 'a V1 probe is not a model step: it publishes nothing to replay'
+        if request.get('_session_prompt') not in (None, 'delta'):
+            return 'a V1 probe sends new tokens only (delta prompt)'
+        if request.get('_session_finalize') or request.get('_async_mode'):
+            # Red team R1: finalize closed the session even when the probe was
+            # refused (bypassing the model-step protocol and the owner check);
+            # async replay would return a retained result instead of rerunning.
+            return 'a V1 probe cannot close its session or run asynchronously'
+        return None
 
     def _v1_deadline(self, request: Dict) -> float:
         default_ms = int(os.environ.get(
@@ -7242,7 +7648,7 @@ class DjinnServer:
         if (getattr(profile, 'name', None) == 'model-v1'
                 and os.environ.get('DJINN_MODEL_STEP_REQUIRED', '1') == '1'
                 and phase in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}
-                and '_model_step' not in request):
+                and '_model_step' not in request and not request.get('_kv_probe')):
             return self._v1_error('MODEL_STEP_REQUIRED',
                 'semantic KV requires the negotiated model-step client')
         step_identity = None
@@ -7271,9 +7677,16 @@ class DjinnServer:
             try:
                 step_identity = ModelStepIdentity.parse(
                     request['_model_step'], session_id, epoch, reporter.process_epoch)
-                disposition, prior = self._model_step_ledger().inspect(step_identity, step_digest)
             except ModelStepError as exc:
                 return self._v1_error(exc.code, str(exc))
+            try:
+                disposition, prior = self._model_step_ledger().inspect(step_identity, step_digest)
+            except ModelStepError as exc:
+                # Say whether this attempt provably never ran, and the session's
+                # state, so a refused writer is not left with an unresolvable step.
+                result = self._v1_error(exc.code, str(exc))
+                result['metrics'] = self._model_step_ledger().refusal_metrics(step_identity, exc.code)
+                return result
             if disposition == 'pending':
                 return self._v1_error('MODEL_STEP_PENDING', 'the original attempt is still running')
             if disposition == 'expired':
@@ -7380,9 +7793,12 @@ class DjinnServer:
             deadline = self._v1_deadline(request)
             hold = get_session_manager().admit_request(
                 session_id, epoch, logical_id, deadline,
-                **({'model_step': True} if step_identity is not None else {}))
+                **({'model_step': True} if step_identity is not None else
+                   {'probe': True} if request.get('_kv_probe') else {}))
         except Exception as exc:
-            code = 'STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError' else 'REQUEST_ADMISSION_REFUSED'
+            code = ('STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError'
+                    else 'PROBE_REQUIRES_SESSION_KV' if str(exc) == 'PROBE_REQUIRES_SESSION_KV'
+                    else 'REQUEST_ADMISSION_REFUSED')
             return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
         record = _V1RequestRecord(key=key, hold=hold)
         request['_v1_record_key'] = key

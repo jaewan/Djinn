@@ -9,6 +9,9 @@ actual free bytes; reserved-minus-allocated is not guaranteed reusable capacity.
 
 from __future__ import annotations
 
+import collections
+import contextlib
+import contextvars
 import os
 import threading
 from contextlib import contextmanager
@@ -183,12 +186,19 @@ class GpuReservationController:
         self._interval_rejected = 0
         self._cache_reclaim_attempts = 0
         self._cache_reclaim_errors = 0
+        self._cache_reclaim_skipped = 0
+        # Why recent admissions were refused (bounded; observability only).
+        self._refusal_log = collections.deque(maxlen=200)
 
     @staticmethod
     def normalize_phase(phase: Optional[str]) -> str:
         value = (phase or "unknown").lower()
         if value in {"prefill", "llm_prefill"}:
             return "prefill"
+        if value == "probe":
+            # Step 4c probes learn their own workspace: a short hooked step on a
+            # long context must neither inherit nor raise a prefill's peak.
+            return "probe"
         if value in {"decode", "llm_decode", "restore", "compute"}:
             return "decode" if value != "restore" else "restore"
         return "unknown"
@@ -577,6 +587,7 @@ class GpuReservationController:
         next_turn: Optional[tuple] = None,
         require_next: bool = False,
         step_shape: Optional[tuple] = None,
+        durable_bytes: int = 0,
     ) -> Iterator[ReservationSample]:
         """Admit an operation needing ``required_bytes`` transient plus
         ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
@@ -599,8 +610,12 @@ class GpuReservationController:
         if required_bytes is None:
             required_bytes = self.workspace_bytes(phase)
         persistent = max(0, int(persistent_bytes))
+        # Durable growth (activation captures): stays allocated, is never part
+        # of a session's next-turn guarantee and never consumes one; it must
+        # leave EVERY guaranteed session covered, the requester's own included.
+        durable = max(0, int(durable_bytes))
         transient = max(0, int(required_bytes))
-        required = transient + persistent
+        required = transient + persistent + durable
         if next_turn is None and own_turn_workspace:
             next_turn, require_next = (int(own_turn_workspace), 0), True
         # The caller holds the GPU guard: no other step is in flight, so queued
@@ -654,12 +669,50 @@ class GpuReservationController:
 
         free_bytes, _ = torch.cuda.mem_get_info(device)
 
+        need_all = None
+        if durable:
+            all_t, all_g = self._ledger()
+            need_all = all_t + all_g
+
         def insufficient(free):
             return (required + self.safety_margin_bytes > int(free)
                     or (need_after is not None
-                        and int(free) - persistent - self.safety_margin_bytes < need_after))
+                        and int(free) - persistent - durable - self.safety_margin_bytes < need_after)
+                    or (need_all is not None
+                        and int(free) - persistent - durable - self.safety_margin_bytes < need_all))
 
+        def flush_could_help(free):
+            # A flush returns at most the allocator's cached-but-unused bytes.
+            # Used only as an upper bound to skip a flush that cannot make the
+            # request fit (it synchronizes the device and drops the cached
+            # forward workspace before a certain refusal); admission itself
+            # still counts observed driver bytes only. Unobservable -> flush.
+            try:
+                if not torch.cuda.is_initialized():
+                    return True
+                cached = int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
+            except Exception:
+                return True
+            return not insufficient(int(free) + max(0, cached))
+
+        refusal = None
         if insufficient(free_bytes):
+            # Built only on the refusal path: the admitted fast path is unchanged.
+            refusal = {"phase": phase, "required": int(required), "persistent": int(persistent),
+                       "durable": int(durable), "need_after": need_after, "need_all": need_all,
+                       "free_before": int(free_bytes), "cached_before": None, "flushed": False}
+            try:
+                refusal["cached_before"] = (int(torch.cuda.memory_reserved(device))
+                                            - int(torch.cuda.memory_allocated(device)))
+            except Exception:
+                pass
+        if insufficient(free_bytes) and not flush_could_help(free_bytes):
+            # Still one reclaim attempt per short admission (evaluation audits
+            # count attempts per refusal); the skipped subset is counted apart.
+            with self._lock:
+                self._cache_reclaim_attempts += 1
+                self._cache_reclaim_skipped += 1
+        elif insufficient(free_bytes):
             # The live state may have been parked into PyTorch's unused cache.
             # Do not flush on ordinary requests and do not count fragmented,
             # graph-private or pending-stream blocks as available optimistically.
@@ -669,6 +722,7 @@ class GpuReservationController:
                 with torch.cuda.device(device):
                     torch.cuda.empty_cache()
                 free_bytes, _ = torch.cuda.mem_get_info(device)
+                refusal["flushed"] = True
             except Exception:
                 with self._lock:
                     self._cache_reclaim_errors += 1
@@ -682,6 +736,9 @@ class GpuReservationController:
         with self._lock:
             self._last_sample = sample
             if insufficient(free_bytes):
+                if refusal is not None:
+                    refusal.update(free_after=int(free_bytes), safety_margin=self.safety_margin_bytes)
+                    self._refusal_log.append(refusal)
                 self._rejected += 1
                 self._interval_rejected += 1
                 raise GpuReservationRejected(
@@ -788,6 +845,11 @@ class GpuReservationController:
             self._interval_telemetry_errors = 0
             return result
 
+    def refusal_log(self) -> list:
+        """The most recent refusals (oldest first) with what admission saw."""
+        with self._lock:
+            return [dict(entry) for entry in getattr(self, "_refusal_log", ())]
+
     def stats(self) -> Dict[str, object]:
         with self._lock:
             last = self._last_sample
@@ -805,6 +867,7 @@ class GpuReservationController:
                 "telemetry_errors": self._telemetry_errors,
                 "cache_reclaim_attempts": self._cache_reclaim_attempts,
                 "cache_reclaim_errors": self._cache_reclaim_errors,
+                "cache_reclaim_skipped": self._cache_reclaim_skipped,
                 "last_sample": (
                     {
                         "phase": last.phase,
@@ -836,9 +899,34 @@ def reset_gpu_reservation_controller_for_tests() -> None:
         _controller = None
 
 
+_PERSISTENT_ADMITTED = contextvars.ContextVar("djinn_persistent_admitted", default=False)
+
+
+@contextlib.contextmanager
+def persistent_growth_admitted():
+    """Scope in which persistent growth was already admitted by the enclosing step.
+
+    The V1 step admission counts the request's capture bytes as persistent
+    growth (consuming the session's own guarantee). Allocation-site checks
+    inside the scope then check the allocation physically only, instead of
+    re-admitting it without the session against memory the step itself uses.
+    """
+    token = _PERSISTENT_ADMITTED.set(True)
+    try:
+        yield
+    finally:
+        _PERSISTENT_ADMITTED.reset(token)
+
+
 @contextmanager
-def device_allocation_preflight(device, nbytes: int, *, phase: str):
+def device_allocation_preflight(device, nbytes: int, *, phase: str, persistent_bytes: int = 0):
     """Check one known additional allocation at its allocation site.
+
+    ``nbytes`` is transient (freed when the operation ends); ``persistent_bytes``
+    stay allocated afterwards (persisted state, activation captures). Persistent
+    bytes are admitted like any persistent growth: they must fit physically AND
+    leave every guaranteed session's next turn covered (I3), so a tensor-level
+    tenant's captures cannot consume an agent's guaranteed headroom.
 
     CPU composition stays CUDA-free. On the served CUDA path the enclosing
     execution/phase guard supplies serialization; this helper is not a new lock
@@ -852,7 +940,10 @@ def device_allocation_preflight(device, nbytes: int, *, phase: str):
     if not torch.cuda.is_available():
         raise RuntimeError(f"cannot allocate on unavailable {device}")
     index = device.index if device.index is not None else torch.cuda.current_device()
+    if _PERSISTENT_ADMITTED.get():
+        nbytes, persistent_bytes = int(nbytes) + max(0, int(persistent_bytes)), 0
     with get_gpu_reservation_controller().reservation(
-        phase=phase, required_bytes=nbytes, device=index
+        phase=phase, required_bytes=nbytes, device=index,
+        persistent_bytes=max(0, int(persistent_bytes)),
     ):
         yield

@@ -90,6 +90,19 @@ class ModelStepSession:
     current: Optional[ModelStepRecord] = None
 
 
+#: Admission refusals that prove this exact attempt never ran and cannot run
+#: later. Sessions are never dropped from the ledger, ``state.sequence`` only
+#: grows within an incarnation, and ``begin`` installs only ``state.sequence + 1``
+#: (or sequence 1 of a newer incarnation), so a sequence names at most one
+#: installed attempt per incarnation. An identical copy admitted earlier would
+#: meet the same refusal in ``begin``. Not STALE or SESSION_RETIRED: there the
+#: client's own earlier attempt may have committed. Not CAPACITY: record
+#: capacity shrinks when replies retire, so an identical copy waiting between
+#: ``inspect`` and ``begin`` can still be installed (red team, 1 Dec 2026).
+NEVER_EXECUTED = frozenset({"MODEL_STEP_ID_CONFLICT", "MODEL_STEP_SEQUENCE", "MODEL_STEP_BUSY",
+                            "MODEL_STEP_VERSION_CONFLICT"})
+
+
 class ModelStepLedger:
     """One latest attempt per session, with monotone attempt/version fences.
 
@@ -141,6 +154,28 @@ class ModelStepLedger:
                 raise ModelStepError("MODEL_STEP_VERSION_CONFLICT", "expected KV version is stale")
             self._check_record_capacity(record)
             return "new", record
+
+    def refusal_metrics(self, identity: ModelStepIdentity, code: str) -> dict:
+        """Metrics for an ``inspect`` refusal of ``identity``.
+
+        Only for refusals raised by ``inspect`` before admission: ``begin``'s
+        "changed during admission" refusal can coincide with this very payload
+        being installed by an earlier copy, so it claims nothing.
+        """
+        metrics = {}
+        if code in NEVER_EXECUTED:
+            metrics["model_step"] = {
+                "worker_epoch": identity.worker_epoch, "sequence": identity.sequence,
+                "base_version": identity.base_version, "version": identity.base_version,
+                "effect": "not_committed"}
+        with self._lock:
+            state = self._sessions.get(identity.session_id)
+            if state is not None and state.epoch == identity.session_epoch:
+                metrics["model_step_state"] = {
+                    "worker_epoch": identity.worker_epoch, "session_id": identity.session_id,
+                    "session_epoch": identity.session_epoch,
+                    "sequence": state.sequence, "version": state.version}
+        return metrics
 
     def _check_record_capacity(self, previous):
         # A reply still being sent cannot be reclaimed merely because its

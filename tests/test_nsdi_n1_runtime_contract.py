@@ -264,14 +264,14 @@ async def test_phase_ack_waits_for_legacy_kv_transition(monkeypatch):
             pass
 
     class KV:
-        async def park_kv_to_host(self, _session_id):
+        async def park_kv_to_host(self, _session_id, publication_guard=None):
             from djinn.server.multi_tenant.kv_session_manager import KVPlacementResult
             events.append('evict-start')
             await __import__('asyncio').sleep(0)
             events.append('evict-complete')
             return KVPlacementResult('moved', moved_bytes=128)
 
-        async def restore_kv_from_host(self, _session_id):
+        async def restore_kv_from_host(self, _session_id, publication_guard=None):
             events.append('restore-start')
             await __import__('asyncio').sleep(0)
             events.append('restore-complete')
@@ -306,7 +306,7 @@ async def test_compute_restore_rejection_is_typed_and_not_acknowledged(monkeypat
             pass
 
     class KV:
-        async def restore_kv_from_host(self, _session_id):
+        async def restore_kv_from_host(self, _session_id, publication_guard=None):
             raise GpuReservationRejected(
                 phase="restore",
                 required_bytes=200,
@@ -339,7 +339,7 @@ async def test_persistent_restore_is_reserved_before_copy(monkeypatch):
             pass
 
     class KV:
-        async def restore_kv_from_host(self, _session_id):
+        async def restore_kv_from_host(self, _session_id, publication_guard=None):
             raise AssertionError('KV restore must not run after persistent rejection')
 
     class RejectingController:

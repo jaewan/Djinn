@@ -212,3 +212,32 @@ def test_empty_and_cpu_region_do_not_query_cuda(monkeypatch):
         with controller.reservation(phase='cpu', required_bytes=100):
             pass
     assert controller.stats()['telemetry_errors'] == 0
+
+
+def test_a_refusal_records_why_and_an_admission_records_nothing(monkeypatch):
+    """Observability for refusals pressure parking could not relieve (pp-diag)."""
+    from contextlib import nullcontext
+    import djinn.server.gpu_reservation as reservation_module
+    cuda = reservation_module.torch.cuda
+    monkeypatch.setattr(cuda, "is_available", lambda: True)
+    monkeypatch.setattr(cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(cuda, "mem_get_info", lambda _device: (300, 1000))
+    monkeypatch.setattr(cuda, "memory_reserved", lambda _device: 80)
+    monkeypatch.setattr(cuda, "memory_allocated", lambda _device: 30)
+    monkeypatch.setattr(cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(cuda, "device", lambda _device: nullcontext())
+    controller = GpuReservationController(safety_margin_bytes=100)
+    with controller.reservation(phase="decode", required_bytes=150):
+        pass
+    assert controller.refusal_log() == []
+    for _ in range(205):
+        with pytest.raises(GpuReservationRejected):
+            with controller.reservation(phase="restore", required_bytes=201):
+                pass
+    log = controller.refusal_log()
+    assert len(log) == 200                                  # bounded
+    assert log[-1] == {"phase": "restore", "required": 201, "persistent": 0, "durable": 0,
+                       "need_after": None, "need_all": None, "free_before": 300,
+                       "cached_before": 50, "flushed": True, "free_after": 300,
+                       "safety_margin": 100}
+    assert controller.stats()["rejected"] == 205

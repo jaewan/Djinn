@@ -161,7 +161,9 @@ class DjinnModelWrapper(nn.Module):
         from .activation_patch import (
             DIRECTIVES_HINT_KEY,
             pending_directives,
+            pending_values,
             settle_captures,
+            settle_returned_values,
         )
         from .response_contract import (
             CONTRACT_HINT_KEY,
@@ -177,6 +179,8 @@ class DjinnModelWrapper(nn.Module):
         hints = {}
         if directives:
             hints[DIRECTIVES_HINT_KEY] = directives
+            # Inline patch sources ride as extra request tensors (D6b).
+            inputs_dict.update(pending_values())
         if reduction:
             hints[CONTRACT_HINT_KEY] = reduction
 
@@ -232,6 +236,9 @@ class DjinnModelWrapper(nn.Module):
             # Turn the worker's capture reports into handles before returning, so
             # capture.handle is usable as soon as the forward call returns.
             settle_captures(metrics)
+            # Returned capture values (D6a) are split off before the output is
+            # restored, so the caller sees the model output as usual.
+            result = settle_returned_values(result, metrics)
         return _restore_structured_output(result, metrics)
 
     def generate(self, *args, **kwargs):

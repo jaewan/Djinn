@@ -242,6 +242,10 @@ class ModelExecutionSerializer:
             extras['model_step'] = metadata['model_step']
         if 'capture_attempt' in metadata:
             extras['capture_attempt'] = metadata['capture_attempt']
+        # Step 4c probe mark. Same allowlist hazard: dropped here, a hooked
+        # probe reaches the server as a hooked publishing step and is refused.
+        if 'kv_probe' in metadata:
+            extras['kv_probe'] = metadata['kv_probe']
         # Presence matters for the strict model contract: null is invalid and
         # an internal spelling must be rejected, not silently treated as delta.
         for key in ('session_prompt', '_session_prompt', 'execution_phase', '_execution_phase', '_worker_id'):

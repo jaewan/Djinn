@@ -14,6 +14,14 @@ _T = TypeVar("_T")
 async def run_owned_thread(function: Callable[..., _T], /, *args, **kwargs):
     """Return ``(result, deferred_cancellation)`` after the thread has finished.
 
+    Runs on the loop's default executor; see run_owned_thread_in.
+    """
+    return await run_owned_thread_in(None, function, *args, **kwargs)
+
+
+async def run_owned_thread_in(executor, function: Callable[..., _T], /, *args, **kwargs):
+    """run_owned_thread on a given executor (None: the loop's default).
+
     Unlike a bare ``to_thread`` await, caller cancellation cannot abandon this
     operation. The caller must publish/rollback its result under its existing
     exclusion and then re-raise the returned cancellation, without another await
@@ -22,7 +30,7 @@ async def run_owned_thread(function: Callable[..., _T], /, *args, **kwargs):
     """
     call = partial(function, *args, **kwargs)
     future = asyncio.get_running_loop().run_in_executor(
-        None, contextvars.copy_context().run, call
+        executor, contextvars.copy_context().run, call
     )
     cancellation = None
     while not future.done():

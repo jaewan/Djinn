@@ -258,8 +258,9 @@ async def test_guard_for_other_lease_cannot_park(env):
 async def test_valid_ticket_restores_and_clears_ticket(env):
     lease = env.lease()
     sess = env.add(lease=lease)
-    ticket = (await env.manager.park_kv_to_host('s')).ticket
-    restored = await env.manager.restore_kv_from_host('s', expected_ticket=ticket)
+    ticket = (await env.manager.park_kv_to_host('s', publication_guard=env.guard(lease))).ticket
+    restored = await env.manager.restore_kv_from_host('s', publication_guard=env.guard(lease),
+                                                      expected_ticket=ticket)
     assert restored == KV_BYTES and not sess.is_swapped and sess.park_ticket is None
     assert not env.pool.is_swapped('s')
     # The consumed ticket never restores twice; it is reported as 'consumed'
@@ -313,7 +314,7 @@ async def test_superseding_update_invalidates_ticket(env):
 async def test_lease_rollover_invalidates_ticket_without_touching_successor_park(env):
     lease = env.lease(epoch=1)
     sess = env.add(lease=lease)
-    ticket = (await env.manager.park_kv_to_host('s')).ticket
+    ticket = (await env.manager.park_kv_to_host('s', publication_guard=env.guard(lease))).ticket
     assert ticket.lease_epoch == 1
     env.lease(epoch=2)  # same ID reopened under a new lease object
     with pytest.raises(env.module.StaleKVParkTicket, match='lease_incarnation_changed'):
@@ -515,7 +516,7 @@ async def test_legacy_handler_stops_before_persistent_park(monkeypatch, outcome,
     calls = []
 
     class KV:
-        async def park_kv_to_host(self, sid):
+        async def park_kv_to_host(self, sid, **_kwargs):
             return module.KVPlacementResult(outcome, 'injected')
 
     store = SimpleNamespace(renew_session_lease=lambda sid: True,
@@ -538,3 +539,82 @@ async def test_unknown_completion_dominates_stale_guard_and_refusal(env):
     env.completion._completion_fault = RuntimeError('earlier fault')  # ...and the worker is faulted
     assert (await env.manager.park_kv_to_host('s', publication_guard=guard)).outcome == 'indeterminate'
     assert (await env.manager.idle_park_callback('s')).outcome == 'indeterminate'
+
+
+@pytest.mark.asyncio
+async def test_unguarded_park_of_lease_bound_session_is_refused(env):
+    # P2.0 F1: without a publication guard the owner check and the commit's
+    # lease/epoch check are skipped; a lease-bound session must not move.
+    item = env.lease('s')
+    sess = env.add('s', lease=item)
+    kv = sess.kv_cache
+    result = await env.manager.park_kv_to_host('s')
+    assert result.outcome == 'refused' and result.reason == 'requires_epoch_bound_phase'
+    assert sess.kv_cache is kv and not sess.is_swapped and not env.pool.is_swapped('s')
+    assert await env.manager.evict_kv_to_host('s') == 0
+    # The same session parks under a guard bound to its lease.
+    guarded = await env.manager.park_kv_to_host('s', publication_guard=env.guard(item))
+    assert guarded.outcome == 'moved' and sess.is_swapped
+    # Restore follows the same rule: refused without a guard, nothing copied.
+    from djinn.server.session_manager import SessionLeaseInvalid
+    with pytest.raises(SessionLeaseInvalid, match='kv_requires_publication_guard'):
+        await env.manager.restore_kv_from_host('s')
+    assert sess.is_swapped and env.pool.is_swapped('s')
+    assert await env.manager.restore_kv_from_host('s', publication_guard=env.guard(item)) == KV_BYTES
+    assert not sess.is_swapped
+
+
+def test_unowned_eviction_helpers_are_gone():
+    # P2.0 F2: get_eviction_candidates always returned [] (``with`` on an
+    # asyncio.Lock raised and was swallowed) and force_evict_oldest deleted
+    # parked host state. Server-initiated placement must go through the
+    # lease-bound park path (an owned placement primitive), not these.
+    from djinn.server.host_swap_pool_v2 import HostSwapPool
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+    assert not hasattr(KVSessionManager, 'get_eviction_candidates')
+    assert not hasattr(KVSessionManager, '_flatten_structure_to_tensor')
+    assert not hasattr(HostSwapPool, 'force_evict_oldest')
+    assert not hasattr(HostSwapPool, 'empty_cache')
+
+
+
+@pytest.mark.asyncio
+async def test_legacy_phase_handler_moves_step_route_sessions_under_their_lease(env, monkeypatch):
+    # P2.0 F1 follow-up (review): with V1 off, the step route binds every KV
+    # session to its request lease (capture_request_publication_guard ->
+    # get_or_create). The legacy phase handler must park and restore it under
+    # that lease, not be refused.
+    from djinn.handlers.agent_handler import AgentPhaseHandler
+    from djinn.server import memory_metrics, persistent_state_store
+    item = env.lease('s')
+    from djinn.server.session_manager import SessionLeaseInvalid
+
+    def capture(sid):                       # as SessionManager.capture_request_publication_guard
+        lease = env.sessions.sessions.get(sid)
+        if lease is None or not lease.is_alive:
+            raise SessionLeaseInvalid(sid, 'session_lease_not_live')
+        return env.guard(lease)
+    env.sessions.capture_request_publication_guard = capture
+    sess = await env.manager.get_or_create('s', 0, publication_guard=env.guard(item))
+    assert sess._publication_lease is item
+    sess.kv_cache, sess.had_authoritative_kv = _kv(), True
+    store = SimpleNamespace(
+        renew_session_lease=lambda sid: True,
+        park_session=lambda sid: {'moved_states': [], 'failed_states': []},
+        get_parked_size_bytes=lambda sid: 0,
+        restore_session=lambda sid: {'moved_states': [], 'failed_states': []})
+    monkeypatch.setattr(env.module, 'get_kv_session_manager', lambda: env.manager)
+    monkeypatch.setattr(persistent_state_store, 'get_persistent_state_store', lambda: store)
+    monkeypatch.setattr(memory_metrics, 'get_metrics', lambda: SimpleNamespace(
+        record_semantic_signal=lambda *_: None))
+    handler = AgentPhaseHandler()
+    parked = await handler.on_phase_signal('s', 'IO_WAIT', {})
+    assert parked['status'] == 'ok' and parked['kv_action'] == 'evicted', parked
+    assert sess.is_swapped and env.pool.is_swapped('s')
+    resumed = await handler.on_phase_signal('s', 'COMPUTE', {})
+    assert resumed['status'] == 'ok' and resumed.get('kv_action') == 'restored', resumed.get('message')
+    assert not sess.is_swapped
+    # A lease that is gone yields no guard: the bound session is refused, not moved.
+    env.sessions.sessions.pop('s')
+    refused = await handler.on_phase_signal('s', 'IO_WAIT', {})
+    assert refused.get('kv_placement', {}).get('outcome') == 'refused' and not sess.is_swapped, refused

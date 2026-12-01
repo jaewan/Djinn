@@ -16,7 +16,7 @@ import logging
 import time
 from contextlib import nullcontext, asynccontextmanager
 from dataclasses import asdict, dataclass, field
-from typing import Dict, Optional, Any, List
+from typing import Dict, Optional, Any
 from uuid import uuid4
 
 import torch
@@ -1095,7 +1095,7 @@ class KVSessionManager:
         """
         from djinn.server.host_swap_pool_v2 import get_swap_pool
         from djinn.server.gpu_serialization import gpu_execution_guard
-        from djinn.server.owned_thread import run_owned_thread
+        from djinn.server.transfer_chunks import run_with_guard_yields
         from djinn.server.session_manager import SessionLeaseInvalid
         from djinn.server.completion_safe_launch import (
             GpuCompletionUnknown, assert_gpu_completion_known, await_uninterruptibly,
@@ -1118,7 +1118,13 @@ class KVSessionManager:
                     sess = self._sessions.get(session_id)
                     if sess is not None and publication_guard is not None:
                         _validate_publication_owner(sess, publication_guard)
-                    if require_unbound and sess is not None and sess._publication_lease is not None:
+                    if (sess is not None and sess._publication_lease is not None
+                            and (require_unbound or publication_guard is None)):
+                        # A lease-bound session is parked only under a guard
+                        # bound to its lease and epoch: without one, the
+                        # owner check above and the commit-time lease/epoch
+                        # check are skipped, so a fenced or expired lease
+                        # could still have its state moved.
                         return KVPlacementResult('refused', 'requires_epoch_bound_phase',
                                                  incarnation=sess.incarnation,
                                                  content_version=sess.content_version)
@@ -1138,7 +1144,7 @@ class KVSessionManager:
         deadline_probe = _swap_deadline_probe_for(session_id)
         park_token = object()
         refusal = {}
-        def swap_and_fence():
+        def swap_and_fence(chunk_hook=None):
             def fence():
                 if sess.gpu_id >= 0:
                     try:
@@ -1155,13 +1161,16 @@ class KVSessionManager:
             try:
                 return pool.allocate_and_swap(session_id, source, sess.gpu_id,
                     ttl_seconds=swap_ttl, deadline_probe=deadline_probe,
-                    managed=True, park_token=park_token, refusal=refusal)
+                    managed=True, park_token=park_token, refusal=refusal,
+                    **({'chunk_hook': chunk_hook} if chunk_hook is not None else {}))
             finally:
                 fence()
         ticket, conflict = None, None
         try:
             async with gpu_execution_guard(phase='kv_evict'):
-                actual_bytes, cancellation = await run_owned_thread(swap_and_fence)
+                # Chunked (DJINN_KV_TRANSFER_CHUNK_BYTES > 0): queued non-transfer
+                # work runs between chunks; otherwise one owned thread, as before.
+                actual_bytes, cancellation = await run_with_guard_yields(swap_and_fence, kind='park')
                 if actual_bytes > 0:
                     committed = False
                     async def commit_park():
@@ -1392,7 +1401,7 @@ class KVSessionManager:
         from djinn.server.host_swap_pool_v2 import get_swap_pool, _legacy_to_dynamic_cache
         from djinn.server.gpu_reservation import get_gpu_reservation_controller
         from djinn.server.gpu_serialization import gpu_execution_guard
-        from djinn.server.owned_thread import run_owned_thread
+        from djinn.server.transfer_chunks import run_with_guard_yields
 
         async with self._session_operation(session_id):
             pool_state = (await _pool_mapping_state(session_id)
@@ -1412,6 +1421,8 @@ class KVSessionManager:
                         raise RuntimeError(
                             f"session {session_id} has conflicting resident and swapped KV"
                         )
+                    unguarded_lease = (publication_guard is None
+                                       and sess._publication_lease is not None)
                     identity = self._publication_identity(sess, publication_guard)
             pool = get_swap_pool()
             async with gpu_execution_guard(phase="kv_restore"):
@@ -1420,6 +1431,12 @@ class KVSessionManager:
                     raise RuntimeError(
                         f"session {session_id} is marked swapped but has no host mapping"
                     )
+                if unguarded_lease:
+                    # Same rule as parking: without a guard bound to the lease
+                    # and epoch, the commit could publish into a fenced or
+                    # expired lease. Refused before any admission or copy.
+                    from djinn.server.session_manager import SessionLeaseInvalid
+                    raise SessionLeaseInvalid(session_id, 'kv_requires_publication_guard')
                 controller = get_gpu_reservation_controller()
                 device_bytes, context = (pool.restore_device_bytes(session_id)
                                          if hasattr(pool, 'restore_device_bytes') else (restore_bytes, 0))
@@ -1442,13 +1459,14 @@ class KVSessionManager:
                 ):
                     restore_token = pool.begin_managed_restore(session_id)
                     committed = False
-                    def restore_and_fence():
+                    def restore_and_fence(chunk_hook=None):
                         events = []
                         restored = None
                         try:
                             restored = pool.restore_and_copy(
                                 session_id, sess.gpu_id, events, retain_mapping=True,
                                 restore_token=restore_token,
+                                **({'chunk_hook': chunk_hook} if chunk_hook is not None else {}),
                             )
                             return restored
                         finally:
@@ -1468,7 +1486,7 @@ class KVSessionManager:
                                     error, owners=(self, sess, pool, events, restored, restore_token))
 
                     try:
-                        restored, cancellation = await run_owned_thread(restore_and_fence)
+                        restored, cancellation = await run_with_guard_yields(restore_and_fence, kind='restore')
                         if restored is None:
                             raise RuntimeError(
                                 f"KV restore failed for swapped session {session_id}: "
@@ -1499,6 +1517,8 @@ class KVSessionManager:
                                         sess.kv_cache = restored
                                         sess.had_authoritative_kv = True
                                         sess.is_swapped = False
+                                        # Resident again: whoever parked it last no longer matters.
+                                        sess.park_origin = None
                                         sess.bytes_used = size_bytes
                                         self.stats['kv_bytes_pinned'] += size_bytes
                                         sess.last_restored_park_id = (sess.park_ticket.park_id
@@ -1525,299 +1545,6 @@ class KVSessionManager:
                             if not quarantine_if_completion_unknown((pool, restore_token)):
                                 pool.abort_managed_restore(session_id, restore_token)
 
-    def _copy_to_host(self, kv_gpu: Any, host_view: torch.Tensor, size_bytes: int) -> int:
-        """
-        Copy KV cache from GPU to host pinned memory (ZERO-COPY via tensor bytes).
-        
-        ✅ ZERO-COPY DESIGN: No serialization overhead - direct tensor memcpy via flattened bytes.
-        This aligns with Djinn's disaggregation philosophy and achieves ~24GB/s with pinned memory.
-        
-        Args:
-            kv_gpu: KV cache structure on GPU (tuple of tensors, DynamicCache, etc.)
-            host_view: Tensor view into host swap pool (pre-allocated pinned CPU memory)
-            size_bytes: Expected size of flattened KV in bytes
-            
-        Returns:
-            Actual number of bytes swapped (for restore tracking)
-        """
-        try:
-            # ✅ STEP 1: Flatten nested KV structure to a single contiguous tensor
-            # This handles DynamicCache, tuples, lists, etc. without serialization
-            kv_flat_gpu = self._flatten_structure_to_tensor(kv_gpu)
-            
-            # ✅ STEP 2: Calculate actual size
-            actual_bytes = kv_flat_gpu.element_size() * kv_flat_gpu.numel()
-            if actual_bytes > size_bytes:
-                raise RuntimeError(
-                    f"Flattened KV cache exceeds allocated space: {actual_bytes} > {size_bytes}"
-                )
-            
-            # ✅ STEP 3: Zero-copy memcpy from GPU to pinned host memory
-            # Ensure both are flat uint8 tensors for byte-level copy
-            kv_flat_bytes = kv_flat_gpu.view(-1).view(torch.uint8)  # Flatten to 1D uint8
-            host_view_bytes = host_view.view(-1).view(torch.uint8)[:actual_bytes]  # Flatten to 1D uint8
-            
-            # Non-blocking async DMA transfer (leverages PCIe DMA engine)
-            host_view_bytes.copy_(kv_flat_bytes, non_blocking=True)
-            
-            # Sync to ensure transfer completes before returning
-            if torch.cuda.is_available():
-                torch.cuda.current_stream().synchronize()
-            
-            logger.debug(f"✅ Swapped KV to host: {actual_bytes / (1024**2):.1f}MB (zero-copy)")
-            
-            return actual_bytes  # Return actual bytes for tracking
-            
-        except Exception as e:
-            logger.error(f"❌ KV swap to host failed: {e}")
-            raise
-    
-    def _copy_from_host(self, host_view: torch.Tensor, kv_gpu: Any, size_bytes: int) -> None:
-        """
-        Restore KV cache from host pinned memory back to GPU (ZERO-COPY via tensor bytes).
-        
-        ✅ ZERO-COPY DESIGN: Direct tensor memcpy without deserialization overhead.
-        Restores the exact flattened byte structure that was swapped.
-        
-        Args:
-            host_view: Tensor view into host swap pool (source)
-            kv_gpu: Original KV structure (for device inference, not reconstruction)
-            size_bytes: Size of flattened KV data in bytes
-        
-        Returns:
-            Restored KV cache on GPU (as flattened tensor - caller must reconstruct structure)
-        """
-        try:
-            # ✅ STEP 1: Get target device from original KV structure
-            target_device = self._get_device_from_structure(kv_gpu)
-            
-            # ✅ STEP 2: Zero-copy memcpy from pinned host memory to GPU
-            # Flatten host memory to 1D uint8 bytes
-            host_bytes = host_view.view(-1).view(torch.uint8)[:size_bytes]
-            
-            # Create GPU tensor and copy bytes (also 1D uint8)
-            gpu_bytes = torch.empty(size_bytes, dtype=torch.uint8, device=target_device)
-            gpu_bytes.copy_(host_bytes, non_blocking=True)
-            
-            # Sync to ensure transfer completes
-            torch.cuda.current_stream().synchronize()
-            
-            logger.debug(f"✅ Restored KV from host: {size_bytes / (1024**2):.1f}MB (zero-copy)")
-            
-            # Return as bytes - caller will use original KV structure metadata to reconstruct
-            return gpu_bytes
-            
-        except Exception as e:
-            logger.error(f"❌ KV restore from host failed: {e}")
-            raise
-    
-    def _get_structure_metadata(self, data: Any) -> Dict[str, Any]:
-        """Extract structure metadata for proper deserialization after flatten."""
-        if isinstance(data, torch.Tensor):
-            return {
-                'type': 'tensor',
-                'shape': tuple(data.shape),
-                'dtype': str(data.dtype),
-                'device': str(data.device),
-            }
-        if isinstance(data, (list, tuple)):
-            return {
-                'type': 'sequence',
-                'is_tuple': isinstance(data, tuple),
-                'length': len(data),
-                'elements': [self._get_structure_metadata(elem) for elem in data],
-            }
-        if isinstance(data, dict):
-            return {
-                'type': 'dict',
-                'keys': list(data.keys()),
-                'values': {k: self._get_structure_metadata(v) for k, v in data.items()},
-            }
-        # Handle HuggingFace DynamicCache
-        if hasattr(data, 'to_legacy_cache'):
-            try:
-                legacy = data.to_legacy_cache()
-                return {
-                    'type': 'dynamic_cache',
-                    'structure': self._get_structure_metadata(legacy),
-                }
-            except:
-                pass
-        return {'type': 'unknown'}
-    
-    def _flatten_structure_to_tensor(self, data: Any) -> torch.Tensor:
-        """
-        Flatten nested KV cache structure to a single contiguous tensor on GPU.
-        
-        Supports:
-        - torch.Tensor
-        - list/tuple of tensors
-        - dict of tensors
-        - HuggingFace DynamicCache (has get_seq_length() and past_key_values property)
-        
-        Returns a uint8 tensor containing all the data bytes.
-        """
-        tensors = []
-        total_bytes = 0
-        
-        def collect_tensors(obj):
-            nonlocal total_bytes
-            if isinstance(obj, torch.Tensor):
-                # Calculate size in bytes
-                num_bytes = obj.numel() * obj.element_size()
-                total_bytes += num_bytes
-                # Store as contiguous float tensor (will convert to bytes later)
-                tensors.append(obj.detach().contiguous())
-            elif isinstance(obj, (list, tuple)):
-                for elem in obj:
-                    collect_tensors(elem)
-            elif isinstance(obj, dict):
-                for v in obj.values():
-                    collect_tensors(v)
-            elif hasattr(obj, 'to_legacy_cache'):
-                # HuggingFace DynamicCache - convert to legacy tuple format
-                try:
-                    legacy_cache = obj.to_legacy_cache()
-                    collect_tensors(legacy_cache)
-                except Exception as e:
-                    logger.warning(f"Failed to convert DynamicCache to legacy: {e}")
-            else:
-                # Try to extract as attributes
-                for attr_name in dir(obj):
-                    if attr_name.startswith('_'):
-                        continue
-                    try:
-                        attr = getattr(obj, attr_name)
-                        if torch.is_tensor(attr):
-                            collect_tensors(attr)
-                        elif isinstance(attr, (list, tuple, dict)):
-                            collect_tensors(attr)
-                    except:
-                        pass
-        
-        collect_tensors(data)
-        
-        if not tensors:
-            raise RuntimeError(f"No tensors found in KV structure (type={type(data).__name__})")
-        
-        # Concatenate all tensors on GPU, then convert to bytes
-        if len(tensors) == 1:
-            flattened_gpu = tensors[0].view(torch.uint8)
-        else:
-            # Convert each tensor to bytes, concatenate, then view as uint8
-            byte_tensors = [t.view(torch.uint8) for t in tensors]
-            flattened_gpu = torch.cat(byte_tensors)
-        
-        return flattened_gpu
-    
-    def _get_device_from_structure(self, data: Any) -> torch.device:
-        """Extract device from KV structure."""
-        if isinstance(data, torch.Tensor):
-            return data.device
-        if isinstance(data, (list, tuple)):
-            for elem in data:
-                dev = self._get_device_from_structure(elem)
-                if dev is not None:
-                    return dev
-        if isinstance(data, dict):
-            for v in data.values():
-                dev = self._get_device_from_structure(v)
-                if dev is not None:
-                    return dev
-        return torch.device('cuda:0')
-    
-    def _deserialize_kv_from_flat(
-        self, 
-        flat_tensor: torch.Tensor, 
-        target_structure: Any, 
-        metadata: Optional[Dict[str, Any]] = None
-    ) -> Any:
-        """
-        ✅ ZERO-COPY RECONSTRUCT: Deserialize flattened KV cache back to original structure.
-        
-        Takes the flattened uint8 tensor from host swap and reconstructs the nested
-        KV structure (DynamicCache, tuple of tensors, etc.) using metadata.
-        
-        Args:
-            flat_tensor: Flattened uint8 tensor from host memory
-            target_structure: Template for device/dtype info (not modified)
-            metadata: Structure metadata captured during flatten
-            
-        Returns:
-            Reconstructed KV cache in original format on same device as flat_tensor
-        """
-        if metadata is None:
-            # Fallback: if structure is single tensor, just return reshaped
-            if isinstance(target_structure, torch.Tensor):
-                return flat_tensor.view(target_structure.shape)
-            # Otherwise return flat
-            return flat_tensor
-        
-        offset = 0
-        
-        def reconstruct_recursive(meta):
-            """Recursively reconstruct structure from metadata and flat bytes."""
-            nonlocal offset
-            
-            if meta['type'] == 'tensor':
-                # Extract shape and dtype from metadata
-                shape = tuple(meta['shape'])
-                dtype_str = meta['dtype']
-                
-                # Parse dtype
-                if 'torch.float32' in dtype_str:
-                    dtype = torch.float32
-                    element_size = 4
-                elif 'torch.float16' in dtype_str:
-                    dtype = torch.float16
-                    element_size = 2
-                elif 'torch.int64' in dtype_str:
-                    dtype = torch.int64
-                    element_size = 8
-                else:
-                    dtype = torch.float32
-                    element_size = 4
-                
-                # Calculate tensor size in bytes
-                num_elements = 1
-                for dim in shape:
-                    num_elements *= dim
-                tensor_size_bytes = num_elements * element_size
-                
-                # Extract bytes from flat tensor
-                tensor_bytes = flat_tensor[offset:offset + tensor_size_bytes]
-                offset += tensor_size_bytes
-                
-                # Reconstruct: view as dtype and reshape
-                reconstructed = tensor_bytes.view(dtype).reshape(shape)
-                return reconstructed
-            
-            elif meta['type'] == 'sequence':
-                # Reconstruct list/tuple
-                reconstructed = []
-                for elem_meta in meta['elements']:
-                    reconstructed.append(reconstruct_recursive(elem_meta))
-                # Return as tuple if original was tuple
-                return tuple(reconstructed) if meta.get('is_tuple', False) else reconstructed
-            
-            elif meta['type'] == 'dict':
-                # Reconstruct dict
-                reconstructed = {}
-                for key, value_meta in meta['values'].items():
-                    reconstructed[key] = reconstruct_recursive(value_meta)
-                return reconstructed
-            
-            else:
-                logger.warning(f"Unknown metadata type: {meta['type']}")
-                return flat_tensor
-        
-        try:
-            return reconstruct_recursive(metadata)
-        except Exception as e:
-            logger.error(f"❌ Deserialization with metadata failed: {e}")
-            logger.warning(f"Returning flattened tensor as fallback")
-            return flat_tensor
-    
     def is_swapped(self, session_id: str) -> bool:
         """
         Check if a session's KV cache is currently on host.
@@ -1858,44 +1585,6 @@ class KVSessionManager:
         except Exception as e:
             logger.debug(f"Could not verify swap pool state: {e}")
             return sess.is_swapped
-    
-    def get_eviction_candidates(self, memory_pressure_bytes: int = 0) -> List[str]:
-        """
-        Get sessions to evict based on SRG lifetime analysis and priority.
-        
-        Returns sessions sorted by eviction priority (lowest priority first).
-        Candidates are sessions that are NOT already swapped and HAVE KV cache.
-        
-        Args:
-            memory_pressure_bytes: Bytes needed (for future heuristics)
-        
-        Returns:
-            List of session IDs sorted by eviction priority
-        """
-        candidates = []
-        
-        try:
-            with self._lock:
-                for session_id, sess in self._sessions.items():
-                    if sess.is_swapped or sess.kv_cache is None:
-                        continue  # Skip already swapped or empty sessions
-                    
-                    # Use eviction priority from semantic memory manager
-                    # Lower priority value = evict first
-                    priority_value = sess.eviction_priority.value if hasattr(sess, 'eviction_priority') and sess.eviction_priority else 5
-                    candidates.append((session_id, priority_value))
-            
-            # Sort by priority (lowest first)
-            candidates.sort(key=lambda x: x[1])
-            
-            # Return just the session IDs
-            result = [s for s, _ in candidates]
-            logger.debug(f"Eviction candidates: {len(result)} sessions, top 3: {[s[:12] for s in result[:3]]}")
-            return result
-        
-        except Exception as e:
-            logger.debug(f"Error getting eviction candidates: {e}")
-            return []
 
 
 _global_kv_session_manager: Optional[KVSessionManager] = None

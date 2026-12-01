@@ -123,6 +123,27 @@ def descriptor(dst: torch.Tensor, src: torch.Tensor) -> Optional[_Memcpy2D]:
     return desc
 
 
+def stages(device_tensor: torch.Tensor, host_tensor: Optional[torch.Tensor] = None) -> bool:
+    """Whether a copy between this device tensor and a host buffer would fall
+    back to copy_ AND stage a dense device temporary (a strided device side
+    without a usable pitched copy). Used to keep chunked transfers from
+    allocating device memory after yielding the GPU guard. Without
+    ``host_tensor`` a dense pinned host buffer of the same shape is assumed;
+    with it the pairing is checked too (pinned, same shape, dtype and rows).
+    A driver error at copy time is not predictable here."""
+    if device_tensor.is_contiguous():
+        return False
+    if not (enabled() and torch.cuda.is_available() and rows(device_tensor) is not None
+            and _load_driver() is not None):
+        return True
+    if host_tensor is None:
+        return False
+    host_rows, device_rows = rows(host_tensor), rows(device_tensor)
+    return (host_tensor.shape != device_tensor.shape or host_tensor.dtype != device_tensor.dtype
+            or host_rows is None or host_rows[0] != device_rows[0] or host_rows[2] != device_rows[2]
+            or (host_tensor.device.type == "cpu" and not host_tensor.is_pinned()))
+
+
 def copy_2d(dst: torch.Tensor, src: torch.Tensor) -> bool:
     """Enqueue dst <- src as one pitched copy on the current stream, if possible."""
     if not enabled() or not torch.cuda.is_available():

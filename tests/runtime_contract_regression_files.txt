@@ -66,3 +66,14 @@ tests/test_admission_ledger.py
 tests/test_copy2d.py
 tests/test_ledger_redteam_fixes.py
 tests/test_guard_fast_path.py
+tests/test_chunked_kv_transfer.py
+tests/test_redteam_admission.py
+tests/test_kv_replay_jump.py
+tests/test_compute_streams.py
+tests/test_launch_thread_mode.py
+tests/test_v1_activation_directives.py
+tests/test_activation_client_d6.py
+tests/test_v1_probe_step.py
+tests/test_model_compact_output.py
+tests/test_admission_estimator.py
+tests/test_pressure_park.py

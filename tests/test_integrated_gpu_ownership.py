@@ -176,7 +176,7 @@ def test_cancelled_kv_evict_waits_for_fence_before_publication(monkeypatch):
     manager.stats["kv_bytes_pinned"] = 4
     entered, release = threading.Event(), threading.Event()
     mappings = {}
-    def swap(sid, value, device, ttl_seconds=None, deadline_probe=None, *, managed=False, park_token=None, refusal=None):
+    def swap(sid, value, device, ttl_seconds=None, deadline_probe=None, *, managed=False, park_token=None, refusal=None, chunk_hook=None):
         assert managed and park_token is not None
         mappings[sid] = value.clone()
         entered.set()
