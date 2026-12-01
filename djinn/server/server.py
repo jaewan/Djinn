@@ -3606,7 +3606,11 @@ class DjinnServer:
             session_id = request.get('session_id')
             if request_lifetime_v1_enabled():
                 from .owned_phase import handle_owned_phase
-                return await handle_owned_phase(self, request)
+                self._note_session_activity(request)
+                try:
+                    return await handle_owned_phase(self, request)
+                finally:
+                    self._note_session_activity(request)
             from .completion_safe_launch import offloop_enabled, offloop_session_busy
             if offloop_enabled() and offloop_session_busy(self, session_id):
                 return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
@@ -5200,6 +5204,7 @@ class DjinnServer:
 
     async def _run_with_qos(self, request: Dict) -> Dict:
         """Execute request via QoS scheduler if enabled, with tenant resource checks."""
+        self._note_session_activity(request)
         self._kick_idle_park()            # make room while this request waits (G2)
         # Extract tenant_id from request (default to 'default' for backward compatibility)
         tenant_id = request.get('tenant_id', 'default')
@@ -5398,6 +5403,7 @@ class DjinnServer:
             in_flight = exc
             raise
         finally:
+            self._note_session_activity(request)
             self._kick_idle_park()        # the next admission's room (G2)
             from .completion_safe_launch import quarantine_if_completion_unknown
             compact_output = request.pop('_compact_host_output', None)
@@ -7423,6 +7429,18 @@ class DjinnServer:
         stats['unrelieved'] += 1          # a refusal nothing more could be parked for
         return None
 
+    def _note_session_activity(self, request) -> None:
+        """When a session last had a request or phase signal start or end.
+
+        Idle parking's idleness clock: KV last_access is not updated by probes,
+        which never publish (v2 review)."""
+        try:
+            sid = request.get('_session_id') or request.get('session_id')
+            if sid:
+                self.__dict__.setdefault('_session_activity', {})[sid] = time.time()
+        except Exception:
+            pass
+
     def _kick_idle_park(self) -> None:
         """Schedule one idle-park pass (single flight; never awaited by a request).
 
@@ -7440,6 +7458,54 @@ class DjinnServer:
         except Exception:                 # observability-grade: a kick never fails a request
             logger.debug("idle park kick failed", exc_info=True)
 
+    def _idle_park_driver_free(self) -> Optional[int]:
+        """Driver-free device bytes (what admission counts without flushing)."""
+        try:
+            return int(torch.cuda.mem_get_info()[0])
+        except Exception:
+            return None
+
+    async def _idle_park_flush(self, demand, stats, force=False) -> Optional[int]:
+        """Flush the allocator cache under the GPU lock when driver-free memory is
+        below the admission demand (admission counts driver-free bytes only and
+        would flush inside the next request).
+
+        Off the request path only: skipped while anyone holds or waits for the
+        GPU lock, and empty_cache runs on a worker thread so the event loop keeps
+        serving. Returns driver-free bytes after a flush that ran, else None. A
+        flush that frees < 64 MiB backs further flushes off for 2 s (``force``,
+        the pass's follow-up flush after parking a shortfall, ignores it).
+        """
+        try:
+            before = self._idle_park_driver_free()
+            if before is None or before >= demand:
+                return None
+            if not force and time.monotonic() < getattr(self, '_idle_flush_backoff_until', 0.0):
+                stats['flush_backoff'] = stats.get('flush_backoff', 0) + 1
+                return None
+            from .gpu_serialization import gpu_execution_guard, gpu_guard_idle
+            if not gpu_guard_idle():
+                stats['flush_busy'] = stats.get('flush_busy', 0) + 1
+                return None
+            device = torch.cuda.current_device()
+
+            def flush():
+                with torch.cuda.device(device):
+                    torch.cuda.empty_cache()
+            started = time.monotonic()
+            async with gpu_execution_guard(phase='idle_flush'):
+                await asyncio.to_thread(flush)
+            after = self._idle_park_driver_free()
+            stats['flushes'] = stats.get('flushes', 0) + 1
+            stats['flush_s'] = stats.get('flush_s', 0.0) + time.monotonic() - started
+            if after is None or after - before < (64 << 20):
+                self._idle_flush_backoff_until = time.monotonic() + 2.0
+            return after
+        except Exception:
+            stats['flush_errors'] = stats.get('flush_errors', 0) + 1
+            logger.debug("idle flush failed", exc_info=True)
+            return None
+
     def _idle_park_free_bytes(self) -> Optional[int]:
         """Driver-free plus allocator-cached bytes (what admission can reach by flushing)."""
         if not torch.cuda.is_available() or not torch.cuda.is_initialized():
@@ -7456,10 +7522,14 @@ class DjinnServer:
         largest recent admission demand plus one spare session's KV.
 
         Victims pass the same lease check as pressure parking, have no KV
-        operation running or waiting, and have been idle for at least
-        DJINN_IDLE_PARK_MIN_IDLE_MS. The park is the owned IO_WAIT transition in
-        background mode: the victim's hold ends once its ticket is minted, and a
-        later request on it waits for the commit instead of being refused.
+        operation running or waiting, no outstanding client ticket, and have been
+        idle for at least DJINN_IDLE_PARK_MIN_IDLE_MS. The park is the owned
+        IO_WAIT transition in background mode with origin 'idle', which moves
+        only the KV (persistent entries stay resident): the victim's hold ends
+        once its ticket is minted, and a later request on it waits for the commit
+        instead of being refused. The pass waits for each commit; once the target
+        is met it flushes the allocator cache off the request path if admission
+        would otherwise have to (DESIGN_idle_park_v2).
         """
         from .gpu_reservation import get_gpu_reservation_controller
         from .multi_tenant.kv_session_manager import get_kv_session_manager
@@ -7471,10 +7541,6 @@ class DjinnServer:
         backoff = self.__dict__.setdefault('_idle_park_backoff', {})     # sid -> retry-after time
         manager = get_session_manager()
         from .completion_safe_launch import GpuCompletionUnknown, assert_gpu_completion_known
-        from .persistent_state_store import get_persistent_state_store
-        store = get_persistent_state_store()
-        has_entries = getattr(store, 'has_session_entries', None)
-        lean_store = callable(has_entries) and callable(getattr(store, 'empty_transition', None))
         try:
             while getattr(self, '_idle_park_dirty', False) and not getattr(self, '_v1_stopping', False):
                 self._idle_park_dirty = False
@@ -7482,6 +7548,8 @@ class DjinnServer:
                 kv = get_kv_session_manager()
                 sessions = getattr(kv, '_sessions', {}) or {}
                 tried = set()
+                driver_only, flushed, shortfall, parked_since = False, False, 0, 0
+                activity = self.__dict__.setdefault('_session_activity', {})
                 while not getattr(self, '_v1_stopping', False):
                     now = time.time()
                     for sid, (park_id, _bytes, started) in list(pending.items()):
@@ -7497,8 +7565,6 @@ class DjinnServer:
                         assert_gpu_completion_known()
                     except GpuCompletionUnknown:
                         break
-                    if not lean_store:
-                        break         # no background park without the lean store interface
                     free = self._idle_park_free_bytes()
                     demand = get_gpu_reservation_controller().recent_demand()
                     if free is None or demand <= 0:
@@ -7507,19 +7573,38 @@ class DjinnServer:
                                 if sess.kv_cache is not None and not sess.is_swapped}
                     spare = max((int(getattr(sess, 'bytes_used', 0) or 0) for sess in resident.values()),
                                 default=0)
-                    if free + sum(item[1] for item in pending.values()) >= demand + spare:
+                    if driver_only:
+                        # After a short flush, parks free into the allocator cache, so
+                        # driver-free memory cannot show progress: park exactly the
+                        # measured shortfall, flush once more, and stop (v2 re-review).
+                        if parked_since >= shortfall:
+                            if not pending:
+                                await self._idle_park_flush(demand, stats, force=True)
+                            break
+                    elif free + sum(item[1] for item in pending.values()) >= demand + spare:
+                        # Parked KV returns to the allocator cache, which admission
+                        # reaches only by flushing inside a request: flush here,
+                        # off the request path, once nothing is in flight.
+                        if not pending and not flushed:
+                            flushed = True
+                            after = await self._idle_park_flush(demand, stats)
+                            if after is not None and after < demand:
+                                # Cached bytes the flush could not return (partly used
+                                # segments) are not free: park the shortfall (v2 review).
+                                driver_only, shortfall = True, demand - after
+                                stats['flush_short'] = stats.get('flush_short', 0) + 1
+                                continue
                         break
                     victim = None
-                    for _last, sid in sorted((getattr(sess, 'last_access', 0.0), sid)
+                    def last_active(sid, sess):
+                        return max(getattr(sess, 'last_access', 0.0) or 0.0, activity.get(sid, 0.0))
+                    for _last, sid in sorted((last_active(sid, sess), sid)
                                              for sid, sess in resident.items()):
                         sess = resident[sid]
                         if (sid in tried or sid in pending or _client_ticket_outstanding(sess)
-                                or now - getattr(sess, 'last_access', now) < min_idle
+                                or now - _last < min_idle
                                 or backoff.get(sid, 0.0) > now
-                                or kv.session_operation_busy(sid)
-                                or has_entries(sid)):
-                            # Persistent state would make the park synchronous, holding
-                            # the session (a returning request would be refused BUSY).
+                                or kv.session_operation_busy(sid)):
                             continue
                         reason, epoch = _lease_park_check(manager, sid)
                         if reason is None:
@@ -7539,9 +7624,14 @@ class DjinnServer:
                         pending[sid] = (placement.get('park_id'), size, time.time())
                         stats['parks'] += 1
                         stats['bytes'] += size
+                        parked_since += size
+                        # Wait for the commit (the park holds the session's operation
+                        # gate until then), so free memory is current before the next
+                        # decision and the flush below.
+                        await kv.join_session_operations(sid)
                     elif (result.get('status') == 'ok' and result.get('kv_action') == 'evicted'
                           and int(result.get('kv_bytes') or 0) > 0):
-                        # Synchronous fallback (persistent state or unknown completion):
+                        # Synchronous fallback (e.g. persistent state appeared mid-pass):
                         # committed by this call, so labelled here as pressure parks are.
                         session = sessions.get(sid)
                         if session is not None:

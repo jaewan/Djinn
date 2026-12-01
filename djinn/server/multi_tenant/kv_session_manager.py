@@ -1326,6 +1326,11 @@ class KVSessionManager:
         result, background = await asyncio.shield(ready)
         return result, (task if background else None)
 
+    async def join_session_operations(self, session_id: str) -> None:
+        """Return once the transfers and commits queued on this session so far are done."""
+        async with self._session_operation(session_id):
+            pass
+
     def session_operation_busy(self, session_id: str) -> bool:
         """True while a transfer or commit on this session runs or waits for its gate."""
         return session_id in self._operation_gates

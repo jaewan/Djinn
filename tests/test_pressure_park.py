@@ -1,4 +1,5 @@
 """Pressure-driven parking (design_pressure_park_20261201)."""
+import asyncio
 import contextlib
 import time
 from types import SimpleNamespace
@@ -555,6 +556,7 @@ def _idle_rig(monkeypatch, harness, *, free, demand):
     calls_store[0] = store
     monkeypatch.setattr(harness.server, "_idle_park_free_bytes", lambda: free[0])
     monkeypatch.setattr(gpu_reservation.get_gpu_reservation_controller(), "recent_demand", lambda: demand)
+    harness.server._session_activity = {}     # tests age sessions through last_access
     return calls
 
 
@@ -697,7 +699,7 @@ async def test_pressure_parking_skips_a_session_whose_idle_park_is_in_flight(mon
 
 
 @pytest.mark.asyncio
-async def test_an_idle_pass_skips_persistent_state_and_backs_off_failed_victims(monkeypatch, model):
+async def test_an_idle_pass_parks_stateful_sessions_and_backs_off_failed_victims(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     try:
         for sid in ("stateful", "flaky", "plain"):
@@ -707,7 +709,7 @@ async def test_an_idle_pass_skips_persistent_state_and_backs_off_failed_victims(
         for sid, age in (("stateful", 300), ("flaky", 200), ("plain", 100)):
             caches._sessions[sid].last_access = now - age
         calls = _idle_rig(monkeypatch, harness, free=[0], demand=10_000)
-        calls_store[0].entries.add("stateful")             # its park would be synchronous
+        calls_store[0].entries.add("stateful")   # v2: a KV-only idle park leaves its entries resident
         import djinn.server.owned_phase as owned_phase
 
         async def phase(server, req, *, origin="client"):
@@ -717,11 +719,12 @@ async def test_an_idle_pass_skips_persistent_state_and_backs_off_failed_victims(
             return {"status": "ok", "kv_action": "parking", "kv_placement": {"park_id": "p"}}
         monkeypatch.setattr(owned_phase, "handle_owned_phase", phase)
         await _idle_pass(harness.server)
-        assert calls == ["flaky", "plain"], calls
+        assert calls == ["stateful", "flaky", "plain"], calls
         calls.clear()
-        caches._sessions["plain"].is_swapped = True          # committed
+        for sid in ("stateful", "plain"):
+            caches._sessions[sid].is_swapped = True          # committed
         await _idle_pass(harness.server)
-        assert calls == [], calls                            # flaky is backing off; stateful never
+        assert calls == [], calls                            # flaky is backing off
     finally:
         harness.shutdown()
 
@@ -807,5 +810,152 @@ async def test_a_client_ticket_still_outstanding_keeps_its_session_from_server_p
         caches._sessions["me"].last_access = time.time()
         await _idle_pass(harness.server)
         assert ([c[0] for c in calls] == ["s"]) is victim, calls
+    finally:
+        harness.shutdown()
+
+
+# --- idle parking v2 (DESIGN_idle_park_v2): each test below failed at d308123 ---
+
+@pytest.mark.asyncio
+async def test_an_idle_pass_waits_for_each_park_to_commit(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("a", "b"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+            caches._sessions[sid].last_access, caches._sessions[sid].bytes_used = time.time() - 60, 100
+        calls = _idle_rig(monkeypatch, harness, free=[0], demand=150)
+        import djinn.server.owned_phase as owned_phase
+        release = asyncio.Event()
+        held = []
+
+        async def phase(server, req, *, origin="client"):
+            sid = req["session_id"]
+            calls.append(sid)
+
+            async def park():                      # holds the gate until "committed"
+                async with caches._session_operation(sid):
+                    held.append(sid)
+                    await release.wait()
+                    caches._sessions[sid].is_swapped = True
+            asyncio.ensure_future(park())
+            await asyncio.sleep(0)
+            return {"status": "ok", "kv_action": "parking", "kv_placement": {"park_id": "p-" + sid}}
+        monkeypatch.setattr(owned_phase, "handle_owned_phase", phase)
+        task = asyncio.ensure_future(_idle_pass(harness.server))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert calls == ["a"] and not task.done()       # waiting for a's commit before deciding more
+        assert held == ["a"]
+        release.set()
+        await task
+        assert calls[0] == "a" and caches._sessions["a"].is_swapped
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("driver_free,flushed", [(100, True), (300, False)])
+async def test_an_idle_pass_flushes_the_allocator_off_the_request_path(monkeypatch, model, driver_free, flushed):
+    """Target met from cached bytes, but admission (driver-free only) would flush inside the
+    next request: the pass flushes under the GPU lock instead, and only then."""
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("a", [1, 2, 3]))["status"] == "success"
+        _idle_rig(monkeypatch, harness, free=[10_000], demand=250)          # target met
+        flushes, guards = [], []
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *a: (driver_free, 1 << 40))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: flushes.append(1))
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
+        import djinn.server.gpu_serialization as serial
+
+        @contextlib.asynccontextmanager
+        async def guard(*, phase="unknown", timeout_seconds=None):
+            guards.append(phase)
+            yield
+        monkeypatch.setattr(serial, "gpu_execution_guard", guard)
+        await _idle_pass(harness.server)
+        assert bool(flushes) is flushed and (guards == ["idle_flush"]) is flushed
+        assert harness.server._idle_park_stats.get("flushes", 0) == (1 if flushed else 0)
+    finally:
+        harness.shutdown()
+
+
+
+@pytest.mark.asyncio
+async def test_a_session_whose_probe_just_finished_is_not_idle(monkeypatch, model):
+    """v2 review: probes never publish, so KV last_access stays at the request start;
+    the server's own activity record decides idleness."""
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("probed", "old"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+            caches._sessions[sid].last_access, caches._sessions[sid].bytes_used = time.time() - 60, 100
+        calls = _idle_rig(monkeypatch, harness, free=[0], demand=10_000)
+        harness.server._note_session_activity({"session_id": "probed"})   # its request just ended
+        await _idle_pass(harness.server)
+        assert [c[0] for c in calls] == ["old"], calls
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_after_a_flush_that_frees_too_little_the_pass_parks_the_shortfall_then_flushes_again(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("a", "b", "c", "d"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+            caches._sessions[sid].last_access, caches._sessions[sid].bytes_used = time.time() - 60, 100
+        calls = _idle_rig(monkeypatch, harness, free=[10_000], demand=250)  # cached bytes "cover" it
+        driver = [50]
+        monkeypatch.setattr(harness.server, "_idle_park_driver_free", lambda: driver[0])
+
+        flushes = []
+        import djinn.server.owned_phase as owned_phase
+
+        async def committing(server, req, *, origin="client"):     # the park commits, as joined
+            calls.append((req["session_id"], req.get("kv_park"), origin))
+            caches._sessions[req["session_id"]].is_swapped = True
+            return {"status": "ok", "kv_action": "parking", "kv_placement": {"park_id": "p"}}
+        monkeypatch.setattr(owned_phase, "handle_owned_phase", committing)
+
+        async def flush(demand, stats, force=False):
+            flushes.append(force)
+            return 60                                    # ran, but freed almost nothing
+        monkeypatch.setattr(harness.server, "_idle_park_flush", flush)
+        await _idle_pass(harness.server)
+        # Shortfall 250 - 60 = 190 bytes: two parks of 100, then one more flush, then stop -
+        # never every idle session (re-review: parks free into the cache, not the driver).
+        assert [c[0] for c in calls] == ["a", "b"], calls
+        assert flushes == [False, True]
+        assert harness.server._idle_park_stats["flush_short"] == 1
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_no_idle_flush_while_the_gpu_lock_is_held_or_awaited(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        import djinn.server.gpu_serialization as serial
+        flushes = []
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: flushes.append(1))
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
+        monkeypatch.setattr(harness.server, "_idle_park_driver_free", lambda: 10)
+        monkeypatch.setattr(serial, "gpu_guard_idle", lambda: False)
+        stats = {}
+        assert await harness.server._idle_park_flush(100, stats) is None
+        assert flushes == [] and stats["flush_busy"] == 1
+        monkeypatch.setattr(serial, "gpu_guard_idle", lambda: True)
+
+        @contextlib.asynccontextmanager
+        async def guard(*, phase="unknown", timeout_seconds=None):
+            yield
+        monkeypatch.setattr(serial, "gpu_execution_guard", guard)
+        assert await harness.server._idle_park_flush(100, stats) == 10
+        assert flushes == [1]
+        # It freed nothing: further flushes back off.
+        assert await harness.server._idle_park_flush(100, stats) is None and stats["flush_backoff"] == 1
     finally:
         harness.shutdown()

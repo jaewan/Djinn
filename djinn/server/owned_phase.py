@@ -168,7 +168,14 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
         # this path's completion check, so lean paths assert it explicitly.
         lean = not persistent_entries and callable(getattr(store, "empty_transition", None))
         empty = None
-        background = kv_park == "background" and phase == "IO_WAIT" and kv is not None and lean
+        # A server idle park (origin "idle") moves only the KV: it leaves the
+        # session's persistent entries (e.g. activation captures) resident and
+        # never runs the persistent mover (DESIGN_idle_park_v2). Client and
+        # pressure parks still move persistent state.
+        kv_only = (origin == "idle" and kv_park == "background" and phase == "IO_WAIT"
+                   and kv is not None and not lean)
+        background = (kv_park == "background" and phase == "IO_WAIT" and kv is not None
+                      and (lean or kv_only))
         if background:
             from .completion_safe_launch import GpuCompletionUnknown
             try:
@@ -177,7 +184,12 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                 # Same answer as a synchronous park on a faulted worker:
                 # KV_PARK_INDETERMINATE, never a 'parking' ticket.
                 background = False
-        if background:
+        if background and kv_only:
+            # Same shape as the mover's result; nothing moved by design.
+            empty = {"session_id": sid, "moved_states": 0, "moved_bytes": 0, "already_states": 0,
+                     "failed_states": 0, "failures": [], "outcome": "not_moved",
+                     "reason": "kv_only_idle_park"}
+        elif background:
             empty = store.empty_transition(sid, "park_session")
             background = empty is not None  # state appeared: use the synchronous path
         if kv_park == "background":

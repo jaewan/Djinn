@@ -557,3 +557,36 @@ def test_a_wire_request_cannot_choose_the_park_origin(rig, store_mode):
         await settle(rig)
         assert rig.session.park_origin == 'client'
     asyncio.run(main())
+
+
+
+def test_an_idle_park_moves_only_the_kv_and_leaves_persistent_state(rig, store_mode):
+    """v2 (DESIGN_idle_park_v2): with persistent state (the mover-only store reports
+    entries) an idle park still runs in the background and never runs the persistent
+    mover; COMPUTE then restores the KV. Failed at d308123 (synchronous fallback that
+    parked the persistent state)."""
+    if store_mode != 'mover_only_store':
+        pytest.skip('the empty store has no persistent state (lean path)')
+
+    async def main():
+        parked = await handle_owned_phase(rig.server, dict(session_id='s', epoch=3, phase='IO_WAIT',
+                                                           kv_park='background'), origin='idle')
+        assert parked['kv_action'] == 'parking', parked
+        assert parked['persistent_state']['reason'] == 'kv_only_idle_park'
+        await settle(rig)
+        assert rig.session.is_swapped and rig.session.park_origin == 'idle'
+        assert 'park' not in rig.store_calls
+        resumed = await aphase(rig, 'COMPUTE', kv_ticket=parked['kv_placement']['ticket'])
+        assert resumed['status'] == 'ok' and resumed['kv_action'] == 'restored', resumed
+        assert not rig.session.is_swapped
+    asyncio.run(main())
+
+
+def test_a_client_background_park_with_persistent_state_still_moves_it(rig, store_mode):
+    if store_mode != 'mover_only_store':
+        pytest.skip('the empty store has no persistent state (lean path)')
+
+    async def main():
+        parked = await aphase(rig, 'IO_WAIT', kv_park='background')
+        assert parked['kv_park_mode'] == 'sync_fallback' and 'park' in rig.store_calls
+    asyncio.run(main())
