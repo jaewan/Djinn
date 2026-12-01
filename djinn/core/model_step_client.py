@@ -115,6 +115,36 @@ class ModelStepClient:
             self.sequence = pending.sequence + 1
             self._pending = None
 
+    def _state_of_this_session(self, state):
+        """The ``model_step_state`` of a refusal, if it is about this session
+        incarnation on this worker; otherwise None."""
+        if not isinstance(state, dict):
+            return None
+        sequence, version = state.get('sequence'), state.get('version')
+        if (state.get('worker_epoch') != self.worker_epoch or state.get('session_id') != self.session_id
+                or state.get('session_epoch') != self.epoch
+                or type(sequence) is not int or type(version) is not int or sequence < 0 or version < 0):
+            return None
+        return state
+
+    def adopt_session_state(self, state: dict) -> None:
+        """Continue from the session's current version (``model_step_state`` in
+        a refusal's metrics), e.g. after another writer advanced it.
+
+        Adopting accepts history this client did not write, so it is never
+        automatic. It is refused while this client's own step is unresolved,
+        for another session, incarnation or worker, and if it would move the
+        attempt sequence backwards.
+        """
+        if self._pending is not None:
+            raise ModelStepClientError('an earlier step is unresolved; retry or explicitly acknowledge its outcome')
+        state = self._state_of_this_session(state)
+        if state is None:
+            raise ValueError('model_step_state is not about this session incarnation')
+        if state['sequence'] + 1 < self.sequence:
+            raise ValueError('model_step_state is older than this client')
+        self.sequence, self.version = state['sequence'] + 1, state['version']
+
     async def _send_pending(self):
         pending = self._pending
         address = self.coordinator._address_for(self.worker_id)
@@ -153,6 +183,13 @@ class ModelStepClient:
             return result, metrics
         if effect == 'not_committed':
             self.sequence = pending.sequence + 1
+            state = self._state_of_this_session(metrics.get('model_step_state'))
+            if state is not None:
+                # Attempt numbers above the session's sequence were never
+                # installed, so the next free one is safe to use; this keeps a
+                # refused next-sequence attempt from drifting ahead. The
+                # version (history) is not adopted here.
+                self.sequence = state['sequence'] + 1
             self._pending = None
         else:
             # A committed error may have consumed input without producing its

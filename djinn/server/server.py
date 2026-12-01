@@ -7619,9 +7619,16 @@ class DjinnServer:
             try:
                 step_identity = ModelStepIdentity.parse(
                     request['_model_step'], session_id, epoch, reporter.process_epoch)
-                disposition, prior = self._model_step_ledger().inspect(step_identity, step_digest)
             except ModelStepError as exc:
                 return self._v1_error(exc.code, str(exc))
+            try:
+                disposition, prior = self._model_step_ledger().inspect(step_identity, step_digest)
+            except ModelStepError as exc:
+                # Say whether this attempt provably never ran, and the session's
+                # state, so a refused writer is not left with an unresolvable step.
+                result = self._v1_error(exc.code, str(exc))
+                result['metrics'] = self._model_step_ledger().refusal_metrics(step_identity, exc.code)
+                return result
             if disposition == 'pending':
                 return self._v1_error('MODEL_STEP_PENDING', 'the original attempt is still running')
             if disposition == 'expired':

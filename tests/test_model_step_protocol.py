@@ -346,3 +346,90 @@ def test_metadata_quota_failure_keeps_committed_version_and_fences_retry(model_s
         assert budget.snapshot()['reserved_bytes'] == 0
 
     asyncio.run(run())
+
+
+
+def _state(sequence, version, sid='owner'):
+    return {'worker_epoch': 'worker-a', 'session_id': sid, 'session_epoch': 1,
+            'sequence': sequence, 'version': version}
+
+
+def test_refused_racer_learns_its_step_never_ran_and_the_session_state(model_step_fixture, monkeypatch):
+    """contract_20261201 F2: a second writer at the same sequence was left with an
+    unresolvable pending step. A refusal that proves this exact attempt never ran
+    now says so (not_committed) and reports the session's current state."""
+    import djinn.server.hybrid_executor as executor_module
+    harness, caches, _model, calls, request = model_step_fixture
+
+    def never_ran(reply, sequence, base):
+        return reply['metrics']['model_step'] == {
+            'worker_epoch': 'worker-a', 'sequence': sequence, 'base_version': base,
+            'version': base, 'effect': 'not_committed'}
+
+    async def run():
+        executor = executor_module.get_hybrid_executor()
+        original = executor.execute_with_lazy_outputs
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+        monkeypatch.setattr(executor, 'execute_with_lazy_outputs', delayed)
+        first = asyncio.create_task(harness.server._handle_execute_model(request([1, 2], 1, 0)))
+        await entered.wait()
+        conflict = await harness.server._handle_execute_model(request([1, 3], 1, 0))
+        assert conflict['code'] == 'MODEL_STEP_ID_CONFLICT' and never_ran(conflict, 1, 0)
+        assert conflict['metrics']['model_step_state'] == _state(1, 0)
+        busy = await harness.server._handle_execute_model(request([5], 2, 1))
+        assert busy['code'] == 'MODEL_STEP_BUSY' and never_ran(busy, 2, 1)
+        pending = await harness.server._handle_execute_model(request([1, 2], 1, 0))
+        assert pending['code'] == 'MODEL_STEP_PENDING' and 'model_step' not in (pending.get('metrics') or {})
+        release.set()
+        assert (await first)['status'] == 'success' and len(calls) == 1
+        stale_base = await harness.server._handle_execute_model(request([7], 2, 0))
+        assert stale_base['code'] == 'MODEL_STEP_VERSION_CONFLICT' and never_ran(stale_base, 2, 0)
+        assert stale_base['metrics']['model_step_state'] == _state(1, 1)
+        gap = await harness.server._handle_execute_model(request([7], 4, 1))
+        assert gap['code'] == 'MODEL_STEP_SEQUENCE' and never_ran(gap, 4, 1)
+        fresh = await harness.server._handle_execute_model(request([7], 2, 0, sid='other'))
+        assert fresh['code'] == 'MODEL_STEP_VERSION_CONFLICT' and never_ran(fresh, 2, 0)
+        assert 'model_step_state' not in fresh['metrics']            # no such session yet
+        # A step older than the retained sequence may be this client's own
+        # committed attempt: its outcome is unknown, so no effect is claimed.
+        second = await harness.server._handle_execute_model(request([4], 2, 1))
+        assert second['status'] == 'success'
+        stale = await harness.server._handle_execute_model(request([9], 1, 0))
+        assert stale['code'] == 'MODEL_STEP_STALE'
+        assert 'model_step' not in stale['metrics']
+        assert stale['metrics']['model_step_state'] == _state(2, 2)
+        assert caches._sessions['owner'].token_ids.tolist() == [1, 2, 4] and len(calls) == 2
+        for item in harness.server._model_steps.records():
+            if item.expiry is not None:
+                item.expiry.cancel()
+            harness.server._retire_model_step(item)
+        await caches.close_session('owner')
+        await harness.server._drain_v1_output_charges()
+
+    asyncio.run(run())
+
+
+def test_refusals_whose_attempt_may_still_run_claim_nothing():
+    """CAPACITY can clear before an identical copy waiting in admission reaches
+    begin; an older incarnation's attempt may have committed. Neither may say
+    not_committed, and state is reported only for the same incarnation."""
+    from djinn.server.model_step import ModelStepError, ModelStepIdentity, ModelStepLedger
+    ledger = ModelStepLedger(max_sessions=1)
+    ident = lambda sid, seq, base, epoch=1: ModelStepIdentity('w', sid, epoch, seq, base, seq - 1)
+    record, _ = ledger.begin(ident('a', 1, 0), 'd1')
+    for attempt in (ident('b', 1, 0),):                     # records full: CAPACITY
+        with pytest.raises(ModelStepError) as error:
+            ledger.inspect(attempt, 'd2')
+        assert error.value.code == 'MODEL_STEP_CAPACITY'
+        assert 'model_step' not in ledger.refusal_metrics(attempt, error.value.code)
+    record.committed = record.terminal = True
+    ledger.begin(ident('a', 1, 0, epoch=2), 'd3')           # new incarnation of 'a'
+    old = ident('a', 2, 1)
+    with pytest.raises(ModelStepError) as error:
+        ledger.inspect(old, 'd4')
+    assert error.value.code == 'MODEL_STEP_SESSION_RETIRED'
+    assert ledger.refusal_metrics(old, error.value.code) == {}   # nothing claimed, no state across incarnations

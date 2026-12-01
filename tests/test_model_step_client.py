@@ -129,3 +129,81 @@ def test_public_notebook_retry_reconstructs_the_original_output(monkeypatch):
     djinn.acknowledge_model_step_unavailable('s', 1)
     djinn.forget_model_step_session('s', 1)
     assert calls == [('pending', 's', 1), ('retry', 's', 1), ('ack', 's', 1), ('forget', 's', 1)]
+
+
+
+def _refusal(code, *, sequence, base, state):
+    metrics = {'model_step': {'worker_epoch': 'worker-a', 'sequence': sequence, 'base_version': base,
+                              'version': base, 'effect': 'not_committed'},
+               'error_code': code, 'model_step_state': state}
+    return Codec.serialize_execute_response(None, metrics=metrics, status='error', message='refused')
+
+
+def _state(sequence, version, **over):
+    return {'worker_epoch': 'worker-a', 'session_id': 's', 'session_epoch': 1,
+            'sequence': sequence, 'version': version, **over}
+
+
+def _sent_step(coordinator):
+    metadata = Codec.deserialize_execute_request(coordinator.requests[-1])[3]
+    return metadata['model_step']
+
+
+def test_refused_racer_settles_and_can_explicitly_adopt_the_session_state():
+    async def run():
+        coordinator = Coordinator()
+        client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        coordinator.responses = [_refusal('MODEL_STEP_ID_CONFLICT', sequence=1, base=0, state=_state(1, 1)),
+                                 response(sequence=2, base=1)]
+        with pytest.raises(ModelStepClientError) as error:
+            await client.execute('fp', {'input_ids': torch.tensor([[1]])}, phase='prefill')
+        assert not client.has_pending_step and client.version == 0 and client.sequence == 2
+        state = error.value.metrics['model_step_state']
+        # History is only adopted when the caller says so ...
+        client.adopt_session_state(state)
+        assert client.sequence == 2 and client.version == 1
+        # ... and the next step is sent from it.
+        await client.execute('fp', {'input_ids': torch.tensor([[2]])}, phase='decode')
+        assert _sent_step(coordinator) == {'worker_epoch': 'worker-a', 'sequence': 2,
+                                           'base_version': 1, 'acknowledged': 1}
+        assert client.sequence == 3 and client.version == 2
+
+    asyncio.run(run())
+
+
+def test_a_refused_next_attempt_does_not_drift_ahead_of_the_session():
+    async def run():
+        coordinator = Coordinator()
+        client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        client.sequence, client.version = 5, 4
+        coordinator.responses = [_refusal('MODEL_STEP_BUSY', sequence=5, base=4, state=_state(4, 4)),
+                                 response(sequence=5, base=4)]
+        with pytest.raises(ModelStepClientError):
+            await client.execute('fp', {'input_ids': torch.tensor([[1]])}, phase='decode')
+        assert client.sequence == 5 and client.version == 4     # reuses the never-installed slot
+        await client.execute('fp', {'input_ids': torch.tensor([[1]])}, phase='decode')
+        assert _sent_step(coordinator)['sequence'] == 5 and client.version == 5
+
+    asyncio.run(run())
+
+
+def test_adopting_state_is_refused_when_unresolved_foreign_or_older():
+    async def run():
+        coordinator = Coordinator()
+        client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        coordinator.responses = [ConnectionResetError('lost')]
+        with pytest.raises(ConnectionResetError):
+            await client.execute('fp', {'input_ids': torch.tensor([[1]])}, phase='prefill')
+        with pytest.raises(ModelStepClientError):
+            client.adopt_session_state(_state(1, 1))
+        fresh = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        fresh.sequence = 6
+        for foreign in (_state(7, 1, session_id='t'), _state(7, 1, session_epoch=2),
+                        _state(7, 1, worker_epoch='worker-b'), _state(7, True), {'sequence': 7}):
+            with pytest.raises(ValueError):
+                fresh.adopt_session_state(foreign)
+        with pytest.raises(ValueError):
+            fresh.adopt_session_state(_state(3, 1))            # would move the sequence backwards
+        assert fresh.sequence == 6 and fresh.version == 0
+
+    asyncio.run(run())
