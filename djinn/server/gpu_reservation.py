@@ -189,6 +189,8 @@ class GpuReservationController:
         self._cache_reclaim_skipped = 0
         # Why recent admissions were refused (bounded; observability only).
         self._refusal_log = collections.deque(maxlen=200)
+        # Free bytes recent admissions needed (idle parking's target; read only).
+        self._demand_log = collections.deque(maxlen=64)
 
     @staticmethod
     def normalize_phase(phase: Optional[str]) -> str:
@@ -655,8 +657,19 @@ class GpuReservationController:
                 with self._lock:
                     self._guaranteed[session_id] = tuple(values)
 
+        need_all = None
+        if durable:
+            all_t, all_g = self._ledger()
+            need_all = all_t + all_g
+        # The free bytes this admission needs (the bound insufficient() checks).
+        # Logged only once admitted (a refused or impossible request must not pin
+        # idle parking's target); it changes no decision here.
+        demand = (max(required, persistent + durable + max(need_after or 0, need_all or 0))
+                  + self.safety_margin_bytes)
+
         if not torch.cuda.is_available():
             sample = ReservationSample(phase, required, 0, 0)
+            self._demand_log.append(demand)
             guarantee()
             try:
                 yield sample
@@ -668,11 +681,6 @@ class GpuReservationController:
             return
 
         free_bytes, _ = torch.cuda.mem_get_info(device)
-
-        need_all = None
-        if durable:
-            all_t, all_g = self._ledger()
-            need_all = all_t + all_g
 
         def insufficient(free):
             return (required + self.safety_margin_bytes > int(free)
@@ -751,6 +759,7 @@ class GpuReservationController:
             self._interval_admitted += 1
             self._active += 1
             self._max_active = max(self._max_active, self._active)
+            self._demand_log.append(demand)
         guarantee()
         try:
             yield sample
@@ -844,6 +853,10 @@ class GpuReservationController:
             self._interval_minimum_free_bytes = None
             self._interval_telemetry_errors = 0
             return result
+
+    def recent_demand(self) -> int:
+        """Largest free-byte need among the last 64 admissions (0 if none)."""
+        return max(tuple(self._demand_log), default=0)
 
     def refusal_log(self) -> list:
         """The most recent refusals (oldest first) with what admission saw."""

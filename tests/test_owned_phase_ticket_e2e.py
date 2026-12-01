@@ -518,3 +518,42 @@ def test_capacity_refused_resume_keeps_the_park_and_its_ticket(rig, monkeypatch)
     assert attempts[0]['persistent_bytes'] > 0 and attempts[0]['session_id'] == 's'
     retried = phase(rig, 'COMPUTE', kv_ticket=ticket)
     assert retried['status'] == 'ok' and retried['kv_action'] == 'restored'
+
+
+# -- idle parks (G2): server-initiated background parks label only their own park
+
+def test_an_idle_background_park_is_labelled_idle_when_its_ticket_is_minted(rig, store_mode):
+    if store_mode != 'empty_store':
+        pytest.skip('background requires the lean store interface')
+
+    async def main():
+        rig.session.park_origin = None
+        parked = await handle_owned_phase(rig.server, dict(session_id='s', epoch=3, phase='IO_WAIT',
+                                                           kv_park='background'), origin='idle')
+        assert parked['kv_action'] == 'parking' and rig.session.park_origin == 'idle'
+        await settle(rig)
+        assert rig.session.is_swapped and rig.session.park_origin == 'idle'
+    asyncio.run(main())
+
+
+def test_an_idle_park_never_relabels_a_park_the_client_asked_for(rig, store_mode):
+    if store_mode != 'empty_store':
+        pytest.skip('background requires the lean store interface')
+
+    async def main():
+        client = await aphase(rig, 'IO_WAIT', kv_park='background')     # copy still in flight
+        assert client['kv_action'] == 'parking' and rig.session.park_origin == 'client'
+        idle = await handle_owned_phase(rig.server, dict(session_id='s', epoch=3, phase='IO_WAIT',
+                                                         kv_park='background'), origin='idle')
+        await settle(rig)
+        assert idle['status'] == 'ok' and idle['kv_action'] != 'parking'
+        assert rig.session.is_swapped and rig.session.park_origin == 'client'
+    asyncio.run(main())
+
+
+def test_a_wire_request_cannot_choose_the_park_origin(rig, store_mode):
+    async def main():
+        await aphase(rig, 'IO_WAIT', kv_park='background', origin='idle')
+        await settle(rig)
+        assert rig.session.park_origin == 'client'
+    asyncio.run(main())

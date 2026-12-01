@@ -525,3 +525,216 @@ def test_forget_frames_clears_the_whole_cause_and_context_graph():
     _forget_frames(top)
     for e in (top, middle, root, top.__context__):
         assert e.__traceback__ is None
+
+
+# --- G2: idle parking off the request path (each test below failed at 5618d09) ---
+
+calls_store = [None]
+
+
+def _idle_rig(monkeypatch, harness, *, free, demand):
+    """Fake free memory and admission demand; a fake owned phase that records
+    (session, kv_park, origin) and answers 'parking' like a background park."""
+    import djinn.server.owned_phase as owned_phase
+    from djinn.server import gpu_reservation
+    calls = []
+
+    async def fake_phase(server, req, *, origin="client"):
+        calls.append((req["session_id"], req.get("kv_park"), origin))
+        return {"status": "ok", "kv_action": "parking",
+                "kv_placement": {"park_id": "p-" + req["session_id"]}}
+    monkeypatch.setattr(owned_phase, "handle_owned_phase", fake_phase)
+    import djinn.server.persistent_state_store as pss
+    store = SimpleNamespace(entries=set())
+    store.has_session_entries = lambda sid: sid in store.entries
+    store.empty_transition = lambda sid, op: None
+    monkeypatch.setattr(pss, "get_persistent_state_store", lambda: store)
+    calls_store[0] = store
+    monkeypatch.setattr(harness.server, "_idle_park_free_bytes", lambda: free[0])
+    monkeypatch.setattr(gpu_reservation.get_gpu_reservation_controller(), "recent_demand", lambda: demand)
+    return calls
+
+
+async def _idle_pass(server):
+    server._idle_park_dirty = True
+    await server._idle_park_pass()
+
+
+@pytest.mark.asyncio
+async def test_an_idle_pass_parks_least_recently_used_idle_sessions_until_the_target_is_free(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("old", "busy", "older", "fresh", "gated"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        now = time.time()
+        for sid, age in (("old", 50), ("busy", 300), ("older", 100), ("fresh", 0.01), ("gated", 400)):
+            caches._sessions[sid].last_access = now - age
+            caches._sessions[sid].bytes_used = 100
+        busy_hold = harness.manager.admit_request("busy", 1, "inflight", time.monotonic() + 30)
+        caches._operation_gates["gated"] = [None, 1]          # a transfer runs or waits on it
+        free = [0]
+        # target = demand 250 + spare 100 (largest resident KV) = 350: free 0 -> needs 4 parks of 100,
+        # but only 'older' and 'old' are eligible ('busy' has a hold, 'gated' a KV operation, 'fresh'
+        # was active 10 ms ago).
+        calls = _idle_rig(monkeypatch, harness, free=free, demand=250)
+        await _idle_pass(harness.server)
+        assert calls == [("older", "background", "idle"), ("old", "background", "idle")], calls
+        stats = harness.server._idle_park_stats
+        assert stats["parks"] == 2 and stats["no_victim"] == 1
+        assert harness.server._pressure_park_report()["idle_park"]["parks"] == 2
+        # In-flight parks count toward the target: a later pass with free 150 + 200 pending stops.
+        calls.clear()
+        free[0] = 150
+        await _idle_pass(harness.server)
+        assert calls == []
+        busy_hold.release()
+        del caches._operation_gates["gated"]
+        # A park that committed (the session is swapped) is no longer pending; with nothing in
+        # flight and free 150 < 350, the pass parks again, LRU first.
+        for sid in ("older", "old"):
+            caches._sessions[sid].is_swapped = True
+        await _idle_pass(harness.server)
+        assert [c[0] for c in calls] == ["gated", "busy"], calls
+        monkeypatch.setenv("DJINN_IDLE_PARK", "0")
+        harness.server._idle_park_task = None
+        harness.server._kick_idle_park()
+        assert harness.server._idle_park_task is None
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_idle_pass_does_nothing_when_free_memory_covers_the_target(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("a", "b"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+            caches._sessions[sid].last_access = time.time() - 60
+            caches._sessions[sid].bytes_used = 100
+        calls = _idle_rig(monkeypatch, harness, free=[350], demand=250)
+        await _idle_pass(harness.server)
+        assert calls == []
+        calls = _idle_rig(monkeypatch, harness, free=[349], demand=250)
+        await _idle_pass(harness.server)
+        assert [c[0] for c in calls] == ["a"]
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_requests_kick_an_idle_pass_at_arrival_and_completion(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    kicks = []
+    monkeypatch.setattr(harness.server, "_kick_idle_park", lambda: kicks.append(1))
+    try:
+        assert (await request("a", [1, 2, 3]))["status"] == "success"
+        assert len(kicks) == 2
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_probe_restores_an_idle_parked_session(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["owner"]
+        host = session.kv_cache
+
+        async def restore(session_id, *, publication_guard=None, expected_ticket=None):
+            s = caches._sessions[session_id]
+            s.kv_cache, s.is_swapped = host, False
+            return 1
+        monkeypatch.setattr(caches, "restore_kv_from_host", restore)
+        session.kv_cache, session.is_swapped, session.park_origin = None, True, "idle"
+        out = await request("owner", [4], probe=True)
+        assert out["status"] == "success", out
+    finally:
+        harness.shutdown()
+
+
+def test_admission_records_the_free_bytes_each_admission_needed(monkeypatch):
+    from djinn.server.gpu_reservation import GpuReservationController
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    c = GpuReservationController(safety_margin_bytes=10)
+    assert c.recent_demand() == 0
+    with c.reservation(phase="prefill", required_bytes=100):
+        pass
+    assert c.recent_demand() == 110                               # required + margin
+    c._guaranteed["other"] = (500, 7, 0, 1)
+    with c.reservation(phase="restore", required_bytes=0, persistent_bytes=40, session_id="me"):
+        pass
+    assert c.recent_demand() == 40 + 507 + 10                     # persistent + need_after + margin
+
+
+# --- G2 review fixes (each failed before them) ---
+
+@pytest.mark.asyncio
+async def test_pressure_parking_skips_a_session_whose_idle_park_is_in_flight(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    calls = []
+
+    async def fake_phase(server, req):
+        calls.append(req["session_id"])
+        return {"status": "ok", "kv_action": "evicted", "kv_bytes": 7}
+    import djinn.server.owned_phase as owned_phase
+    monkeypatch.setattr(owned_phase, "handle_owned_phase", fake_phase)
+    try:
+        for sid in ("leaving", "other", "me"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        caches._sessions["leaving"].last_access = time.time() - 200
+        caches._sessions["other"].last_access = time.time() - 100
+        harness.server._idle_parking = {"leaving": ("p", 100, time.time())}
+        caches._operation_gates["leaving"] = [None, 1]      # its copy holds the session gate
+        assert await harness.server._pressure_park(exclude_session="me", record={}) == "other"
+        assert calls == ["other"]
+        assert harness.server._pressure_park_report()["skipped"].get("idle_parking") == 1
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_idle_pass_skips_persistent_state_and_backs_off_failed_victims(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for sid in ("stateful", "flaky", "plain"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+            caches._sessions[sid].bytes_used = 100
+        now = time.time()
+        for sid, age in (("stateful", 300), ("flaky", 200), ("plain", 100)):
+            caches._sessions[sid].last_access = now - age
+        calls = _idle_rig(monkeypatch, harness, free=[0], demand=10_000)
+        calls_store[0].entries.add("stateful")             # its park would be synchronous
+        import djinn.server.owned_phase as owned_phase
+
+        async def phase(server, req, *, origin="client"):
+            calls.append(req["session_id"])
+            if req["session_id"] == "flaky":
+                return {"status": "error", "code": "PHASE_TRANSITION_FAILED"}
+            return {"status": "ok", "kv_action": "parking", "kv_placement": {"park_id": "p"}}
+        monkeypatch.setattr(owned_phase, "handle_owned_phase", phase)
+        await _idle_pass(harness.server)
+        assert calls == ["flaky", "plain"], calls
+        calls.clear()
+        caches._sessions["plain"].is_swapped = True          # committed
+        await _idle_pass(harness.server)
+        assert calls == [], calls                            # flaky is backing off; stateful never
+    finally:
+        harness.shutdown()
+
+
+def test_refused_admissions_do_not_raise_the_idle_park_target(monkeypatch):
+    from djinn.server.gpu_reservation import GpuReservationController
+    c = GpuReservationController(safety_margin_bytes=10)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=0: (1000, 2000))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda d: contextlib.nullcontext())
+    with c.reservation(phase="prefill", required_bytes=100):
+        pass
+    assert c.recent_demand() == 110
+    with pytest.raises(GpuReservationRejected):
+        with c.reservation(phase="prefill", required_bytes=5000):
+            pass
+    assert c.recent_demand() == 110

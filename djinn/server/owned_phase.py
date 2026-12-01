@@ -33,7 +33,11 @@ def _error(code, message, **details):
     return dict(status="error", code=code, message=message, **details)
 
 
-async def handle_owned_phase(server, request):
+async def handle_owned_phase(server, request, *, origin="client"):
+    """``origin``: who asked for an IO_WAIT park. "client" for every wire
+    request; a server-initiated idle park passes "idle", which is labelled
+    on the session only when this transition mints its own background park
+    (never on a park the client already asked for). Python argument only."""
     from .session_manager import get_session_manager, SessionState
     from .completion_safe_launch import await_uninterruptibly
 
@@ -98,9 +102,10 @@ async def handle_owned_phase(server, request):
             # pressure park that actually moved bytes overrides it.
             from .multi_tenant.kv_session_manager import get_kv_session_manager
             session = getattr(get_kv_session_manager(), "_sessions", {}).get(sid)
-            if session is not None:
+            if session is not None and origin == "client":
                 session.park_origin = "client"
-        coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server)
+        coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server,
+                                origin=None if origin == "client" else origin)
         try:
             task = asyncio.create_task(coroutine)
         except BaseException:
@@ -128,7 +133,7 @@ async def handle_owned_phase(server, request):
                 record[1].set_result(None)
 
 
-async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=None):
+async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=None, origin=None):
     from .persistent_state_store import get_persistent_state_store
     from .multi_tenant.kv_session_manager import get_kv_session_manager
     from .gpu_serialization import gpu_execution_guard
@@ -191,7 +196,9 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                     done.set_result(None)
 
             try:
-                placement, task = await kv.begin_background_park(sid, publication_guard=lease_guard)
+                placement, task = await kv.begin_background_park(
+                    sid, publication_guard=lease_guard,
+                    **({"origin": origin} if origin is not None else {}))
             except BaseException:
                 joined()
                 raise
