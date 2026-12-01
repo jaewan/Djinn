@@ -196,3 +196,25 @@ def test_d6_tensors_round_trip_over_the_execution_wire():
     decoded, _metrics, status, _message = wire.deserialize_execute_response(wire.serialize_execute_response(result))
     assert status == "success" and set(decoded) == set(result)
     assert torch.equal(decoded["activation:a"], result["activation:a"])
+
+
+def test_unknown_directive_fields_are_refused_not_ignored(monkeypatch):
+    """Fail-open gap (emerging_cpu_20261130): an unknown field was silently ignored, so
+    {"where": "input"} captured the module's OUTPUT. V1 must refuse what it cannot honour."""
+    server = _server(monkeypatch, enabled=True)
+    full_capture = {"module": "0", "state_id": "a", "session_id": "s", "name": "n", "positions": [0],
+                    "output_index": 0, "return": True}
+    full_patch = {"module": "0", "state_id": "a", "session_id": "s", "positions": [0], "output_index": 0}
+    inline_patch = {"module": "0", "value": "v", "session_id": "s", "positions": [0], "output_index": 0}
+    for ok in ({"capture": [full_capture]}, {"patch": [full_patch]}, {"patch": [inline_patch]}):
+        assert server._validate_v1_request(_request(ok))[2] is None, ok
+    refused = [
+        {"capture": [{**full_capture, "where": "input"}]},
+        {"capture": [{**full_capture, "value": "v"}]},          # a capture has no inline source
+        {"patch": [{**full_patch, "return": True}]},             # a patch returns nothing
+        {"patch": [{**full_patch, "name": "n"}]},
+        {"patch": [{**inline_patch, "mode": "add"}]},
+    ]
+    for directives in refused:
+        _, _, error = server._validate_v1_request(_request(directives))
+        assert error is not None and error["code"] == "REQUEST_LIFETIME_UNSUPPORTED", directives

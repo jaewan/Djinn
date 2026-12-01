@@ -7331,6 +7331,15 @@ class DjinnServer:
             return 'activation directives are empty'
         if any(not isinstance(item, dict) or item.get('session_id') != session_id for item in items):
             return 'activation directives must name this request\'s own session'
+        # Fail closed on fields the hooks would ignore (e.g. "where": "input"
+        # used to capture the module's output silently).
+        allowed = {'capture': {'module', 'state_id', 'session_id', 'name', 'positions', 'output_index', 'return'},
+                   'patch': {'module', 'state_id', 'session_id', 'value', 'positions', 'output_index'}}
+        for group, fields in allowed.items():
+            for item in directives.get(group) or []:
+                unknown = sorted(set(item) - fields)
+                if unknown:
+                    return f'unsupported {group} directive field(s): {", ".join(map(str, unknown))}'
         for item in directives.get('patch') or []:
             if (item.get('state_id') is None) == (item.get('value') is None):
                 return 'a patch directive names exactly one of state_id or an inline value'
