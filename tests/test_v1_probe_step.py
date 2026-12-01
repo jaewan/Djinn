@@ -1,0 +1,306 @@
+"""Architecture step 4c: probe steps (hooks on a continuation that never publishes)."""
+from contextlib import nullcontext
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import GPT2Config, GPT2LMHeadModel
+
+from djinn.core.deployment_profile import V1_ACTIVATION_ENV, configured_profile, configure_launch_profile
+from djinn.server import server as server_module
+from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+from djinn.server.server import DjinnServer
+from tests.request_lifetime_harness import build_harness
+
+
+def _server(monkeypatch, enabled=True):
+    env = {}
+    configure_launch_profile("model-v1", env)
+    for key in list(env) + [V1_ACTIVATION_ENV]:
+        monkeypatch.delenv(key, raising=False)
+    if enabled:
+        env[V1_ACTIVATION_ENV] = "1"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    server = object.__new__(DjinnServer)
+    server._deployment_profile = configured_profile(env)
+    return server
+
+
+CAPTURE = {"capture": [{"module": "0", "state_id": "a", "session_id": "s"}]}
+
+
+def _request(**extra):
+    return dict(session_id="s", epoch=1, **extra)
+
+
+def test_probe_accepts_directives_on_a_prefill_continuation(monkeypatch):
+    server = _server(monkeypatch)
+    ok = _request(_activation_directives=CAPTURE, _execution_phase="prefill", _kv_probe=True)
+    assert server._validate_v1_request(ok)[2] is None
+    # Without the probe mark a hooked semantic step would publish patched state: still refused.
+    refused = _request(_activation_directives=CAPTURE, _execution_phase="prefill")
+    assert server._validate_v1_request(refused)[2]["code"] == "REQUEST_LIFETIME_UNSUPPORTED"
+    # A probe without hooks is a read-only continuation: allowed.
+    assert server._validate_v1_request(_request(_execution_phase="prefill", _kv_probe=True))[2] is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"_execution_phase": "decode"},
+    {"_execution_phase": None},
+    {"_execution_phase": "prefill", "_generation_params": {"max_new_tokens": 2}},
+    {"_execution_phase": "prefill", "use_generate": True},
+    {"_execution_phase": "prefill", "_model_step": {"sequence": 1}},
+    {"_execution_phase": "prefill", "_capture_attempt": {"sequence": 1}},
+    {"_execution_phase": "prefill", "_session_prompt": "full"},
+])
+def test_probe_refusals(monkeypatch, extra):
+    server = _server(monkeypatch)
+    request = _request(_kv_probe=True, **{k: v for k, v in extra.items() if v is not None})
+    error = server._validate_v1_request(request)[2]
+    assert error is not None and error["code"] == "REQUEST_LIFETIME_UNSUPPORTED", extra
+
+
+def test_probe_needs_the_activation_opt_in(monkeypatch):
+    server = _server(monkeypatch, enabled=False)
+    error = server._validate_v1_request(_request(_execution_phase="prefill", _kv_probe=True))[2]
+    assert error is not None and error["code"] == "REQUEST_LIFETIME_UNSUPPORTED"
+
+
+def test_probe_mark_travels_from_request_metadata():
+    server = object.__new__(DjinnServer)
+    request = {}
+    server._attach_stage_metadata(request, {"kv_probe": True})
+    assert request["_kv_probe"] is True
+    request = {}
+    server._attach_stage_metadata(request, {"kv_probe": "yes"})   # only a real boolean true marks a probe
+    assert "_kv_probe" not in request or request["_kv_probe"] != True  # noqa: E712
+
+
+@pytest.fixture
+def model():
+    torch.manual_seed(481)
+    return GPT2LMHeadModel(GPT2Config(
+        vocab_size=97, n_positions=96, n_ctx=96, n_embd=16, n_layer=2,
+        n_head=2, attn_pdrop=0.0, embd_pdrop=0.0, resid_pdrop=0.0)).eval()
+
+
+def _handler(monkeypatch, model):
+    import djinn.server.hybrid_executor as executor_module
+    import djinn.server.model_cache_v23 as model_cache_module
+    import djinn.server.multi_tenant.kv_session_manager as kv_module
+
+    monkeypatch.setenv(V1_ACTIVATION_ENV, "1")
+    harness = build_harness(monkeypatch)
+    harness.vmu.device = torch.device("cpu")
+    harness.server.capabilities = None
+    # The lifetime harness runs the compatibility profile with V1 on; grant it the step 4b/4c opt-in.
+    monkeypatch.setattr(type(harness.server._route_profile()), "v1_activation_directives",
+                        property(lambda self: True))
+    caches = KVSessionManager()
+    monkeypatch.setattr(kv_module, "_global_kv_session_manager", caches)
+    monkeypatch.setattr(kv_module, "get_kv_session_manager", lambda: caches)
+    monkeypatch.setattr(server_module, "get_kv_session_manager", lambda: caches, raising=False)
+    monkeypatch.setattr(server_module, "get_vmu", lambda: SimpleNamespace(get_stats=lambda: {}), raising=False)
+
+    class Cache:
+        def get_model(self, fingerprint):
+            return model
+
+        def placement_lease(self, fingerprint, expected_model=None):
+            return nullcontext()
+
+    class CpuExecutor:
+        async def execute_with_lazy_outputs(self, *, model, inputs, **_kwargs):
+            inputs = {k: v for k, v in inputs.items() if not k.startswith("_")}
+            with torch.inference_mode():
+                result = model(**inputs)
+            return result, SimpleNamespace(memory_peak_mb=0.0, duration_ms=0.0, success=True)
+
+    monkeypatch.setattr(model_cache_module, "get_model_cache_v23", lambda: Cache())
+    monkeypatch.setattr(executor_module, "get_hybrid_executor", lambda: CpuExecutor())
+
+    async def request(session, values, probe=False, **extra):
+        body = {"session_id": session, "_session_id": session, "epoch": 1, "fingerprint": "fp",
+                "inputs": {"input_ids": torch.tensor([values], dtype=torch.long)},
+                "_execution_phase": "prefill", **extra}
+        if probe:
+            body["_kv_probe"] = True
+        else:
+            body["_session_prompt"] = "delta"
+        return await harness.server._handle_execute_model(body)
+
+    return harness, caches, request
+
+
+def _logits(response):
+    result = response["result"]
+    if torch.is_tensor(result):
+        return result
+    return result["logits"] if isinstance(result, dict) else result.logits
+
+
+@pytest.mark.asyncio
+async def test_probe_leaves_the_session_untouched_and_later_steps_bitwise_equal(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        for owner in ("probed", "twin"):
+            assert (await request(owner, [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["probed"]
+        before = (session.kv_cache, session.token_ids, session.content_version, session.retained_charge)
+        probe = await request("probed", [4, 5], probe=True)
+        assert probe["status"] == "success", probe
+        assert (session.kv_cache, session.token_ids, session.content_version,
+                session.retained_charge) == before                       # invariant I9
+        assert session.token_ids.tolist() == [1, 2, 3]
+        # The probe computed the continuation: same logits as a publishing step on the twin.
+        published = await request("twin", [4, 5])
+        assert torch.equal(_logits(probe), _logits(published))
+        assert caches._sessions["twin"].token_ids.tolist() == [1, 2, 3, 4, 5]
+        # A second probe and then a publishing step on the probed session behave as if no probe ran.
+        again = await request("probed", [4, 5], probe=True)
+        assert torch.equal(_logits(again), _logits(probe))
+        step = await request("probed", [4, 5])
+        assert step["status"] == "success" and torch.equal(_logits(step), _logits(published))
+        assert session.token_ids.tolist() == [1, 2, 3, 4, 5] and session.content_version == before[2] + 1
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_probe_on_a_session_without_kv_is_refused(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        refused = await request("fresh", [1, 2], probe=True)
+        assert refused["status"] == "error" and refused["code"] == "PROBE_REQUIRES_SESSION_KV", refused
+        assert "fresh" not in caches._sessions or not caches._sessions["fresh"].had_authoritative_kv
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_model_v1_profile_does_not_demand_a_model_step_for_a_probe(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        harness.server._deployment_profile = SimpleNamespace(
+            name="model-v1", v1_activation_directives=True)
+        monkeypatch.setattr(harness.server, "_route_profile", lambda: harness.server._deployment_profile,
+                            raising=False)
+        plain = await request("owner", [1, 2, 3])
+        assert plain["status"] == "error" and plain["code"] == "MODEL_STEP_REQUIRED"
+        probe = await request("owner", [4], probe=True)
+        assert probe.get("code") != "MODEL_STEP_REQUIRED"
+        assert probe["code"] == "PROBE_REQUIRES_SESSION_KV"
+    finally:
+        harness.shutdown()
+
+
+def test_hooks_on_a_continuation_address_the_new_tokens():
+    """The executor wraps any model call in the hook session; with past_key_values the hooked
+    module sees only the new tokens, so directive positions index them."""
+    from djinn.server.activation_hooks import ActivationSession
+    torch.manual_seed(7)
+    net = GPT2LMHeadModel(GPT2Config(vocab_size=97, n_positions=96, n_embd=16, n_layer=2, n_head=2,
+                                     attn_pdrop=0.0, embd_pdrop=0.0, resid_pdrop=0.0)).eval()
+    kept = {}
+
+    class Store:
+        def persist(self, state_id, session_id, tensor, name=None):
+            kept[state_id] = tensor.detach().clone()
+            return SimpleNamespace(nbytes=tensor.numel() * tensor.element_size())
+
+    prefix, new = torch.tensor([[1, 2, 3, 4, 5]]), torch.tensor([[6, 7, 8]])
+    with torch.no_grad():
+        past = net(input_ids=prefix, use_cache=True).past_key_values
+        full = {}
+        handle = net.transformer.h[0].register_forward_hook(lambda m, a, out: full.__setitem__("h", out[0]))
+        reference = net(input_ids=torch.cat([prefix, new], dim=1)).logits
+        handle.remove()
+        directives = {"capture": [{"module": "transformer.h.0", "state_id": "c", "session_id": "s",
+                                   "positions": [1, 2]}]}
+        with ActivationSession(net, directives, store=Store()):
+            probe = net(input_ids=new, past_key_values=past, use_cache=True).logits
+    assert kept["c"].shape == (1, 2, 16)
+    torch.testing.assert_close(kept["c"], full["h"][:, [6, 7], :], atol=1e-5, rtol=1e-4)
+    torch.testing.assert_close(probe, reference[:, -3:, :], atol=1e-5, rtol=1e-4)
+    with torch.no_grad(), pytest.raises(Exception, match="outside the sequence length"):
+        bad = {"capture": [{"module": "transformer.h.0", "state_id": "c", "session_id": "s", "positions": [5]}]}
+        with ActivationSession(net, bad, store=Store()):
+            net(input_ids=new, past_key_values=past, use_cache=True)   # 5 would be a prefix position
+
+
+@pytest.fixture
+def llama():
+    from transformers import LlamaConfig, LlamaForCausalLM
+    torch.manual_seed(5)
+    return LlamaForCausalLM(LlamaConfig(
+        vocab_size=97, hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2,
+        num_key_value_heads=2, max_position_embeddings=96)).eval()
+
+
+def _owned_session(model):
+    """A session whose cache owns in-place-appendable buffers (as after a publishing continuation)."""
+    with torch.no_grad():
+        first = model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=True).past_key_values
+        private = server_module._request_private_session_kv(first)
+        cache = model(input_ids=torch.tensor([[4]]), past_key_values=private, use_cache=True).past_key_values
+    return SimpleNamespace(
+        session_id="owned", kv_cache=cache, token_ids=torch.tensor([1, 2, 3, 4]), token_ids_trusted=False,
+        is_swapped=False, had_authoritative_kv=True, content_version=2, retained_charge=object())
+
+
+@pytest.mark.parametrize("lend", [False, True])
+def test_probe_binding_never_claims_or_writes_the_sessions_append_buffers(llama, lend):
+    model = llama
+    """Review finding: with the in-place append lent, a probe wrote past the authoritative length and
+    advanced the buffers' write extent, so the next real step lost its in-place append."""
+    from djinn.server import kv_append
+    assert kv_append.enabled()
+    session = _owned_session(model)
+    keys = list(session.kv_cache.key_cache)
+    assert all(kv_append.writable_in_place(k) for k in keys), "precondition: owned, in-place appendable"
+    extents = [kv_append.buffer_record(k).extent for k in keys]
+    bound, error = server_module._bind_session_kv(
+        {"input_ids": torch.tensor([[5, 6]])}, session, restore_attempted=False,
+        prompt_mode="delta", strict_session=True, lend_append=lend)
+    assert error is None
+    with torch.no_grad():
+        model(**{k: v for k, v in bound.items() if not k.startswith("_")}, use_cache=True)
+    untouched = ([kv_append.buffer_record(k).extent for k in keys] == extents
+                 and all(kv_append.writable_in_place(k) for k in keys))
+    assert untouched is (not lend)      # lent: the hazard exists; probes bind with lend_append=False
+
+
+@pytest.mark.asyncio
+async def test_handler_binds_probes_without_the_in_place_append(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    seen, real = [], server_module._bind_session_kv
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("lend_append", True))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(server_module, "_bind_session_kv", spy)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        assert (await request("owner", [4], probe=True))["status"] == "success"
+        assert seen == [True, False]
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_refused_probe_creates_no_session_and_a_probe_claims_no_owner(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        refused = await request("ghost", [1], probe=True)
+        assert refused["code"] == "PROBE_REQUIRES_SESSION_KV" and "ghost" not in caches._sessions
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["owner"]
+        owner = session._v1_model_owner
+        session._v1_model_owner = None
+        assert (await request("owner", [4], probe=True))["status"] == "success"
+        assert session._v1_model_owner is None                       # a probe does not claim the session
+        session._v1_model_owner = owner
+    finally:
+        harness.shutdown()

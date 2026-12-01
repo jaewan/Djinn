@@ -618,7 +618,8 @@ def _request_private_session_kv(cache_obj, lend_append: bool = True):
 
 
 def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
-                     prompt_mode: str = "delta", strict_session: bool = False):
+                     prompt_mode: str = "delta", strict_session: bool = False,
+                     lend_append: bool = True):
     """Attach authoritative KV to a continuation, reconciled against its history.
 
     A tool result commonly contains several tokens and is therefore classified
@@ -675,7 +676,10 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
             return _reconcile_strict_session_prompt(inputs, kv_session, None, prompt_mode)
         return inputs, None
     try:
-        request_cache = _request_private_session_kv(cache_obj)
+        # lend_append=False (probes, step 4c): the forward gets the stock
+        # copying update, so it never claims or writes the authoritative
+        # buffers' spare capacity; admission replays that copy as transient.
+        request_cache = _request_private_session_kv(cache_obj, lend_append=lend_append)
     except (ImportError, TypeError) as exc:
         return _continuation_error(
             kv_session, "SESSION_CACHE_UNSUPPORTED", "cache_isolation_unsupported",
@@ -4784,6 +4788,10 @@ class DjinnServer:
             request['_model_step'] = extras['model_step']
         if 'capture_attempt' in extras:
             request['_capture_attempt'] = extras['capture_attempt']
+        if extras.get('kv_probe') is True:
+            # Step 4c: a continuation on the session's stored prefix that
+            # never publishes (hooks allowed). Only a literal true marks one.
+            request['_kv_probe'] = True
         if extras.get('_worker_id') is not None:
             request['_worker_id'] = extras.get('_worker_id')
         # djinn.capture_activation / djinn.patch_activation directives. Each names
@@ -5889,6 +5897,11 @@ class DjinnServer:
                 if str(getattr(session_mgr.vmu, 'device', 'cuda:0')) == 'cpu':
                     gpu_index = -1
                 kv_manager = get_kv_session_manager()
+                if request.get('_kv_probe') and session_id not in getattr(kv_manager, '_sessions', {}):
+                    # A refused probe must not create a session or claim its owner.
+                    return self._v1_error(
+                        'PROBE_REQUIRES_SESSION_KV',
+                        'a probe continues stored session KV; this session has none')
                 kv_session = await kv_manager.get_or_create(
                     session_id, gpu_index, publication_guard=session_publication_guard)
                 if v1_hold is not None:
@@ -5902,7 +5915,8 @@ class DjinnServer:
                         if previous is not None and previous != identity:
                             return self._v1_error('KV_OWNER_MISMATCH',
                                 'session KV belongs to another model or tenant')
-                        kv_session._v1_model_owner = identity
+                        if not request.get('_kv_probe'):
+                            kv_session._v1_model_owner = identity
                 # Any continuation, not only a single-token decode. The KV
                 # BIND below was deliberately generalized to prefill-phase
                 # continuations -- "a tool result commonly contains several
@@ -6007,6 +6021,11 @@ class DjinnServer:
             # concurrent publication or a close/recreated KV incarnation.
             kv_publication_identity = None
             completed_kv_state = None
+            kv_probe = bool(request.get('_kv_probe'))   # step 4c: never publishes
+            if kv_probe and (kv_manager is None or kv_session is None):
+                return self._v1_error(
+                    'PROBE_REQUIRES_SESSION_KV',
+                    'a probe continues stored session KV; this session has none')
             if kv_manager is not None and kv_session is not None:
                 kv_publication_identity = await kv_manager.capture_publication_identity(
                     session_id, publication_guard=session_publication_guard)
@@ -6055,6 +6074,7 @@ class DjinnServer:
                     restore_attempted=restore_task is not None,
                     prompt_mode=request.get('_session_prompt', 'delta'),
                     strict_session=request_lifetime_v1_enabled(),
+                    lend_append=not kv_probe,
                 )
                 if inputs is not None:
                     # The reconciliation's own metadata must never reach the
@@ -6064,6 +6084,10 @@ class DjinnServer:
                     # aside here, where the code that needs it still can.
                     reconciliation = {key: inputs.pop(key) for key in list(inputs)
                                       if key.startswith('_djinn_')}
+                if state_error is None and kv_probe and kv_session.kv_cache is None:
+                    return self._v1_error(
+                        'PROBE_REQUIRES_SESSION_KV',
+                        'a probe continues stored session KV; this session has none')
                 if state_error is not None:
                     logger.error(
                         "[CRITICAL] Session %s has no KV cache for continuation (swapped=%s)",
@@ -6227,7 +6251,11 @@ class DjinnServer:
                                          if getattr(measured, '_allocator_telemetry_valid', False)
                                          else None)
                         observe_shape = getattr(controller, 'observe_workspace_shape', None)
-                        if callable(observe_shape) and step_tokens:
+                        if kv_probe:
+                            # A hooked probe's peak (captures, the prefix copy)
+                            # must not raise what publishing steps reserve.
+                            pass
+                        elif callable(observe_shape) and step_tokens:
                             # Admission reserves learned workspace plus this
                             # step's forecast KV allocation (persistent). Learn
                             # the peak minus that forecast, so a step of this
@@ -6250,7 +6278,7 @@ class DjinnServer:
                         # retain the joined transfer fallback for now.
                         if (type(executor) is HybridExecutor
                                 and kv_publication_identity is not None
-                                and measured.success):
+                                and measured.success and not kv_probe):
                             produced_kv = self._extract_past_key_values(result)
                             vmu_overlap = state_overlaps_vmu(produced_kv, executor.vmu)
                             if vmu_overlap is True:
@@ -6270,7 +6298,7 @@ class DjinnServer:
                                     kv_publication_identity, produced_kv,
                                     owner=result, completion=proof, vmu=executor.vmu)
                         begin_step = getattr(controller, 'begin_session_step', None)
-                        if (callable(begin_step) and session_id and kv_manager
+                        if (callable(begin_step) and session_id and kv_manager and not kv_probe
                                 and phase_alias in prefill_phases.union(decode_phases)
                                 and getattr(measured, 'success', True)):
                             produced_kv = self._extract_past_key_values(result)
@@ -6308,7 +6336,10 @@ class DjinnServer:
             with session_publication_guard():
                 pass  # Also covers outputs without an extracted KV cache.
 
-            if kv_manager and phase_alias in prefill_phases.union(decode_phases):
+            # Step 4c (I9): a probe's candidate KV is never installed; it is
+            # dropped with the request, and the session keeps its cache,
+            # history, version and retained charge.
+            if kv_manager and phase_alias in prefill_phases.union(decode_phases) and not kv_probe:
                 kv_cache = self._extract_past_key_values(execution_result)
                 if kv_cache is not None:
                     try:
@@ -7018,6 +7049,10 @@ class DjinnServer:
             error = self._v1_activation_directive_error(request, directives, session_id)
             if error is not None:
                 return None, None, self._v1_error('REQUEST_LIFETIME_UNSUPPORTED', error)
+        if request.get('_kv_probe'):
+            error = self._v1_probe_error(request)
+            if error is not None:
+                return None, None, self._v1_error('REQUEST_LIFETIME_UNSUPPORTED', error)
         unsupported = (
             request.get('_stage') is not None
             or request.get('breakpoint_layer_index') is not None
@@ -7060,10 +7095,35 @@ class DjinnServer:
             if not isinstance(item.get('return', False), bool):
                 return 'capture "return" must be a boolean'
         phase = (request.get('_execution_phase') or '').strip().lower()
+        # A hooked forward must never become session state: semantic phases
+        # are allowed only on a probe (step 4c), which never publishes.
+        semantic = {'decode', 'llm_decode'} if request.get('_kv_probe') else {
+            'prefill', 'decode', 'llm_prefill', 'llm_decode'}
         if (request.get('_continuation') is not None or request.get('_generation_params')
                 or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')
-                or phase in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}):
-            return 'V1 activation directives support plain forwards only'
+                or phase in semantic):
+            return 'V1 activation directives support plain forwards and probes only'
+        return None
+
+    def _v1_probe_error(self, request: Dict):
+        """Why V1 refuses this probe, or None (step 4c).
+
+        A probe continues the session's stored prefix with new tokens and
+        never publishes: it is not a model step (nothing to replay), carries
+        no generation or continuation, and sends a delta prompt.
+        """
+        if not self._route_profile().v1_activation_directives:
+            return 'V1 probes need the activation-directive opt-in'
+        phase = (request.get('_execution_phase') or '').strip().lower()
+        if phase not in {'prefill', 'llm_prefill'}:
+            return 'a V1 probe is a prefill-phase continuation'
+        if (request.get('_continuation') is not None or request.get('_generation_params')
+                or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')):
+            return 'a V1 probe carries no generation or continuation'
+        if '_model_step' in request or '_capture_attempt' in request:
+            return 'a V1 probe is not a model step: it publishes nothing to replay'
+        if request.get('_session_prompt') not in (None, 'delta'):
+            return 'a V1 probe sends new tokens only (delta prompt)'
         return None
 
     def _v1_deadline(self, request: Dict) -> float:
@@ -7305,7 +7365,7 @@ class DjinnServer:
         if (getattr(profile, 'name', None) == 'model-v1'
                 and os.environ.get('DJINN_MODEL_STEP_REQUIRED', '1') == '1'
                 and phase in {'prefill', 'decode', 'llm_prefill', 'llm_decode'}
-                and '_model_step' not in request):
+                and '_model_step' not in request and not request.get('_kv_probe')):
             return self._v1_error('MODEL_STEP_REQUIRED',
                 'semantic KV requires the negotiated model-step client')
         step_identity = None

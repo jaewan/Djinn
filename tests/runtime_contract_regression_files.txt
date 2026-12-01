@@ -73,3 +73,4 @@ tests/test_compute_streams.py
 tests/test_launch_thread_mode.py
 tests/test_v1_activation_directives.py
 tests/test_activation_client_d6.py
+tests/test_v1_probe_step.py
