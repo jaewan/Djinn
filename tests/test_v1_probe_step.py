@@ -115,12 +115,17 @@ def _handler(monkeypatch, model):
             # Like HybridExecutor: directives and their inline values become hooks; everything
             # else private is dropped before the model call.
             from djinn.server.activation_hooks import ActivationSession, values_from_inputs
+            from djinn.server.persistent_state_store import get_persistent_state_store
             directives = inputs.get("_activation_directives")
             values = values_from_inputs(dict(inputs)) if directives else {}
             plain = {k: v for k, v in inputs.items() if not k.startswith("_")}
-            with ActivationSession(model, directives, values=values), torch.inference_mode():
+            store = get_persistent_state_store() if directives else None
+            scope = (store.request_scope(inputs.get("_activation_request_hold"))
+                     if hasattr(store, "request_scope") else nullcontext())
+            with scope, ActivationSession(model, directives, store=store, values=values) as hooks, torch.inference_mode():
                 result = model(**plain)
-            return result, SimpleNamespace(memory_peak_mb=0.0, duration_ms=0.0, success=True)
+            return result, SimpleNamespace(memory_peak_mb=0.0, duration_ms=0.0, success=True,
+                                           activation_captures=hooks.captures, activation_reads=hooks.reads)
 
     monkeypatch.setattr(model_cache_module, "get_model_cache_v23", lambda: Cache())
     monkeypatch.setattr(executor_module, "get_hybrid_executor", lambda: CpuExecutor())

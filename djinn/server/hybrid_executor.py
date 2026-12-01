@@ -351,6 +351,7 @@ class ExecutionMetrics:
     activation_values: Optional[Dict[str, Any]] = None
     activation_values_omitted: Optional[str] = None
     continuation: Optional[Dict[str, Any]] = None
+    activation_reads: Optional[List[Dict[str, Any]]] = None
 
 
 class StageType(Enum):
@@ -768,6 +769,7 @@ class HybridExecutor:
                 plan_summary=plan.semantic_summary if plan else None,
                 timing_breakdown=dict(timing_breakdown),
                 activation_captures=activation_session.captures or None,
+                activation_reads=activation_session.reads or None,
                 activation_values=activation_values_out or None,
                 activation_values_omitted=activation_values_omitted,
                 continuation=continuation_result,

@@ -501,8 +501,14 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
     # launch, where pressure parking can help. The capture sites draw on this
     # admitted budget and check anything beyond it in full.
     capture_bytes = _capture_persistent_bytes(model, inputs, step_tokens, batch_size)
+    # Conditional captures privately stage every selected row before copying the
+    # bank to independent durable backing. Both sets can coexist during commit.
+    directives = inputs.get('_activation_directives')
+    captures = (directives.get('capture') or []) if isinstance(directives, dict) else []
+    conditional = any(isinstance(item, dict) and 'expected_version' in item for item in captures)
+    capture_staging = capture_bytes if conditional else 0
     reservation_kwargs = dict(phase=execution_phase or "unknown",
-                              required_bytes=required_workspace
+                              required_bytes=required_workspace + capture_staging
                               + (0 if step_kv is None else step_kv.transient),
                               persistent_bytes=0 if step_kv is None else max(0, step_kv.persistent),
                               durable_bytes=capture_bytes,
@@ -6741,6 +6747,9 @@ class DjinnServer:
             )
             if activation_captures:
                 response_metrics['activation_captures'] = activation_captures
+            activation_reads = getattr(execution_metrics, 'activation_reads', None)
+            if activation_reads:
+                response_metrics['activation_reads'] = activation_reads
             # D6a: values of captures the client marked "return" travel as extra
             # tensors keyed "activation:<state_id>" next to the model output
             # ("output"); only when asked, so other responses keep their shape.
@@ -6786,6 +6795,18 @@ class DjinnServer:
             if isinstance(e, HostMemoryRejected):
                 return self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(e))
             from .activation_hooks import ActivationDirectiveError
+            from .persistent_state_store import StateOwnershipViolation, StateVersionConflict
+            if isinstance(e, StateVersionConflict):
+                from .completion_safe_launch import release_completed_error_frames
+                result = {'status': 'error', 'code': 'STATE_VERSION_CONFLICT', 'message': str(e),
+                          'metrics': {'state_id': e.state_id, 'expected_version': e.expected,
+                                      'actual_version': e.actual}}
+                release_completed_error_frames(e)
+                return result
+            if isinstance(e, StateOwnershipViolation) and any(
+                    'expected_version' in item for group in (request.get('_activation_directives') or {}).values()
+                    for item in group):
+                return {'status': 'error', 'code': 'STATE_OWNERSHIP_VIOLATION', 'message': str(e)}
             if isinstance(e, ActivationDirectiveError):
                 # Review 2 (F1): a directive the model cannot satisfy (unknown
                 # module, shape/dtype mismatch, missing value) is a typed
@@ -7334,13 +7355,26 @@ class DjinnServer:
             return 'activation directives must name this request\'s own session'
         # Fail closed on fields the hooks would ignore (e.g. "where": "input"
         # used to capture the module's output silently).
-        allowed = {'capture': {'module', 'state_id', 'session_id', 'name', 'positions', 'output_index', 'return'},
-                   'patch': {'module', 'state_id', 'session_id', 'value', 'positions', 'output_index'}}
+        allowed = {'capture': {'module', 'state_id', 'session_id', 'name', 'positions', 'output_index', 'return', 'expected_version'},
+                   'patch': {'module', 'state_id', 'session_id', 'value', 'positions', 'output_index', 'expected_version'}}
         for group, fields in allowed.items():
             for item in directives.get(group) or []:
                 unknown = sorted(set(item) - fields)
                 if unknown:
                     return f'unsupported {group} directive field(s): {", ".join(map(str, unknown))}'
+                if 'expected_version' in item:
+                    from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
+                    expected = item['expected_version']
+                    if type(expected) is not int or expected < (-1 if group == 'capture' else 0):
+                        return 'invalid expected activation version'
+                    if (not isinstance(item.get('state_id'), str) or not item['state_id']
+                            or item['state_id'] == LEASE_RENEW_STATE_ID or item.get('value') is not None):
+                        return 'expected_version requires a stored activation'
+        captures = directives.get('capture') or []
+        if len(captures) > 1 and any('expected_version' in c for c in captures):
+            if (any(c.get('expected_version') != -1 for c in captures)
+                    or len({c['state_id'] for c in captures}) != len(captures)):
+                return 'a conditional capture bank must create distinct absent names'
         for item in directives.get('patch') or []:
             if (item.get('state_id') is None) == (item.get('value') is None):
                 return 'a patch directive names exactly one of state_id or an inline value'
@@ -7351,7 +7385,7 @@ class DjinnServer:
                 return 'capture "return" must be a boolean'
         phase = (request.get('_execution_phase') or '').strip().lower()
         # A hooked forward must never become session state: semantic phases
-        # are allowed only on a probe (step 4c), which never publishes.
+        # are allowed only on a probe (step 4c), which leaves the prefix KV untouched.
         semantic = {'decode', 'llm_decode'} if request.get('_kv_probe') else {
             'prefill', 'decode', 'llm_prefill', 'llm_decode'}
         if (request.get('_continuation') is not None or request.get('_generation_params')
@@ -7738,9 +7772,10 @@ class DjinnServer:
     def _v1_probe_error(self, request: Dict):
         """Why V1 refuses this probe, or None (step 4c).
 
-        A probe continues the session's stored prefix with new tokens and
-        never publishes: it is not a model step (nothing to replay), carries
-        no generation or continuation, and sends a delta prompt.
+        A probe continues the session's stored prefix with new tokens and leaves
+        its KV untouched. Capture directives may publish named activations. The
+        probe carries no model step, generation or continuation, and sends a
+        delta prompt.
         """
         if not self._route_profile().v1_activation_directives:
             return 'V1 probes need the activation-directive opt-in'
@@ -7751,7 +7786,7 @@ class DjinnServer:
                 or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')):
             return 'a V1 probe carries no generation or continuation'
         if '_model_step' in request or '_capture_attempt' in request:
-            return 'a V1 probe is not a model step: it publishes nothing to replay'
+            return 'a V1 probe uses activation directives and cannot carry a model step or capture attempt'
         if request.get('_session_prompt') not in (None, 'delta'):
             return 'a V1 probe sends new tokens only (delta prompt)'
         if request.get('_session_finalize') or request.get('_async_mode'):

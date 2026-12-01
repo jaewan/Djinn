@@ -233,6 +233,7 @@ class PersistentStateStore:
         session_id: str,
         tensor: torch.Tensor,
         name: Optional[str] = None,
+        expected_version: Optional[int] = None,
     ) -> StateEntry:
         """Place a snapshot on the worker device, replacing the owner's value."""
         if not torch.is_tensor(tensor):
@@ -252,6 +253,8 @@ class PersistentStateStore:
                 raise StateOwnershipViolation(
                     f"state {state_id} belongs to another session"
                 )
+            if existing is None:
+                self._check_capture_version(state_id, expected_version, -1)
 
         resident = self._copy_to_device(tensor)
         entry = StateEntry(
@@ -284,6 +287,7 @@ class PersistentStateStore:
                         raise RuntimeError(
                             f"state {state_id} changed during persist replacement"
                         )
+                    self._check_capture_version(state_id, expected_version, existing.version)
                     if existing.residency is Residency.PARKED:
                         released_host_bytes = existing.nbytes
                     # Keep the owner of all outstanding borrow pins/events.
@@ -308,6 +312,8 @@ class PersistentStateStore:
                     )
                 raced = self._entries.get(state_id)
                 if raced is not None:
+                    if raced.session_id == session_id and raced.publication_lease is lease:
+                        self._check_capture_version(state_id, expected_version, raced.version)
                     raise RuntimeError(f"state {state_id} was concurrently persisted")
                 if self._session_manager is not None:
                     request_hold = self._request_hold(session_id)
@@ -334,6 +340,83 @@ class PersistentStateStore:
             self.device,
         )
         return entry
+
+    @staticmethod
+    def _check_capture_version(state_id, expected, actual):
+        if expected is not None and (type(expected) is not int or expected < -1):
+            raise ValueError("expected capture version must be -1 or a nonnegative integer")
+        if expected is not None and expected != actual:
+            raise StateVersionConflict(f"state {state_id} is at version {actual}, expected {expected}",
+                                       state_id=state_id, expected=expected, actual=actual)
+
+    def check_activation_versions(self, session_id, conditions):
+        """Check a probe's named inputs and destinations before materializing any captures.
+
+        A check at publication or borrow still decides the operation. This early
+        check also lets a delayed create describe the conflicting version without
+        allocating a new bank first. The absence sentinel is -1.
+        """
+        self._ensure_session_lease(session_id)
+        lease, epoch = self._capture_session_incarnation(session_id)
+        with self._state_publication_guard(session_id, epoch, lease), self._lock:
+            self._ensure_not_exporting(session_id)
+            for state_id, expected in conditions:
+                entry = self._entries.get(state_id)
+                if entry is not None and (entry.session_id != session_id
+                                          or entry.publication_lease is not lease
+                                          or entry.publication_epoch != epoch):
+                    raise StateOwnershipViolation("activation belongs to a different session incarnation")
+                self._check_capture_version(state_id, expected, entry.version if entry else -1)
+
+    def create_capture_bank(self, session_id, captures):
+        """Install a bank of previously absent names under one lease publication guard."""
+        from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
+        from .gpu_reservation import persistent_growth_admitted
+        self._ensure_session_lease(session_id)
+        lease, epoch = self._capture_session_incarnation(session_id)
+        staged = {}
+        for state_id, name, tensor, admitted in captures:
+            if state_id in staged or state_id == LEASE_RENEW_STATE_ID:
+                raise ValueError("invalid or repeated capture name")
+            with persistent_growth_admitted() if admitted else nullcontext():
+                resident = self._copy_to_device(tensor)
+            staged[state_id] = StateEntry(
+                state_id=state_id, session_id=session_id, name=name,
+                device_tensor=resident, host_tensor=None, residency=Residency.RESIDENT,
+                nbytes_value=_tensor_nbytes(resident), publication_lease=lease, publication_epoch=epoch,
+            )
+        registered = []
+        with self._state_publication_guard(session_id, epoch, lease), self._lock:
+            self._ensure_not_exporting(session_id)
+            for state_id in staged:
+                existing = self._entries.get(state_id)
+                if existing is not None:
+                    if existing.session_id != session_id or existing.publication_lease is not lease:
+                        raise StateOwnershipViolation("capture name belongs to another session incarnation")
+                    self._check_capture_version(state_id, -1, existing.version)
+            hold = self._request_hold(session_id)
+            try:
+                if self._session_manager is not None:
+                    for entry in staged.values():
+                        if not self._session_manager.register_ref(
+                                session_id, entry.state_id, entry.nbytes, request_hold=hold):
+                            raise StateOwnershipViolation("session expired while creating capture bank")
+                        registered.append(entry.state_id)
+                if hold is not None:
+                    hold.check()
+                self._entries.update(staged)
+            except BaseException:
+                # Readers take this same lock. Undo even a partially allocated
+                # dict update before exposing the bank or relinquishing its lease.
+                for state_id, entry in staged.items():
+                    if self._entries.get(state_id) is entry:
+                        del self._entries[state_id]
+                for state_id in registered:
+                    self._session_manager.release_ref(session_id, state_id)
+                raise
+        for entry in staged.values():
+            self._record("persist", session_id, state_id=entry.state_id, version=entry.version)
+        return staged
 
     def _adopt_completed_backing(self, *, state_id, session_id, tensor):
         """Internal handoff of a completed full storage without another copy.
