@@ -5958,7 +5958,8 @@ class DjinnServer:
                 # with "no authoritative KV cache for a continuation" -- state
                 # parked and then unreachable.
                 if phase_alias in decode_phases.union(prefill_phases):
-                    if kv_session.is_swapped and request.get('_kv_probe'):
+                    if (kv_session.is_swapped and request.get('_kv_probe')
+                            and getattr(kv_session, 'park_origin', None) != 'pressure'):
                         # Review 2 (F1): restoring here would make a parked
                         # session resident (ticket consumed, guarantee held)
                         # behind the client's back - even for a probe refused
@@ -6027,15 +6028,28 @@ class DjinnServer:
                 except Exception as restore_exc:
                     from .gpu_reservation import GpuReservationRejected
 
-                    if isinstance(restore_exc, GpuReservationRejected):
-                        return restore_exc.response()
-                    logger.error(
-                        "[CRITICAL] Decode phase: failed to restore KV cache for session %s: %s",
-                        session_id[:12] if session_id else "unknown",
-                        restore_exc,
-                        exc_info=True,
-                    )
-                    restore_failed = True
+                    if not isinstance(restore_exc, GpuReservationRejected):
+                        logger.error(
+                            "[CRITICAL] Decode phase: failed to restore KV cache for session %s: %s",
+                            session_id[:12] if session_id else "unknown",
+                            restore_exc,
+                            exc_info=True,
+                        )
+                        restore_failed = True
+                    else:
+                        # Pressure-driven parking (design_pressure_park): park
+                        # idle resident sessions of other tenants, then retry.
+                        refusal, restored = restore_exc, False
+                        while await self._pressure_park(exclude_session=session_id, record=request):
+                            try:
+                                bytes_restored = await kv_manager.restore_kv_from_host(
+                                    session_id, publication_guard=session_publication_guard)
+                                restored = True
+                                break
+                            except GpuReservationRejected as again:
+                                refusal = again
+                        if not restored:
+                            return refusal.response()
                 if restore_failed:
                     return {
                         'status': 'error',
@@ -6386,7 +6400,21 @@ class DjinnServer:
                     # does not hold GPU memory the ledger no longer accounts for.
                     _drop_probe_kv(execution_result)
             except _HbmSafetyRejection as _rej:
-                return _rej.response
+                # Pressure-driven parking (design_pressure_park): the refusal
+                # happened before any GPU work; park idle resident sessions of
+                # other tenants (LRU, exact IO_WAIT transition) and retry.
+                refusal, admitted = _rej, False
+                while await self._pressure_park(exclude_session=session_id, record=request):
+                    try:
+                        execution_result, execution_metrics = await _run_forward()
+                        if kv_probe:
+                            _drop_probe_kv(execution_result)
+                        admitted = True
+                        break
+                    except _HbmSafetyRejection as again:
+                        refusal = again
+                if not admitted:
+                    return refusal.response
             except StatePublicationConflict as exc:
                 return self._v1_error('KV_PUBLICATION_REFUSED', str(exc))
 
@@ -7167,6 +7195,53 @@ class DjinnServer:
                 or request.get('use_generate') or request.get('inputs', {}).get('_generation_params')
                 or phase in semantic):
             return 'V1 activation directives support plain forwards and probes only'
+        return None
+
+    async def _pressure_park(self, *, exclude_session, record=None):
+        """Park one idle resident session of another tenant to relieve memory pressure.
+
+        design_pressure_park_20261201: least recently used first; only an
+        ACTIVE, protected, quiescent V1 session with resident KV is eligible;
+        the park is the owned IO_WAIT transition itself (exact, lease-bound).
+        Returns the parked session id, or None when nothing eligible remains or
+        this request already parked DJINN_PRESSURE_PARK_MAX sessions.
+        """
+        if os.environ.get('DJINN_PRESSURE_PARK', '1') != '1':
+            return None
+        limit = int(os.environ.get('DJINN_PRESSURE_PARK_MAX', '4'))
+        parked = record.setdefault('_pressure_parked', []) if isinstance(record, dict) else []
+        if len(parked) >= limit:
+            return None
+        from .multi_tenant.kv_session_manager import get_kv_session_manager
+        from .owned_phase import handle_owned_phase
+        from .session_manager import SessionState
+        kv, manager = get_kv_session_manager(), get_session_manager()   # module-level binding
+        sessions = getattr(kv, '_sessions', {}) or {}
+        candidates = sorted(
+            (getattr(sess, 'last_access', 0.0), sid) for sid, sess in list(sessions.items())
+            if sid != exclude_session and sid not in parked
+            and getattr(sess, 'kv_cache', None) is not None and not getattr(sess, 'is_swapped', False))
+        stats = self.__dict__.setdefault('_pressure_park_stats', {'parks': 0, 'bytes': 0, 'failed': 0})
+        for _last, sid in candidates:
+            with manager.lock:
+                lease = manager.sessions.get(sid)
+                if (lease is None or lease.state is not SessionState.ACTIVE or not lease.protected_v1
+                        or lease.resource_borrows or lease.terminal_obligations
+                        or any(not hold.released for hold in lease.request_holds.values())):
+                    continue
+                epoch = lease.epoch
+            result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'})
+            if not isinstance(result, dict) or result.get('status') != 'ok':
+                stats['failed'] += 1
+                continue
+            session = sessions.get(sid)
+            if session is not None:
+                session.park_origin = 'pressure'
+            stats['parks'] += 1
+            stats['bytes'] += int(result.get('kv_bytes') or 0)
+            parked.append(sid)
+            logger.info("Pressure park: %s (for %s)", sid[:12], str(exclude_session)[:12])
+            return sid
         return None
 
     def _v1_probe_error(self, request: Dict):
