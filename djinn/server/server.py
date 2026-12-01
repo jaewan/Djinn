@@ -415,7 +415,7 @@ class _StepAdmission:
 
 
 def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
-                         fingerprint=None, device=0) -> "_StepAdmission":
+                         fingerprint=None, device=0, last_token_only=False) -> "_StepAdmission":
     """Admission arithmetic for one model step (pure apart from floor registration).
 
     * KV: an exact replay of this request's cache updates (kv_append.growth_split):
@@ -448,14 +448,24 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
     step_kv, after = (None, None) if both is None else both
     register_floor = getattr(controller, 'register_workspace_floor', None)
     if callable(register_floor) and fingerprint is not None:
-        from .workspace_floor import eager_workspace_floor_fn
-        floor_fn = eager_workspace_floor_fn(model)
+        from .workspace_floor import workspace_floor_fn
+        floor_fn = workspace_floor_fn(model)
         if floor_fn is not None:
             register_floor(fingerprint, floor_fn)
     estimate = getattr(controller, 'workspace_estimate', None)
     required_workspace = (estimate(execution_phase, step_tokens, step_context)
                           if callable(estimate) and step_tokens
                           else controller.workspace_bytes(execution_phase))
+    # Logit rows are a property of the request, not of the shape: one row when
+    # the output head runs on the last position only, else every position.
+    from .workspace_floor import logits_bytes, sdpa_workspace_floor_fn
+    sdpa_floor = sdpa_workspace_floor_fn(model)
+    if sdpa_floor is not None and step_tokens:
+        rows = 1 if last_token_only else step_tokens
+        floor_now = sdpa_floor(step_tokens, step_context, batch_size)
+        if floor_now is not None:
+            required_workspace = max(required_workspace,
+                                     floor_now + logits_bytes(model, rows, batch_size))
     if inputs.get('_generation_params'):
         from .generation_workspace import generation_workspace_floor
         known_logits = generation_workspace_floor(model, inputs, inputs['_generation_params'])
@@ -479,6 +489,11 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
         if after is not None:
             workspace = max(estimate('decode', 1, next_context),
                             estimate('prefill', next_tokens, next_context))
+            if sdpa_floor is not None:
+                next_floor = sdpa_floor(next_tokens, next_context, batch_size)
+                if next_floor is not None:
+                    workspace = max(workspace, next_floor + logits_bytes(
+                        model, 1 if last_token_only else next_tokens, batch_size))
             reservation_kwargs['next_turn'] = (
                 workspace + after.transient, max(0, after.persistent),
                 after.transient, next_tokens + generation_steps - 1)
@@ -6248,8 +6263,14 @@ class DjinnServer:
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
                         from .kv_append import kv_tokens as _kv_tokens
+                        from .hybrid_executor import last_position_head_enabled
+                        last_token_only = (request.get('_logits_reduction') == 'last_token'
+                                           and last_position_head_enabled()
+                                           and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
                         plan = _plan_step_admission(controller, model, inputs, session_id,
-                                                    execution_phase, fingerprint, gpu_index)
+                                                    'probe' if kv_probe else execution_phase,
+                                                    fingerprint, gpu_index,
+                                                    last_token_only=last_token_only)
                         step_tokens, step_context = plan.step_tokens, plan.step_context
                         step_kv, next_tokens = plan.step_kv, plan.next_tokens
                         batch_size = plan.batch_size
@@ -6282,11 +6303,11 @@ class DjinnServer:
                                          if getattr(measured, '_allocator_telemetry_valid', False)
                                          else None)
                         observe_shape = getattr(controller, 'observe_workspace_shape', None)
-                        if kv_probe:
-                            # A hooked probe's peak (captures, the prefix copy)
-                            # must not raise what publishing steps reserve.
-                            pass
-                        elif callable(observe_shape) and step_tokens:
+                        # Probes learn under their own phase key ('probe'): their
+                        # peak (captures, the prefix copy) neither raises nor
+                        # inherits what publishing steps reserve.
+                        learn_phase = 'probe' if kv_probe else execution_phase
+                        if callable(observe_shape) and step_tokens:
                             # Admission reserves learned workspace plus this
                             # step's forecast KV allocation (persistent). Learn
                             # the peak minus that forecast, so a step of this
@@ -6297,13 +6318,13 @@ class DjinnServer:
                             # a regrow in a later generation forward may not be
                             # live at the measured peak, and subtracting it could
                             # learn too little workspace for this shape.
-                            observe_shape(execution_phase, step_tokens, step_context,
+                            observe_shape(learn_phase, step_tokens, step_context,
                                           _workspace_from_peak(
                                               measured_peak,
                                               None if step_kv is None else step_kv.first))
                         else:
                             if measured_peak is not None:
-                                controller.observe_workspace(execution_phase, measured_peak)
+                                controller.observe_workspace(learn_phase, measured_peak)
                         # Only the audited native producer can issue this
                         # metadata-publication capability. Cohort/custom paths
                         # retain the joined transfer fallback for now.

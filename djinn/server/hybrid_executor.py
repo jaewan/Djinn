@@ -367,10 +367,19 @@ class StageExecutionResult:
     outputs: Optional[Any] = None
 
 
+def last_position_head_enabled() -> bool:
+    """On by default (user decision, 1 Dec 2026): last-token requests compute one logit row.
+
+    Contract: a last-token response is the output head applied to the last
+    position's final hidden state. It is deterministic for a given request,
+    but not bit-identical to slicing a full-sequence head output (a one-row
+    matmul may differ in the last bits). DJINN_LAST_POSITION_HEAD=0 restores
+    the slicing behaviour."""
+    return os.environ.get('DJINN_LAST_POSITION_HEAD', '1') == '1'
+
+
 def _last_position_head(model, inputs, compact_last_logits, directives):
-    # Off by default: the documented contract is that reduced logits are bit-identical to the
-    # corresponding rows of the full result; a one-row head matmul may differ in the last bits.
-    if os.environ.get('DJINN_LAST_POSITION_HEAD', '0') != '1':
+    if not last_position_head_enabled():
         return None, None
     return _last_position_head_enabled(model, inputs, compact_last_logits, directives)
 

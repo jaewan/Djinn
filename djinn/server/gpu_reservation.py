@@ -190,6 +190,10 @@ class GpuReservationController:
         value = (phase or "unknown").lower()
         if value in {"prefill", "llm_prefill"}:
             return "prefill"
+        if value == "probe":
+            # Step 4c probes learn their own workspace: a short hooked step on a
+            # long context must neither inherit nor raise a prefill's peak.
+            return "probe"
         if value in {"decode", "llm_decode", "restore", "compute"}:
             return "decode" if value != "restore" else "restore"
         return "unknown"

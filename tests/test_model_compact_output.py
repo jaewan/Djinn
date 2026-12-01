@@ -10,6 +10,9 @@ from tests.test_generation_projection_plumbing import executor, tiny
 
 
 def test_real_eager_executor_compacts_owned_row_before_materialization(monkeypatch):
+    """With the last-position head opted out, the compact row is bit-identical to the full
+    result's last row (the slicing contract)."""
+    monkeypatch.setenv('DJINN_LAST_POSITION_HEAD', '0')
     import djinn.backend.runtime.host_memory as host_memory
     budget = HostMemoryBudget(1 << 20)
     monkeypatch.setattr(host_memory, 'get_host_memory_budget', lambda: budget)
@@ -78,12 +81,15 @@ def test_last_position_head_avoids_full_logits_when_enabled(monkeypatch):
     metrics._compact_output_lease.release()
 
 
-def test_last_position_head_is_off_by_default_and_skips_hooked_heads(monkeypatch):
+def test_last_position_head_is_on_by_default_and_skips_hooked_heads(monkeypatch):
     from djinn.server.hybrid_executor import _last_position_head
     model, ids = tiny(), {'input_ids': torch.tensor([[1, 2, 3]])}
-    monkeypatch.delenv('DJINN_LAST_POSITION_HEAD', raising=False)
+    monkeypatch.setenv('DJINN_LAST_POSITION_HEAD', '0')
     assert _last_position_head(model, ids, True, None) == (None, None)
-    monkeypatch.setenv('DJINN_LAST_POSITION_HEAD', '1')
+    monkeypatch.delenv('DJINN_LAST_POSITION_HEAD', raising=False)
+    hook, length = _last_position_head(model, ids, True, None)
+    assert length == 3
+    hook.remove()
     assert _last_position_head(model, ids, False, None) == (None, None)
     assert _last_position_head(model, {'input_ids': torch.tensor([[1]])}, True, None) == (None, None)
     hooked = {'capture': [{'module': 'lm_head', 'state_id': 'a', 'session_id': 's'}]}
