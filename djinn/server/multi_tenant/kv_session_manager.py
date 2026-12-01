@@ -1231,7 +1231,7 @@ class KVSessionManager:
             return KVPlacementResult('state_lost', 'unexpected_host_mapping', **info)
         return KVPlacementResult('refused', reason, **info)
 
-    async def begin_background_park(self, session_id: str, *, publication_guard):
+    async def begin_background_park(self, session_id: str, *, publication_guard, origin=None):
         """Start a park whose copy overlaps the caller's idle time.
 
         Returns ``(result, task)``. A task takes this session's operation gate
@@ -1246,6 +1246,10 @@ class KVSessionManager:
         ``publication_guard`` must be lease-bound (it outlives the request): a
         fence, reopen or close before commit makes the park ``stale`` and the
         staged copy is discarded, leaving the KV resident and authoritative.
+
+        ``origin`` (a server-initiated park) is written to ``park_origin``
+        together with minting the ticket, under the gate, so it labels only a
+        park this call owns.
         """
         from djinn.server.session_manager import SessionLeaseInvalid
         from djinn.server.completion_safe_launch import (
@@ -1271,6 +1275,8 @@ class KVSessionManager:
                                     ticket = KVParkTicket(session_id, sess.incarnation,
                                                           _lease_epoch(sess), sess.content_version,
                                                           uuid4().hex)
+                                    if origin is not None:
+                                        sess.park_origin = origin
                         except (SessionLeaseInvalid, GpuCompletionUnknown):
                             ticket = None
                     if ticket is None:
@@ -1319,6 +1325,15 @@ class KVSessionManager:
         task.add_done_callback(finished)
         result, background = await asyncio.shield(ready)
         return result, (task if background else None)
+
+    async def join_session_operations(self, session_id: str) -> None:
+        """Return once the transfers and commits queued on this session so far are done."""
+        async with self._session_operation(session_id):
+            pass
+
+    def session_operation_busy(self, session_id: str) -> bool:
+        """True while a transfer or commit on this session runs or waits for its gate."""
+        return session_id in self._operation_gates
 
     def background_park_outcome(self, session_id: str, park_id: str) -> Optional[tuple]:
         sess = self._sessions.get(session_id)

@@ -33,7 +33,22 @@ def _error(code, message, **details):
     return dict(status="error", code=code, message=message, **details)
 
 
-async def handle_owned_phase(server, request):
+def server_park_holds(server):
+    """The live request holds taken by server-initiated parks (pressure, idle)."""
+    holds = getattr(server, "_server_park_holds", None)
+    if holds is None:
+        holds = server._server_park_holds = set()
+    return holds
+
+
+async def handle_owned_phase(server, request, *, origin="client"):
+    """``origin``: who asked for an IO_WAIT park. "client" for every wire
+    request; a server-initiated idle park passes "idle", which is labelled
+    on the session only when this transition mints its own background park
+    (never on a park the client already asked for); pressure parking passes
+    "pressure" and labels the session itself once bytes moved. Any origin
+    other than "client" leaves the label untouched up front. Python argument
+    only."""
     from .session_manager import get_session_manager, SessionState
     from .completion_safe_launch import await_uninterruptibly
 
@@ -77,6 +92,11 @@ async def handle_owned_phase(server, request):
             # borrow the same protected session authority as its model route.
             hold = manager.admit_request(sid, epoch, "phase:" + uuid.uuid4().hex, deadline,
                                          model_step=lease.model_step_protocol)
+            if origin != "client":
+                # A server-initiated park: registered by hold object (never by a
+                # client-chosen id), so a returning request waits for it instead
+                # of being refused BUSY (busywait_20261201).
+                server_park_holds(server).add(hold)
     except Exception as exc:
         return _error("REQUEST_ADMISSION_REFUSED", str(exc))
 
@@ -98,9 +118,10 @@ async def handle_owned_phase(server, request):
             # pressure park that actually moved bytes overrides it.
             from .multi_tenant.kv_session_manager import get_kv_session_manager
             session = getattr(get_kv_session_manager(), "_sessions", {}).get(sid)
-            if session is not None:
+            if session is not None and origin == "client":
                 session.park_origin = "client"
-        coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server)
+        coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server,
+                                origin=None if origin == "client" else origin)
         try:
             task = asyncio.create_task(coroutine)
         except BaseException:
@@ -119,16 +140,21 @@ async def handle_owned_phase(server, request):
     except Exception as exc:
         return _error("PHASE_TRANSITION_FAILED", str(exc), phase=phase, session_id=sid)
     finally:
-        from .completion_safe_launch import quarantine_if_completion_unknown
-        if not quarantine_if_completion_unknown(hold):
-            hold.release()
+        try:
+            from .completion_safe_launch import quarantine_if_completion_unknown
+            if not quarantine_if_completion_unknown(hold):
+                hold.release()
+        finally:
+            # Always unregistered, even if the release raised: a stale entry would
+            # make every returning request wait out the full bound.
+            server_park_holds(server).discard(hold)
         if record is not None:
             owners.pop(hold.request_id, None)
             if not record[1].done():
                 record[1].set_result(None)
 
 
-async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=None):
+async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=None, origin=None):
     from .persistent_state_store import get_persistent_state_store
     from .multi_tenant.kv_session_manager import get_kv_session_manager
     from .gpu_serialization import gpu_execution_guard
@@ -160,7 +186,14 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
         # this path's completion check, so lean paths assert it explicitly.
         lean = not persistent_entries and callable(getattr(store, "empty_transition", None))
         empty = None
-        background = kv_park == "background" and phase == "IO_WAIT" and kv is not None and lean
+        # A server idle park (origin "idle") moves only the KV: it leaves the
+        # session's persistent entries (e.g. activation captures) resident and
+        # never runs the persistent mover (DESIGN_idle_park_v2). Client and
+        # pressure parks still move persistent state.
+        kv_only = (origin == "idle" and kv_park == "background" and phase == "IO_WAIT"
+                   and kv is not None and not lean)
+        background = (kv_park == "background" and phase == "IO_WAIT" and kv is not None
+                      and (lean or kv_only))
         if background:
             from .completion_safe_launch import GpuCompletionUnknown
             try:
@@ -169,7 +202,12 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                 # Same answer as a synchronous park on a faulted worker:
                 # KV_PARK_INDETERMINATE, never a 'parking' ticket.
                 background = False
-        if background:
+        if background and kv_only:
+            # Same shape as the mover's result; nothing moved by design.
+            empty = {"session_id": sid, "moved_states": 0, "moved_bytes": 0, "already_states": 0,
+                     "failed_states": 0, "failures": [], "outcome": "not_moved",
+                     "reason": "kv_only_idle_park"}
+        elif background:
             empty = store.empty_transition(sid, "park_session")
             background = empty is not None  # state appeared: use the synchronous path
         if kv_park == "background":
@@ -191,7 +229,9 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                     done.set_result(None)
 
             try:
-                placement, task = await kv.begin_background_park(sid, publication_guard=lease_guard)
+                placement, task = await kv.begin_background_park(
+                    sid, publication_guard=lease_guard,
+                    **({"origin": origin} if origin is not None else {}))
             except BaseException:
                 joined()
                 raise

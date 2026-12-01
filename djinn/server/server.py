@@ -688,6 +688,39 @@ def _forget_frames(exc):
 _RESTORE_ATTEMPTED = object()
 
 
+def _server_parked(session) -> bool:
+    """The session's park was the server's own (pressure or idle), never the client's."""
+    return getattr(session, 'park_origin', None) in ('pressure', 'idle')
+
+
+def _client_ticket_outstanding(session) -> bool:
+    """A client's background park that did not move the KV (refused, failed,
+    stale, cancelled, indeterminate) left the client holding a ticket its next
+    COMPUTE presents and gets an explicit answer for. A server park would
+    supersede that ticket (STALE_PARK_TICKET on a valid client flow), so such a
+    session is not a server-park victim until its next publish clears the record.
+    A 'moved' record, or one from a server-initiated park, certifies nothing a
+    client holds."""
+    record = getattr(session, 'background_park', None)
+    return (record is not None and record[1] != 'moved'
+            and getattr(session, 'park_origin', None) == 'client')
+
+
+def _lease_park_check(manager, sid):
+    """(reason, epoch): why ``sid``'s lease forbids a server-initiated park now
+    (reason None: an ACTIVE protected session with no live hold, borrow or
+    obligation). Shared by pressure and idle parking."""
+    from .session_manager import SessionState
+    with manager.lock:
+        lease = manager.sessions.get(sid)
+        reason = ('lease_inactive' if lease is None or lease.state is not SessionState.ACTIVE
+                  else 'unprotected' if not lease.protected_v1
+                  else 'request_in_flight' if any(not hold.released for hold in lease.request_holds.values())
+                  else 'borrows_or_obligations' if lease.resource_borrows or lease.terminal_obligations
+                  else None)
+        return reason, (None if reason is not None else lease.epoch)
+
+
 def _drop_probe_kv(result) -> None:
     """Release a probe's unpublished KV copy held by the model output (step 4c)."""
     if isinstance(result, dict) and 'past_key_values' in result:
@@ -3573,7 +3606,11 @@ class DjinnServer:
             session_id = request.get('session_id')
             if request_lifetime_v1_enabled():
                 from .owned_phase import handle_owned_phase
-                return await handle_owned_phase(self, request)
+                self._note_session_activity(request)
+                try:
+                    return await handle_owned_phase(self, request)
+                finally:
+                    self._note_session_activity(request)
             from .completion_safe_launch import offloop_enabled, offloop_session_busy
             if offloop_enabled() and offloop_session_busy(self, session_id):
                 return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
@@ -3896,6 +3933,9 @@ class DjinnServer:
         report = {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0, **stats}
         report['skipped'] = dict(stats.get('skipped') or {})
         report['refusals'] = get_gpu_reservation_controller().refusal_log()[-60:]
+        # Idle parks (G2) ride in this report so existing collectors keep them.
+        report['idle_park'] = dict(getattr(self, '_idle_park_stats', None) or {})
+        report['server_park_waits'] = dict(getattr(self, '_server_park_waits', None) or {})
         return report
 
     async def _handle_export_state(self, request: Dict) -> Dict:
@@ -5165,6 +5205,8 @@ class DjinnServer:
 
     async def _run_with_qos(self, request: Dict) -> Dict:
         """Execute request via QoS scheduler if enabled, with tenant resource checks."""
+        self._note_session_activity(request)
+        self._kick_idle_park()            # make room while this request waits (G2)
         # Extract tenant_id from request (default to 'default' for backward compatibility)
         tenant_id = request.get('tenant_id', 'default')
         fingerprint = request.get('fingerprint', '')
@@ -5362,6 +5404,8 @@ class DjinnServer:
             in_flight = exc
             raise
         finally:
+            self._note_session_activity(request)
+            self._kick_idle_park()        # the next admission's room (G2)
             from .completion_safe_launch import quarantine_if_completion_unknown
             compact_output = request.pop('_compact_host_output', None)
             if compact_output is not None and not quarantine_if_completion_unknown(compact_output):
@@ -6028,7 +6072,7 @@ class DjinnServer:
                 # parked and then unreachable.
                 if phase_alias in decode_phases.union(prefill_phases):
                     if (kv_session.is_swapped and request.get('_kv_probe')
-                            and getattr(kv_session, 'park_origin', None) != 'pressure'):
+                            and not _server_parked(kv_session)):
                         # Review 2 (F1): restoring here would make a parked
                         # session resident (ticket consumed, guarantee held)
                         # behind the client's back - even for a probe refused
@@ -7288,6 +7332,15 @@ class DjinnServer:
             return 'activation directives are empty'
         if any(not isinstance(item, dict) or item.get('session_id') != session_id for item in items):
             return 'activation directives must name this request\'s own session'
+        # Fail closed on fields the hooks would ignore (e.g. "where": "input"
+        # used to capture the module's output silently).
+        allowed = {'capture': {'module', 'state_id', 'session_id', 'name', 'positions', 'output_index', 'return'},
+                   'patch': {'module', 'state_id', 'session_id', 'value', 'positions', 'output_index'}}
+        for group, fields in allowed.items():
+            for item in directives.get(group) or []:
+                unknown = sorted(set(item) - fields)
+                if unknown:
+                    return f'unsupported {group} directive field(s): {", ".join(map(str, unknown))}'
         for item in directives.get('patch') or []:
             if (item.get('state_id') is None) == (item.get('value') is None):
                 return 'a patch directive names exactly one of state_id or an inline value'
@@ -7324,17 +7377,25 @@ class DjinnServer:
             return None
         from .multi_tenant.kv_session_manager import get_kv_session_manager
         from .owned_phase import handle_owned_phase
-        from .session_manager import SessionState
         kv, manager = get_kv_session_manager(), get_session_manager()   # module-level binding
         sessions = getattr(kv, '_sessions', {}) or {}
-        def resident(sess):
-            # Resident and not being parked (a client's background park keeps
-            # kv_cache set until it commits).
+        def resident(sid, sess):
+            # Resident and not being parked. A background park keeps kv_cache set
+            # until it commits and holds the session's operation gate until then;
+            # its outcome record (background_park) is written only when it finishes
+            # and outlives a later restore, so it never means "in flight" (G2).
             return (getattr(sess, 'kv_cache', None) is not None and not getattr(sess, 'is_swapped', False)
-                    and getattr(sess, 'background_park', None) is None)
+                    and not kv.session_operation_busy(sid) and not _client_ticket_outstanding(sess))
+        # Least recently ACTIVE first: KV last_access is set when a request starts,
+        # so a session whose long request just ended looked idle (busywait_20261201).
+        activity = getattr(self, '_session_activity', None) or {}
+        min_idle = float(os.environ.get('DJINN_IDLE_PARK_MIN_IDLE_MS', '100')) / 1000.0
+
+        def last_active(sid, sess):
+            return max(getattr(sess, 'last_access', 0.0) or 0.0, activity.get(sid, 0.0))
         candidates = sorted(
-            (getattr(sess, 'last_access', 0.0), sid) for sid, sess in list(sessions.items())
-            if sid != exclude_session and sid not in parked and resident(sess))
+            (last_active(sid, sess), sid) for sid, sess in list(sessions.items())
+            if sid != exclude_session and sid not in parked and resident(sid, sess))
         stats = self.__dict__.setdefault('_pressure_park_stats',
                                          {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
         skipped = stats.setdefault('skipped', {})
@@ -7345,26 +7406,46 @@ class DjinnServer:
         # Counted per victim search, not per distinct session: a session that
         # stays busy is counted again by every search, and sessions after the
         # chosen victim in LRU order are not inspected.
+        idle_parking = getattr(self, '_idle_parking', None) or {}
         for sid, sess in list(sessions.items()):
             if (sid != exclude_session and sid not in parked and getattr(sess, 'kv_cache', None) is not None
-                    and not getattr(sess, 'is_swapped', False)
-                    and getattr(sess, 'background_park', None) is not None):
-                skip('background_park')
-        for _last, sid in candidates:
-            if sessions.get(sid) is None or not resident(sessions[sid]):
-                continue          # the candidate list is a snapshot; re-check before acting
-            with manager.lock:
-                lease = manager.sessions.get(sid)
-                reason = ('lease_inactive' if lease is None or lease.state is not SessionState.ACTIVE
-                          else 'unprotected' if not lease.protected_v1
-                          else 'request_in_flight' if any(not hold.released for hold in lease.request_holds.values())
-                          else 'borrows_or_obligations' if lease.resource_borrows or lease.terminal_obligations
-                          else None)
-                if reason is not None:
-                    skip(reason)
+                    and not getattr(sess, 'is_swapped', False) and kv.session_operation_busy(sid)):
+                # An idle park's copy in flight is never a victim (G2 review: a
+                # second park here would relabel it 'client'); nor is any other
+                # session whose KV operation runs or waits.
+                skip('idle_parking' if sid in idle_parking else 'operation_in_progress')
+            elif (sid != exclude_session and sid not in parked and getattr(sess, 'kv_cache', None) is not None
+                    and not getattr(sess, 'is_swapped', False) and _client_ticket_outstanding(sess)):
+                skip('client_ticket_outstanding')
+        waiters = getattr(self, '_server_park_waiters', None) or {}
+
+        def ordered():
+            # Recency is a preference, not a filter: sessions active within min_idle
+            # (judged now, per candidate) are tried only after every longer-idle one,
+            # so pressure is still relieved.
+            recent = []
+            for _last, sid in candidates:
+                sess = sessions.get(sid)
+                if sess is not None and time.time() - last_active(sid, sess) < min_idle:
+                    skip('recently_active')
+                    recent.append(sid)
                     continue
-                epoch = lease.epoch
-            result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'})
+                yield sid
+            yield from recent
+        for sid in ordered():
+            if sessions.get(sid) is None or not resident(sid, sessions[sid]):
+                continue          # the candidate list is a snapshot; re-check before acting
+            if sid in waiters:
+                skip('request_waiting')         # its client's request is waiting for a park
+                continue
+            reason, epoch = _lease_park_check(manager, sid)
+            if reason is not None:
+                skip(reason)
+                continue
+            # origin='pressure': the handler must not label the session 'client' up
+            # front (G2 review: on a refused park that label would block it).
+            result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'},
+                                              origin='pressure')
             moved = int((result or {}).get('kv_bytes') or 0) if isinstance(result, dict) else 0
             if (not isinstance(result, dict) or result.get('status') != 'ok'
                     or result.get('kv_action') != 'evicted' or moved <= 0):
@@ -7382,6 +7463,277 @@ class DjinnServer:
             return sid
         stats['unrelieved'] += 1          # a refusal nothing more could be parked for
         return None
+
+    async def _wait_out_server_parks(self, session_id, request):
+        """Wait (holding nothing) while this session is held only by server parks.
+
+        A server-initiated park (pressure or idle) holds the session briefly, or
+        while it waits for the GPU lock; a client whose request arrives then did
+        nothing wrong. Runs BEFORE de-duplication and admission, so both see the
+        state after the park. Bounded by the request's deadline and by
+        DJINN_SERVER_PARK_WAIT_MS; stops at shutdown. Any other holder (another
+        request of the session, a client phase) is left to admission, which
+        refuses BUSY at once as before. While waiting, and until the caller
+        calls the returned function after admission, the session is marked so
+        neither parker picks it (busywait_20261201).
+        """
+        from .owned_phase import server_park_holds
+        manager = get_session_manager()
+        bound = float(os.environ.get('DJINN_SERVER_PARK_WAIT_MS', '5000')) / 1000.0
+        try:
+            give_up = min(self._v1_deadline(request), time.monotonic() + bound)
+        except Exception:
+            give_up = time.monotonic() + bound      # admission reports the bad timeout
+        waiters = self.__dict__.setdefault('_server_park_waiters', {})
+        stats = self.__dict__.setdefault('_server_park_waits', {'waits': 0, 'seconds': 0.0})
+        started, waited = time.monotonic(), False
+
+        def done():
+            if waited:
+                waiters[session_id] = waiters.get(session_id, 1) - 1
+                if waiters[session_id] <= 0:
+                    waiters.pop(session_id, None)
+        try:
+            while not getattr(self, '_v1_stopping', False) and time.monotonic() < give_up:
+                parks = server_park_holds(self)
+                with manager.lock:
+                    lease = manager.sessions.get(session_id)
+                    live = [hold for hold in (lease.request_holds.values() if lease is not None else ())
+                            if not hold.released]
+                    server_only = bool(live) and all(hold in parks for hold in live)
+                if not server_only:
+                    break
+                if not waited:
+                    waited = True
+                    stats['waits'] += 1
+                    waiters[session_id] = waiters.get(session_id, 0) + 1
+                await asyncio.sleep(0.005)
+        except BaseException:
+            done()
+            raise
+        finally:
+            if waited:
+                stats['seconds'] += time.monotonic() - started
+        return done
+
+    def _note_session_activity(self, request) -> None:
+        """When a session last had a request or phase signal start or end.
+
+        Idle parking's idleness clock: KV last_access is not updated by probes,
+        which never publish (v2 review)."""
+        try:
+            sid = request.get('_session_id') or request.get('session_id')
+            if sid:
+                self.__dict__.setdefault('_session_activity', {})[sid] = time.time()
+        except Exception:
+            pass
+
+    def _kick_idle_park(self) -> None:
+        """Schedule one idle-park pass (single flight; never awaited by a request).
+
+        design G2 (gap_20261201/PLAN.md): keep the free memory the next
+        admission needs by parking idle sessions between requests, so that
+        pressure parking inside a request becomes the exception.
+        """
+        try:
+            if os.environ.get('DJINN_IDLE_PARK', '1') != '1' or getattr(self, '_v1_stopping', False):
+                return
+            self._idle_park_dirty = True
+            task = getattr(self, '_idle_park_task', None)
+            if task is None or task.done():
+                self._idle_park_task = asyncio.get_running_loop().create_task(self._idle_park_pass())
+        except Exception:                 # observability-grade: a kick never fails a request
+            logger.debug("idle park kick failed", exc_info=True)
+
+    def _idle_park_driver_free(self) -> Optional[int]:
+        """Driver-free device bytes (what admission counts without flushing)."""
+        try:
+            return int(torch.cuda.mem_get_info()[0])
+        except Exception:
+            return None
+
+    async def _idle_park_flush(self, demand, stats, force=False) -> Optional[int]:
+        """Flush the allocator cache under the GPU lock when driver-free memory is
+        below the admission demand (admission counts driver-free bytes only and
+        would flush inside the next request).
+
+        Off the request path only: skipped while anyone holds or waits for the
+        GPU lock, and empty_cache runs on a worker thread so the event loop keeps
+        serving. Returns driver-free bytes after a flush that ran, else None. A
+        flush that frees < 64 MiB backs further flushes off for 2 s (``force``,
+        the pass's follow-up flush after parking a shortfall, ignores it).
+        """
+        try:
+            before = self._idle_park_driver_free()
+            if before is None or before >= demand:
+                return None
+            if not force and time.monotonic() < getattr(self, '_idle_flush_backoff_until', 0.0):
+                stats['flush_backoff'] = stats.get('flush_backoff', 0) + 1
+                return None
+            from .gpu_serialization import gpu_execution_guard, gpu_guard_idle
+            if not gpu_guard_idle():
+                stats['flush_busy'] = stats.get('flush_busy', 0) + 1
+                return None
+            device = torch.cuda.current_device()
+
+            def flush():
+                with torch.cuda.device(device):
+                    torch.cuda.empty_cache()
+            started = time.monotonic()
+            async with gpu_execution_guard(phase='idle_flush'):
+                await asyncio.to_thread(flush)
+            after = self._idle_park_driver_free()
+            stats['flushes'] = stats.get('flushes', 0) + 1
+            stats['flush_s'] = stats.get('flush_s', 0.0) + time.monotonic() - started
+            if after is None or after - before < (64 << 20):
+                self._idle_flush_backoff_until = time.monotonic() + 2.0
+            return after
+        except Exception:
+            stats['flush_errors'] = stats.get('flush_errors', 0) + 1
+            logger.debug("idle flush failed", exc_info=True)
+            return None
+
+    def _idle_park_free_bytes(self) -> Optional[int]:
+        """Driver-free plus allocator-cached bytes (what admission can reach by flushing)."""
+        if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+            return None
+        try:
+            free = int(torch.cuda.mem_get_info()[0])
+            cached = int(torch.cuda.memory_reserved()) - int(torch.cuda.memory_allocated())
+            return free + max(0, cached)
+        except Exception:
+            return None
+
+    async def _idle_park_pass(self) -> None:
+        """Park least recently used idle sessions until free memory covers the
+        largest recent admission demand plus one spare session's KV.
+
+        Victims pass the same lease check as pressure parking, have no KV
+        operation running or waiting, no outstanding client ticket, and have been
+        idle for at least DJINN_IDLE_PARK_MIN_IDLE_MS. The park is the owned
+        IO_WAIT transition in background mode with origin 'idle', which moves
+        only the KV (persistent entries stay resident): the victim's hold ends
+        once its ticket is minted, and a later request on it waits for the commit
+        instead of being refused. The pass waits for each commit; once the target
+        is met it flushes the allocator cache off the request path if admission
+        would otherwise have to (DESIGN_idle_park_v2).
+        """
+        from .gpu_reservation import get_gpu_reservation_controller
+        from .multi_tenant.kv_session_manager import get_kv_session_manager
+        from .owned_phase import handle_owned_phase
+        stats = self.__dict__.setdefault('_idle_park_stats', {
+            'passes': 0, 'parks': 0, 'bytes': 0, 'failed': 0, 'no_victim': 0, 'errors': 0})
+        pending = self.__dict__.setdefault('_idle_parking', {})   # sid -> (park_id, bytes, started)
+        min_idle = float(os.environ.get('DJINN_IDLE_PARK_MIN_IDLE_MS', '100')) / 1000.0
+        backoff = self.__dict__.setdefault('_idle_park_backoff', {})     # sid -> retry-after time
+        manager = get_session_manager()
+        from .completion_safe_launch import GpuCompletionUnknown, assert_gpu_completion_known
+        try:
+            while getattr(self, '_idle_park_dirty', False) and not getattr(self, '_v1_stopping', False):
+                self._idle_park_dirty = False
+                stats['passes'] += 1
+                kv = get_kv_session_manager()
+                sessions = getattr(kv, '_sessions', {}) or {}
+                tried = set()
+                driver_only, flushed, shortfall, parked_since = False, False, 0, 0
+                activity = self.__dict__.setdefault('_session_activity', {})
+                while not getattr(self, '_v1_stopping', False):
+                    now = time.time()
+                    for sid, (park_id, _bytes, started) in list(pending.items()):
+                        sess = sessions.get(sid)
+                        record = getattr(sess, 'background_park', None)
+                        if (sess is None or sess.is_swapped or sess.kv_cache is None
+                                or (record is not None and record[0] == park_id)
+                                or (now - started > 30.0 and not kv.session_operation_busy(sid))):
+                            pending.pop(sid, None)            # committed, refused or gone
+                    try:
+                        # A faulted worker parks synchronously (KV_PARK_INDETERMINATE):
+                        # never from here.
+                        assert_gpu_completion_known()
+                    except GpuCompletionUnknown:
+                        break
+                    free = self._idle_park_free_bytes()
+                    demand = get_gpu_reservation_controller().recent_demand()
+                    if free is None or demand <= 0:
+                        break
+                    resident = {sid: sess for sid, sess in list(sessions.items())
+                                if sess.kv_cache is not None and not sess.is_swapped}
+                    spare = max((int(getattr(sess, 'bytes_used', 0) or 0) for sess in resident.values()),
+                                default=0)
+                    if driver_only:
+                        # After a short flush, parks free into the allocator cache, so
+                        # driver-free memory cannot show progress: park exactly the
+                        # measured shortfall, flush once more, and stop (v2 re-review).
+                        if parked_since >= shortfall:
+                            if not pending:
+                                await self._idle_park_flush(demand, stats, force=True)
+                            break
+                    elif free + sum(item[1] for item in pending.values()) >= demand + spare:
+                        # Parked KV returns to the allocator cache, which admission
+                        # reaches only by flushing inside a request: flush here,
+                        # off the request path, once nothing is in flight.
+                        if not pending and not flushed:
+                            flushed = True
+                            after = await self._idle_park_flush(demand, stats)
+                            if after is not None and after < demand:
+                                # Cached bytes the flush could not return (partly used
+                                # segments) are not free: park the shortfall (v2 review).
+                                driver_only, shortfall = True, demand - after
+                                stats['flush_short'] = stats.get('flush_short', 0) + 1
+                                continue
+                        break
+                    victim = None
+                    def last_active(sid, sess):
+                        return max(getattr(sess, 'last_access', 0.0) or 0.0, activity.get(sid, 0.0))
+                    for _last, sid in sorted((last_active(sid, sess), sid)
+                                             for sid, sess in resident.items()):
+                        sess = resident[sid]
+                        if (sid in tried or sid in pending or _client_ticket_outstanding(sess)
+                                or sid in (getattr(self, '_server_park_waiters', None) or {})
+                                or now - _last < min_idle
+                                or backoff.get(sid, 0.0) > now
+                                or kv.session_operation_busy(sid)):
+                            continue
+                        reason, epoch = _lease_park_check(manager, sid)
+                        if reason is None:
+                            victim = (sid, epoch, int(getattr(sess, 'bytes_used', 0) or 0))
+                            break
+                    if victim is None:
+                        stats['no_victim'] += 1
+                        break
+                    sid, epoch, size = victim
+                    tried.add(sid)
+                    result = await handle_owned_phase(
+                        self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT',
+                               'kv_park': 'background'}, origin='idle')
+                    result = result if isinstance(result, dict) else {}
+                    placement = result.get('kv_placement') or {}
+                    if result.get('status') == 'ok' and result.get('kv_action') == 'parking':
+                        pending[sid] = (placement.get('park_id'), size, time.time())
+                        stats['parks'] += 1
+                        stats['bytes'] += size
+                        parked_since += size
+                        # Wait for the commit (the park holds the session's operation
+                        # gate until then), so free memory is current before the next
+                        # decision and the flush below.
+                        await kv.join_session_operations(sid)
+                    elif (result.get('status') == 'ok' and result.get('kv_action') == 'evicted'
+                          and int(result.get('kv_bytes') or 0) > 0):
+                        # Synchronous fallback (e.g. persistent state appeared mid-pass):
+                        # committed by this call, so labelled here as pressure parks are.
+                        session = sessions.get(sid)
+                        if session is not None:
+                            session.park_origin = 'idle'
+                        stats['parks'] += 1
+                        stats['bytes'] += int(result['kv_bytes'])
+                    else:
+                        stats['failed'] += 1
+                        backoff[sid] = time.time() + 5.0      # not retried on every kick
+                    for done in [k for k, t in backoff.items() if t <= now]:
+                        backoff.pop(done, None)
+        except Exception:
+            stats['errors'] += 1
+            logger.warning("idle park pass failed", exc_info=True)
 
     def _v1_probe_error(self, request: Dict):
         """Why V1 refuses this probe, or None (step 4c).
@@ -7761,45 +8113,54 @@ class DjinnServer:
         if not hasattr(self, '_execution_tombstones'):
             self._execution_tombstones = {}
 
-        # Deduplication is historical and therefore precedes lease admission.
-        async with self._task_lock:
-            if async_mode and key in self._task_results:
-                return self._task_results[key]
-            existing = self._v1_requests.get(key)
-            if async_mode and existing is not None:
-                return {'status': 'queued', 'execution_id': execution_id,
-                        'metrics': {'execution_id': execution_id}}
-            if async_mode and key in self._execution_tombstones:
-                return self._v1_error(
-                    'EXECUTION_RESULT_EXPIRED',
-                    'execution already completed and its retained payload expired',
-                    execution_id=execution_id)
-            replay_limit = int(os.environ.get(
-                'DJINN_EXECUTION_REPLAY_MAX_ENTRIES', '4096'))
-            reclaimable_tombstones = sum(
-                1 for marker in self._execution_tombstones
-                if len(marker) == 3 and marker[0] == session_id
-                and marker[1] < epoch
-            )
-            if async_mode and replay_limit >= 0 and (
-                len(self._execution_tombstones) + len(self._task_results)
-                + len(self._pending_tasks) - reclaimable_tombstones >= replay_limit
-            ):
-                return self._v1_error(
-                    'EXECUTION_REPLAY_CAPACITY',
-                    'execution replay metadata capacity is exhausted')
-
+        # A server park of this session is waited out first, so de-duplication
+        # and admission below see the state after it (busywait_20261201).
+        release_wait_marker = await self._wait_out_server_parks(session_id, request)
         try:
-            deadline = self._v1_deadline(request)
-            hold = get_session_manager().admit_request(
-                session_id, epoch, logical_id, deadline,
-                **({'model_step': True} if step_identity is not None else
-                   {'probe': True} if request.get('_kv_probe') else {}))
-        except Exception as exc:
-            code = ('STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError'
-                    else 'PROBE_REQUIRES_SESSION_KV' if str(exc) == 'PROBE_REQUIRES_SESSION_KV'
-                    else 'REQUEST_ADMISSION_REFUSED')
-            return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
+            if getattr(self, '_v1_stopping', False):
+                return self._v1_error('SERVER_DRAINING', 'server is draining V1 requests')
+
+            # Deduplication is historical and therefore precedes lease admission.
+            async with self._task_lock:
+                if async_mode and key in self._task_results:
+                    return self._task_results[key]
+                existing = self._v1_requests.get(key)
+                if async_mode and existing is not None:
+                    return {'status': 'queued', 'execution_id': execution_id,
+                            'metrics': {'execution_id': execution_id}}
+                if async_mode and key in self._execution_tombstones:
+                    return self._v1_error(
+                        'EXECUTION_RESULT_EXPIRED',
+                        'execution already completed and its retained payload expired',
+                        execution_id=execution_id)
+                replay_limit = int(os.environ.get(
+                    'DJINN_EXECUTION_REPLAY_MAX_ENTRIES', '4096'))
+                reclaimable_tombstones = sum(
+                    1 for marker in self._execution_tombstones
+                    if len(marker) == 3 and marker[0] == session_id
+                    and marker[1] < epoch
+                )
+                if async_mode and replay_limit >= 0 and (
+                    len(self._execution_tombstones) + len(self._task_results)
+                    + len(self._pending_tasks) - reclaimable_tombstones >= replay_limit
+                ):
+                    return self._v1_error(
+                        'EXECUTION_REPLAY_CAPACITY',
+                        'execution replay metadata capacity is exhausted')
+
+            try:
+                deadline = self._v1_deadline(request)
+                hold = get_session_manager().admit_request(
+                    session_id, epoch, logical_id, deadline,
+                    **({'model_step': True} if step_identity is not None else
+                       {'probe': True} if request.get('_kv_probe') else {}))
+            except Exception as exc:
+                code = ('STALE_EPOCH' if exc.__class__.__name__ == 'StaleEpochError'
+                        else 'PROBE_REQUIRES_SESSION_KV' if str(exc) == 'PROBE_REQUIRES_SESSION_KV'
+                        else 'REQUEST_ADMISSION_REFUSED')
+                return self._v1_error(code, str(exc), session_id=session_id, epoch=epoch)
+        finally:
+            release_wait_marker()     # kept through admission: no park can slip in between
         record = _V1RequestRecord(key=key, hold=hold)
         request['_v1_record_key'] = key
         if step_identity is not None:

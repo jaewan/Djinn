@@ -181,6 +181,12 @@ def guard_has_priority_waiters() -> bool:
     return _priority_waiting > 0
 
 
+def gpu_guard_idle() -> bool:
+    """Nobody holds or waits for the GPU guard (loop thread; a snapshot)."""
+    lock = _lock
+    return lock is None or (not lock.locked() and not guard_has_waiters())
+
+
 def guard_has_waiters() -> bool:
     """Whether live tasks are queued on the guard. May be read from a worker
     thread: the answer can be stale, so use it only as a hint."""
