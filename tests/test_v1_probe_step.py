@@ -350,3 +350,22 @@ def test_probe_is_admitted_on_a_model_step_session_without_changing_its_protocol
                                  model_step=True, probe=True)
     finally:
         owners.stop() if hasattr(owners, "stop") else None
+
+
+@pytest.mark.asyncio
+async def test_patched_probe_with_an_inline_value_passes_the_strict_prompt_check(monkeypatch, model):
+    """GPU check g-r4: a probe carrying an inline patch value (an extra request input) was refused by
+    the strict semantic-KV prompt check (SESSION_CONTEXT_UNSUPPORTED). The value is a hook source,
+    not model conditioning: set aside during the check, delivered to the executor."""
+    from djinn.server.activation_hooks import VALUE_INPUT_PREFIX
+    harness, caches, request = _handler(monkeypatch, model)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        session = caches._sessions["owner"]
+        before = (session.kv_cache, session.token_ids, session.content_version)
+        patched = await request("owner", [4, 5], probe=True, **{"inputs": {
+            "input_ids": torch.tensor([[4, 5]]), VALUE_INPUT_PREFIX + "v": torch.zeros(1, 2, 16)}})
+        assert patched["status"] == "success", patched
+        assert (session.kv_cache, session.token_ids, session.content_version) == before
+    finally:
+        harness.shutdown()

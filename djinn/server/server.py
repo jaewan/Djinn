@@ -6068,6 +6068,16 @@ class DjinnServer:
                     'restored' if restore_task is not None
                     else 'already_resident' if kv_session.kv_cache is not None
                     else 'no_kv_state')
+                # A probe's inline patch values are hook sources, not model
+                # conditioning: set them aside for the strict prompt check and
+                # hand them back to the executor (which pops them before the
+                # model call). Publishing steps never carry them (validator).
+                probe_values = {}
+                if kv_probe and isinstance(inputs, dict):
+                    from .activation_hooks import VALUE_INPUT_PREFIX
+                    probe_values = {key: inputs[key] for key in list(inputs)
+                                    if isinstance(key, str) and key.startswith(VALUE_INPUT_PREFIX)}
+                    inputs = {k: v for k, v in inputs.items() if k not in probe_values}
                 inputs, state_error = _bind_session_kv(
                     inputs,
                     kv_session,
@@ -6076,6 +6086,8 @@ class DjinnServer:
                     strict_session=request_lifetime_v1_enabled(),
                     lend_append=not kv_probe,
                 )
+                if inputs is not None and probe_values:
+                    inputs = {**inputs, **probe_values}
                 if inputs is not None:
                     # The reconciliation's own metadata must never reach the
                     # model: the forward path splats these straight into
