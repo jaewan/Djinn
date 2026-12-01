@@ -71,3 +71,15 @@ def test_last_position_head_is_the_default(monkeypatch):
     assert last_position_head_enabled()
     monkeypatch.setenv("DJINN_LAST_POSITION_HEAD", "0")
     assert not last_position_head_enabled()
+
+
+def test_capture_bytes_are_admitted_as_persistent_growth(llama):
+    c = controller(llama)
+    ids = torch.ones(1, 512, dtype=torch.long)
+    plain = _plan_step_admission(c, llama, {"input_ids": ids}, "s", "probe", "m")
+    hooked = _plan_step_admission(c, llama, {"input_ids": ids, "_activation_directives": {"capture": [
+        {"module": "model.layers.1", "state_id": "a", "session_id": "s"},
+        {"module": "model.layers.0", "state_id": "b", "session_id": "s", "positions": [0, 1, 2, 3]}]}},
+        "s", "probe", "m")
+    delta = hooked.reservation_kwargs["persistent_bytes"] - plain.reservation_kwargs["persistent_bytes"]
+    assert delta == (512 + 4) * 256 * 2                    # rows x hidden x fp16

@@ -414,6 +414,28 @@ class _StepAdmission:
             setattr(self, key, value)
 
 
+def _capture_persistent_bytes(model, inputs, step_tokens, batch_size) -> int:
+    """Bytes the request's capture directives will persist (hidden-size activations)."""
+    directives = inputs.get('_activation_directives') if isinstance(inputs, dict) else None
+    captures = (directives or {}).get('capture') or [] if isinstance(directives, dict) else []
+    if not captures or not step_tokens:
+        return 0
+    config = getattr(model, 'config', None)
+    hidden = getattr(config, 'hidden_size', None)
+    try:
+        elem = next(model.parameters()).element_size()
+    except (AttributeError, StopIteration, TypeError):
+        return 0
+    if type(hidden) is not int or hidden <= 0:
+        return 0
+    total = 0
+    for item in captures:
+        positions = item.get('positions') if isinstance(item, dict) else None
+        rows = len(positions) if isinstance(positions, (list, tuple)) else step_tokens
+        total += batch_size * rows * hidden * elem
+    return total
+
+
 def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
                          fingerprint=None, device=0, last_token_only=False) -> "_StepAdmission":
     """Admission arithmetic for one model step (pure apart from floor registration).
@@ -473,10 +495,16 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
             # A request-shaped lower bound prevents obvious full-logit
             # underestimates, but cannot prove the total forward fits.
             required_workspace = max(required_workspace, known_logits)
+    # Activation captures become persistent state during the forward; admit
+    # their bytes here too, so a refusal happens before launch (where pressure
+    # parking can help) rather than inside the forward. The in-forward check
+    # at the capture site remains authoritative.
+    capture_bytes = _capture_persistent_bytes(model, inputs, step_tokens, batch_size)
     reservation_kwargs = dict(phase=execution_phase or "unknown",
                               required_bytes=required_workspace
                               + (0 if step_kv is None else step_kv.transient),
-                              persistent_bytes=0 if step_kv is None else max(0, step_kv.persistent),
+                              persistent_bytes=(0 if step_kv is None else max(0, step_kv.persistent))
+                              + capture_bytes,
                               device=device, session_id=session_id)
     if step_kv is not None:
         # What a guaranteed session's consumption is judged on: this request's
