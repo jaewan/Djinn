@@ -278,3 +278,26 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
             lock.release()
         else:
             logger.error("GPU guard not released at exit of phase %s: this task no longer owns it", phase)
+
+
+@contextlib.asynccontextmanager
+async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout_seconds):
+    """Delegate the still-locked guard to the sole reader at a fenced cut."""
+    global _owner_task
+    if _owner_task is window.owner and not guard_has_waiters():
+        start = time.monotonic()
+        async with window.borrow(session, deadline, fits) as granted:
+            if granted:
+                from .completion_safe_launch import assert_gpu_completion_known
+                assert_gpu_completion_known()
+                assert _owner_task is window.owner and _lock.locked()
+                _owner_task = asyncio.current_task()
+                try:
+                    yield
+                finally:
+                    _owner_task = window.owner
+                return
+        # Time spent awaiting a cut is charged to the original queue budget.
+        timeout_seconds = max(.001, timeout_seconds - (time.monotonic() - start))
+    async with gpu_execution_guard(phase=phase, timeout_seconds=timeout_seconds):
+        yield

@@ -1,0 +1,181 @@
+"""Experimental single-reader loan at a completed stock decoder layer group.
+
+The opening keeps its placement, next-turn reservation and private PyTorch
+tensors. The physical guard stays locked to all ordinary work. Only a pinned
+read-only request can enter, once, after a stream fence and a fresh size check.
+"""
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+import copy
+import json
+import threading
+import time
+
+import torch
+
+_active = None                     # GPU owner loop only
+_reader = ContextVar("prefill_handoff_reader", default=None)
+GROUP = 4
+MIN_TOKENS = 1024
+
+
+class _AfterGroup(torch.nn.Module):
+    def __init__(self, layer, index, checkpoint):
+        super().__init__()
+        self.layer, self.index, self.checkpoint = layer, index, checkpoint
+
+    def forward(self, *args, **kwargs):
+        out = self.layer(*args, **kwargs)
+        self.checkpoint(self.index)
+        return out
+
+
+class _PrivateHead(torch.nn.Module):
+    def __init__(self, head):
+        super().__init__()
+        self.head = head
+
+    def forward(self, hidden):
+        return self.head(hidden)
+
+
+def private_forward(model, checkpoint):
+    """Borrow weights; isolate the layer callbacks and last-position head hook."""
+    def replace(parent, **children):
+        new = copy.copy(parent)
+        new._modules = dict(parent._modules, **children)
+        return new
+    layers = model.model.layers
+    groups = torch.nn.ModuleList(
+        _AfterGroup(layer, i, checkpoint) if i % GROUP == 0 and i < len(layers) else layer
+        for i, layer in enumerate(layers, 1))
+    return replace(model, model=replace(model.model, layers=groups), lm_head=_PrivateHead(model.lm_head))
+
+
+def current():
+    return _active
+
+
+def is_reader():
+    return _reader.get() is asyncio.current_task()
+
+
+class Window:
+    def __init__(self, session, model, device, path):
+        self.session, self.model, self.device, self.path = session, model, device, path
+        self.loop = asyncio.get_running_loop()
+        self.owner = asyncio.current_task()
+        self.pending = None
+        self.requested = threading.Event()
+        self.finished_loan = threading.Event()
+        self.used = False
+        self.record = dict(owner=session, start=time.monotonic(), group_layers=GROUP, attempts=[])
+        self.forward = private_forward(model, self.checkpoint)
+
+    @contextmanager
+    def open(self):
+        global _active
+        if _active is not None:
+            raise RuntimeError("nested prefill handoff window")
+        _active = self
+        try:
+            yield
+        finally:
+            _active = None
+            if self.pending is not None:
+                _, ready, _, _, _ = self.pending
+                if not ready.done():
+                    ready.set_result(False)
+            self.record["end"] = time.monotonic()
+            if self.path and self.path != "1":
+                with open(self.path, "a", encoding="utf8") as file:
+                    file.write(json.dumps(self.record) + "\n")
+
+    def checkpoint(self, index):
+        if self.finished_loan.is_set():
+            return
+        # Bound submission lookahead even when the CPU gets far ahead of the
+        # GPU. Waiting on this stream event leaves the intake loop available.
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream())
+        event.synchronize()
+        if self.requested.is_set():
+            resume = threading.Event()
+            self.loop.call_soon_threadsafe(self._grant, index, resume)
+            resume.wait()
+            from .completion_safe_launch import assert_gpu_completion_known
+            assert_gpu_completion_known()
+
+    def _grant(self, index, resume):
+        pending = self.pending
+        if pending is None:
+            resume.set()
+            return
+        attempt, ready, fits, deadline, _ = pending
+        try:
+            allowed = not ready.done() and time.monotonic() < deadline and fits(attempt)
+        except Exception:
+            allowed = False
+        if not allowed:
+            if not ready.done():
+                ready.set_result(False)
+            self.pending = None
+            self.requested.clear()
+            resume.set()
+            return
+        attempt.update(layer=index, granted=time.monotonic())
+        self.used = True
+        self.pending = (attempt, ready, fits, deadline, resume)
+        ready.set_result(True)
+
+    @asynccontextmanager
+    async def borrow(self, session, deadline, fits):
+        if (self.used or self.pending is not None or session == self.session
+                or not deadline or deadline <= time.monotonic()):
+            yield False
+            return
+        ready = self.loop.create_future()
+        attempt = dict(peer=session, arrived=time.monotonic())
+        self.record["attempts"].append(attempt)
+        self.pending = (attempt, ready, fits, deadline, None)
+        self.requested.set()
+        try:
+            done, _ = await asyncio.wait((ready,), timeout=max(0., deadline-time.monotonic()))
+            granted = bool(done) and ready.result()
+        except BaseException:
+            self._retire(ready)
+            raise
+        if not granted:
+            self._retire(ready)
+            yield False
+            return
+        token = _reader.set(asyncio.current_task())
+        try:
+            yield True
+        finally:
+            _reader.reset(token)
+            self._retire(ready)
+
+    def _retire(self, ready):
+        if self.pending is None or self.pending[1] is not ready:
+            return
+        attempt, _, _, _, resume = self.pending
+        self.pending = None
+        self.requested.clear()
+        if resume is not None:
+            attempt["released"] = time.monotonic()
+            self.finished_loan.set()
+            resume.set()
+
+
+def physical_fit(device, required, margin, attempt):
+    free = int(torch.cuda.mem_get_info(device)[0])
+    attempt.update(free_bytes=free, required_bytes=int(required), margin_bytes=int(margin))
+    return free >= required + margin
+
+
+def read_workspace(pairs, donor_bytes):
+    # Both backends require scratch for host H2D + combined K/V, the complete
+    # donor row, and a fixed conservative allowance for short-suffix temporaries.
+    return (256 << 20) + 2 * sum(t.nbytes for t in pairs[0]) + donor_bytes

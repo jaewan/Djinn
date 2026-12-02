@@ -466,7 +466,9 @@ class HybridExecutor:
                                         return_lazy: bool = True,
                                         execution_phase: Optional[str] = None,
                                         compact_last_logits: bool = False,
-                                        opening_timeline_path: Optional[str] = None) -> Union[torch.Tensor, List]:
+                                        opening_timeline_path: Optional[str] = None,
+                                        opening_handoff: bool = False,
+                                        borrowed_read: bool = False) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -498,7 +500,7 @@ class HybridExecutor:
         # The server serializes this region with its process-wide GPU guard.
         # Measure the real CUDA allocator high-water; the VMU stack offset stays
         # zero for ordinary Hugging Face forwards and is not activation memory.
-        allocator_baseline_bytes = _begin_cuda_allocator_window()
+        allocator_baseline_bytes = None if borrowed_read else _begin_cuda_allocator_window()
         continuation_result = None
         continuation_executor = None
         event = None
@@ -611,6 +613,15 @@ class HybridExecutor:
                                                    capture_budget=capture_budget,
                                                    values=activation_values)
             head_length = None
+            window = None
+            forward_model = gpu_model
+            if (opening_handoff and offloop_launch and cuda_device is not None
+                    and compact_last_logits and not opening_timeline_path):
+                from .prefill_handoff import Window
+                from .stock_llama_launch import supports_plain_launch
+                if supports_plain_launch(gpu_model, gpu_inputs):
+                    window = Window(session_id, gpu_model, cuda_device, os.environ['DJINN_PREFILL_HANDOFF'])
+                    forward_model = window.forward
             prefill_timeline = None
             if (opening_timeline_path and cuda_device is not None
                     and not activation_directives and continuation_request is None
@@ -656,13 +667,13 @@ class HybridExecutor:
                             # otherwise materialises 3.4 GiB of float32 logits
                             # that are discarded (statetenant v-* runs).
                             head_hook, head_length = _last_position_head(
-                                gpu_model, gpu_inputs, compact_last_logits, activation_directives)
+                                forward_model, gpu_inputs, compact_last_logits, activation_directives)
                             try:
                                 if prefill_timeline is None:
-                                    execution_output = gpu_model(**gpu_inputs)
+                                    execution_output = forward_model(**gpu_inputs)
                                 else:
                                     with prefill_timeline.observe(gpu_model):
-                                        execution_output = gpu_model(**gpu_inputs)
+                                        execution_output = forward_model(**gpu_inputs)
                             finally:
                                 if head_hook is not None:
                                     head_hook.remove()
@@ -747,11 +758,9 @@ class HybridExecutor:
                 if os.environ.get("DJINN_STOCK_LLAMA_LAUNCH") == "1":
                     from .stock_llama_launch import supports_plain_launch
                     plain_default = supports_plain_launch(gpu_model, gpu_inputs)
-                if plain_default:
+                with window.open() if window else contextlib.nullcontext():
                     await run_completion_safe(launch, complete, cuda_device=cuda_device,
-                                              cpu_default_is_immutable=True)
-                else:
-                    await run_completion_safe(launch, complete, cuda_device=cuda_device)
+                                              cpu_default_is_immutable=plain_default)
             else:
                 launch()
                 if event and not event.query():
@@ -781,14 +790,15 @@ class HybridExecutor:
                 activation_session.returned_states, activation_request_hold)
 
             cleanup_start = time.perf_counter()
-            with self.vmu.lock:
-                self.vmu.reset_stack()
+            if not borrowed_read:
+                with self.vmu.lock:
+                    self.vmu.reset_stack()
             timing_breakdown['cleanup'] = (time.perf_counter() - cleanup_start) * 1000
 
             duration_ms = (time.perf_counter() - start_time) * 1000
             stats = self.vmu.get_stats()
             allocator_transient_peak_mb = _end_cuda_allocator_window_mb(
-                allocator_baseline_bytes
+                None if window and window.used else allocator_baseline_bytes
             )
             
             metrics = ExecutionMetrics(

@@ -609,6 +609,7 @@ class GpuReservationController:
         step_shape: Optional[tuple] = None,
         durable_bytes: int = 0,
         restore_trace: Optional[dict] = None,
+        borrowed_read: bool = False,
     ) -> Iterator[ReservationSample]:
         """Admit an operation needing ``required_bytes`` transient plus
         ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
@@ -641,7 +642,11 @@ class GpuReservationController:
             next_turn, require_next = (int(own_turn_workspace), 0), True
         # The caller holds the GPU guard: no other step is in flight, so queued
         # re-reservations see a settled post-step state.
-        self.settle_reservations()
+        if borrowed_read:
+            if persistent or durable or require_next:
+                raise ValueError("a borrowed read cannot publish or reserve durable state")
+        else:
+            self.settle_reservations()
         own = self.guaranteed(session_id) if session_id else None
         if own is not None and step_shape is not None and len(own) >= 4:
             # Judge consumption on the KV profile and size the reservation was
