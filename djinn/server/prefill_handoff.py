@@ -81,11 +81,15 @@ def is_reader():
 
 
 class Window:
-    def __init__(self, session, model, device, path):
+    def __init__(self, session, model, device, path, *, owner_baseline=None):
         self.session, self.model, self.device, self.path = session, model, device, path
         self.loop = asyncio.get_running_loop()
         self.owner = asyncio.current_task()
         self.pending = None
+        self.owner_baseline = owner_baseline
+        self.peak_before_loan = None
+        self.reset_after_loan = False
+        self.owner_peak_bytes = None
         self.requested = threading.Event()
         self.finished_loan = threading.Event()
         self.used = False
@@ -111,6 +115,19 @@ class Window:
                 _, ready, _, _, _ = self.pending
                 if not ready.done():
                     ready.set_result(False)
+            if self.used and self.reset_after_loan:
+                try:
+                    from .completion_safe_launch import assert_gpu_completion_known
+                    from .cuda_memory_snapshot import allocator_counters
+                    assert_gpu_completion_known()
+                    peak_after = allocator_counters(self.device).peak_allocated
+                    self.owner_peak_bytes = max(0, max(self.peak_before_loan, peak_after) - self.owner_baseline)
+                    self.record.update(owner_baseline_bytes=self.owner_baseline,
+                                       owner_peak_before_loan=self.peak_before_loan,
+                                       owner_peak_after_loan=peak_after,
+                                       owner_transient_peak_bytes=self.owner_peak_bytes)
+                except Exception:
+                    pass  # Unknown telemetry retains the conservative shape fallback.
             self.record["end"] = time.monotonic()
             if self.path and self.path != "1":
                 with open(self.path, "a", encoding="utf8") as file:
@@ -148,6 +165,16 @@ class Window:
             self.requested.clear()
             resume.set()
             return
+        if self.owner_baseline is not None:
+            try:
+                from .cuda_memory_snapshot import allocator_counters
+                from .gpu_reservation import get_gpu_reservation_controller
+                # The opener still owns the stream. Preserve the first segment
+                # for its shape estimate and for the worker-wide high-water.
+                self.peak_before_loan = allocator_counters(self.device).peak_allocated
+                get_gpu_reservation_controller().observe_handoff_cut(self.device, attempt["free_bytes"])
+            except Exception:
+                self.peak_before_loan = None
         attempt.update(layer=index, granted=time.monotonic())
         self.used = True
         self.pending = (attempt, ready, fits, deadline, resume)
@@ -188,6 +215,14 @@ class Window:
         self.pending = None
         self.requested.clear()
         if resume is not None:
+            if self.peak_before_loan is not None:
+                try:
+                    from .completion_safe_launch import assert_gpu_completion_known
+                    assert_gpu_completion_known()
+                    torch.cuda.reset_peak_memory_stats(self.device)
+                    self.reset_after_loan = True
+                except Exception:
+                    pass
             attempt["released"] = time.monotonic()
             self.finished_loan.set()
             resume.set()

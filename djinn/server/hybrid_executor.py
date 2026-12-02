@@ -500,7 +500,7 @@ class HybridExecutor:
         # The server serializes this region with its process-wide GPU guard.
         # Measure the real CUDA allocator high-water; the VMU stack offset stays
         # zero for ordinary Hugging Face forwards and is not activation memory.
-        allocator_baseline_bytes = None if borrowed_read else _begin_cuda_allocator_window()
+        allocator_baseline_bytes = _begin_cuda_allocator_window()
         continuation_result = None
         continuation_executor = None
         event = None
@@ -620,7 +620,8 @@ class HybridExecutor:
                 from .prefill_handoff import Window
                 from .stock_llama_launch import supports_plain_launch
                 if supports_plain_launch(gpu_model, gpu_inputs):
-                    window = Window(session_id, gpu_model, cuda_device, os.environ['DJINN_PREFILL_HANDOFF'])
+                    window = Window(session_id, gpu_model, cuda_device, os.environ['DJINN_PREFILL_HANDOFF'],
+                                    owner_baseline=allocator_baseline_bytes)
                     forward_model = window.forward
             prefill_timeline = None
             if (opening_timeline_path and cuda_device is not None
@@ -797,9 +798,14 @@ class HybridExecutor:
 
             duration_ms = (time.perf_counter() - start_time) * 1000
             stats = self.vmu.get_stats()
-            allocator_transient_peak_mb = _end_cuda_allocator_window_mb(
-                None if window and window.used else allocator_baseline_bytes
-            )
+            if window and window.used:
+                peak = window.owner_peak_bytes
+                allocator_transient_peak_mb = peak / 1024**2 if peak is not None else None
+            else:
+                allocator_transient_peak_mb = _end_cuda_allocator_window_mb(allocator_baseline_bytes)
+            if borrowed_read and allocator_transient_peak_mb is not None:
+                from .prefill_handoff import current
+                current().record["reader_transient_peak_bytes"] = round(allocator_transient_peak_mb * 1024**2)
             
             metrics = ExecutionMetrics(
                 duration_ms=duration_ms,

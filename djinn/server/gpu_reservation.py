@@ -834,6 +834,10 @@ class GpuReservationController:
             for device, free_before in pending.items():
                 self._observe_boundary(device, free_before, unknown)
 
+    def observe_handoff_cut(self, device, free_at_cut):
+        """Preserve the frozen opener segment in the worker's allocator high-water."""
+        self._observe_boundary(device, free_at_cut, False)
+
     def _observe_boundary(self, device, free_before, completion_unknown):
         allocated = reserved = free_after = None
         try:

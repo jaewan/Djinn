@@ -137,3 +137,41 @@ def test_window_and_its_private_aliases_release_without_cyclic_collection(monkey
         assert handoff.configured_path() is None
     monkeypatch.setenv("DJINN_PREFILL_HANDOFF", "1")
     assert handoff.configured_path() == "1"
+
+
+def test_segmented_owner_peak_excludes_peer_and_preserves_both_sides(monkeypatch):
+    from types import SimpleNamespace
+    from djinn.server import cuda_memory_snapshot, gpu_reservation
+    async def run(before, after, fail_reset):
+        counters = {"peak": before}
+        snapshots = []
+        def reset(_):
+            if fail_reset:
+                raise RuntimeError("telemetry unavailable")
+            counters["peak"] = 145
+        monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", reset)
+        monkeypatch.setattr(cuda_memory_snapshot, "allocator_counters",
+                            lambda _: SimpleNamespace(peak_allocated=counters["peak"]))
+        controller = SimpleNamespace(observe_handoff_cut=lambda *args: snapshots.append(counters["peak"]))
+        monkeypatch.setattr(gpu_reservation, "get_gpu_reservation_controller", lambda: controller)
+        w=handoff.Window("owner", model(), "cuda:0", None, owner_baseline=100)
+        def fit(attempt):
+            attempt["free_bytes"] = 999
+            return True
+        async def peer():
+            async with w.borrow("peer",time.monotonic()+2,fit) as ok:
+                assert ok
+                counters["peak"]=9000
+        with w.open():
+            task=asyncio.create_task(peer())
+            await asyncio.sleep(0)
+            w._grant(8, threading.Event())
+            await task
+            assert snapshots==[before]
+            if not fail_reset:
+                assert counters["peak"]==145
+            counters["peak"]=after
+        assert w.owner_peak_bytes == (None if fail_reset else max(before, after)-100)
+    asyncio.run(run(340,250,False))
+    asyncio.run(run(250,340,False))
+    asyncio.run(run(250,340,True))
