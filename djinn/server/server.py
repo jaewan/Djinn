@@ -1859,7 +1859,7 @@ class DjinnServer:
     async def start(self) -> bool:
         """Start the Djinn server."""
         try:
-            if restore_diagnostics.mode == "on":
+            if restore_diagnostics.maintenance_enabled:
                 restore_diagnostics.worker = self
                 restore_diagnostics.stopping = False
             import time
@@ -2008,7 +2008,7 @@ class DjinnServer:
 
         manager = get_session_manager()
         self._v1_stopping = True
-        if restore_diagnostics.mode == "on":
+        if restore_diagnostics.maintenance_enabled:
             await restore_diagnostics.shutdown()
         self._cancel_idle_park_wakeup()
         if request_lifetime_v1_enabled():
@@ -3670,6 +3670,8 @@ class DjinnServer:
                         owner = session._publication_lease
                         if owner is not None and owner.epoch == result['epoch']:
                             session.last_activity_monotonic = time.monotonic()
+                            if restore_diagnostics.park_headroom and result.get("kv_action") == "evicted":
+                                restore_diagnostics.explicit_park_finished(peek_kv_session_manager(), session)
                     return result
                 finally:
                     if peek_kv_session_manager() is not None:
@@ -3998,7 +4000,7 @@ class DjinnServer:
         report['refusals'] = get_gpu_reservation_controller().refusal_log()[-60:]
         # Idle parks (G2) ride in this report so existing collectors keep them.
         report['idle_park'] = dict(getattr(self, '_idle_park_stats', None) or {})
-        if restore_diagnostics.tracing or restore_diagnostics.mode != "off":
+        if restore_diagnostics.tracing or restore_diagnostics.mode != "off" or restore_diagnostics.park_headroom:
             report['kv_restore_diagnostics'] = dict(mode=restore_diagnostics.mode,
                 tracing=restore_diagnostics.tracing, records=list(restore_diagnostics.records))
         report['server_park_waits'] = dict(getattr(self, '_server_park_waits', None) or {})
@@ -6497,6 +6499,11 @@ class DjinnServer:
                 # polling or retry path: a refusal occurs before launch and is
                 # returned as a typed, prospectively classifiable boundary.
                 controller = get_gpu_reservation_controller()
+                step_trace = None
+                if os.environ.get("DJINN_STEP_ADMISSION_TRACE") == "1":
+                    step_trace = dict(event="step_admission", session=session_id, phase=execution_phase,
+                                      tokens=_input_token_count(inputs), queue_enter=time.monotonic())
+                    request['_step_admission'] = step_trace
                 wait_start = time.perf_counter()
                 queue_timeout = None
                 if request.get('_deadline_ms') is not None:
@@ -6506,6 +6513,8 @@ class DjinnServer:
                         phase=execution_phase or "unknown",
                         timeout_seconds=queue_timeout,
                     ):
+                        if step_trace is not None:
+                            step_trace["guard_acquired"] = time.monotonic()
                         request['_gpu_guard_queue_latency_ms'] = (
                             time.perf_counter() - wait_start
                         ) * 1000.0
@@ -6549,10 +6558,14 @@ class DjinnServer:
                                 transient_bytes=reservation_kwargs['required_bytes'],
                                 kv_scratch_bytes=inputs['past_key_values'].scratch_bytes(),
                                 donor_bytes=parked.donor_bytes)
+                        if step_trace is not None:
+                            reservation_kwargs = dict(reservation_kwargs, restore_trace=step_trace)
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
                                 controller.reservation(**reservation_kwargs), \
                                 (parked.completion(executor.vmu.device) if parked is not None else nullcontext()):
                             launch_state['started'] = True
+                            if step_trace is not None:
+                                step_trace["executor_enter"] = time.monotonic()
                             if request.get('_offer_deadline'):
                                 request['_forward_started'] = time.monotonic()
                             result, measured = await executor.execute_with_lazy_outputs(
@@ -6568,6 +6581,10 @@ class DjinnServer:
                                    and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
                                    else {}),
                             )
+                        if step_trace is not None:
+                            step_trace.update(executor_return=time.monotonic(),
+                                              device_complete=getattr(measured, '_device_complete_at', None),
+                                              launch_context=getattr(measured, '_launch_context', None))
                         compact_host_output = getattr(measured, '_compact_output_lease', None)
                         if compact_host_output is not None:
                             request['_compact_host_output'] = compact_host_output
@@ -6648,6 +6665,10 @@ class DjinnServer:
                     raise _HbmSafetyRejection(
                         rejection.response(),
                         before_launch=not launch_state['started']) from rejection
+                finally:
+                    if step_trace is not None:
+                        step_trace["guard_exit"] = time.monotonic()
+                        restore_diagnostics.records.append(step_trace)
 
             # One guard is the admission queue for every GPU-bearing phase.
             # A separate prefill semaphore would be redundant and its private
@@ -6853,6 +6874,8 @@ class DjinnServer:
                 response_metrics['probe_kv_mode'] = 'host_layer_scratch' if parked is not None else 'layer_scratch' if layer_probe else 'stock'
             if request.get('_forward_started'):
                 response_metrics['dispatch_times'] = dict(start=request['_forward_started'], terminal=time.monotonic(), deadline=request['_offer_deadline'])
+            if '_step_admission' in request:
+                response_metrics['step_admission'] = request['_step_admission']
             if timing_breakdown:
                 response_metrics['timing_breakdown_ms'] = timing_breakdown
             if result_descriptor:

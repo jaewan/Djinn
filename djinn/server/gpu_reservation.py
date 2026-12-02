@@ -700,8 +700,9 @@ class GpuReservationController:
                                  demand_bytes=demand, free_before=int(free_bytes),
                                  shortfall_bytes=max(0, demand - int(free_bytes)), flush_ms=0.,
                                  driver_bytes_returned=0)
-            restore_trace["cached_before"] = (torch.cuda.memory_reserved(device)
-                                              - torch.cuda.memory_allocated(device))
+            restore_trace["reserved_before"] = torch.cuda.memory_reserved(device)
+            restore_trace["allocated_before"] = torch.cuda.memory_allocated(device)
+            restore_trace["cached_before"] = restore_trace["reserved_before"] - restore_trace["allocated_before"]
 
         def insufficient(free):
             return int(free) < demand

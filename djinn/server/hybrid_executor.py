@@ -490,6 +490,8 @@ class HybridExecutor:
             GpuCompletionUnknown, offloop_launch_requested, run_completion_safe)
         offloop_launch = offloop_launch_requested(model, inputs, return_lazy=return_lazy)
         completion_joined = False
+        trace_admission = os.environ.get("DJINN_STEP_ADMISSION_TRACE") == "1"
+        device_complete_at = None
         start_time = time.perf_counter()
         timing_breakdown = {}
         # The server serializes this region with its process-wide GPU guard.
@@ -597,7 +599,8 @@ class HybridExecutor:
             else:
                 placement = torch.device(getattr(self.vmu, 'device', 'cpu'))
                 cuda_device = placement if placement.type == 'cuda' else None
-            event = torch.cuda.Event() if cuda_device is not None else None
+            event = (torch.cuda.Event(enable_timing=True) if trace_admission else torch.cuda.Event()) if cuda_device is not None else None
+            start_event = torch.cuda.Event(enable_timing=True) if event is not None and trace_admission else None
 
             execution_output = None
             # Hooks are installed for the duration of the model call and removed
@@ -612,6 +615,8 @@ class HybridExecutor:
                 nonlocal compact_host_lease, compact_original_length, head_length
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
+                    if start_event is not None:
+                        start_event.record(exec_stream)
                     with self._activation_request_scope(activation_request_hold), \
                             activation_session, torch.no_grad():
                         # OSDI FIX: Support token-by-token generation with KV cache tracking
@@ -715,19 +720,33 @@ class HybridExecutor:
                 # the captured device; launch enters this long-lived stream.
 
                 def complete():
-                    nonlocal completion_joined
+                    nonlocal completion_joined, device_complete_at
                     if cuda_device is not None:
                         # Ring hooks issue H2D on auxiliary streams. Join the
                         # whole selected device after success OR partial launch,
                         # so abandoned lookahead copies are also terminal.
                         torch.cuda.synchronize(cuda_device)
                     completion_joined = True
+                    if trace_admission:
+                        device_complete_at = time.monotonic()
 
-                await run_completion_safe(launch, complete, cuda_device=cuda_device)
+                plain_default = False
+                if os.environ.get("DJINN_STOCK_LLAMA_LAUNCH") == "1":
+                    from .stock_llama_launch import supports_plain_launch
+                    plain_default = supports_plain_launch(gpu_model, gpu_inputs)
+                if plain_default:
+                    await run_completion_safe(launch, complete, cuda_device=cuda_device,
+                                              cpu_default_is_immutable=True)
+                else:
+                    await run_completion_safe(launch, complete, cuda_device=cuda_device)
             else:
                 launch()
                 if event and not event.query():
                     await loop.run_in_executor(None, event.synchronize)
+                if trace_admission:
+                    device_complete_at = time.monotonic()
+            if start_event is not None:
+                timing_breakdown['compute_stream_span'] = start_event.elapsed_time(event)
             if event:
                 torch.cuda.current_stream().wait_event(event)
 
@@ -777,6 +796,9 @@ class HybridExecutor:
             # Private producer proof for worker-side state publication. The
             # existing execution fence has already been joined above; exposing
             # it adds no event, synchronization or wire-visible metric.
+            if trace_admission:
+                metrics._device_complete_at = device_complete_at
+                metrics._launch_context = ("stock_qualified" if plain_default else "scoped") if offloop_launch else "inline"
             metrics._state_completion_event = event if event_recorded else None
             metrics._allocator_telemetry_valid = allocator_transient_peak_mb is not None
             metrics._state_completion_device = (

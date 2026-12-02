@@ -8,6 +8,7 @@ from functools import wraps
 import logging
 import os
 import time
+import threading
 
 import torch
 
@@ -28,6 +29,9 @@ class RestoreDiagnostics:
         if self.mode not in ("off", "shadow", "on"):
             raise ValueError("DJINN_KV_CLOSE_RECLAIM must be off, shadow or on")
         self.tracing = os.environ.get("DJINN_KV_RESTORE_TRACE", "0") == "1"
+        self.park_headroom = int(os.environ.get("DJINN_KV_PARK_RECLAIM_HEADROOM_BYTES", "0"))
+        if self.park_headroom < 0:
+            raise ValueError("park reclaim headroom must be nonnegative")
         self.records = deque(maxlen=512)
         self.next_forward = {}
         self.foreground = 0
@@ -39,8 +43,12 @@ class RestoreDiagnostics:
         self.stopping = False
         self.worker = None
 
+    @property
+    def maintenance_enabled(self):
+        return self.mode == "on" or self.park_headroom > 0
+
     def observe_ingress(self, scope):
-        if self.mode != "on":
+        if not self.maintenance_enabled:
             return scope
 
         @contextmanager
@@ -101,7 +109,7 @@ class RestoreDiagnostics:
 
     def foreground_request(self, *, forward=False):
         def decorate(fn):
-            if self.mode == "off" and not self.tracing:
+            if self.mode == "off" and not self.tracing and not self.park_headroom:
                 return fn
 
             @wraps(fn)
@@ -131,6 +139,91 @@ class RestoreDiagnostics:
             record[name] = allocator_sample(record["device"])
         except Exception as exc:
             record[name + "_error"] = type(exc).__name__
+
+    def explicit_park_finished(self, manager, session):
+        """One speculative attempt for a newly published synchronous client park."""
+        if (not self.park_headroom or self.stopping or not self.supported_worker()
+                or session.park_ticket is None or session.park_origin != "client"):
+            return
+        if self.maintenance is not None and not self.maintenance.done():
+            return
+        self.maintenance = asyncio.create_task(self._reclaim_after_park(
+            manager, session.park_ticket, session.gpu_id, self.ingress_owner.get()))
+
+    async def _reclaim_after_park(self, manager, ticket, device, owner):
+        from .completion_safe_launch import await_uninterruptibly
+        from .gpu_reservation import get_gpu_reservation_controller
+        from .gpu_serialization import guard_available_for_maintenance, try_maintenance_guard
+
+        controller = get_gpu_reservation_controller()
+        target = controller.safety_margin_bytes + self.park_headroom
+        record = dict(event="park_workspace_reclaim", device=device, session=ticket.session_id,
+                      park_id=ticket.park_id, watermark_bytes=target, offered=time.monotonic())
+
+        def eligible():
+            if self.busy(owner) or not self.current_ticket(manager, ticket):
+                record["reason"] = "foreground_or_changed_ticket"
+                return False
+            if time.monotonic() < self.next_allowed:
+                record["reason"] = "cooldown"
+                return False
+            free = int(torch.cuda.mem_get_info(device)[0])
+            cached = int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device))
+            short = target - free
+            record.update(driver_free_bytes=free, cached_bytes=cached)
+            record["reason"] = "has_room" if short <= 0 else "insufficient_cache"
+            return 0 < short <= cached
+
+        try:
+            if not guard_available_for_maintenance():
+                record["reason"] = "foreground"
+                return
+            if not eligible():
+                return
+            loop = asyncio.get_running_loop()
+            ready, decision = asyncio.Event(), threading.Event()
+            granted = False
+
+            def worker():
+                # Reserve CPU execution before borrowing the shared GPU. If the
+                # pool is saturated, foreground work retains normal guard access.
+                loop.call_soon_threadsafe(ready.set)
+                decision.wait()
+                if granted:
+                    with torch.cuda.device(device):
+                        record["flush_start"] = time.monotonic()
+                        torch.cuda.empty_cache()
+                        record["flush_end"] = time.monotonic()
+
+            work = loop.run_in_executor(None, worker)
+            try:
+                await ready.wait()
+                async with try_maintenance_guard() as acquired:
+                    if not acquired:
+                        record["reason"] = "foreground"
+                        return
+                    if not eligible():
+                        return
+                    record["guard_acquired"] = time.monotonic()
+                    granted = True
+                    decision.set()
+                    await await_uninterruptibly(work)
+                    record["reason"] = "flushed"
+                    record["driver_bytes_returned"] = int(torch.cuda.mem_get_info(device)[0]) - record["driver_free_bytes"]
+                    self.next_allowed = time.monotonic() + max(2.0, 99 * (record["flush_end"] - record["flush_start"]))
+            finally:
+                decision.set()
+                if not granted:
+                    # No GPU work is permitted. A job still queued in the pool can be discarded.
+                    work.cancel()
+        except asyncio.CancelledError:
+            record["reason"] = "cancelled"
+            raise
+        except Exception as exc:
+            record.update(reason="maintenance_error", error=repr(exc))
+        finally:
+            record["end"] = time.monotonic()
+            self.records.append(record)
 
     def resident_released(self, manager, closed, device, resident_bytes):
         self.next_forward.pop(closed, None)
