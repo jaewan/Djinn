@@ -1,11 +1,14 @@
 import asyncio
+import builtins
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+import importlib.util
 import threading
 from types import SimpleNamespace
 
 import pytest
 import torch
+import transformers
 from transformers import LlamaConfig, LlamaForCausalLM
 from transformers.cache_utils import DynamicCache
 
@@ -13,6 +16,23 @@ from djinn.server import gpu_serialization as guards
 from djinn.server.kv_append import lend
 from djinn.server.restore_diagnostics import RestoreDiagnostics
 from djinn.server.stock_llama_launch import supports_plain_launch
+
+
+def test_other_transformers_versions_fall_back_before_importing_private_classes(monkeypatch):
+    from djinn.server import stock_llama_launch
+
+    original = builtins.__import__
+    def checked_import(name, *args, **kwargs):
+        if name.startswith(("transformers.cache_utils", "transformers.models.llama")):
+            raise AssertionError("attempted to import private classes on an unsupported version")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(transformers, "__version__", "different")
+    monkeypatch.setattr(builtins, "__import__", checked_import)
+    spec = importlib.util.spec_from_file_location("djinn.server._stock_launch_probe", stock_llama_launch.__file__)
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    assert not probe.supports_plain_launch(object(), {})
 
 
 def test_stock_launch_falls_back_for_dynamic_hooks_and_cache_overrides():

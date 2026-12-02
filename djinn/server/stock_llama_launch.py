@@ -1,16 +1,21 @@
 """Narrow launch-thread qualification for a resident stock Llama forward."""
 import torch
 from transformers import __version__ as transformers_version
-from transformers.cache_utils import DynamicCache
-from transformers.models.llama import modeling_llama as llama
 
 from .kv_append import AppendUpdate
 
-_STOCK_MODULES = frozenset((
-    llama.LlamaForCausalLM, llama.LlamaModel, llama.LlamaDecoderLayer, llama.LlamaMLP,
-    llama.LlamaSdpaAttention, llama.LlamaRotaryEmbedding, llama.LlamaRMSNorm,
-    torch.nn.ModuleList, torch.nn.Linear, torch.nn.Embedding, torch.nn.SiLU,
-))
+_SUPPORTED_VERSION = "4.44.2"
+if transformers_version == _SUPPORTED_VERSION:
+    # Other releases can rename the model or cache classes. Only resolve the
+    # private implementation on the exact release audited for this path.
+    from transformers.cache_utils import DynamicCache
+    from transformers.models.llama import modeling_llama as llama
+
+    _STOCK_MODULES = frozenset((
+        llama.LlamaForCausalLM, llama.LlamaModel, llama.LlamaDecoderLayer, llama.LlamaMLP,
+        llama.LlamaSdpaAttention, llama.LlamaRotaryEmbedding, llama.LlamaRMSNorm,
+        torch.nn.ModuleList, torch.nn.Linear, torch.nn.Embedding, torch.nn.SiLU,
+    ))
 
 
 def _plain_cache(cache):
@@ -34,7 +39,7 @@ def supports_plain_launch(model, inputs):
     cached inputs can change between requests. Torch thread state and the device
     completion fence are still installed by run_completion_safe.
     """
-    if (transformers_version != "4.44.2" or type(model) is not llama.LlamaForCausalLM
+    if (transformers_version != _SUPPORTED_VERSION or type(model) is not llama.LlamaForCausalLM
             or type(model.config) is not llama.LlamaConfig or model.config._attn_implementation != "sdpa"
             or model.config.rope_scaling is not None or model.config.pretraining_tp != 1
             or getattr(model, "_djinn_ring_streaming", None) is not None
