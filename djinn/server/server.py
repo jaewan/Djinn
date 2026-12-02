@@ -1859,6 +1859,9 @@ class DjinnServer:
     async def start(self) -> bool:
         """Start the Djinn server."""
         try:
+            if restore_diagnostics.mode == "on":
+                restore_diagnostics.worker = self
+                restore_diagnostics.stopping = False
             import time
             start_time = time.time()
             logger.info(f"Starting Djinn server: {self.node_id}")
@@ -2005,6 +2008,8 @@ class DjinnServer:
 
         manager = get_session_manager()
         self._v1_stopping = True
+        if restore_diagnostics.mode == "on":
+            await restore_diagnostics.shutdown()
         self._cancel_idle_park_wakeup()
         if request_lifetime_v1_enabled():
             with manager.lock:
@@ -7696,8 +7701,23 @@ class DjinnServer:
                 with torch.cuda.device(device):
                     torch.cuda.empty_cache()
             started = time.monotonic()
-            async with gpu_execution_guard(phase='idle_flush'):
-                await asyncio.to_thread(flush)
+            if restore_diagnostics.mode == "on" and restore_diagnostics.supported_worker():
+                # The normal idle parker can flush too. Share the speculative
+                # cooldown, foreground priority and thread-join discipline.
+                from .gpu_serialization import try_maintenance_guard
+                if started < restore_diagnostics.next_allowed or restore_diagnostics.busy():
+                    return None
+                async with try_maintenance_guard() as acquired:
+                    if not acquired:
+                        return None
+                    sample = dict(event="idle_flush", device=device, driver_free_bytes=before)
+                    try:
+                        await restore_diagnostics.flush_under_guard(device, sample)
+                    finally:
+                        restore_diagnostics.records.append(sample)
+            else:
+                async with gpu_execution_guard(phase='idle_flush'):
+                    await asyncio.to_thread(flush)
             after = self._idle_park_driver_free()
             stats['flushes'] = stats.get('flushes', 0) + 1
             stats['flush_s'] = stats.get('flush_s', 0.0) + time.monotonic() - started

@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
 import logging
 import os
@@ -24,12 +25,62 @@ def allocator_sample(device):
 class RestoreDiagnostics:
     def __init__(self):
         self.mode = os.environ.get("DJINN_KV_CLOSE_RECLAIM", "off")
-        if self.mode not in ("off", "shadow"):
-            raise ValueError("DJINN_KV_CLOSE_RECLAIM must be off or shadow")
+        if self.mode not in ("off", "shadow", "on"):
+            raise ValueError("DJINN_KV_CLOSE_RECLAIM must be off, shadow or on")
         self.tracing = os.environ.get("DJINN_KV_RESTORE_TRACE", "0") == "1"
         self.records = deque(maxlen=512)
         self.next_forward = {}
         self.foreground = 0
+        self.active_ingress = set()
+        self.ingress_owner = ContextVar("close_reclaim_ingress", default=None)
+        self.maintenance = None
+        self.last_attempt = None
+        self.next_allowed = 0.0
+        self.stopping = False
+        self.worker = None
+
+    def observe_ingress(self, scope):
+        if self.mode != "on":
+            return scope
+
+        @contextmanager
+        @wraps(scope)
+        def observed(server, kind):
+            # The close's own custody can propagate into its cleanup task.
+            # All other ready requests count, including work still at ingress.
+            owner = object()
+            self.active_ingress.add(owner)
+            token = self.ingress_owner.set(owner)
+            try:
+                with scope(server, kind):
+                    yield
+            finally:
+                self.ingress_owner.reset(token)
+                self.active_ingress.discard(owner)
+        return observed
+
+    def busy(self, owner=None):
+        if self.stopping or self.foreground or any(item is not owner for item in self.active_ingress):
+            return True
+        scheduler = getattr(self.worker, "qos_scheduler", None)
+        registrations = getattr(self.worker, "_registration_queue", None)
+        return bool(getattr(scheduler, "_inflight_total", 0) or any(getattr(scheduler, "_queues", {}).values())
+                    or getattr(registrations, "_unfinished_tasks", 0)
+                    or any(not t.done() for t in getattr(self.worker, "_pending_tasks", {}).values()))
+
+    @staticmethod
+    def supported_worker():
+        from .gpu_serialization import gpu_serialization_enabled
+        return (gpu_serialization_enabled() and torch.cuda.device_count() == 1
+                and torch.cuda.get_allocator_backend() == "native")
+
+    async def shutdown(self):
+        self.stopping = True
+        task = self.maintenance
+        if task is not None and not task.done():
+            # A started flush owns the guard until the thread has returned.
+            from .completion_safe_launch import await_uninterruptibly
+            await await_uninterruptibly(asyncio.gather(task, return_exceptions=True))
 
     @contextmanager
     def restore(self, session, ticket):
@@ -83,12 +134,12 @@ class RestoreDiagnostics:
 
     def resident_released(self, manager, closed, device, resident_bytes):
         self.next_forward.pop(closed, None)
-        if self.mode != "shadow" or not resident_bytes:
+        if self.mode == "off" or self.stopping or not resident_bytes:
             return
         tickets = [s.park_ticket for s in manager._sessions.values()
                    if s.is_swapped and s.park_origin == "client" and s.park_ticket
                    and s.gpu_id == device]
-        record = dict(event="shadow_close", closed=closed, device=device,
+        record = dict(event="shadow_close" if self.mode == "shadow" else "close_reclaim", closed=closed, device=device,
                       resident_bytes=resident_bytes, released=time.monotonic(),
                       explicit_tickets=len(tickets), eligible=False)
         if len(tickets) != 1:
@@ -97,30 +148,43 @@ class RestoreDiagnostics:
             return
         ticket, = tickets
         record["ticket"] = ticket.as_dict()
-        asyncio.get_running_loop().call_soon(self.observe_close, manager, ticket, record)
+        loop = asyncio.get_running_loop()
+        if self.mode == "shadow":
+            loop.call_soon(self.observe_close, manager, ticket, record)
+        elif self.maintenance is not None and not self.maintenance.done():
+            record["reason"] = "coalesced"
+            self.records.append(record)
+        else:
+            self.maintenance = loop.create_task(self.reclaim(manager, ticket, record, self.ingress_owner.get()))
 
-    def observe_close(self, manager, ticket, record):
-        from .gpu_serialization import get_gpu_execution_lock, gpu_serialization_enabled
+    @staticmethod
+    def current_ticket(manager, ticket):
+        # Loop-thread generation check. Never await a session gate under the GPU guard.
+        sid = ticket.session_id
+        sess = manager._sessions.get(sid)
+        lease = getattr(sess, "_publication_lease", None)
+        if lease is not None:
+            from .session_manager import get_session_manager
+            if (not lease.is_alive or lease.epoch != ticket.lease_epoch or
+                    get_session_manager().sessions.get(sid) is not lease):
+                return False
+        return bool(sess is not None and sess.park_ticket == ticket and sess.park_origin == "client"
+                    and sid not in manager._operation_gates and sess.is_swapped)
+
+    def observe_close(self, manager, ticket, record, owner=None):
+        from .gpu_serialization import guard_available_for_maintenance
         from .host_swap_pool_v2 import peek_swap_pool
         from .gpu_reservation import get_gpu_reservation_controller
         record["observed"] = time.monotonic()
         try:
             device, sid = record["device"], ticket.session_id
-            if (not gpu_serialization_enabled() or torch.cuda.device_count() != 1
-                    or torch.cuda.get_allocator_backend() != "native"):
+            if not self.supported_worker():
                 record["reason"] = "unsupported_worker"
                 return
-            guard = get_gpu_execution_lock()
-            # A released guard can already be promised to a woken waiter.
-            if (self.foreground or guard.locked() or
-                    any(not w.cancelled() for w in (getattr(guard, "_waiters", None) or ()))):
+            if self.busy(owner) or not guard_available_for_maintenance():
                 record["reason"] = "foreground"
                 return
-            sess = manager._sessions.get(sid)
-            lease = getattr(sess, "_publication_lease", None)
-            if (sess is None or sess.park_ticket != ticket or sess.park_origin != "client"
-                    or sid in manager._operation_gates or not sess.is_swapped
-                    or (lease is not None and (not lease.is_alive or lease.epoch != ticket.lease_epoch))):
+            if not self.current_ticket(manager, ticket):
                 record["reason"] = "stale_or_busy"
                 return
             pool = peek_swap_pool()
@@ -129,18 +193,68 @@ class RestoreDiagnostics:
                 return
             physical, context = pool.restore_device_bytes(sid)
             destination = max(pool.get_swapped_size_bytes(sid), physical)
-            preview = get_gpu_reservation_controller().preview_restore(sid, destination, context)
-            free = int(torch.cuda.mem_get_info(device)[0])
-            cached = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-            gap = max(0, preview["demand_bytes"] - free)
-            record.update(preview, driver_free_bytes=free, cached_bytes=cached, shortfall_bytes=gap)
-            record["eligible"] = 0 < gap <= cached
-            record["reason"] = ("would_flush" if record["eligible"] else
-                                "driver_has_room" if gap == 0 else "insufficient_cache")
+            record["context_tokens"] = context
+            self.check_demand(get_gpu_reservation_controller(), sid, device, destination, context, record)
         except Exception as exc:
             record.update(reason="observation_error", error=repr(exc))
         finally:
             self.records.append(record)
+
+    @staticmethod
+    def check_demand(controller, sid, device, destination, context, record):
+        preview = controller.preview_restore(sid, destination, context)
+        free = int(torch.cuda.mem_get_info(device)[0])
+        cached = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+        gap = max(0, preview["demand_bytes"] - free)
+        record.update(preview, driver_free_bytes=free, cached_bytes=cached, shortfall_bytes=gap)
+        record["eligible"] = 0 < gap <= cached
+        record["reason"] = ("would_flush" if record["eligible"] else
+                            "driver_has_room" if gap == 0 else "insufficient_cache")
+
+    async def flush_under_guard(self, device, record):
+        from .completion_safe_launch import await_uninterruptibly
+        def flush():
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+        start = record["flush_start"] = time.monotonic()
+        try:
+            await await_uninterruptibly(asyncio.to_thread(flush))
+        finally:
+            end = record["flush_end"] = time.monotonic()
+            self.next_allowed = end + max(2.0, 99 * (end - start))
+            record["next_allowed"] = self.next_allowed
+            record["driver_bytes_returned"] = int(torch.cuda.mem_get_info(device)[0]) - record["driver_free_bytes"]
+            record["reason"] = "flushed"
+
+    async def reclaim(self, manager, ticket, record, owner):
+        from .gpu_reservation import get_gpu_reservation_controller
+        from .gpu_serialization import try_maintenance_guard
+        self.observe_close(manager, ticket, record, owner)
+        if not record["eligible"]:
+            return
+        if ticket == self.last_attempt or time.monotonic() < self.next_allowed:
+            record["reason"] = "already_attempted" if ticket == self.last_attempt else "cooldown"
+            return
+        device = record["device"]
+        try:
+            async with try_maintenance_guard() as acquired:
+                if not acquired or self.busy(owner):
+                    record["reason"] = "foreground"
+                    return
+                if not self.current_ticket(manager, ticket):
+                    record["reason"] = "stale_or_busy"
+                    return
+                self.check_demand(get_gpu_reservation_controller(), ticket.session_id, device,
+                                  record["destination_bytes"], record["context_tokens"], record)
+                if not record["eligible"]:
+                    return
+                self.last_attempt = ticket
+                await self.flush_under_guard(device, record)
+        except asyncio.CancelledError:
+            record["cancelled"] = True
+            raise
+        except Exception as exc:
+            record.update(reason="maintenance_error", error=repr(exc))
 
 
 diagnostics = RestoreDiagnostics()

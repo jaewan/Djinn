@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager
 
 from djinn.wire.transport.protocol import MessageType
+from .restore_diagnostics import diagnostics as restore_diagnostics
 
 
 class RingTurnoverRefused(RuntimeError):
@@ -40,6 +41,7 @@ _READ_ONLY = frozenset({MessageType.GET_CAPABILITIES,
                         MessageType.RESOURCE_REPORT, MessageType.QUERY_RESULT})
 
 
+@restore_diagnostics.observe_ingress
 @contextmanager
 def wire_request_scope(server, message_type):
     """Track requests before payload reads/queues can retain a model reference.

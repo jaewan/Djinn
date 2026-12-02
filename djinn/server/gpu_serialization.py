@@ -198,6 +198,27 @@ def guard_has_waiters() -> bool:
         return True
 
 
+def guard_available_for_maintenance() -> bool:
+    """On the worker loop, exclude both queued work and an already woken owner."""
+    if not gpu_serialization_enabled() or _priority_waiting:
+        return False
+    lock = get_gpu_execution_lock()
+    return (not lock.locked() and hasattr(lock, "_waiters")
+            and not any(not waiter.cancelled() for waiter in (lock._waiters or ())))
+
+
+@contextlib.asynccontextmanager
+async def try_maintenance_guard():
+    task = asyncio.current_task()
+    if not guard_available_for_maintenance() or (task is not None and task.cancelling()):
+        yield False
+        return
+    # No suspension between this check and Lock.acquire's uncontended fast
+    # path in _acquire_with_deadline. Never join the foreground FIFO.
+    async with gpu_execution_guard(phase="close_reclaim"):
+        yield True
+
+
 @contextlib.asynccontextmanager
 async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
     """Async context manager that serializes GPU work when enabled, else a no-op.
