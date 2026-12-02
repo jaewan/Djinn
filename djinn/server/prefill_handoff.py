@@ -158,14 +158,7 @@ class Window:
             allowed = not ready.done() and time.monotonic() < deadline and fits(attempt)
         except Exception:
             allowed = False
-        if not allowed:
-            if not ready.done():
-                ready.set_result(False)
-            self.pending = None
-            self.requested.clear()
-            resume.set()
-            return
-        if self.owner_baseline is not None:
+        if allowed and self.owner_baseline is not None:
             try:
                 from .cuda_memory_snapshot import allocator_counters
                 from .gpu_reservation import get_gpu_reservation_controller
@@ -175,8 +168,16 @@ class Window:
                 get_gpu_reservation_controller().observe_handoff_cut(self.device, attempt["free_bytes"])
             except Exception:
                 self.peak_before_loan = None
-        attempt.update(layer=index, granted=time.monotonic())
-        self.used = True
+        # Capacity and allocator queries can block the loop past the deadline.
+        cut_ready = time.monotonic()
+        if not allowed or cut_ready >= deadline:
+            if not ready.done():
+                ready.set_result(False)
+            self.pending = None
+            self.requested.clear()
+            resume.set()
+            return
+        attempt.update(layer=index, cut_ready=cut_ready)
         self.pending = (attempt, ready, fits, deadline, resume)
         ready.set_result(True)
 
@@ -193,7 +194,8 @@ class Window:
         self.requested.set()
         try:
             done, _ = await asyncio.wait((ready,), timeout=max(0., deadline-time.monotonic()))
-            granted = bool(done) and ready.result()
+            entered = time.monotonic()
+            granted = bool(done) and ready.result() and entered < deadline
         except BaseException:
             self._retire(ready)
             raise
@@ -201,6 +203,8 @@ class Window:
             self._retire(ready)
             yield False
             return
+        self.used = True
+        attempt["granted"] = entered
         token = _reader.set(asyncio.current_task())
         try:
             yield True
@@ -214,7 +218,9 @@ class Window:
         attempt, _, _, _, resume = self.pending
         self.pending = None
         self.requested.clear()
-        if resume is not None:
+        if resume is None:
+            return
+        if self.used:
             if self.peak_before_loan is not None:
                 try:
                     from .completion_safe_launch import assert_gpu_completion_known
@@ -225,7 +231,7 @@ class Window:
                     pass
             attempt["released"] = time.monotonic()
             self.finished_loan.set()
-            resume.set()
+        resume.set()
 
 
 def physical_fit(device, required, margin, attempt):

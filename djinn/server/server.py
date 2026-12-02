@@ -6510,7 +6510,10 @@ class DjinnServer:
                     queue_timeout = max(0.001, float(request['_deadline_ms']) / 1000.0)
                 try:
                     guard_options = dict(phase=execution_phase or "unknown", timeout_seconds=queue_timeout)
-                    guard = gpu_execution_guard(**guard_options)
+                    if (request.get('_deadline_ms') or 0) > 0 and os.environ.get('DJINN_PARKED_PROBE') == '1':
+                        guard = gpu_execution_guard(deadline=request.get('_offer_deadline'), **guard_options)
+                    else:
+                        guard = gpu_execution_guard(**guard_options)
                     handoff_enabled = os.environ.get("DJINN_PREFILL_HANDOFF")
                     if handoff_enabled:
                         from .prefill_handoff import configured_path

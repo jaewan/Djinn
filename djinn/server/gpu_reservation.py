@@ -534,8 +534,13 @@ class GpuReservationController:
                     demand_bytes=destination + headroom + self.safety_margin_bytes)
 
     def settle_reservations(self) -> None:
-        """Re-reserve queued sessions' next turns. Call with the GPU guard held."""
+        """Renew resident turns at a quiescent entry under the GPU guard."""
         with self._lock:
+            # A nested allocation can hold the guard while another operation's
+            # temporaries are live, including the suspended prefill during a loan.
+            # Leave renewals queued until that outer CUDA reservation has exited.
+            if self._active:
+                return
             queued, self._rereserve = self._rereserve, {}
         for sid, device in queued.items():
             self.reserve_next_turn(sid, device=device)
@@ -640,8 +645,6 @@ class GpuReservationController:
         required = transient + persistent + durable
         if next_turn is None and own_turn_workspace:
             next_turn, require_next = (int(own_turn_workspace), 0), True
-        # The caller holds the GPU guard: no other step is in flight, so queued
-        # re-reservations see a settled post-step state.
         if borrowed_read:
             if persistent or durable or require_next:
                 raise ValueError("a borrowed read cannot publish or reserve durable state")

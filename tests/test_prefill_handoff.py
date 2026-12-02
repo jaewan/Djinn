@@ -1,7 +1,9 @@
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
+import pytest
 import torch
 from transformers import DynamicCache, LlamaConfig, LlamaForCausalLM
 
@@ -90,6 +92,60 @@ def test_one_layer_row_rejects_other_hook_surfaces():
     assert handoff.one_layer_row({"patch":[{"module":"model.layers.7", "positions":[2]}]})
     for module, pos in (("lm_head",[2]), ("model.layers.7.mlp",[2]), ("model.layers.7",[0,1])):
         assert not handoff.one_layer_row({"patch":[{"module":module, "positions":pos}]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", ["capacity", "telemetry", "reader_wakeup"])
+async def test_expiry_during_handoff_releases_opener_without_starting_reader(monkeypatch, delay):
+    from djinn.server import cuda_memory_snapshot, gpu_reservation
+
+    now = 10.
+    deadline = now + 1.
+    monkeypatch.setattr(handoff, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def fits(attempt):
+        nonlocal now
+        attempt["free_bytes"] = 1000
+        if delay == "capacity":
+            now = deadline
+        return True
+
+    def counters(_):
+        nonlocal now
+        if delay == "telemetry":
+            now = deadline
+        return SimpleNamespace(peak_allocated=100)
+
+    monkeypatch.setattr(cuda_memory_snapshot, "allocator_counters", counters)
+    monkeypatch.setattr(gpu_reservation, "get_gpu_reservation_controller",
+                        lambda: SimpleNamespace(observe_handoff_cut=lambda *args: None))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _: None)
+    window = handoff.Window("bob", model(), "cpu", None, owner_baseline=10)
+    resume = threading.Event()
+
+    async def read():
+        async with window.borrow("alice", deadline, fits) as granted:
+            return granted
+
+    with window.open():
+        reader = asyncio.create_task(read())
+        await asyncio.sleep(0)
+        window._grant(4, resume)
+        if delay == "reader_wakeup":
+            now = deadline
+        assert not await reader
+        assert resume.is_set() and window.pending is None
+        assert not window.used and not window.finished_loan.is_set()
+        assert "granted" not in window.record["attempts"][0]
+
+        async def next_read():
+            async with window.borrow("carol", now + 1., lambda _: True) as granted:
+                return granted
+
+        another = asyncio.create_task(next_read())
+        await asyncio.sleep(0)
+        window._grant(8, threading.Event())
+        assert await another
 
 
 def test_borrower_owns_locked_guard_and_waiting_ordinary_work_cannot_enter(monkeypatch):

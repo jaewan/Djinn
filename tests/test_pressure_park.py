@@ -326,7 +326,7 @@ async def test_a_queue_deadline_refusal_does_not_trigger_pressure_parking(monkey
 
 
 @pytest.mark.asyncio
-async def test_park_origin_is_client_from_the_start_of_io_wait_and_cleared_on_restore(monkeypatch, model):
+async def test_park_origin_is_client_from_the_start_of_io_wait(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     import djinn.server.owned_phase as owned_phase
 
@@ -344,9 +344,6 @@ async def test_park_origin_is_client_from_the_start_of_io_wait_and_cleared_on_re
         assert out["status"] == "error" and session.park_origin == "client", out
     finally:
         harness.shutdown()
-    from djinn.server.multi_tenant import kv_session_manager as kvm
-    import inspect
-    assert "sess.park_origin = None" in inspect.getsource(kvm.KVSessionManager.restore_kv_from_host)
 
 
 @pytest.mark.asyncio

@@ -49,6 +49,36 @@ def commit_next(c, sid, ws, peak, growth):
                                                step_context=None, next_growth_bytes=growth))
 
 
+def test_borrowed_patch_keeps_pending_resident_renewal_until_opener_exits(dev, monkeypatch):
+    from djinn.server import gpu_reservation
+
+    c = ctl()
+    monkeypatch.setattr(gpu_reservation, "get_gpu_reservation_controller", lambda: c)
+    mib = 1024**2
+    workspace = 768 * mib
+    commit_next(c, "carol", workspace, 0, 0)
+    c.settle_reservations()
+    original = c.guaranteed("carol")
+    assert original[:2] == (workspace, 0)
+
+    with c.reservation(phase="prefill", session_id="bob", required_bytes=1):
+        # Another session's previous step commits outside the guard, during Bob's opening.
+        commit_next(c, "carol", workspace, 0, 64 * mib)
+        dev.free = 400 * mib
+        with c.reservation(phase="probe", session_id="alice", required_bytes=8 * mib, borrowed_read=True):
+            with gpu_reservation.device_allocation_preflight("cuda:0", mib, phase="activation_patch"):
+                assert c.guaranteed("carol") == original
+            with pytest.raises(GpuReservationRejected):
+                with gpu_reservation.device_allocation_preflight("cuda:0", 401 * mib, phase="activation_patch"):
+                    pytest.fail("oversized patch was admitted")
+        assert c.guaranteed("carol") == original
+        dev.free = 2000 * mib
+
+    with c.reservation(phase="decode", session_id="carol", required_bytes=workspace,
+                       persistent_bytes=64 * mib):
+        assert c.guaranteed("carol")[:2] == (workspace, 64 * mib)
+
+
 def test_commit_outside_the_guard_cannot_grant_against_an_inflight_step(dev):
     c = ctl()
     commit_next(c, "A", 1 * GiB, 0, 0)

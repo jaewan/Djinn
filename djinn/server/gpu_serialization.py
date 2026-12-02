@@ -131,6 +131,18 @@ async def _acquire_with_deadline(lock: asyncio.Lock, timeout_seconds: float) -> 
         raise
 
 
+async def acquire_before_deadline(lock, deadline: float) -> None:
+    """Take the lock only while the caller's absolute monotonic budget is live."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    await _acquire_with_deadline(lock, remaining)
+    # The waiter and timeout can both be ready after a delayed loop wakeup.
+    if time.monotonic() >= deadline:
+        lock.release()
+        raise asyncio.TimeoutError
+
+
 async def yield_gpu_guard(*, only_for_priority: bool = False):
     """Let GPU work already queued on the guard run, then hold the guard again.
 
@@ -224,7 +236,7 @@ async def try_maintenance_guard():
 
 
 @contextlib.asynccontextmanager
-async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
+async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None, deadline=None):
     """Async context manager that serializes GPU work when enabled, else a no-op.
 
         async with gpu_execution_guard():
@@ -251,7 +263,12 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
     if priority:
         _priority_waiting += 1
     try:
-        await _acquire_with_deadline(lock, timeout_seconds)
+        if deadline is None:
+            await _acquire_with_deadline(lock, timeout_seconds)
+        else:
+            deadline = min(deadline, started + timeout_seconds)
+            timeout_seconds = max(0., deadline - started)
+            await acquire_before_deadline(lock, deadline)
     except asyncio.TimeoutError as exc:
         from .gpu_reservation import GpuQueueRejected
 
@@ -284,8 +301,9 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None):
 async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout_seconds):
     """Delegate the still-locked guard to the sole reader at a fenced cut."""
     global _owner_task
+    if deadline is not None and timeout_seconds is not None:
+        deadline = min(deadline, time.monotonic() + timeout_seconds)
     if _owner_task is window.owner and not guard_has_waiters():
-        start = time.monotonic()
         async with window.borrow(session, deadline, fits) as granted:
             if granted:
                 from .completion_safe_launch import assert_gpu_completion_known
@@ -297,7 +315,5 @@ async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout
                 finally:
                     _owner_task = window.owner
                 return
-        # Time spent awaiting a cut is charged to the original queue budget.
-        timeout_seconds = max(.001, timeout_seconds - (time.monotonic() - start))
-    async with gpu_execution_guard(phase=phase, timeout_seconds=timeout_seconds):
+    async with gpu_execution_guard(phase=phase, timeout_seconds=timeout_seconds, deadline=deadline):
         yield
