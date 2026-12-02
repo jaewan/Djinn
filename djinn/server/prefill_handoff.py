@@ -53,6 +53,18 @@ def private_forward(model, checkpoint):
     return replace(model, model=replace(model.model, layers=groups), lm_head=_PrivateHead(model.lm_head))
 
 
+def one_layer_row(directives):
+    patches = directives.get("patch") if isinstance(directives, dict) and set(directives) == {"patch"} else None
+    if not isinstance(patches, list) or len(patches) != 1 or not isinstance(patches[0], dict):
+        return False
+    patch = patches[0]
+    module = patch.get("module")
+    positions = patch.get("positions")
+    return (isinstance(module, str) and module.startswith("model.layers.")
+            and module[len("model.layers."):].isdigit()
+            and isinstance(positions, list) and len(positions) == 1 and type(positions[0]) is int)
+
+
 def current():
     return _active
 

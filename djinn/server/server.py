@@ -6520,7 +6520,8 @@ class DjinnServer:
                         from . import prefill_handoff
                         from .gpu_serialization import guard_has_waiters, parked_reader_guard
                         window = prefill_handoff.current()
-                        if window is not None and window.model is model:
+                        if (window is not None and window.model is model
+                                and prefill_handoff.one_layer_row(request.get('_activation_directives'))):
                             reader_candidate = True
                             def fits(attempt):
                                 controller = get_gpu_reservation_controller()

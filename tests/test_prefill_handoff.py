@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import nullcontext
 import threading
 import time
 
@@ -85,4 +84,42 @@ def test_denial_cancellation_and_owner_drain_never_strand_the_forward():
                     else result[0] is False)
             if mode in ("size", "cancel_after"):
                 assert resume.is_set()
+    asyncio.run(run())
+
+def test_one_layer_row_rejects_other_hook_surfaces():
+    assert handoff.one_layer_row({"patch":[{"module":"model.layers.7", "positions":[2]}]})
+    for module, pos in (("lm_head",[2]), ("model.layers.7.mlp",[2]), ("model.layers.7",[0,1])):
+        assert not handoff.one_layer_row({"patch":[{"module":module, "positions":pos}]})
+
+
+def test_borrower_owns_locked_guard_and_waiting_ordinary_work_cannot_enter(monkeypatch):
+    from djinn.server import gpu_serialization as guard
+    async def run():
+        monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
+        monkeypatch.setattr(guard, "_lock", asyncio.Lock())
+        monkeypatch.setattr(guard, "_owner_task", None)
+        log = []
+        async with guard.gpu_execution_guard():
+            w = handoff.Window("owner", model(), "cpu", None)
+            async def borrow():
+                async with guard.parked_reader_guard(w, "peer", time.monotonic()+2, lambda _: True,
+                                                     phase="read", timeout_seconds=2):
+                    assert guard.gpu_guard_owned_by_current_task()
+                    assert guard.get_gpu_execution_lock().locked()
+                    log.append("peer")
+                    await asyncio.sleep(0)
+            async def ordinary():
+                async with guard.gpu_execution_guard():
+                    log.append("ordinary")
+            with w.open():
+                peer = asyncio.create_task(borrow())
+                await asyncio.sleep(0)
+                resume = threading.Event()
+                w._grant(8, resume)
+                other = asyncio.create_task(ordinary())
+                await peer
+                assert guard.gpu_guard_owned_by_current_task() and resume.is_set()
+                assert log == ["peer"]
+        await other
+        assert log == ["peer", "ordinary"]
     asyncio.run(run())
