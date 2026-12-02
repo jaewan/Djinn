@@ -465,7 +465,8 @@ class HybridExecutor:
                                         session_id: Optional[str] = None,
                                         return_lazy: bool = True,
                                         execution_phase: Optional[str] = None,
-                                        compact_last_logits: bool = False) -> Union[torch.Tensor, List]:
+                                        compact_last_logits: bool = False,
+                                        opening_timeline_path: Optional[str] = None) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -611,15 +612,13 @@ class HybridExecutor:
                                                    values=activation_values)
             head_length = None
             prefill_timeline = None
-            timeline_path = os.environ.get("DJINN_PREFILL_TIMELINE")
-            if (timeline_path and cuda_device is not None and phase_label == "llm_prefill"
+            if (opening_timeline_path and cuda_device is not None
                     and not activation_directives and continuation_request is None
-                    and gpu_inputs.get("past_key_values") is None
                     and not gpu_inputs.get("_generation_params") and hasattr(gpu_model, "lm_head")
                     and hasattr(getattr(gpu_model, "model", None), "layers")
                     and "input_ids" in gpu_inputs and gpu_inputs["input_ids"].shape[-1] > 1):
                 from .prefill_timeline import PrefillTimeline
-                prefill_timeline = PrefillTimeline(timeline_path, session_id, int(gpu_inputs["input_ids"].shape[-1]))
+                prefill_timeline = PrefillTimeline(opening_timeline_path, session_id, int(gpu_inputs["input_ids"].shape[-1]))
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
                 nonlocal compact_host_lease, compact_original_length, head_length

@@ -6574,6 +6574,11 @@ class DjinnServer:
                                 session_id=session_id,
                                 return_lazy=False,
                                 execution_phase=execution_phase,
+                                **({'opening_timeline_path': os.environ['DJINN_PREFILL_TIMELINE']}
+                                   if os.environ.get('DJINN_PREFILL_TIMELINE')
+                                   and type(executor) is HybridExecutor and v1_hold is not None
+                                   and phase_alias in prefill_phases and not kv_probe
+                                   and step_context == 0 and step_tokens > 1 else {}),
                                 **({'compact_last_logits': True}
                                    if type(executor) is HybridExecutor
                                    and v1_hold is not None
