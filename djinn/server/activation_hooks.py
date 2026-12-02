@@ -470,6 +470,11 @@ class ActivationSession:
             yield self._values[value_name]
             return
         if expected_version is not None:
+            from .parked_probe import current_source
+            snapshot = current_source(session_id, state_id, expected_version)
+            if snapshot is not None:
+                yield snapshot.to(store.device, non_blocking=True)
+                return
             with store.borrow_many_for_execution(session_id=session_id,
                                                  expected_versions={state_id: expected_version}) as handles:
                 yield handles[state_id]

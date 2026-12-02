@@ -59,7 +59,11 @@ def get_gpu_execution_lock() -> asyncio.Lock:
     if _lock is None:
         with _lock_guard:
             if _lock is None:
-                _lock = asyncio.Lock()
+                if os.environ.get("DJINN_PARKED_PROBE") == "1":
+                    from .bounded_dispatch import BoundedDispatchLock
+                    _lock = BoundedDispatchLock()
+                else:
+                    _lock = asyncio.Lock()
     return _lock
 
 

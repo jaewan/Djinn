@@ -733,6 +733,7 @@ class PersistentStateStore:
         *,
         session_id: str,
         expected_versions: Dict[str, int],
+        preserve_placement: bool = False,
     ) -> Iterator[Dict[str, torch.Tensor]]:
         """Pin one version-consistent multi-state snapshot for computation.
 
@@ -780,7 +781,7 @@ class PersistentStateStore:
             begun: list[StateEntry] = []
             try:
                 for entry in entries:
-                    tensors[entry.state_id] = self._begin_borrow_locked(entry)
+                    tensors[entry.state_id] = self._begin_borrow_locked(entry, preserve_placement=preserve_placement)
                     begun.append(entry)
                     self._record("borrow_begin", session_id, state_id=entry.state_id)
             except BaseException:
@@ -795,10 +796,12 @@ class PersistentStateStore:
                     self._finish_borrow_locked(entry, tensors[entry.state_id])
                 self._record("borrow_end", session_id, state_id=entry.state_id)
 
-    def _begin_borrow_locked(self, entry: StateEntry) -> torch.Tensor:
+    def _begin_borrow_locked(self, entry: StateEntry, *, preserve_placement=False) -> torch.Tensor:
         if entry.draining:
             raise StateNotFound(f"state {entry.state_id} is being released")
-        if entry.residency is Residency.RESIDENT:
+        if preserve_placement:
+            tensor = self._backing_tensor(entry)
+        elif entry.residency is Residency.RESIDENT:
             tensor = entry.device_tensor
             if tensor is None:
                 raise StateNotFound(

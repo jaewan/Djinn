@@ -767,7 +767,7 @@ def _drop_probe_kv(result) -> None:
 
 def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
                      prompt_mode: str = "delta", strict_session: bool = False,
-                     lend_append: bool = True):
+                     lend_append: bool = True, parked_prefix=None):
     """Attach authoritative KV to a continuation, reconciled against its history.
 
     A tool result commonly contains several tokens and is therefore classified
@@ -792,7 +792,7 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
     a mismatch and is refused, because computing on the wrong context is worse
     than failing; under "delta" it is simply a delta and passes through.
     """
-    cache_obj = kv_session.kv_cache
+    cache_obj = kv_session.kv_cache if parked_prefix is None else parked_prefix
     if strict_session and "past_key_values" in inputs:
         return _continuation_error(
             kv_session, "SESSION_CONTEXT_UNSUPPORTED", "client_supplied_cache",
@@ -4852,6 +4852,7 @@ class DjinnServer:
         if deadline is not None:
             try:
                 request['_deadline_ms'] = int(deadline)
+                request['_offer_deadline'] = time.monotonic() + int(deadline) / 1000
             except (TypeError, ValueError):
                 pass
         request_timeout = extras.get('request_timeout_ms')
@@ -5963,7 +5964,26 @@ class DjinnServer:
                               if owner._group.device_budget is not None else 0)})
 
     async def _execute_model_impl(self, request: Dict) -> Dict:
-        """Internal implementation of model execution (non-blocking)."""
+        """Run either a normal step or the opt-in combined parked read."""
+        options = request.get('_stage_options') or {}
+        spec = options.get('parked_probe')
+        if os.environ.get('DJINN_PARKED_PROBE') != '1' and 'parked_probe' not in options:
+            return await self._execute_model_steps(request)
+        from .bounded_dispatch import dispatch_hint
+        tokens = _input_token_count(request.get('inputs', {}))
+        deadline = request.get('_offer_deadline', 0.0)
+        hint = 'ordinary'
+        if request.get('_kv_probe') and 0 < tokens <= 16 and 0 < request.get('_deadline_ms', 0) <= 250:
+            hint = 'short'
+        elif request.get('_kv_probe') and tokens > 16:
+            hint = 'long_read'
+        with dispatch_hint(hint, deadline):
+            if 'parked_probe' in options:
+                from .parked_probe import execute_parked_probe
+                return await execute_parked_probe(self, request, spec)
+            return await self._execute_model_steps(request)
+
+    async def _execute_model_steps(self, request, parked=None):
         executor_start = time.time()
         provisional_controller = provisional_step = None
         try:
@@ -6103,8 +6123,11 @@ class DjinnServer:
                     return self._v1_error(
                         'PROBE_REQUIRES_SESSION_KV',
                         'a probe continues stored session KV; this session has none')
-                kv_session = await kv_manager.get_or_create(
-                    session_id, gpu_index, publication_guard=session_publication_guard)
+                if parked is None:
+                    kv_session = await kv_manager.get_or_create(
+                        session_id, gpu_index, publication_guard=session_publication_guard)
+                else:
+                    kv_session = parked.session
                 if v1_hold is not None:
                     with session_publication_guard():
                         step = request.get('_model_step_record')
@@ -6132,7 +6155,7 @@ class DjinnServer:
                 # ever restores it, and the next multi-token turn is refused
                 # with "no authoritative KV cache for a continuation" -- state
                 # parked and then unreachable.
-                if phase_alias in decode_phases.union(prefill_phases):
+                if parked is None and phase_alias in decode_phases.union(prefill_phases):
                     if (kv_session.is_swapped and request.get('_kv_probe')
                             and not _server_parked(kv_session)):
                         # Review 2 (F1): restoring here would make a parked
@@ -6299,7 +6322,7 @@ class DjinnServer:
                 # correctly reported None rather than guess. The server always
                 # knew; it simply never said.
                 request['_kv_state_action'] = (
-                    'restored' if restore_task is not None
+                    'parked_read' if parked is not None else 'restored' if restore_task is not None
                     else 'already_resident' if kv_session.kv_cache is not None
                     else 'no_kv_state')
                 # A probe's inline patch values are hook sources, not model
@@ -6319,6 +6342,7 @@ class DjinnServer:
                     prompt_mode=request.get('_session_prompt', 'delta'),
                     strict_session=request_lifetime_v1_enabled(),
                     lend_append=not kv_probe,
+                    parked_prefix=None if parked is None else parked.pairs,
                 )
                 if inputs is not None and probe_values:
                     inputs = {**inputs, **probe_values}
@@ -6330,7 +6354,7 @@ class DjinnServer:
                     # aside here, where the code that needs it still can.
                     reconciliation = {key: inputs.pop(key) for key in list(inputs)
                                       if key.startswith('_djinn_')}
-                if state_error is None and kv_probe and kv_session.kv_cache is None:
+                if state_error is None and kv_probe and kv_session.kv_cache is None and parked is None:
                     return self._v1_error(
                         'PROBE_REQUIRES_SESSION_KV',
                         'a probe continues stored session KV; this session has none')
@@ -6415,7 +6439,15 @@ class DjinnServer:
             executor = get_hybrid_executor()
             layer_probe = False
             retained_probe = kv_probe and v1_hold is not None
-            if (retained_probe and type(executor) is HybridExecutor
+            if parked is not None:
+                from .probe_kv import HostProbeKV, prepare_probe_kv
+                cache = prepare_probe_kv(model, parked.pairs, _input_token_count(inputs),
+                                         device=executor.vmu.device, host_backed=True)
+                if type(executor) is not HybridExecutor or not isinstance(cache, HostProbeKV):
+                    return self._v1_error('PARKED_PROBE_UNSUPPORTED', 'unqualified prefix or model')
+                inputs['past_key_values'] = cache
+                layer_probe = True
+            elif (retained_probe and type(executor) is HybridExecutor
                     and os.environ.get('DJINN_PROBE_LAYER_KV', '0') == '1'):
                 from .probe_kv import prepare_probe_kv
                 past = inputs['past_key_values']
@@ -6504,9 +6536,19 @@ class DjinnServer:
                                 'RESOURCE_EXHAUSTED',
                                 'KV allocation geometry is unknown for this stateful request'))
                         reservation_kwargs = plan.reservation_kwargs
+                        if parked is not None:
+                            reservation_kwargs = dict(reservation_kwargs)
+                            reservation_kwargs['required_bytes'] += parked.donor_bytes
+                            parked.metrics.update(guard_acquired=time.monotonic(),
+                                transient_bytes=reservation_kwargs['required_bytes'],
+                                kv_scratch_bytes=inputs['past_key_values'].scratch_bytes(),
+                                donor_bytes=parked.donor_bytes)
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
-                                controller.reservation(**reservation_kwargs):
+                                controller.reservation(**reservation_kwargs), \
+                                (parked.completion(executor.vmu.device) if parked is not None else nullcontext()):
                             launch_state['started'] = True
+                            if request.get('_offer_deadline'):
+                                request['_forward_started'] = time.monotonic()
                             result, measured = await executor.execute_with_lazy_outputs(
                                 model=model,
                                 inputs=inputs,
@@ -6802,7 +6844,9 @@ class DjinnServer:
             }
             timing_breakdown = getattr(execution_metrics, 'timing_breakdown', None)
             if kv_probe:
-                response_metrics['probe_kv_mode'] = 'layer_scratch' if layer_probe else 'stock'
+                response_metrics['probe_kv_mode'] = 'host_layer_scratch' if parked is not None else 'layer_scratch' if layer_probe else 'stock'
+            if request.get('_forward_started'):
+                response_metrics['dispatch_times'] = dict(start=request['_forward_started'], terminal=time.monotonic(), deadline=request['_offer_deadline'])
             if timing_breakdown:
                 response_metrics['timing_breakdown_ms'] = timing_breakdown
             if result_descriptor:

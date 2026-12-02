@@ -43,13 +43,36 @@ class ProbeKV(Cache):
                 * key.shape[-1] * key.element_size())
 
 
+class HostProbeKV(ProbeKV):
+    """Read a pinned prefix a layer at a time on the current compute stream."""
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        if layer_idx != self.next_layer or layer_idx >= len(self.key_cache):
+            raise ValueError("parked read visited a layer out of order")
+        def combine(prefix, suffix):
+            shape = (*prefix.shape[:2], self.suffix_tokens, prefix.shape[-1])
+            if suffix.shape != shape or suffix.dtype != prefix.dtype:
+                raise ValueError("parked read differs from its admitted geometry")
+            # Copy to a contiguous destination first. PyTorch may allocate a
+            # larger staging tensor for a strided H2D destination.
+            return torch.cat((prefix.to(suffix.device, non_blocking=True), suffix), dim=-2)
+        pair = (combine(self.key_cache[layer_idx], key_states),
+                combine(self.value_cache[layer_idx], value_states))
+        self.next_layer += 1
+        return pair
+
+    def scratch_bytes(self):
+        # Both combined tensors plus a conservative full pair of transfer scratch.
+        return super().scratch_bytes() + 2 * self.key_cache[0].nbytes
+
+
 def _custom_forward(module):
     # An external hook can inspect the cache returned by a layer. In that case
     # its observations include the appended KV, so use stock cache semantics.
     return "forward" in vars(module) or bool(module._forward_hooks or module._forward_pre_hooks)
 
 
-def prepare_probe_kv(model, past, suffix_tokens, device=None):
+def prepare_probe_kv(model, past, suffix_tokens, device=None, *, host_backed=False):
     """Fall back to the original request-private cache for unqualified backends."""
     if transformers_version != "4.44.2" or past is None or suffix_tokens <= 0:
         return past
@@ -81,11 +104,14 @@ def prepare_probe_kv(model, past, suffix_tokens, device=None):
         return past
     model_device = model.model.embed_tokens.weight.device
     execution_device = torch.device(device) if device is not None else model_device
-    if example.device != model_device or example.device.type != execution_device.type:
+    if host_backed:
+        if example.device.type != "cpu" or execution_device.type != model_device.type:
+            return past
+    elif example.device != model_device or example.device.type != execution_device.type:
         return past
     if execution_device.type == "cuda" and execution_device.index is None:
         execution_device = torch.device("cuda", torch.cuda.current_device())
-    if execution_device.index is not None and example.device.index != execution_device.index:
+    if execution_device.index is not None and model_device.index != execution_device.index:
         return past
     for index, (layer, pair) in enumerate(zip(model.model.layers, pairs)):
         if (type(layer) is not LlamaDecoderLayer
@@ -99,4 +125,8 @@ def prepare_probe_kv(model, past, suffix_tokens, device=None):
         if any(not torch.is_tensor(t) or t.layout != torch.strided or t.shape != example.shape
                or t.dtype != example.dtype or t.device != example.device for t in pair):
             return past
+    if host_backed:
+        if model_device.type == "cuda" and not all(t.is_pinned() for pair in pairs for t in pair):
+            return past
+        return HostProbeKV(pairs, suffix_tokens)
     return ProbeKV(pairs, suffix_tokens)

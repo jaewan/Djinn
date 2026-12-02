@@ -994,6 +994,17 @@ class HostSwapPool:
             mapping.restore_token = token
             return token
 
+    def pinned_read_pairs(self, session_id, token):
+        """Return the dense, immutable image covered by an existing managed pin."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if (mapping is None or not mapping.managed or mapping.park_pending
+                    or mapping.restore_token is not token or mapping.cpu_data is None):
+                raise RuntimeError("parked read no longer owns this host image")
+            if mapping.data_type not in ("dynamic_cache", "legacy_tuple", "tuple", "legacy_list", "list"):
+                raise ValueError("parked read requires a decoder KV pair per layer")
+            return tuple(tuple(pair) for pair in mapping.cpu_data)
+
     def abort_managed_restore(self, session_id: str, token) -> None:
         """Unlock a host image only after the attempted copy is known complete."""
         with self._lock:
