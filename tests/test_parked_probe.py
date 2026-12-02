@@ -90,3 +90,36 @@ def test_ticket_read_replay_cancel_close_version_and_epoch(rig, monkeypatch):
             hold.release()
     asyncio.run(exercise())
 
+
+
+@pytest.mark.asyncio
+async def test_one_overtake_protects_age_cancelled_winner_and_mutation():
+    from djinn.server.bounded_dispatch import BoundedDispatchLock, dispatch_hint
+    lock = BoundedDispatchLock()
+    order = []
+    await lock.acquire()
+    async def waiter(name, kind):
+        with dispatch_hint(kind, time.monotonic() + 5):
+            await lock.acquire()
+        try:
+            order.append(name)
+        finally:
+            lock.release()
+    tasks = []
+    for name, kind in (("mutate","ordinary"),("bob","long_read"),("alice","short"),("carol","short")):
+        tasks.append(asyncio.create_task(waiter(name,kind)))
+        await asyncio.sleep(0)
+    lock.release()
+    await asyncio.gather(*tasks)
+    assert order == ["mutate","alice","bob","carol"] and lock.overtakes == 1
+    await lock.acquire()
+    lost = asyncio.create_task(waiter("lost","ordinary"))
+    await asyncio.sleep(0)
+    live = asyncio.create_task(waiter("live","ordinary"))
+    await asyncio.sleep(0)
+    lock.release()
+    lost.cancel()
+    await asyncio.gather(lost, return_exceptions=True)
+    await asyncio.wait_for(live, 1)
+    assert order[-1] == "live" and not lock.locked()
+

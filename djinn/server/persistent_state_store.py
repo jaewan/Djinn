@@ -781,7 +781,14 @@ class PersistentStateStore:
             begun: list[StateEntry] = []
             try:
                 for entry in entries:
-                    tensors[entry.state_id] = self._begin_borrow_locked(entry, preserve_placement=preserve_placement)
+                    if preserve_placement:
+                        if entry.draining:
+                            raise StateNotFound(f"state {entry.state_id} is being released")
+                        tensor = self._backing_tensor(entry)
+                        self._pin_borrow_locked(entry)
+                    else:
+                        tensor = self._begin_borrow_locked(entry)
+                    tensors[entry.state_id] = tensor
                     begun.append(entry)
                     self._record("borrow_begin", session_id, state_id=entry.state_id)
             except BaseException:
@@ -796,12 +803,10 @@ class PersistentStateStore:
                     self._finish_borrow_locked(entry, tensors[entry.state_id])
                 self._record("borrow_end", session_id, state_id=entry.state_id)
 
-    def _begin_borrow_locked(self, entry: StateEntry, *, preserve_placement=False) -> torch.Tensor:
+    def _begin_borrow_locked(self, entry: StateEntry) -> torch.Tensor:
         if entry.draining:
             raise StateNotFound(f"state {entry.state_id} is being released")
-        if preserve_placement:
-            tensor = self._backing_tensor(entry)
-        elif entry.residency is Residency.RESIDENT:
+        if entry.residency is Residency.RESIDENT:
             tensor = entry.device_tensor
             if tensor is None:
                 raise StateNotFound(
@@ -819,10 +824,14 @@ class PersistentStateStore:
             entry.residency = Residency.RESIDENT
             entry.restores += 1
             self._release_host_bytes(entry.nbytes)
+        self._pin_borrow_locked(entry)
+        return tensor
+
+    @staticmethod
+    def _pin_borrow_locked(entry):
         entry.borrows += 1
         entry.active_borrows += 1
         entry.last_access = time.time()
-        return tensor
 
     @staticmethod
     def _finish_borrow_locked(entry: StateEntry, tensor: torch.Tensor) -> None:
