@@ -610,6 +610,16 @@ class HybridExecutor:
                                                    capture_budget=capture_budget,
                                                    values=activation_values)
             head_length = None
+            prefill_timeline = None
+            timeline_path = os.environ.get("DJINN_PREFILL_TIMELINE")
+            if (timeline_path and cuda_device is not None and phase_label == "llm_prefill"
+                    and not activation_directives and continuation_request is None
+                    and gpu_inputs.get("past_key_values") is None
+                    and not gpu_inputs.get("_generation_params") and hasattr(gpu_model, "lm_head")
+                    and hasattr(getattr(gpu_model, "model", None), "layers")
+                    and "input_ids" in gpu_inputs and gpu_inputs["input_ids"].shape[-1] > 1):
+                from .prefill_timeline import PrefillTimeline
+                prefill_timeline = PrefillTimeline(timeline_path, session_id, int(gpu_inputs["input_ids"].shape[-1]))
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
                 nonlocal compact_host_lease, compact_original_length, head_length
@@ -649,7 +659,11 @@ class HybridExecutor:
                             head_hook, head_length = _last_position_head(
                                 gpu_model, gpu_inputs, compact_last_logits, activation_directives)
                             try:
-                                execution_output = gpu_model(**gpu_inputs)
+                                if prefill_timeline is None:
+                                    execution_output = gpu_model(**gpu_inputs)
+                                else:
+                                    with prefill_timeline.observe(gpu_model):
+                                        execution_output = gpu_model(**gpu_inputs)
                             finally:
                                 if head_hook is not None:
                                     head_hook.remove()
@@ -747,6 +761,8 @@ class HybridExecutor:
                     device_complete_at = time.monotonic()
             if start_event is not None:
                 timing_breakdown['compute_stream_span'] = start_event.elapsed_time(event)
+            if prefill_timeline is not None:
+                prefill_timeline.write_after_completion()
             if event:
                 torch.cuda.current_stream().wait_event(event)
 
