@@ -123,3 +123,17 @@ def test_borrower_owns_locked_guard_and_waiting_ordinary_work_cannot_enter(monke
         await other
         assert log == ["peer", "ordinary"]
     asyncio.run(run())
+
+def test_window_and_its_private_aliases_release_without_cyclic_collection(monkeypatch):
+    import weakref
+    async def run():
+        w = handoff.Window("owner", model(), "cpu", None)
+        window, overlay = weakref.ref(w), weakref.ref(w.forward)
+        del w
+        assert window() is None and overlay() is None
+    asyncio.run(run())
+    for value in ("", "0", "off", "False", "no"):
+        monkeypatch.setenv("DJINN_PREFILL_HANDOFF", value)
+        assert handoff.configured_path() is None
+    monkeypatch.setenv("DJINN_PREFILL_HANDOFF", "1")
+    assert handoff.configured_path() == "1"

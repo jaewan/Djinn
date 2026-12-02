@@ -9,8 +9,10 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import copy
 import json
+import os
 import threading
 import time
+import weakref
 
 import torch
 
@@ -53,6 +55,11 @@ def private_forward(model, checkpoint):
     return replace(model, model=replace(model.model, layers=groups), lm_head=_PrivateHead(model.lm_head))
 
 
+def configured_path():
+    value = os.environ.get("DJINN_PREFILL_HANDOFF", "")
+    return None if value.strip().lower() in ("", "0", "false", "off", "no") else value
+
+
 def one_layer_row(directives):
     patches = directives.get("patch") if isinstance(directives, dict) and set(directives) == {"patch"} else None
     if not isinstance(patches, list) or len(patches) != 1 or not isinstance(patches[0], dict):
@@ -83,7 +90,12 @@ class Window:
         self.finished_loan = threading.Event()
         self.used = False
         self.record = dict(owner=session, start=time.monotonic(), group_layers=GROUP, attempts=[])
-        self.forward = private_forward(model, self.checkpoint)
+        # The overlay borrows the owning window; a bound method would create
+        # a cycle retaining all model weights until a cyclic collection.
+        owner = weakref.proxy(self)
+        def checkpoint(index):
+            owner.checkpoint(index)
+        self.forward = private_forward(model, checkpoint)
 
     @contextmanager
     def open(self):

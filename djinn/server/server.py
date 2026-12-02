@@ -6511,7 +6511,10 @@ class DjinnServer:
                 try:
                     guard_options = dict(phase=execution_phase or "unknown", timeout_seconds=queue_timeout)
                     guard = gpu_execution_guard(**guard_options)
-                    handoff_enabled = bool(os.environ.get("DJINN_PREFILL_HANDOFF"))
+                    handoff_enabled = os.environ.get("DJINN_PREFILL_HANDOFF")
+                    if handoff_enabled:
+                        from .prefill_handoff import configured_path
+                        handoff_enabled = configured_path()
                     reader_candidate = False
                     if (handoff_enabled and parked is not None and layer_probe
                             and not request.get('_capture_attempt') and request.get('_logits_reduction') == 'last_token'
