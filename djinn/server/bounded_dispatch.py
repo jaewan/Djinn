@@ -1,7 +1,7 @@
 """A non-preemptive GPU admission queue with one bounded overtake per waiting job."""
 import asyncio
 from collections import deque
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import time
 
@@ -68,3 +68,41 @@ class BoundedDispatchLock:
         self._locked = False
         self._wake()
 
+
+
+class ModelDispatch:
+    """Allow concurrent ordinary admissions and give a joined job a whole scheduling turn.
+
+    This gate sits above session operations and the physical GPU lock. Close and
+    completion cleanup never acquire it, so earlier admissions can always drain.
+    """
+
+    def __init__(self):
+        self.entrance = asyncio.Lock()
+        self.drained = asyncio.Event()
+        self.drained.set()
+        self.active = 0
+
+    @asynccontextmanager
+    async def turn(self, *, joined=False):
+        if joined:
+            async with self.entrance:
+                await self.drained.wait()
+                yield
+            return
+        async with self.entrance:
+            self.active += 1
+            self.drained.clear()
+        try:
+            yield
+        finally:
+            self.active -= 1
+            if self.active == 0:
+                self.drained.set()
+
+
+def model_dispatch(server):
+    gate = getattr(server, "_parked_model_dispatch", None)
+    if gate is None:
+        server._parked_model_dispatch = gate = ModelDispatch()
+    return gate

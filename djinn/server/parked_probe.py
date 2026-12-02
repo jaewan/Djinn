@@ -2,9 +2,11 @@
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+import asyncio
 import os
 import time
 
+from .bounded_dispatch import model_dispatch
 from .completion_safe_launch import assert_gpu_completion_known, quarantine_if_completion_unknown
 from .multi_tenant.kv_session_manager import (
     StaleKVParkTicket, _ticket_mismatch, get_kv_session_manager, ticket_from_wire,
@@ -82,21 +84,39 @@ async def _joined(server, request, hold, ticket):
     from .owned_phase import _transition
     from .completion_safe_launch import await_uninterruptibly
     sid = hold.lease.session_id
-    before = time.monotonic()
-    restored = await _transition(sid, "COMPUTE", hold, ticket, server=server)
-    if restored.get("status") != "ok":
-        return restored
+    metrics = dict(mode="joined", job_acquired=time.monotonic())
+    metrics["start"] = metrics["job_acquired"]
+    restore = asyncio.create_task(_transition(sid, "COMPUTE", hold, ticket, server=server))
+    parked = None
     try:
-        result = await server._execute_model_steps(request)
-        first = time.monotonic()
+        # If withdrawn mid-copy, learn what the mover actually published before
+        # deciding which placements need to be returned to host.
+        restored = await await_uninterruptibly(restore)
+        if restored.get("status") == "ok":
+            result = await server._execute_model_steps(request)
+            if result.get("status") == "success":
+                metrics["answer_ready"] = time.monotonic()
+        else:
+            result = restored
     finally:
-        parked = await await_uninterruptibly(_transition(sid, "IO_WAIT", hold, server=server))
-    placement = parked.get("kv_placement", {})
-    if parked.get("status") != "ok" or placement.get("outcome") not in ("moved", "already_parked"):
-        return server._v1_error("PARKED_PROBE_REPARK_FAILED", str(parked))
-    result.setdefault("metrics", {})["parked_probe"] = dict(
-        mode="joined", ticket=placement["ticket"], start=before, answer_ready=first,
-        parked_complete=time.monotonic(), restored_bytes=restored.get("kv_bytes"))
+        if restore.done() and not restore.cancelled() and restore.exception() is None:
+            placement = restore.result()
+            progress = placement.get("progress", {})
+            moved = progress.get("persistent_state", {}).get("moved_bytes", 0)
+            if placement.get("status") == "ok" or moved or progress.get("kv_bytes"):
+                # _transition rechecks the exact request authority at entry and
+                # before publication. A close/fence retains control of its lease.
+                parked = await await_uninterruptibly(_transition(sid, "IO_WAIT", hold, server=server))
+    if parked is not None:
+        terminal = parked.get("kv_placement", {})
+        if parked.get("status") != "ok" or terminal.get("outcome") not in ("moved", "already_parked"):
+            result = server._v1_error("PARKED_PROBE_REPARK_FAILED", str(parked))
+        else:
+            metrics["ticket"] = terminal["ticket"]
+            metrics["parked_complete"] = time.monotonic()
+    metrics["restored_bytes"] = restored.get("kv_bytes", 0)
+    metrics["job_complete"] = time.monotonic()
+    result.setdefault("metrics", {})["parked_probe"] = metrics
     return result
 
 
@@ -117,47 +137,48 @@ async def execute_parked_probe(server, request, spec):
             raise StaleKVParkTicket(sid, "session_replaced")
         if getattr(session, "_v1_model_owner", None) != owner:
             return server._v1_error("KV_OWNER_MISMATCH", "prefix belongs to another tenant or model")
-        if mode == "joined":
-            mismatch = await manager.check_park_ticket(sid, ticket)
-            if mismatch is not None:
-                raise StaleKVParkTicket(sid, mismatch)
-            return await _joined(server, request, hold, ticket)
-        async with manager._session_operation(sid):
-            pool = get_swap_pool()
-            with hold.manager.request_publication_guard(hold):
-                current = manager._sessions.get(sid)
-                reason = _ticket_mismatch(current, ticket, pool.mapping_state(sid))
-                if reason or current is not session or current.content_version != ticket.content_version:
-                    raise StaleKVParkTicket(sid, reason or "version_changed")
-                assert_gpu_completion_known()
-                token = pool.begin_managed_restore(sid)
-            pins = ExitStack()
-            pins.callback(pool.abort_managed_restore, sid, token)
-            try:
-                pairs = pool.pinned_read_pairs(sid, token)
-                store = get_persistent_state_store()
-                with store.request_scope(hold):
-                    donors = pins.enter_context(store.borrow_many_for_execution(
-                        session_id=sid, expected_versions=versions, preserve_placement=True
-                    )) if versions else {}
-                sources = {(sid, name, versions[name]): tensor for name, tensor in donors.items()}
-                scope = _sources.set(sources)
-                metrics = dict(mode=mode, sources_pinned=time.monotonic(),
-                               kv_host_bytes=sum(t.nbytes for pair in pairs for t in pair))
-                try:
-                    snapshot = ParkedSnapshot(session, pairs, sum(t.nbytes for t in donors.values()), metrics)
-                    result = await server._execute_model_steps(request, parked=snapshot)
-                finally:
-                    _sources.reset(scope)
+        async with model_dispatch(server).turn(joined=mode == "joined"):
+            if mode == "joined":
+                mismatch = await manager.check_park_ticket(sid, ticket)
+                if mismatch is not None:
+                    raise StaleKVParkTicket(sid, mismatch)
+                return await _joined(server, request, hold, ticket)
+            async with manager._session_operation(sid):
+                pool = get_swap_pool()
                 with hold.manager.request_publication_guard(hold):
-                    if manager._sessions.get(sid) is not session or session.park_ticket != ticket:
-                        raise StaleKVParkTicket(sid, "park_changed_before_reply")
-                metrics.update(ticket=ticket.as_dict(), parked_complete=time.monotonic())
-                result.setdefault("metrics", {})["parked_probe"] = metrics
-                return result
-            finally:
-                if not quarantine_if_completion_unknown(pins):
-                    pins.close()
+                    current = manager._sessions.get(sid)
+                    reason = _ticket_mismatch(current, ticket, pool.mapping_state(sid))
+                    if reason or current is not session or current.content_version != ticket.content_version:
+                        raise StaleKVParkTicket(sid, reason or "version_changed")
+                    assert_gpu_completion_known()
+                    token = pool.begin_managed_restore(sid)
+                pins = ExitStack()
+                pins.callback(pool.abort_managed_restore, sid, token)
+                try:
+                    pairs = pool.pinned_read_pairs(sid, token)
+                    store = get_persistent_state_store()
+                    with store.request_scope(hold):
+                        donors = pins.enter_context(store.borrow_many_for_execution(
+                            session_id=sid, expected_versions=versions, preserve_placement=True
+                        )) if versions else {}
+                    sources = {(sid, name, versions[name]): tensor for name, tensor in donors.items()}
+                    scope = _sources.set(sources)
+                    metrics = dict(mode=mode, sources_pinned=time.monotonic(),
+                                   kv_host_bytes=sum(t.nbytes for pair in pairs for t in pair))
+                    try:
+                        snapshot = ParkedSnapshot(session, pairs, sum(t.nbytes for t in donors.values()), metrics)
+                        result = await server._execute_model_steps(request, parked=snapshot)
+                    finally:
+                        _sources.reset(scope)
+                    with hold.manager.request_publication_guard(hold):
+                        if manager._sessions.get(sid) is not session or session.park_ticket != ticket:
+                            raise StaleKVParkTicket(sid, "park_changed_before_reply")
+                    metrics.update(ticket=ticket.as_dict(), parked_complete=time.monotonic())
+                    result.setdefault("metrics", {})["parked_probe"] = metrics
+                    return result
+                finally:
+                    if not quarantine_if_completion_unknown(pins):
+                        pins.close()
     except StaleKVParkTicket as exc:
         return server._v1_error("STALE_PARK_TICKET", str(exc))
     except StateVersionConflict as exc:

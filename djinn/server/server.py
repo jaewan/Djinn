@@ -3659,7 +3659,12 @@ class DjinnServer:
                 # incarnation so a delayed reply can never warm a successor.
                 session = _existing_activity_session(session_id)
                 try:
-                    result = await handle_owned_phase(self, request)
+                    if os.environ.get('DJINN_PARKED_PROBE') == '1':
+                        from .bounded_dispatch import model_dispatch
+                        async with model_dispatch(self).turn():
+                            result = await handle_owned_phase(self, request)
+                    else:
+                        result = await handle_owned_phase(self, request)
                     if (result.get('status') == 'ok' and session is not None
                             and _existing_activity_session(session_id) is session):
                         owner = session._publication_lease
@@ -5969,7 +5974,7 @@ class DjinnServer:
         spec = options.get('parked_probe')
         if os.environ.get('DJINN_PARKED_PROBE') != '1' and 'parked_probe' not in options:
             return await self._execute_model_steps(request)
-        from .bounded_dispatch import dispatch_hint
+        from .bounded_dispatch import dispatch_hint, model_dispatch
         tokens = _input_token_count(request.get('inputs', {}))
         deadline = request.get('_offer_deadline', 0.0)
         hint = 'ordinary'
@@ -5981,7 +5986,8 @@ class DjinnServer:
             if 'parked_probe' in options:
                 from .parked_probe import execute_parked_probe
                 return await execute_parked_probe(self, request, spec)
-            return await self._execute_model_steps(request)
+            async with model_dispatch(self).turn():
+                return await self._execute_model_steps(request)
 
     async def _execute_model_steps(self, request, parked=None):
         executor_start = time.time()

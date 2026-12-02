@@ -177,3 +177,97 @@ def test_inflight_close_and_unknown_completion_own_the_host_image(rig, monkeypat
         hold.release()
     asyncio.run(run())
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_joined", [False, True])
+async def test_joined_turn_excludes_later_peer_dispatches_and_releases_on_cancel(cancel_joined):
+    from djinn.server.bounded_dispatch import ModelDispatch
+    gate = ModelDispatch()
+    entered, let_finish = asyncio.Event(), asyncio.Event()
+    order = []
+
+    async def joined():
+        async with gate.turn(joined=True):
+            order.append("restore")
+            entered.set()
+            await let_finish.wait()
+            order.extend(["probe", "repark"])
+
+    async def peer():
+        async with gate.turn():
+            order.append("peer")
+
+    async with gate.turn():
+        async with gate.turn():
+            assert gate.active == 2
+        task = asyncio.create_task(joined())
+        await asyncio.sleep(0)
+        later = asyncio.create_task(peer())
+        await asyncio.sleep(0)
+        assert not order
+    await asyncio.wait_for(entered.wait(), 1)
+    assert order == ["restore"] and not later.done()
+    if cancel_joined:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        let_finish.set()
+        await task
+    await asyncio.wait_for(later, 1)
+    assert order == (["restore","peer"] if cancel_joined else ["restore","probe","repark","peer"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_joined_partial_restore_returns_donor_and_preserves_capacity_error(monkeypatch, withdraw):
+    from djinn.server import owned_phase
+    entered, release = asyncio.Event(), asyncio.Event()
+    phases = []
+
+    async def transition(sid, phase, hold, ticket=None, **kwargs):
+        phases.append(phase)
+        if phase == "COMPUTE":
+            entered.set()
+            await release.wait()
+            return dict(status="error", code="RESOURCE_EXHAUSTED",
+                        progress={"persistent_state":{"moved_bytes":8192}})
+        return dict(status="ok", kv_placement={"outcome":"already_parked","ticket":{"park_id":"original"}})
+
+    monkeypatch.setattr(owned_phase, "_transition", transition)
+    hold = SimpleNamespace(lease=SimpleNamespace(session_id="alice"))
+    task = asyncio.create_task(api._joined(SimpleNamespace(), {}, hold, None))
+    await entered.wait()
+    if withdraw:
+        task.cancel()
+    release.set()
+    if withdraw:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        result = await task
+        assert result["code"] == "RESOURCE_EXHAUSTED"
+        receipt = result["metrics"]["parked_probe"]
+        assert receipt["job_acquired"] <= receipt["parked_complete"] <= receipt["job_complete"]
+        assert receipt["ticket"] == {"park_id":"original"} and "answer_ready" not in receipt
+    assert phases == ["COMPUTE", "IO_WAIT"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_joined_waiting_for_earlier_work_reopens_admission():
+    from djinn.server.bounded_dispatch import ModelDispatch
+    gate = ModelDispatch()
+    async def enter(joined):
+        async with gate.turn(joined=joined):
+            return True
+    async with gate.turn():
+        waiting = asyncio.create_task(enter(True))
+        await asyncio.sleep(0)
+        later = asyncio.create_task(enter(False))
+        await asyncio.sleep(0)
+        assert not later.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert await asyncio.wait_for(later, 1)
