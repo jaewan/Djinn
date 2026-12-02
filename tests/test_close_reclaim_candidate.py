@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import threading
 from types import SimpleNamespace
@@ -96,7 +97,8 @@ def test_stale_park_foreground_queue_and_handoff_skip(candidate):
     asyncio.run(run())
 
 
-def test_cancellation_and_shutdown_join_flush_and_foreground_runs_after(candidate, monkeypatch):
+@pytest.mark.parametrize("trigger", ["close", "park"])
+def test_cancellation_and_shutdown_join_flush_and_foreground_runs_after(candidate, monkeypatch, trigger):
     d, kv, s, mem, c = candidate
     entered, release = threading.Event(), threading.Event()
 
@@ -108,7 +110,11 @@ def test_cancellation_and_shutdown_join_flush_and_foreground_runs_after(candidat
     monkeypatch.setattr(torch.cuda, "empty_cache", flush)
 
     async def run():
-        d.resident_released(kv, "bob", 0, 500)
+        if trigger == "close":
+            d.resident_released(kv, "bob", 0, 500)
+        else:
+            d.park_headroom = 150
+            d.explicit_park_finished(kv, s)
         assert await asyncio.to_thread(entered.wait, 2)
         task = d.maintenance
 
@@ -139,3 +145,38 @@ def test_cancellation_and_shutdown_join_flush_and_foreground_runs_after(candidat
         asyncio.run(run())
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("change", ["stale_ticket", "has_room", "shutdown"])
+def test_close_waiting_for_cpu_cannot_block_foreground_or_flush_obsolete_demand(candidate, change):
+    d, kv, s, mem, _ = candidate
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+        release = threading.Event()
+        occupied = loop.run_in_executor(None, release.wait)
+        try:
+            d.resident_released(kv, "bob", 0, 500)
+            await asyncio.sleep(0)
+            assert d.records[-1]["eligible"]
+            assert not d.maintenance.done()
+            async with asyncio.timeout(1), gpu_serialization.gpu_execution_guard(phase="decode"):
+                assert mem["flushes"] == 0
+                if change == "stale_ticket":
+                    s.park_ticket = None
+                elif change == "has_room":
+                    mem["available"] = 1024
+            if change == "shutdown":
+                await asyncio.wait_for(d.shutdown(), 1)
+                assert d.maintenance.cancelled()
+        finally:
+            release.set()
+        await occupied
+        if change != "shutdown":
+            await d.maintenance
+            assert d.records[-1]["reason"] == ("stale_or_busy" if change == "stale_ticket" else "driver_has_room")
+        assert mem["flushes"] == 0
+        assert d.last_attempt is None
+
+    asyncio.run(run())

@@ -88,6 +88,7 @@ class RestoreDiagnostics:
         if task is not None and not task.done():
             # A started flush owns the guard until the thread has returned.
             from .completion_safe_launch import await_uninterruptibly
+            task.cancel()
             await await_uninterruptibly(asyncio.gather(task, return_exceptions=True))
 
     @contextmanager
@@ -151,9 +152,8 @@ class RestoreDiagnostics:
             manager, session.park_ticket, session.gpu_id, self.ingress_owner.get()))
 
     async def _reclaim_after_park(self, manager, ticket, device, owner):
-        from .completion_safe_launch import await_uninterruptibly
         from .gpu_reservation import get_gpu_reservation_controller
-        from .gpu_serialization import guard_available_for_maintenance, try_maintenance_guard
+        from .gpu_serialization import guard_available_for_maintenance
 
         controller = get_gpu_reservation_controller()
         target = controller.safety_margin_bytes + self.park_headroom
@@ -178,46 +178,12 @@ class RestoreDiagnostics:
             if not guard_available_for_maintenance():
                 record["reason"] = "foreground"
                 return
-            if not eligible():
-                return
-            loop = asyncio.get_running_loop()
-            ready, decision = asyncio.Event(), threading.Event()
-            granted = False
-
-            def worker():
-                # Reserve CPU execution before borrowing the shared GPU. If the
-                # pool is saturated, foreground work retains normal guard access.
-                loop.call_soon_threadsafe(ready.set)
-                decision.wait()
-                if granted:
-                    with torch.cuda.device(device):
-                        record["flush_start"] = time.monotonic()
-                        torch.cuda.empty_cache()
-                        record["flush_end"] = time.monotonic()
-
-            work = loop.run_in_executor(None, worker)
-            try:
-                await ready.wait()
-                async with try_maintenance_guard() as acquired:
-                    if not acquired:
-                        record["reason"] = "foreground"
-                        return
-                    if not eligible():
-                        return
-                    record["guard_acquired"] = time.monotonic()
-                    granted = True
-                    decision.set()
-                    await await_uninterruptibly(work)
-                    record["reason"] = "flushed"
-                    record["driver_bytes_returned"] = int(torch.cuda.mem_get_info(device)[0]) - record["driver_free_bytes"]
-                    self.next_allowed = time.monotonic() + max(2.0, 99 * (record["flush_end"] - record["flush_start"]))
-            finally:
-                decision.set()
-                if not granted:
-                    # No GPU work is permitted. A job still queued in the pool can be discarded.
-                    work.cancel()
+            if eligible():
+                await self._flush_when_ready(device, record, eligible)
         except asyncio.CancelledError:
-            record["reason"] = "cancelled"
+            record["cancelled"] = True
+            if "flush_start" not in record:
+                record["reason"] = "cancelled"
             raise
         except Exception as exc:
             record.update(reason="maintenance_error", error=repr(exc))
@@ -304,24 +270,58 @@ class RestoreDiagnostics:
         record["reason"] = ("would_flush" if record["eligible"] else
                             "driver_has_room" if gap == 0 else "insufficient_cache")
 
-    async def flush_under_guard(self, device, record):
+    async def _flush_when_ready(self, device, record, eligible):
+        """Reserve a CPU worker first, then try the GPU and recheck the same ticket."""
         from .completion_safe_launch import await_uninterruptibly
-        def flush():
+        from .gpu_serialization import try_maintenance_guard
+
+        loop = asyncio.get_running_loop()
+        ready, decision = asyncio.Event(), threading.Event()
+        granted = False
+
+        def worker():
+            loop.call_soon_threadsafe(ready.set)
+            decision.wait()
+            if not granted:
+                return
             with torch.cuda.device(device):
-                torch.cuda.empty_cache()
-        start = record["flush_start"] = time.monotonic()
+                record["flush_start"] = time.monotonic()
+                try:
+                    torch.cuda.empty_cache()
+                    record["reason"] = "flushed"
+                finally:
+                    record["flush_end"] = time.monotonic()
+
+        work = loop.run_in_executor(None, worker)
         try:
-            await await_uninterruptibly(asyncio.to_thread(flush))
+            await ready.wait()
+            record["cpu_ready"] = time.monotonic()
+            async with try_maintenance_guard() as acquired:
+                if not acquired:
+                    record["reason"] = "foreground"
+                    return
+                if not eligible():
+                    return
+                record["guard_acquired"] = time.monotonic()
+                granted = True
+                decision.set()
+                try:
+                    await await_uninterruptibly(work)
+                finally:
+                    # Cancellation is delivered only after the physical flush
+                    # returns. Charge its real cost even if the caller left.
+                    if "flush_end" in record:
+                        end = record["flush_end"]
+                        self.next_allowed = end + max(2.0, 99 * (end - record["flush_start"]))
+                        record["next_allowed"] = self.next_allowed
+                        record["driver_bytes_returned"] = int(torch.cuda.mem_get_info(device)[0]) - record["driver_free_bytes"]
         finally:
-            end = record["flush_end"] = time.monotonic()
-            self.next_allowed = end + max(2.0, 99 * (end - start))
-            record["next_allowed"] = self.next_allowed
-            record["driver_bytes_returned"] = int(torch.cuda.mem_get_info(device)[0]) - record["driver_free_bytes"]
-            record["reason"] = "flushed"
+            decision.set()
+            if not granted:
+                work.cancel()
 
     async def reclaim(self, manager, ticket, record, owner):
         from .gpu_reservation import get_gpu_reservation_controller
-        from .gpu_serialization import try_maintenance_guard
         self.observe_close(manager, ticket, record, owner)
         if not record["eligible"]:
             return
@@ -329,20 +329,23 @@ class RestoreDiagnostics:
             record["reason"] = "already_attempted" if ticket == self.last_attempt else "cooldown"
             return
         device = record["device"]
-        try:
-            async with try_maintenance_guard() as acquired:
-                if not acquired or self.busy(owner):
-                    record["reason"] = "foreground"
-                    return
-                if not self.current_ticket(manager, ticket):
-                    record["reason"] = "stale_or_busy"
-                    return
-                self.check_demand(get_gpu_reservation_controller(), ticket.session_id, device,
-                                  record["destination_bytes"], record["context_tokens"], record)
-                if not record["eligible"]:
-                    return
+
+        def eligible():
+            if self.busy(owner):
+                record["reason"] = "foreground"
+                return False
+            if not self.current_ticket(manager, ticket):
+                record["reason"] = "stale_or_busy"
+                return False
+            self.check_demand(get_gpu_reservation_controller(), ticket.session_id, device,
+                              record["destination_bytes"], record["context_tokens"], record)
+            if record["eligible"]:
+                # The ready worker is committed in the same loop turn.
                 self.last_attempt = ticket
-                await self.flush_under_guard(device, record)
+            return record["eligible"]
+
+        try:
+            await self._flush_when_ready(device, record, eligible)
         except asyncio.CancelledError:
             record["cancelled"] = True
             raise
