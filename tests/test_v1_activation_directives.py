@@ -28,6 +28,16 @@ def _request(directives, **extra):
 CAPTURE = {"capture": [{"module": "0", "state_id": "a", "session_id": "s"}]}
 
 
+@pytest.mark.parametrize("operation", ["patch", "capture"])
+@pytest.mark.parametrize("positions", [[1.5], [True], ["2"], [3, 3]])
+def test_v1_refuses_invalid_positions_before_execution(monkeypatch, operation, positions):
+    server = _server(monkeypatch, enabled=True)
+    directive = dict(module="0", state_id="a", session_id="s", positions=positions)
+    error = server._validate_v1_request(_request({operation: [directive]}))[2]
+    assert error["code"] == "REQUEST_LIFETIME_UNSUPPORTED"
+    assert f"invalid {operation} positions" in error["message"]
+
+
 def test_flag_off_keeps_the_refusal_and_flag_is_in_the_manifest(monkeypatch):
     server = _server(monkeypatch, enabled=False)
     assert server._route_profile().manifest()["v1_activation_directives"] is False

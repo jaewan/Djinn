@@ -102,6 +102,9 @@ class KVSession:
     # (park_id, outcome, reason) of the most recent background park; cleared
     # by a later content update or by the commit of a different park.
     background_park: Optional[tuple] = field(default=None, compare=False)
+    park_origin: Optional[str] = field(default=None, compare=False)
+    # Parking recency belongs to this KV image's session, including while swapped.
+    last_activity_monotonic: Optional[float] = field(default=None, compare=False)
 
     def __post_init__(self):
         self.had_authoritative_kv = bool(self.had_authoritative_kv or self.kv_cache is not None)
@@ -1071,23 +1074,25 @@ class KVSessionManager:
         return None
 
     async def park_kv_to_host(self, session_id: str, *, publication_guard=None,
-                              require_unbound: bool = False) -> KVPlacementResult:
+                              require_unbound: bool = False, origin: Optional[str] = None) -> KVPlacementResult:
         """Park one session's KV and report a typed outcome with an exact ticket.
 
         With a publication guard, the park is bound to that exact lease and
         epoch at entry and again inside the commit critical section; a guard
         that lost authority yields ``stale`` and the staged copy is discarded.
+        A supplied origin belongs to the new committed ticket. A refusal or
+        an already parked image keeps its existing ownership.
         Cancellation after the copy is joined still commits or rolls back, then
         re-raises. Unknown device completion yields ``indeterminate`` with all
         owners quarantined by the fence path.
         """
         async with self._session_operation(session_id):
             return await self._park_under_gate(session_id, publication_guard=publication_guard,
-                                               require_unbound=require_unbound)
+                                               require_unbound=require_unbound, origin=origin)
 
     async def _park_under_gate(self, session_id: str, *, publication_guard=None,
                                require_unbound: bool = False,
-                               park_id: Optional[str] = None) -> KVPlacementResult:
+                               park_id: Optional[str] = None, origin: Optional[str] = None) -> KVPlacementResult:
         """park_kv_to_host's body; the caller holds this session's operation gate.
 
         ``park_id`` pre-assigns the committed park identity (background parks
@@ -1187,19 +1192,23 @@ class KVSessionManager:
                                                       revision, park_id or uuid4().hex)
                                 def publish():
                                     old = (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                           self.stats['kv_bytes_pinned'], sess.background_park)
+                                           self.stats['kv_bytes_pinned'], sess.background_park, sess.park_origin)
                                     try:
                                         sess.is_swapped = True
                                         self.stats['kv_bytes_pinned'] -= actual_bytes
                                         sess.kv_cache = None
                                         sess.park_ticket = minted
+                                        # Ownership belongs to this publication, even if
+                                        # the later capture mover fails or its caller leaves.
+                                        if origin is not None:
+                                            sess.park_origin = origin
                                         if (sess.background_park is not None
                                                 and sess.background_park[0] != minted.park_id):
                                             # A newer park supersedes an older background record.
                                             sess.background_park = None
                                     except BaseException:
                                         (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                         self.stats['kv_bytes_pinned'], sess.background_park) = old
+                                         self.stats['kv_bytes_pinned'], sess.background_park, sess.park_origin) = old
                                         raise
                                 pool.commit_managed_park(session_id, actual_bytes, park_token,
                                                          publish, park_id=minted.park_id)
@@ -1281,7 +1290,7 @@ class KVSessionManager:
                             ticket = None
                     if ticket is None:
                         result = await self._park_under_gate(session_id,
-                                                             publication_guard=publication_guard)
+                                                             publication_guard=publication_guard, origin=origin)
                         ready.set_result((result, False))
                         return result
                     ready.set_result((KVPlacementResult(
@@ -1527,7 +1536,7 @@ class KVSessionManager:
                                 def publish():
                                     old = (sess.kv_cache, sess.had_authoritative_kv, sess.is_swapped,
                                            sess.bytes_used, self.stats['kv_bytes_pinned'], sess.park_ticket,
-                                           sess.last_restored_park_id)
+                                           sess.last_restored_park_id, sess.park_origin)
                                     try:
                                         sess.kv_cache = restored
                                         sess.had_authoritative_kv = True
@@ -1542,7 +1551,7 @@ class KVSessionManager:
                                     except BaseException:
                                         (sess.kv_cache, sess.had_authoritative_kv, sess.is_swapped,
                                          sess.bytes_used, self.stats['kv_bytes_pinned'],
-                                         sess.park_ticket, sess.last_restored_park_id) = old
+                                         sess.park_ticket, sess.last_restored_park_id, sess.park_origin) = old
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
                                 committed = True

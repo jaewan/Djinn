@@ -44,8 +44,8 @@ def test_store_refusal_precedes_copy_and_preserves_authority(monkeypatch, operat
         assert entry.active_borrows == 0
 
 
-@pytest.mark.parametrize("positions,expected", [(None, 64), ([1], 32)])
-def test_capture_prices_snapshot_and_index_temporary(monkeypatch, positions, expected):
+@pytest.mark.parametrize("positions,expected", [(None, 128), ([1], 32)])
+def test_capture_prices_hook_snapshot_and_durable_copy(monkeypatch, positions, expected):
     import djinn.server.activation_hooks as hooks
     model = torch.nn.Sequential(torch.nn.Identity())
     store = PersistentStateStore(device="cpu")
@@ -63,7 +63,7 @@ def test_capture_prices_snapshot_and_index_temporary(monkeypatch, positions, exp
         assert torch.equal(model(value), value)
     assert observed == [("activation_capture", expected)]
     expected_tensor = value if positions is None else value[:, positions, :]
-    # Only the snapshot is persistent; an indexed slice is transient.
+    # The store's copy is persistent; the hook snapshot is transient.
     assert persisted == [expected_tensor.numel() * expected_tensor.element_size()]
     assert torch.equal(store.read(state_id="a", session_id="s"), expected_tensor)
 

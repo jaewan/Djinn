@@ -1,0 +1,102 @@
+"""Single-forward KV scratch for read-only probes on the pinned Llama backend."""
+import torch
+from transformers import __version__ as transformers_version
+from transformers.cache_utils import Cache, DynamicCache
+
+
+class ProbeKV(Cache):
+    """Borrow the prefix and return stock concatenations to one attention layer at a time.
+
+    The inference-only attention call owns its temporary pair. The cache never
+    retains those tensors or writes into the session, even if a hook aborts.
+    This object is only passed to a probe whose returned KV is discarded.
+    """
+
+    def __init__(self, pairs, suffix_tokens):
+        super().__init__()
+        self.key_cache, self.value_cache = zip(*pairs)
+        self.prefix_length = self.key_cache[0].shape[-2]
+        self.suffix_tokens = suffix_tokens
+        self.next_layer = 0
+
+    def get_seq_length(self, layer_idx=0):
+        return self.prefix_length + (self.suffix_tokens if layer_idx < self.next_layer else 0)
+
+    def get_max_length(self):
+        return None
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        if layer_idx != self.next_layer or layer_idx >= len(self.key_cache):
+            raise ValueError("a read-only probe must visit each Llama layer once in order")
+        key, value = self.key_cache[layer_idx], self.value_cache[layer_idx]
+        expected = (*key.shape[:2], self.suffix_tokens, key.shape[-1])
+        for prefix, suffix in ((key, key_states), (value, value_states)):
+            if suffix.shape != expected or suffix.dtype != prefix.dtype or suffix.device != prefix.device:
+                raise ValueError("probe KV update differs from its admitted shape, dtype or device")
+        combined = torch.cat((key, key_states), dim=-2), torch.cat((value, value_states), dim=-2)
+        self.next_layer += 1
+        return combined
+
+    def scratch_bytes(self):
+        key = self.key_cache[0]
+        return (2 * key.shape[0] * key.shape[1] * (self.prefix_length + self.suffix_tokens)
+                * key.shape[-1] * key.element_size())
+
+
+def _custom_forward(module):
+    # An external hook can inspect the cache returned by a layer. In that case
+    # its observations include the appended KV, so use stock cache semantics.
+    return "forward" in vars(module) or bool(module._forward_hooks or module._forward_pre_hooks)
+
+
+def prepare_probe_kv(model, past, suffix_tokens, device=None):
+    """Fall back to the original request-private cache for unqualified backends."""
+    if transformers_version != "4.44.2" or past is None or suffix_tokens <= 0:
+        return past
+    from transformers.models.llama.modeling_llama import (
+        LlamaAttention, LlamaDecoderLayer, LlamaForCausalLM, LlamaModel, LlamaSdpaAttention,
+    )
+    if (type(model) is not LlamaForCausalLM or type(model.model) is not LlamaModel or model.training
+            or getattr(model, "_djinn_ring_streaming", None) is not None
+            or model.config.output_attentions or model.config.output_hidden_states
+            or _custom_forward(model) or _custom_forward(model.model)
+            or torch.nn.modules.module._global_forward_hooks
+            or torch.nn.modules.module._global_forward_pre_hooks):
+        return past
+    if type(past) is DynamicCache:
+        if (len(past.key_cache) != len(past.value_cache)
+                or getattr(past.update, "__func__", None) is not DynamicCache.update):
+            return past
+        pairs = tuple(zip(past.key_cache, past.value_cache))
+    elif type(past) is tuple:
+        pairs = past
+    else:
+        return past
+    if (not pairs or len(pairs) != len(model.model.layers)
+            or any(type(pair) is not tuple or len(pair) != 2 for pair in pairs)):
+        return past
+    example = pairs[0][0]
+    if (not torch.is_tensor(example) or example.ndim != 4 or example.shape[0] != 1
+            or example.shape[-2] == 0 or not example.is_floating_point()):
+        return past
+    model_device = model.model.embed_tokens.weight.device
+    execution_device = torch.device(device) if device is not None else model_device
+    if example.device != model_device or example.device.type != execution_device.type:
+        return past
+    if execution_device.type == "cuda" and execution_device.index is None:
+        execution_device = torch.device("cuda", torch.cuda.current_device())
+    if execution_device.index is not None and example.device.index != execution_device.index:
+        return past
+    for index, (layer, pair) in enumerate(zip(model.model.layers, pairs)):
+        if (type(layer) is not LlamaDecoderLayer
+                or type(layer.self_attn) not in (LlamaAttention, LlamaSdpaAttention)
+                or layer.self_attn.layer_idx != index
+                or layer.training or layer.self_attn.training
+                or example.shape[1] != layer.self_attn.num_key_value_heads
+                or example.shape[-1] != layer.self_attn.head_dim
+                or _custom_forward(layer) or _custom_forward(layer.self_attn)):
+            return past
+        if any(not torch.is_tensor(t) or t.layout != torch.strided or t.shape != example.shape
+               or t.dtype != example.dtype or t.device != example.device for t in pair):
+            return past
+    return ProbeKV(pairs, suffix_tokens)

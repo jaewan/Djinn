@@ -176,6 +176,7 @@ class PersistentStateStore:
         self._shared_receipt_quota = self._host_budget.quota_account(
             f'state-receipts:{id(self):x}', 'state_receipts')
         self._entries: Dict[str, StateEntry] = {}
+        self._session_state_ids: dict[str, set[str]] = {}
         # Successful imports are immutable receipts keyed by bundle digest.
         # They make acknowledgement-loss retries effect-free.
         self._import_receipts: Dict[str, Dict[str, Any]] = {}
@@ -325,7 +326,7 @@ class PersistentStateStore:
                             f"session {session_id} expired while persisting {state_id}"
                         )
                 try:
-                    self._entries[state_id] = entry
+                    self._publish_entries_locked(session_id, {state_id: entry})
                 except BaseException:
                     if self._session_manager is not None:
                         self._session_manager.release_ref(session_id, state_id)
@@ -404,13 +405,8 @@ class PersistentStateStore:
                         registered.append(entry.state_id)
                 if hold is not None:
                     hold.check()
-                self._entries.update(staged)
+                self._publish_entries_locked(session_id, staged)
             except BaseException:
-                # Readers take this same lock. Undo even a partially allocated
-                # dict update before exposing the bank or relinquishing its lease.
-                for state_id, entry in staged.items():
-                    if self._entries.get(state_id) is entry:
-                        del self._entries[state_id]
                 for state_id in registered:
                     self._session_manager.release_ref(session_id, state_id)
                 raise
@@ -442,7 +438,7 @@ class PersistentStateStore:
         with self._lock:
             if state_id in self._entries:
                 raise RuntimeError('backing already adopted')
-            self._entries[state_id] = entry
+            self._publish_entries_locked(session_id, {state_id: entry})
         return entry
 
     def _adopted_placement_entry(self, state_id, session_id):
@@ -1237,7 +1233,7 @@ class PersistentStateStore:
 
     def has_session_entries(self, session_id: str) -> bool:
         with self._lock:
-            return any(entry.session_id == session_id for entry in self._entries.values())
+            return session_id in self._session_state_ids
 
     def empty_transition(self, session_id: str, op: str) -> Optional[Dict[str, Any]]:
         """Result of park_session/restore_session for a session with no entries.
@@ -1323,7 +1319,7 @@ class PersistentStateStore:
                         entry.placement_host_reserved_bytes = charge - (before - self._host_reserved_bytes)
                 if self._session_manager is not None:
                     self._session_manager.release_ref(session_id, state_id)
-                del self._entries[state_id]
+                self._remove_entry_locked(entry)
 
         logger.info("Released state %s for session %s", state_id, session_id)
         self._record("release", session_id, state_id=state_id)
@@ -1643,7 +1639,7 @@ class PersistentStateStore:
                     if any(self._entries.get(entry.state_id) is not entry for entry in entries):
                         raise StateNotFound("source state changed while committing export")
                     for entry in entries:
-                        del self._entries[entry.state_id]
+                        self._remove_entry_locked(entry)
                         if entry.residency is Residency.PARKED:
                             host_bytes += entry.nbytes
                     self._release_host_bytes_locked(host_bytes)
@@ -1763,13 +1759,13 @@ class PersistentStateStore:
                         ):
                             raise RuntimeError(f"session {bundle.session_id} expired during import")
                         registered_refs.append(entry.state_id)
-                self._entries.update({entry.state_id: entry for entry in staged})
+                self._publish_entries_locked(bundle.session_id, {entry.state_id: entry for entry in staged})
                 self._import_receipts[bundle.digest] = receipt
             except BaseException:
                 # No state may remain if even dictionary publication fails.
                 for entry in staged:
                     if self._entries.get(entry.state_id) is entry:
-                        del self._entries[entry.state_id]
+                        self._remove_entry_locked(entry)
                 for state_id in registered_refs:
                     self._session_manager.release_ref(bundle.session_id, state_id)
                 if reserved:
@@ -2075,16 +2071,36 @@ class PersistentStateStore:
         self._max_host_reserved_bytes = max(
             self._max_host_reserved_bytes, self._host_reserved_bytes)
 
+    def _publish_entries_locked(self, session_id: str, staged: dict[str, StateEntry]) -> None:
+        """Publish names verified absent by the caller under the same lock."""
+        if not staged:
+            return
+        ids = self._session_state_ids.setdefault(session_id, set())
+        try:
+            ids.update(staged)
+            self._entries.update(staged)
+        except BaseException:
+            # Either update can run out of memory partway through a bank.
+            for state_id, entry in staged.items():
+                if self._entries.get(state_id) is entry:
+                    del self._entries[state_id]
+                ids.discard(state_id)
+            if not ids:
+                del self._session_state_ids[session_id]
+            raise
+
+    def _remove_entry_locked(self, entry: StateEntry) -> None:
+        del self._entries[entry.state_id]
+        ids = self._session_state_ids[entry.session_id]
+        ids.remove(entry.state_id)
+        if not ids:
+            del self._session_state_ids[entry.session_id]
+
     def _session_entries(self, session_id: str) -> list[StateEntry]:
         with self._lock:
-            return sorted(
-                (
-                    entry
-                    for entry in self._entries.values()
-                    if entry.session_id == session_id
-                ),
-                key=lambda entry: entry.state_id,
-            )
+            entries = [self._entries[state_id] for state_id in self._session_state_ids.get(session_id, ())]
+        # Stable order for callers that lock multiple entries.
+        return sorted(entries, key=lambda entry: entry.state_id)
 
     def _require(self, state_id: str, session_id: str) -> StateEntry:
         with self._lock:

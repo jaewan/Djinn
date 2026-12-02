@@ -78,3 +78,7 @@ tests/test_conditional_probe_capture.py
 tests/test_model_compact_output.py
 tests/test_admission_estimator.py
 tests/test_pressure_park.py
+tests/test_asplos_m0_activation_hooks.py
+tests/test_asplos_m0_activation_directives.py
+tests/test_activation_allocation_preflight.py
+tests/test_probe_kv.py

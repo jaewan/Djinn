@@ -48,6 +48,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
+from djinn.core.activation_positions import normalize_activation_positions
 from .gpu_reservation import device_allocation_preflight
 
 logger = logging.getLogger(__name__)
@@ -154,36 +155,10 @@ def _replace(output: Any, index: int, replacement: torch.Tensor) -> Any:
 def _normalize_positions(
     positions: Optional[Sequence[Any]], sequence_length: int, what: str
 ) -> Optional[List[int]]:
-    """Validate token positions against a real sequence length.
-
-    ``None`` means every position.  An out-of-range position is refused rather
-        than clamped: a patch that quietly lands somewhere else is worse than a
-    failed request.
-    """
-    if positions is None:
-        return None
-    if isinstance(positions, (int, str)) or not isinstance(positions, Sequence):
-        raise ActivationDirectiveError(
-            f"{what} positions must be a sequence of integers, got {positions!r}"
-        )
-    normalized: List[int] = []
-    for raw in positions:
-        try:
-            index = int(raw)
-        except (TypeError, ValueError) as exc:
-            raise ActivationDirectiveError(
-                f"{what} position {raw!r} is not an integer"
-            ) from exc
-        if index < 0:
-            index += sequence_length
-        if not 0 <= index < sequence_length:
-            raise ActivationDirectiveError(
-                f"{what} position {raw!r} is outside the sequence length {sequence_length}"
-            )
-        normalized.append(index)
-    if not normalized:
-        raise ActivationDirectiveError(f"{what} positions list is empty")
-    return normalized
+    try:
+        return normalize_activation_positions(positions, sequence_length)
+    except ValueError as exc:
+        raise ActivationDirectiveError(f"{what}: {exc}") from exc
 
 
 class ActivationSession:
@@ -431,19 +406,21 @@ class ActivationSession:
         def hook(_module, _args, output):
             if "expected_version" in directive:
                 self._mark_conditional_module(module_path)
-            activation = _select(output, index)
-            positions = _normalize_positions(
-                positions_spec, activation.shape[-2], f"capture {module_path}"
-            )
-            selected_bytes = (activation.numel() * activation.element_size()
-                              if positions is None else
-                              activation.shape[0] * len(positions)
-                              * activation.shape[-1] * activation.element_size())
-            # Advanced indexing allocates a slice, then persist clones it. Price
-            # both live allocations before making either; whole capture needs
-            # only the store's independent snapshot. This is not model workspace.
-            # The indexed slice (if any) is transient; the store's snapshot is
-            # persistent state and must keep guaranteed sessions covered (I3).
+            activation = _select(output, index).detach()
+            positions = None
+            elements = activation.numel()
+            if positions_spec is not None:
+                if activation.ndim != 3:
+                    raise ActivationDirectiveError(
+                        f"indexed capture of {module_path} expects a (batch, sequence, hidden) "
+                        f"activation, got shape {tuple(activation.shape)}"
+                    )
+                positions = _normalize_positions(
+                    positions_spec, activation.shape[1], f"capture {module_path}"
+                )
+                elements = activation.shape[0] * len(positions) * activation.shape[2]
+            selected_bytes = elements * activation.element_size()
+            # The private hook snapshot and the store's durable copy coexist at publication.
             admitted = selected_bytes <= self._capture_budget
             if admitted:
                 self._capture_budget -= selected_bytes
@@ -452,19 +429,15 @@ class ActivationSession:
                 # may use the slack admission set aside for the budget; no later
                 # capture may then rely on that budget (review adm_review F2').
                 self._capture_budget = 0
-            # Whole-module outputs may alias a buffer consumed in-place by a
-            # downstream module. Conditional captures describe this hook's value.
-            private_snapshot = positions is not None or "expected_version" in directive
             with self._admitted_scope(admitted), device_allocation_preflight(
-                activation.device, selected_bytes if private_snapshot else 0,
+                activation.device, selected_bytes,
                 phase="activation_capture", persistent_bytes=selected_bytes,
             ):
-                if positions is not None:
-                    snapshot = activation[:, positions, :]
-                elif private_snapshot:
-                    snapshot = activation.detach().clone()
+                if positions is None:
+                    # Later modules can modify this very storage in-place.
+                    snapshot = activation.clone(memory_format=torch.contiguous_format)
                 else:
-                    snapshot = activation
+                    snapshot = activation[:, positions, :]
             # Staged, not persisted: the reference keeps the values alive until
             # the forward has succeeded (_commit_captures publishes them).
             self._staged.append(
@@ -477,7 +450,7 @@ class ActivationSession:
                     "shape": list(snapshot.shape),
                     "dtype": str(snapshot.dtype),
                     "name": name,
-                    "tensor": snapshot.detach(),
+                    "tensor": snapshot,
                     "existed": _state_exists(store, state_id, session_id),
                     "admitted": admitted,
                     "condition": {"expected_version": directive["expected_version"]}

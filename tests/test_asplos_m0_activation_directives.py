@@ -240,6 +240,19 @@ def test_empty_positions_is_refused_rather_than_meaning_all():
             pass
 
 
+@pytest.mark.parametrize("positions", [True, 1.5, [False], [1.5], ["1"], [1, 1]])
+@pytest.mark.parametrize("operation", ["capture", "patch"])
+def test_client_refuses_ambiguous_token_positions(operation, positions):
+    if operation == "capture":
+        call = djinn.capture_activation(_Wrapper(), "h.0", positions=positions)
+    else:
+        call = djinn.patch_activation(_Wrapper(), "h.0", _FakeHandle(), positions=positions)
+    with pytest.raises(ActivationPatchError, match="integer|duplicate"):
+        with call:
+            pytest.fail("invalid token positions reached the model")
+    assert pending_directives() is None
+
+
 def test_directives_do_not_leak_across_threads():
     """Two threads may patch different models; neither may see the other's."""
     wrapper = _Wrapper()

@@ -632,7 +632,6 @@ class GpuReservationController:
                        and int(tokens) <= own[3])
         else:
             consume = own is not None and transient <= own[0] and persistent <= own[1]
-        headroom = 0
         need_after = None                    # bytes that must remain after the growth
         if not consume and (persistent or (require_next and next_turn is not None)):
             # A step without persistent growth leaves the post-step state as it
@@ -642,7 +641,6 @@ class GpuReservationController:
             if require_next and next_turn is not None:
                 t_next, g_next = (max(0, int(v)) for v in tuple(next_turn)[:2])
                 need_after = max(max_t, t_next) + sum_g + g_next
-            headroom = need_after
 
         acquired = False
         if require_next and next_turn is not None and session_id and not consume:
@@ -664,8 +662,8 @@ class GpuReservationController:
         # The free bytes this admission needs (the bound insufficient() checks).
         # Logged only once admitted (a refused or impossible request must not pin
         # idle parking's target); it changes no decision here.
-        demand = (max(required, persistent + durable + max(need_after or 0, need_all or 0))
-                  + self.safety_margin_bytes)
+        required_free = max(required, persistent + durable + max(need_after or 0, need_all or 0))
+        demand = required_free + self.safety_margin_bytes
 
         if not torch.cuda.is_available():
             sample = ReservationSample(phase, required, 0, 0)
@@ -683,11 +681,7 @@ class GpuReservationController:
         free_bytes, _ = torch.cuda.mem_get_info(device)
 
         def insufficient(free):
-            return (required + self.safety_margin_bytes > int(free)
-                    or (need_after is not None
-                        and int(free) - persistent - durable - self.safety_margin_bytes < need_after)
-                    or (need_all is not None
-                        and int(free) - persistent - durable - self.safety_margin_bytes < need_all))
+            return int(free) < demand
 
         def flush_could_help(free):
             # A flush returns at most the allocator's cached-but-unused bytes.
@@ -751,7 +745,7 @@ class GpuReservationController:
                 self._interval_rejected += 1
                 raise GpuReservationRejected(
                     phase=phase,
-                    required_bytes=max(required, persistent + headroom),
+                    required_bytes=required_free,
                     free_bytes=int(free_bytes),
                     safety_margin_bytes=self.safety_margin_bytes,
                 )

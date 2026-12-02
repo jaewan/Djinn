@@ -85,6 +85,8 @@ def test_capture_bytes_are_admitted_as_durable_growth(llama):
     # Durable growth (never consumes a guarantee), rows x hidden x fp16.
     assert hooked.reservation_kwargs["durable_bytes"] == (512 + 4) * 256 * 2
     assert plain.reservation_kwargs["durable_bytes"] == 0
+    assert (hooked.reservation_kwargs["required_bytes"] - plain.reservation_kwargs["required_bytes"]
+            == hooked.reservation_kwargs["durable_bytes"])
 
 
 def test_conditional_bank_reserves_its_temporary_snapshots(llama):

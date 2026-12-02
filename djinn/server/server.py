@@ -40,7 +40,9 @@ from djinn.wire.response_framing import (
 from ..backend.runtime.unified_vmu import get_vmu, peek_vmu
 from .qos import BasicQosScheduler, QoSClass
 from .session_manager import get_session_manager, SessionLeaseInvalid
-from .multi_tenant.kv_session_manager import get_kv_session_manager, cleanup_existing_kv_resources
+from .multi_tenant.kv_session_manager import (
+    cleanup_existing_kv_resources, get_kv_session_manager, peek_kv_session_manager,
+)
 from .memory_metrics import get_metrics
 from .diagnostics_server import DiagnosticsServer
 from .architecture_registry import get_architecture_registry
@@ -437,7 +439,8 @@ def _capture_persistent_bytes(model, inputs, step_tokens, batch_size) -> int:
 
 
 def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
-                         fingerprint=None, device=0, last_token_only=False) -> "_StepAdmission":
+                         fingerprint=None, device=0, last_token_only=False,
+                         read_only_probe=False) -> "_StepAdmission":
     """Admission arithmetic for one model step (pure apart from floor registration).
 
     * KV: an exact replay of this request's cache updates (kv_append.growth_split):
@@ -462,12 +465,24 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
     turn_forecast = getattr(controller, 'next_turn_tokens', None)
     next_tokens = (turn_forecast(session_id, execution_phase, step_tokens, step_context)
                    if callable(turn_forecast) else max(1, step_tokens))
-    # One replay gives this request's KV profile and the next turn's.
-    from .kv_append import step_and_turn_after
-    both = (step_and_turn_after(past, step_tokens, next_tokens, model=model,
-                                batch_size=batch_size, generation_steps=generation_steps)
-            if step_tokens else None)
-    step_kv, after = (None, None) if both is None else both
+    from .kv_append import KVGrowth, growth_split, step_and_turn_after
+    step_kv = after = None
+    if step_tokens and read_only_probe:
+        # The physical peak must fit. A probe never publishes suffix KV or
+        # acquires a reservation for a hypothetical next turn.
+        from .probe_kv import ProbeKV
+        if isinstance(past, ProbeKV):
+            step_kv = KVGrowth(past.scratch_bytes(), 0, 0)
+        else:
+            stock = growth_split(past, step_tokens, model=model, batch_size=batch_size,
+                                 generation_steps=generation_steps)
+            if stock is not None:
+                step_kv = KVGrowth(stock.peak, 0, stock.first)
+    elif step_tokens:
+        both = step_and_turn_after(past, step_tokens, next_tokens, model=model,
+                                   batch_size=batch_size, generation_steps=generation_steps)
+        if both is not None:
+            step_kv, after = both
     register_floor = getattr(controller, 'register_workspace_floor', None)
     if callable(register_floor) and fingerprint is not None:
         from .workspace_floor import workspace_floor_fn
@@ -501,39 +516,35 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
     # launch, where pressure parking can help. The capture sites draw on this
     # admitted budget and check anything beyond it in full.
     capture_bytes = _capture_persistent_bytes(model, inputs, step_tokens, batch_size)
-    # Conditional captures privately stage every selected row before copying the
-    # bank to independent durable backing. Both sets can coexist during commit.
-    directives = inputs.get('_activation_directives')
-    captures = (directives.get('capture') or []) if isinstance(directives, dict) else []
-    conditional = any(isinstance(item, dict) and 'expected_version' in item for item in captures)
-    capture_staging = capture_bytes if conditional else 0
+    # Each hook keeps a private snapshot until the forward has succeeded.
+    # The staging and durable copies coexist during publication.
+    capture_staging = capture_bytes
     reservation_kwargs = dict(phase=execution_phase or "unknown",
                               required_bytes=required_workspace + capture_staging
                               + (0 if step_kv is None else step_kv.transient),
                               persistent_bytes=0 if step_kv is None else max(0, step_kv.persistent),
                               durable_bytes=capture_bytes,
                               device=device, session_id=session_id)
-    if step_kv is not None:
+    if step_kv is not None and not read_only_probe:
         # What a guaranteed session's consumption is judged on: this request's
         # KV-only transient and the tokens it appends.
         reservation_kwargs['step_shape'] = (step_kv.transient,
                                             step_tokens + generation_steps - 1)
-    if step_kv is not None and callable(estimate) and session_id:
+    if after is not None and callable(estimate) and session_id:
         # The session's next turn as it will run after this step is published.
         next_context = step_context + step_tokens + generation_steps - 1
-        if after is not None:
-            workspace = max(estimate('decode', 1, next_context),
-                            estimate('prefill', next_tokens, next_context))
-            if sdpa_floor is not None:
-                next_floor = sdpa_floor(next_tokens, next_context, batch_size)
-                if next_floor is not None:
-                    workspace = max(workspace, next_floor + logits_bytes(
-                        model, 1 if last_token_only else next_tokens, batch_size))
-            reservation_kwargs['next_turn'] = (
-                workspace + after.transient, max(0, after.persistent),
-                after.transient, next_tokens + generation_steps - 1)
-            # A new session is admitted only if its next turn is guaranteed too.
-            reservation_kwargs['require_next'] = step_context == 0
+        workspace = max(estimate('decode', 1, next_context),
+                        estimate('prefill', next_tokens, next_context))
+        if sdpa_floor is not None:
+            next_floor = sdpa_floor(next_tokens, next_context, batch_size)
+            if next_floor is not None:
+                workspace = max(workspace, next_floor + logits_bytes(
+                    model, 1 if last_token_only else next_tokens, batch_size))
+        reservation_kwargs['next_turn'] = (
+            workspace + after.transient, max(0, after.persistent),
+            after.transient, next_tokens + generation_steps - 1)
+        # A new session is admitted only if its next turn is guaranteed too.
+        reservation_kwargs['require_next'] = step_context == 0
     return _StepAdmission(step_tokens=step_tokens, step_context=step_context,
                           generation_steps=generation_steps, batch_size=batch_size,
                           step_kv=step_kv, next_tokens=next_tokens,
@@ -719,12 +730,27 @@ def _lease_park_check(manager, sid):
     from .session_manager import SessionState
     with manager.lock:
         lease = manager.sessions.get(sid)
-        reason = ('lease_inactive' if lease is None or lease.state is not SessionState.ACTIVE
+        reason = ('lease_inactive' if lease is None or lease.state is not SessionState.ACTIVE or lease.is_expired
                   else 'unprotected' if not lease.protected_v1
                   else 'request_in_flight' if any(not hold.released for hold in lease.request_holds.values())
                   else 'borrows_or_obligations' if lease.resource_borrows or lease.terminal_obligations
                   else None)
         return reason, (None if reason is not None else lease.epoch)
+
+
+def _existing_activity_session(sid):
+    sessions = getattr(peek_kv_session_manager(), '_sessions', None)
+    if sessions is not None and isinstance(sid, str):
+        return sessions.get(sid)
+    return None
+
+
+def _last_session_activity(session, wall_to_monotonic):
+    # Request/phase activity uses a monotonic clock. Older or externally created
+    # KV sessions have only a wall-clock last_access; convert that fallback once
+    # per selection rather than comparing timestamps from different clocks.
+    last = getattr(session, 'last_activity_monotonic', None)
+    return last if last is not None else (getattr(session, 'last_access', 0.0) or 0.0) + wall_to_monotonic
 
 
 def _drop_probe_kv(result) -> None:
@@ -1978,6 +2004,7 @@ class DjinnServer:
 
         manager = get_session_manager()
         self._v1_stopping = True
+        self._cancel_idle_park_wakeup()
         if request_lifetime_v1_enabled():
             with manager.lock:
                 protected = [(sid, lease.epoch, lease) for sid, lease in manager.sessions.items()
@@ -1997,6 +2024,15 @@ class DjinnServer:
                         self._close_v1_session(sid, epoch, expected_lease=lease),
                         timeout=remaining,
                     )
+                idle_pass = getattr(self, '_idle_park_task', None)
+                if idle_pass is not None and not idle_pass.done():
+                    # A pass may still be joining a committed transfer or a
+                    # device cache flush. Keep its GPU ownership intact while
+                    # the same bounded shutdown waits for it to exit.
+                    _, pending = await asyncio.wait(
+                        (idle_pass,), timeout=max(0.0, shutdown_deadline - time.monotonic()))
+                    if pending:
+                        raise TimeoutError("V1 idle parking did not drain before shutdown")
                 # Model-step replies have ownership independent of their
                 # sessions. A transport still reading one must finish before
                 # shutdown is allowed to drain its accounting.
@@ -3612,11 +3648,20 @@ class DjinnServer:
             session_id = request.get('session_id')
             if request_lifetime_v1_enabled():
                 from .owned_phase import handle_owned_phase
-                self._note_session_activity(request)
+                # The phase hold protects its transition. Keep the actual KV
+                # incarnation so a delayed reply can never warm a successor.
+                session = _existing_activity_session(session_id)
                 try:
-                    return await handle_owned_phase(self, request)
+                    result = await handle_owned_phase(self, request)
+                    if (result.get('status') == 'ok' and session is not None
+                            and _existing_activity_session(session_id) is session):
+                        owner = session._publication_lease
+                        if owner is not None and owner.epoch == result['epoch']:
+                            session.last_activity_monotonic = time.monotonic()
+                    return result
                 finally:
-                    self._note_session_activity(request)
+                    if peek_kv_session_manager() is not None:
+                        self._kick_idle_park()
             from .completion_safe_launch import offloop_enabled, offloop_session_busy
             if offloop_enabled() and offloop_session_busy(self, session_id):
                 return {'status': 'error', 'code': 'OFFLOOP_SESSION_BUSY',
@@ -3936,7 +3981,7 @@ class DjinnServer:
         recent admission refusals (observability for unrelieved refusals)."""
         from .gpu_reservation import get_gpu_reservation_controller
         stats = getattr(self, '_pressure_park_stats', None) or {}
-        report = {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0, **stats}
+        report = {'parks': 0, 'bytes': 0, 'capture_bytes': 0, 'partial': 0, 'failed': 0, 'unrelieved': 0, **stats}
         report['skipped'] = dict(stats.get('skipped') or {})
         report['refusals'] = get_gpu_reservation_controller().refusal_log()[-60:]
         # Idle parks (G2) ride in this report so existing collectors keep them.
@@ -5411,7 +5456,8 @@ class DjinnServer:
             raise
         finally:
             self._note_session_activity(request)
-            self._kick_idle_park()        # the next admission's room (G2)
+            if '_v1_hold' not in request:
+                self._kick_idle_park()
             from .completion_safe_launch import quarantine_if_completion_unknown
             compact_output = request.pop('_compact_host_output', None)
             if compact_output is not None and not quarantine_if_completion_unknown(compact_output):
@@ -6357,6 +6403,15 @@ class DjinnServer:
 
             # Execute via HybridExecutor
             executor = get_hybrid_executor()
+            layer_probe = False
+            retained_probe = kv_probe and v1_hold is not None
+            if (retained_probe and type(executor) is HybridExecutor
+                    and os.environ.get('DJINN_PROBE_LAYER_KV', '0') == '1'):
+                from .probe_kv import prepare_probe_kv
+                past = inputs['past_key_values']
+                inputs['past_key_values'] = prepare_probe_kv(
+                    model, past, _input_token_count(inputs), device=executor.vmu.device)
+                layer_probe = inputs['past_key_values'] is not past
             if request.get('_model_step_record') is not None and type(executor) is not HybridExecutor:
                 return self._v1_error('MODEL_STEP_UNSUPPORTED',
                     'model-step replay requires the qualified native executor')
@@ -6420,7 +6475,8 @@ class DjinnServer:
                         plan = _plan_step_admission(controller, model, inputs, session_id,
                                                     'probe' if kv_probe else execution_phase,
                                                     fingerprint, gpu_index,
-                                                    last_token_only=last_token_only)
+                                                    last_token_only=last_token_only,
+                                                    read_only_probe=retained_probe)
                         # Never trust a client-supplied budget (review: an input key).
                         inputs.pop('_activation_capture_budget', None)
                         budget = plan.reservation_kwargs.get('durable_bytes', 0)
@@ -6735,6 +6791,8 @@ class DjinnServer:
                 'kv_state_action': request.get('_kv_state_action'),
             }
             timing_breakdown = getattr(execution_metrics, 'timing_breakdown', None)
+            if kv_probe:
+                response_metrics['probe_kv_mode'] = 'layer_scratch' if layer_probe else 'stock'
             if timing_breakdown:
                 response_metrics['timing_breakdown_ms'] = timing_breakdown
             if result_descriptor:
@@ -7362,6 +7420,12 @@ class DjinnServer:
                 unknown = sorted(set(item) - fields)
                 if unknown:
                     return f'unsupported {group} directive field(s): {", ".join(map(str, unknown))}'
+                if item.get('positions') is not None:
+                    from djinn.core.activation_positions import normalize_activation_positions
+                    try:
+                        normalize_activation_positions(item['positions'])
+                    except ValueError as exc:
+                        return f'invalid {group} positions: {exc}'
                 if 'expected_version' in item:
                     from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
                     expected = item['expected_version']
@@ -7422,13 +7486,11 @@ class DjinnServer:
                     and not kv.session_operation_busy(sid) and not _client_ticket_outstanding(sess))
         # Least recently ACTIVE first: KV last_access is set when a request starts,
         # so a session whose long request just ended looked idle (busywait_20261201).
-        activity = getattr(self, '_session_activity', None) or {}
         min_idle = float(os.environ.get('DJINN_IDLE_PARK_MIN_IDLE_MS', '100')) / 1000.0
+        clock_offset = time.monotonic() - time.time()
 
-        def last_active(sid, sess):
-            return max(getattr(sess, 'last_access', 0.0) or 0.0, activity.get(sid, 0.0))
         candidates = sorted(
-            (last_active(sid, sess), sid) for sid, sess in list(sessions.items())
+            (_last_session_activity(sess, clock_offset), sid) for sid, sess in list(sessions.items())
             if sid != exclude_session and sid not in parked and resident(sid, sess))
         stats = self.__dict__.setdefault('_pressure_park_stats',
                                          {'parks': 0, 'bytes': 0, 'failed': 0, 'unrelieved': 0})
@@ -7460,7 +7522,7 @@ class DjinnServer:
             recent = []
             for _last, sid in candidates:
                 sess = sessions.get(sid)
-                if sess is not None and time.time() - last_active(sid, sess) < min_idle:
+                if sess is not None and time.monotonic() - _last_session_activity(sess, clock_offset) < min_idle:
                     skip('recently_active')
                     recent.append(sid)
                     continue
@@ -7476,20 +7538,27 @@ class DjinnServer:
             if reason is not None:
                 skip(reason)
                 continue
-            # origin='pressure': the handler must not label the session 'client' up
-            # front (G2 review: on a refused park that label would block it).
+            # The KV commit records its own origin. A subsequent capture refusal
+            # cannot annul that ticket or turn it into an unsolicited client park.
             result = await handle_owned_phase(self, {'session_id': sid, 'epoch': epoch, 'phase': 'IO_WAIT'},
                                               origin='pressure')
-            moved = int((result or {}).get('kv_bytes') or 0) if isinstance(result, dict) else 0
-            if (not isinstance(result, dict) or result.get('status') != 'ok'
-                    or result.get('kv_action') != 'evicted' or moved <= 0):
-                # Not a park this request caused (already parked by its client,
-                # refused, partial): neither counted nor labelled 'pressure'.
+            reply = result if isinstance(result, dict) else {}
+            progress = reply if reply.get('status') == 'ok' else reply.get('progress') or {}
+            if reply.get('code') == 'PHASE_TRANSITION_PARTIAL':
+                stats['partial'] = stats.get('partial', 0) + 1
+            captures = progress.get('persistent_state') or {}
+            stats['capture_bytes'] = stats.get('capture_bytes', 0) + int(captures.get('moved_bytes') or 0)
+            placement = progress.get('kv_placement') or {}
+            moved = int(placement.get('moved_bytes') or 0)
+            session = sessions.get(sid)
+            ticket = getattr(session, 'park_ticket', None)
+            if (placement.get('outcome') != 'moved' or moved <= 0 or ticket is None
+                    or not session.is_swapped or session.park_origin != 'pressure'
+                    or ticket.lease_epoch != epoch or placement.get('ticket') != ticket.as_dict()):
+                # No current committed KV move by this call: preserve client or
+                # successor ownership and never spend its nominal bytes.
                 stats['failed'] += 1
                 continue
-            session = sessions.get(sid)
-            if session is not None:
-                session.park_origin = 'pressure'
             stats['parks'] += 1
             stats['bytes'] += moved
             parked.append(sid)
@@ -7498,7 +7567,7 @@ class DjinnServer:
         stats['unrelieved'] += 1          # a refusal nothing more could be parked for
         return None
 
-    async def _wait_out_server_parks(self, session_id, request):
+    async def _wait_out_server_parks(self, session_id, deadline):
         """Wait (holding nothing) while this session is held only by server parks.
 
         A server-initiated park (pressure or idle) holds the session briefly, or
@@ -7514,10 +7583,7 @@ class DjinnServer:
         from .owned_phase import server_park_holds
         manager = get_session_manager()
         bound = float(os.environ.get('DJINN_SERVER_PARK_WAIT_MS', '5000')) / 1000.0
-        try:
-            give_up = min(self._v1_deadline(request), time.monotonic() + bound)
-        except Exception:
-            give_up = time.monotonic() + bound      # admission reports the bad timeout
+        give_up = min(deadline, time.monotonic() + bound)
         waiters = self.__dict__.setdefault('_server_park_waiters', {})
         stats = self.__dict__.setdefault('_server_park_waits', {'waits': 0, 'seconds': 0.0})
         started, waited = time.monotonic(), False
@@ -7541,7 +7607,7 @@ class DjinnServer:
                     waited = True
                     stats['waits'] += 1
                     waiters[session_id] = waiters.get(session_id, 0) + 1
-                await asyncio.sleep(0.005)
+                await asyncio.sleep(min(0.005, max(0.0, give_up - time.monotonic())))
         except BaseException:
             done()
             raise
@@ -7551,16 +7617,26 @@ class DjinnServer:
         return done
 
     def _note_session_activity(self, request) -> None:
-        """When a session last had a request or phase signal start or end.
+        """Record model request activity on the KV incarnation its hold owns."""
+        hold = request.get('_v1_hold')
+        owner = hold.lease if hold is not None else None
+        sid = owner.session_id if owner is not None else request.get('_session_id') or request.get('session_id')
+        session = _existing_activity_session(sid)
+        if (session is not None and session._publication_lease is owner
+                and (hold is None or owner.epoch == hold.epoch)):
+            session.last_activity_monotonic = time.monotonic()
 
-        Idle parking's idleness clock: KV last_access is not updated by probes,
-        which never publish (v2 review)."""
-        try:
-            sid = request.get('_session_id') or request.get('session_id')
-            if sid:
-                self.__dict__.setdefault('_session_activity', {})[sid] = time.time()
-        except Exception:
-            pass
+    def _cancel_idle_park_wakeup(self) -> None:
+        wakeup = self.__dict__.pop('_idle_park_wakeup', None)
+        if wakeup is not None:
+            wakeup.cancel()
+
+    def _discharge_v1_obligation(self, hold) -> None:
+        # The QoS finalizer still has this request's hold and terminal obligation.
+        # Re-evaluate idle eligibility once the outcome is published and both
+        # protections can actually be gone.
+        hold.manager.discharge_terminal_obligation(hold)
+        self._kick_idle_park()
 
     def _kick_idle_park(self) -> None:
         """Schedule one idle-park pass (single flight; never awaited by a request).
@@ -7570,6 +7646,7 @@ class DjinnServer:
         pressure parking inside a request becomes the exception.
         """
         try:
+            self._cancel_idle_park_wakeup()  # the pass rechecks current demand and recency
             if os.environ.get('DJINN_IDLE_PARK', '1') != '1' or getattr(self, '_v1_stopping', False):
                 return
             self._idle_park_dirty = True
@@ -7656,7 +7733,8 @@ class DjinnServer:
         from .multi_tenant.kv_session_manager import get_kv_session_manager
         from .owned_phase import handle_owned_phase
         stats = self.__dict__.setdefault('_idle_park_stats', {
-            'passes': 0, 'parks': 0, 'bytes': 0, 'failed': 0, 'no_victim': 0, 'errors': 0})
+            'passes': 0, 'scheduled': 0, 'parks': 0, 'bytes': 0, 'failed': 0,
+            'unconfirmed': 0, 'no_victim': 0, 'errors': 0})
         pending = self.__dict__.setdefault('_idle_parking', {})   # sid -> (park_id, bytes, started)
         min_idle = float(os.environ.get('DJINN_IDLE_PARK_MIN_IDLE_MS', '100')) / 1000.0
         backoff = self.__dict__.setdefault('_idle_park_backoff', {})     # sid -> retry-after time
@@ -7664,22 +7742,20 @@ class DjinnServer:
         from .completion_safe_launch import GpuCompletionUnknown, assert_gpu_completion_known
         try:
             while getattr(self, '_idle_park_dirty', False) and not getattr(self, '_v1_stopping', False):
+                self._cancel_idle_park_wakeup()
                 self._idle_park_dirty = False
                 stats['passes'] += 1
                 kv = get_kv_session_manager()
                 sessions = getattr(kv, '_sessions', {}) or {}
+                now = time.monotonic()
+                for sid, until in list(backoff.items()):
+                    if until <= now or sid not in sessions:
+                        backoff.pop(sid, None)
                 tried = set()
                 driver_only, flushed, shortfall, parked_since = False, False, 0, 0
-                activity = self.__dict__.setdefault('_session_activity', {})
                 while not getattr(self, '_v1_stopping', False):
-                    now = time.time()
-                    for sid, (park_id, _bytes, started) in list(pending.items()):
-                        sess = sessions.get(sid)
-                        record = getattr(sess, 'background_park', None)
-                        if (sess is None or sess.is_swapped or sess.kv_cache is None
-                                or (record is not None and record[0] == park_id)
-                                or (now - started > 30.0 and not kv.session_operation_busy(sid))):
-                            pending.pop(sid, None)            # committed, refused or gone
+                    now = time.monotonic()
+                    clock_offset = now - time.time()
                     try:
                         # A faulted worker parks synchronously (KV_PARK_INDETERMINATE):
                         # never from here.
@@ -7702,7 +7778,7 @@ class DjinnServer:
                             if not pending:
                                 await self._idle_park_flush(demand, stats, force=True)
                             break
-                    elif free + sum(item[1] for item in pending.values()) >= demand + spare:
+                    elif free >= demand + spare:
                         # Parked KV returns to the allocator cache, which admission
                         # reaches only by flushing inside a request: flush here,
                         # off the request path, once nothing is in flight.
@@ -7717,23 +7793,35 @@ class DjinnServer:
                                 continue
                         break
                     victim = None
-                    def last_active(sid, sess):
-                        return max(getattr(sess, 'last_access', 0.0) or 0.0, activity.get(sid, 0.0))
-                    for _last, sid in sorted((last_active(sid, sess), sid)
-                                             for sid, sess in resident.items()):
+                    earliest = None
+                    for last, sid in sorted((_last_session_activity(sess, clock_offset), sid)
+                                            for sid, sess in resident.items()):
                         sess = resident[sid]
                         if (sid in tried or sid in pending or _client_ticket_outstanding(sess)
                                 or sid in (getattr(self, '_server_park_waiters', None) or {})
-                                or now - _last < min_idle
                                 or backoff.get(sid, 0.0) > now
                                 or kv.session_operation_busy(sid)):
                             continue
                         reason, epoch = _lease_park_check(manager, sid)
-                        if reason is None:
-                            victim = (sid, epoch, int(getattr(sess, 'bytes_used', 0) or 0))
+                        if reason is not None:
+                            continue
+                        size = int(getattr(sess, 'bytes_used', 0) or 0)
+                        if size <= 0:
+                            continue
+                        if last + min_idle > now:
+                            # LRU order: all later candidates are at least as recent.
+                            earliest = last + min_idle
                             break
+                        victim = (sid, epoch, size)
+                        break
                     if victim is None:
                         stats['no_victim'] += 1
+                        if earliest is not None and (driver_only or free < demand):
+                            # Wake only for unmet admission demand and an otherwise
+                            # eligible resident. The normal pass rechecks all ownership
+                            # and memory conditions; a timer never authorizes a park.
+                            self._idle_park_wakeup = asyncio.get_running_loop().call_later(
+                                max(0.0, earliest - time.monotonic()), self._kick_idle_park)
                         break
                     sid, epoch, size = victim
                     tried.add(sid)
@@ -7743,28 +7831,35 @@ class DjinnServer:
                     result = result if isinstance(result, dict) else {}
                     placement = result.get('kv_placement') or {}
                     if result.get('status') == 'ok' and result.get('kv_action') == 'parking':
-                        pending[sid] = (placement.get('park_id'), size, time.time())
+                        park_id = placement.get('park_id')
+                        pending[sid] = (park_id, size, now)
+                        stats['scheduled'] = stats.get('scheduled', 0) + 1
+                        try:
+                            await kv.join_session_operations(sid)
+                        finally:
+                            pending.pop(sid, None)
+                        outcome = kv.background_park_outcome(sid, park_id)
+                        if outcome is None or outcome[1] != 'moved':
+                            # The image may have failed, or the session may already
+                            # have closed/reopened. A ticket alone proves no release.
+                            counter = 'unconfirmed' if outcome is None else 'failed'
+                            stats[counter] = stats.get(counter, 0) + 1
+                            backoff[sid] = time.monotonic() + 5.0
+                            continue
                         stats['parks'] += 1
+                        # This is the session's resident KV charge; the copy
+                        # payload can exclude unused append capacity.
                         stats['bytes'] += size
                         parked_since += size
-                        # Wait for the commit (the park holds the session's operation
-                        # gate until then), so free memory is current before the next
-                        # decision and the flush below.
-                        await kv.join_session_operations(sid)
                     elif (result.get('status') == 'ok' and result.get('kv_action') == 'evicted'
                           and int(result.get('kv_bytes') or 0) > 0):
-                        # Synchronous fallback (e.g. persistent state appeared mid-pass):
-                        # committed by this call, so labelled here as pressure parks are.
-                        session = sessions.get(sid)
-                        if session is not None:
-                            session.park_origin = 'idle'
+                        # A synchronous fallback stamped its origin at KV commit.
                         stats['parks'] += 1
                         stats['bytes'] += int(result['kv_bytes'])
+                        parked_since += int(result['kv_bytes'])
                     else:
                         stats['failed'] += 1
-                        backoff[sid] = time.time() + 5.0      # not retried on every kick
-                    for done in [k for k, t in backoff.items() if t <= now]:
-                        backoff.pop(done, None)
+                        backoff[sid] = time.monotonic() + 5.0
         except Exception:
             stats['errors'] += 1
             logger.warning("idle park pass failed", exc_info=True)
@@ -7796,7 +7891,7 @@ class DjinnServer:
             return 'a V1 probe cannot close its session or run asynchronously'
         return None
 
-    def _v1_deadline(self, request: Dict) -> float:
+    def _v1_deadline(self, request: Dict, *, started_at=None) -> float:
         default_ms = int(os.environ.get(
             'DJINN_REQUEST_TIMEOUT_DEFAULT_MS', '1800000'))
         maximum_ms = int(os.environ.get(
@@ -7810,7 +7905,7 @@ class DjinnServer:
             raise ValueError('request_timeout_ms must be a positive integer')
         if value > maximum_ms:
             raise ValueError('request_timeout_ms exceeds the server maximum')
-        return time.monotonic() + value / 1000.0
+        return (time.monotonic() if started_at is None else started_at) + value / 1000.0
 
     def _on_v1_deadline(self, record: _V1RequestRecord) -> None:
         """Total-deadline timer: revoke this request, not its session.
@@ -7881,7 +7976,7 @@ class DjinnServer:
                 # The caller's cancellation is re-raised by its owning handler
                 # after rollback. Repeated cancellation cannot lose the result.
                 continue
-        get_session_manager().discharge_terminal_obligation(record.hold)
+        self._discharge_v1_obligation(record.hold)
         if retain_result:
             self._schedule_v1_result_cleanup(record.key)
 
@@ -8024,6 +8119,7 @@ class DjinnServer:
         return await self._handle_execute_model_body(request)
 
     async def _handle_execute_model_v1(self, request: Dict) -> Dict:
+        started_at = time.monotonic()
         if getattr(self, '_v1_stopping', False):
             return self._v1_error('SERVER_DRAINING', 'server is draining V1 requests')
         session_id, epoch, error = self._validate_v1_request(request)
@@ -8150,7 +8246,11 @@ class DjinnServer:
 
         # A server park of this session is waited out first, so de-duplication
         # and admission below see the state after it (busywait_20261201).
-        release_wait_marker = await self._wait_out_server_parks(session_id, request)
+        try:
+            deadline = self._v1_deadline(request, started_at=started_at)
+        except ValueError as exc:
+            return self._v1_error('REQUEST_ADMISSION_REFUSED', str(exc), session_id=session_id, epoch=epoch)
+        release_wait_marker = await self._wait_out_server_parks(session_id, deadline)
         try:
             if getattr(self, '_v1_stopping', False):
                 return self._v1_error('SERVER_DRAINING', 'server is draining V1 requests')
@@ -8183,8 +8283,10 @@ class DjinnServer:
                         'EXECUTION_REPLAY_CAPACITY',
                         'execution replay metadata capacity is exhausted')
 
+            if time.monotonic() >= deadline:
+                return self._v1_error('REQUEST_DEADLINE_EXCEEDED', 'request expired before admission',
+                                      session_id=session_id, epoch=epoch)
             try:
-                deadline = self._v1_deadline(request)
                 hold = get_session_manager().admit_request(
                     session_id, epoch, logical_id, deadline,
                     **({'model_step': True} if step_identity is not None else
@@ -8296,7 +8398,7 @@ class DjinnServer:
                     if not async_mode:
                         record.cancel_deadline()
                         self._v1_requests.pop(key, None)
-                        manager.discharge_terminal_obligation(hold)
+                        self._discharge_v1_obligation(hold)
                         if (key in getattr(self, '_v1_output_charges', {})
                                 and not (step_record is not None and step_record.charge_key == key)
                                 and not (capture_record is not None and capture_record.charge_key == key)):
@@ -8370,7 +8472,7 @@ class DjinnServer:
                 # The outcome has been chosen and handed to the caller, so this
                 # request owes nothing further and must stop holding the
                 # identifier's close open.
-                manager.discharge_terminal_obligation(hold)
+                self._discharge_v1_obligation(hold)
                 if (key in getattr(self, '_v1_output_charges', {})
                         and not (step_record is not None and step_record.charge_key == key)
                         and not (capture_record is not None and capture_record.charge_key == key)):
@@ -8489,7 +8591,7 @@ class DjinnServer:
         # An actual publication failure retains the obligation rather than
         # claiming an outcome exists. No await can interrupt this acknowledgement.
         v1_record.cancel_deadline()
-        get_session_manager().discharge_terminal_obligation(v1_record.hold)
+        self._discharge_v1_obligation(v1_record.hold)
         self._schedule_v1_result_cleanup(execution_key)
         return result
 

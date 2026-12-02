@@ -46,8 +46,10 @@ import logging
 import threading
 import uuid
 from contextlib import contextmanager
+from numbers import Integral
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
+from ...core.activation_positions import normalize_activation_positions
 from ...errors import DjinnError
 
 logger = logging.getLogger(__name__)
@@ -174,22 +176,13 @@ def _validate_module_path(model: Any, module: str) -> None:
 
 
 def _normalize_positions(positions: Optional[Sequence[Any]]) -> Optional[List[int]]:
-    """Coerce positions to a plain list of ints, or None for all positions."""
-    if positions is None:
-        return None
-    if isinstance(positions, int):
-        return [int(positions)]
-    if isinstance(positions, str) or not isinstance(positions, Sequence):
-        raise ActivationPatchError(
-            f"positions must be an int, a sequence of ints, or None; got {positions!r}"
-        )
+    """Accept a single token or the list form used on the wire."""
+    if isinstance(positions, Integral):
+        positions = [positions]
     try:
-        normalized = [int(value) for value in positions]
-    except (TypeError, ValueError) as exc:
-        raise ActivationPatchError(f"positions must be integers: {positions!r}") from exc
-    if not normalized:
-        raise ActivationPatchError("positions is empty; pass None to patch every position")
-    return normalized
+        return normalize_activation_positions(positions)
+    except ValueError as exc:
+        raise ActivationPatchError(str(exc)) from exc
 
 
 class ActivationCapture:
@@ -344,8 +337,9 @@ def capture_activation(
         module: Dotted path to the module whose output to capture, e.g.
             ``"transformer.h.3"``.
         name: Optional diagnostic label; not an identity.
-        positions: Token positions to keep, or ``None`` for the whole activation.
-            Keeping only the positions to be patched is cheaper worker-side state.
+        positions: Distinct token positions in a (batch, sequence, hidden)
+            output, or ``None`` to keep the whole output tensor. Negative
+            positions count from the end of the sequence.
         output_index: Which element of a tuple output holds the activation.
             Transformer blocks put the residual stream at 0.
         return_value: Also send the captured tensor back with the response
@@ -399,7 +393,7 @@ def patch_activation(
         module: Dotted path to the module whose output to patch.
         source: A :class:`~djinn.core.persistent_state.PersistentTensor`, or an
             :class:`ActivationCapture` whose forward has completed.
-        positions: Token positions to overwrite, or ``None`` to replace the whole
+        positions: Distinct token positions to overwrite, or ``None`` to replace the whole
             activation. When ``source`` holds exactly these positions its rows are
             used in order; when it holds a full activation the same positions are
             taken from it.
