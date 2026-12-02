@@ -123,3 +123,57 @@ async def test_one_overtake_protects_age_cancelled_winner_and_mutation():
     await asyncio.wait_for(live, 1)
     assert order[-1] == "live" and not lock.locked()
 
+
+
+@pytest.mark.parametrize("cause", ["close", "fence"])
+def test_inflight_close_and_unknown_completion_own_the_host_image(rig, monkeypatch, cause):
+    from djinn.server import completion_safe_launch as completion
+    from djinn.server import persistent_state_store as stores
+    from djinn.server.session_manager import SessionLeaseInvalid
+    ticket = phase(rig, "IO_WAIT")["kv_placement"]["ticket"]
+    rig.session._v1_model_owner = ("m", "default")
+    server = rig.server
+    server._v1_error = DjinnServer._v1_error
+    monkeypatch.setenv("DJINN_PARKED_PROBE","1")
+    monkeypatch.setattr(api,"get_kv_session_manager",lambda:rig.kv)
+    store=stores.PersistentStateStore(device="cpu",session_manager=rig.manager)
+    monkeypatch.setattr(stores,"get_persistent_state_store",lambda:store)
+    hold=rig.manager.admit_request("s",3,"read",time.monotonic()+60,probe=True)
+    hold.grant_started()
+    req=dict(_v1_hold=hold,fingerprint="m",_kv_probe=True,_logits_reduction="last_token",
+             inputs={"input_ids":torch.tensor([[1]])})
+    async def run():
+        entered,resume=asyncio.Event(),asyncio.Event()
+        async def forward(*_,parked):
+            entered.set()
+            await resume.wait()
+            if cause=="fence":
+                completion.mark_gpu_completion_unknown(RuntimeError("injected fence"),owners=(parked,))
+            return {"status":"success"}
+        server._execute_model_steps=forward
+        task=asyncio.create_task(api.execute_parked_probe(server,req,dict(mode="parked_read",ticket=ticket)))
+        await asyncio.wait_for(entered.wait(),1)
+        mapping=rig.pool.swapped_sessions["s"]
+        assert mapping.restore_token is not None
+        if cause=="close":
+            rig.manager.begin_close(hold.lease,expected_epoch=hold.epoch)
+            resume.set()
+            with pytest.raises(SessionLeaseInvalid):
+                await task
+            assert mapping.restore_token is None
+        else:
+            resume.set()
+            with pytest.raises(completion.GpuCompletionUnknown):
+                await task
+            assert mapping.restore_token is not None
+            with pytest.raises(RuntimeError,match="pending"):
+                rig.pool.release_session("s")
+            assert completion.quarantine_if_completion_unknown(hold)
+            # Simulated worker teardown only: release quarantined test doubles.
+            monkeypatch.setattr(completion,"_completion_fault",None)
+            for owner in completion._quarantine:
+                if hasattr(owner,"close"):
+                    owner.close()
+        hold.release()
+    asyncio.run(run())
+
