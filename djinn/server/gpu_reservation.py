@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import os
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Dict, Iterator, Optional
@@ -515,6 +516,23 @@ class GpuReservationController:
             costs = [cost for sid, cost in self._guaranteed.items() if sid != exclude]
         return (max((c[0] for c in costs), default=0), sum(c[1] for c in costs))
 
+    def _post_growth_headroom(self, session_id, next_turn):
+        max_t, sum_g = self._ledger(exclude=session_id)
+        if next_turn is None:
+            return max_t + sum_g
+        transient, growth = (max(0, int(v)) for v in next_turn[:2])
+        return max(max_t, transient) + sum_g + growth
+
+    def preview_restore(self, session_id, destination, context):
+        """Read the current ledger without settling, granting or recording demand."""
+        turn = self.turn_reservation(session_id, context)
+        own = self.guaranteed(session_id)
+        headroom = (0 if own is not None and destination <= own[1] else
+                    self._post_growth_headroom(session_id, turn))
+        return dict(destination_bytes=destination, next_turn=turn, headroom_bytes=headroom,
+                    margin_bytes=self.safety_margin_bytes,
+                    demand_bytes=destination + headroom + self.safety_margin_bytes)
+
     def settle_reservations(self) -> None:
         """Re-reserve queued sessions' next turns. Call with the GPU guard held."""
         with self._lock:
@@ -590,6 +608,7 @@ class GpuReservationController:
         require_next: bool = False,
         step_shape: Optional[tuple] = None,
         durable_bytes: int = 0,
+        restore_trace: Optional[dict] = None,
     ) -> Iterator[ReservationSample]:
         """Admit an operation needing ``required_bytes`` transient plus
         ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
@@ -636,11 +655,7 @@ class GpuReservationController:
         if not consume and (persistent or (require_next and next_turn is not None)):
             # A step without persistent growth leaves the post-step state as it
             # was (steps are serialized), so it only has to fit physically.
-            max_t, sum_g = self._ledger(exclude=session_id)
-            need_after = max_t + sum_g
-            if require_next and next_turn is not None:
-                t_next, g_next = (max(0, int(v)) for v in tuple(next_turn)[:2])
-                need_after = max(max_t, t_next) + sum_g + g_next
+            need_after = self._post_growth_headroom(session_id, next_turn if require_next else None)
 
         acquired = False
         if require_next and next_turn is not None and session_id and not consume:
@@ -679,6 +694,14 @@ class GpuReservationController:
             return
 
         free_bytes, _ = torch.cuda.mem_get_info(device)
+        if restore_trace is not None:
+            restore_trace.update(destination_bytes=persistent, next_turn=next_turn,
+                                 headroom_bytes=need_after, margin_bytes=self.safety_margin_bytes,
+                                 demand_bytes=demand, free_before=int(free_bytes),
+                                 shortfall_bytes=max(0, demand - int(free_bytes)), flush_ms=0.,
+                                 driver_bytes_returned=0)
+            restore_trace["cached_before"] = (torch.cuda.memory_reserved(device)
+                                              - torch.cuda.memory_allocated(device))
 
         def insufficient(free):
             return int(free) < demand
@@ -722,13 +745,21 @@ class GpuReservationController:
                 self._cache_reclaim_attempts += 1
             try:
                 with torch.cuda.device(device):
+                    if restore_trace is not None:
+                        restore_trace["flush_start"] = time.monotonic()
                     torch.cuda.empty_cache()
+                    if restore_trace is not None:
+                        restore_trace["flush_ms"] = 1000 * (time.monotonic() - restore_trace["flush_start"])
                 free_bytes, _ = torch.cuda.mem_get_info(device)
+                if restore_trace is not None:
+                    restore_trace["driver_bytes_returned"] = int(free_bytes) - restore_trace["free_before"]
                 refusal["flushed"] = True
             except Exception:
                 with self._lock:
                     self._cache_reclaim_errors += 1
                 # Keep the original insufficient observation and refuse below.
+        if restore_trace is not None:
+            restore_trace.update(free_after=int(free_bytes), admission_end=time.monotonic())
         sample = ReservationSample(
             phase=phase,
             required_bytes=required,

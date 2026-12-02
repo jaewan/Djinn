@@ -20,6 +20,7 @@ from typing import Dict, Optional, Any
 from uuid import uuid4
 
 import torch
+from djinn.server.restore_diagnostics import diagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -672,6 +673,8 @@ class KVSessionManager:
             if charge is not None:
                 await await_uninterruptibly(charge.release())
             del old_kv, old_history
+            if diagnostics.mode != "off" or diagnostics.tracing:
+                diagnostics.resident_released(self, session_id, sess.gpu_id, resident_bytes)
             return resident_bytes + host_bytes
 
     async def start_cleanup(self) -> None:
@@ -1402,13 +1405,23 @@ class KVSessionManager:
 
     async def check_park_ticket(self, session_id: str, ticket: KVParkTicket) -> Optional[str]:
         """None if ticket names the live committed park; otherwise the stale reason."""
+        started = time.monotonic() if diagnostics.tracing else None
         async with self._session_operation(session_id):
+            if started is not None:
+                diagnostics.records.append(dict(event="ticket_check", ticket=ticket.as_dict(),
+                                                start=started, acquired=time.monotonic()))
             pool_state = await _pool_mapping_state(session_id)
             async with self._lock:
                 return _ticket_mismatch(self._sessions.get(session_id), ticket, pool_state)
 
     async def restore_kv_from_host(self, session_id: str, *, publication_guard=None,
                                    expected_ticket: Optional[KVParkTicket] = None) -> int:
+        if diagnostics.tracing:
+            with diagnostics.restore(session_id, expected_ticket) as trace:
+                return await self._restore(session_id, publication_guard, expected_ticket, trace)
+        return await self._restore(session_id, publication_guard, expected_ticket, None)
+
+    async def _restore(self, session_id, publication_guard, expected_ticket, trace):
         """Restore KV with one authoritative image throughout cancellation.
 
         The pool keeps its host mapping until the copy's completion fence and
@@ -1428,6 +1441,8 @@ class KVSessionManager:
         from djinn.server.transfer_chunks import run_with_guard_yields
 
         async with self._session_operation(session_id):
+            if trace is not None:
+                trace["session_acquired"] = time.monotonic()
             pool_state = (await _pool_mapping_state(session_id)
                           if expected_ticket is not None else None)
             async with self._lock:
@@ -1449,7 +1464,13 @@ class KVSessionManager:
                                        and sess._publication_lease is not None)
                     identity = self._publication_identity(sess, publication_guard)
             pool = get_swap_pool()
+            if trace is not None:
+                trace.update(guard_requested=time.monotonic(), device=sess.gpu_id,
+                             ticket=sess.park_ticket.as_dict() if sess.park_ticket else None)
             async with gpu_execution_guard(phase="kv_restore"):
+                if trace is not None:
+                    trace["guard_acquired"] = time.monotonic()
+                    diagnostics.sample(trace, "before_restore")
                 restore_bytes = pool.get_swapped_size_bytes(session_id)
                 if restore_bytes <= 0:
                     raise RuntimeError(
@@ -1469,12 +1490,14 @@ class KVSessionManager:
                 # future work will fit. A refusal leaves the session parked.
                 turn = getattr(controller, 'turn_workspace', None)
                 turn_cost = getattr(controller, 'turn_reservation', None)
+                trace_kwargs = {"restore_trace": trace} if trace is not None else {}
                 # A restore is admitted only with its next turn guaranteed
                 # (otherwise the restored session could not take that turn).
                 with controller.reservation(
                     phase="restore", required_bytes=0,
                     persistent_bytes=max(restore_bytes, device_bytes), device=sess.gpu_id,
                     session_id=session_id,
+                    **trace_kwargs,
                     **({'next_turn': turn_cost(session_id, context), 'require_next': True}
                        if callable(turn_cost) else
                        {'own_turn_workspace': turn(session_id, context)}),
@@ -1490,11 +1513,14 @@ class KVSessionManager:
                             restored = pool.restore_and_copy(
                                 session_id, sess.gpu_id, events, retain_mapping=True,
                                 restore_token=restore_token,
+                                **trace_kwargs,
                                 **({'chunk_hook': chunk_hook} if chunk_hook is not None else {}),
                             )
                             return restored
                         finally:
                             try:
+                                if trace is not None:
+                                    trace["fence_start"] = time.monotonic()
                                 if events:
                                     for event in events:
                                         event.synchronize()
@@ -1508,6 +1534,15 @@ class KVSessionManager:
                                 # keep its GPU allocations alive indefinitely.
                                 mark_gpu_completion_unknown(
                                     error, owners=(self, sess, pool, events, restored, restore_token))
+                            finally:
+                                if trace is not None:
+                                    trace["fence_end"] = time.monotonic()
+                                    timing = trace.pop("_copy_events", None)
+                                    if timing is not None:
+                                        try:
+                                            trace["device_copy_ms"] = timing[0].elapsed_time(timing[1])
+                                        except RuntimeError as exc:
+                                            trace["timing_error"] = str(exc)
 
                     try:
                         restored, cancellation = await run_with_guard_yields(restore_and_fence, kind='restore')
@@ -1555,6 +1590,8 @@ class KVSessionManager:
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
                                 committed = True
+                                if trace is not None:
+                                    trace.update(published=time.monotonic(), restored_bytes=size_bytes)
                         _note_admission(controller, 'note_session_resident', session_id, context,
                                         device=sess.gpu_id)
                         # Drop the last host owner outside metadata/lease locks.

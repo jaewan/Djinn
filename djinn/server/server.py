@@ -45,6 +45,7 @@ from .multi_tenant.kv_session_manager import (
 )
 from .memory_metrics import get_metrics
 from .diagnostics_server import DiagnosticsServer
+from .restore_diagnostics import diagnostics as restore_diagnostics
 from .architecture_registry import get_architecture_registry
 from .kv_cache_estimator import (
     build_transformer_kv_spec,
@@ -3642,6 +3643,7 @@ class DjinnServer:
             'epoch': current,
         }
     
+    @restore_diagnostics.foreground_request()
     async def _handle_signal_phase(self, request: Dict) -> Dict:
         """Handle semantic phase signal from client for proactive KV management."""
         try:
@@ -3986,6 +3988,9 @@ class DjinnServer:
         report['refusals'] = get_gpu_reservation_controller().refusal_log()[-60:]
         # Idle parks (G2) ride in this report so existing collectors keep them.
         report['idle_park'] = dict(getattr(self, '_idle_park_stats', None) or {})
+        if restore_diagnostics.tracing or restore_diagnostics.mode != "off":
+            report['kv_restore_diagnostics'] = dict(mode=restore_diagnostics.mode,
+                tracing=restore_diagnostics.tracing, records=list(restore_diagnostics.records))
         report['server_park_waits'] = dict(getattr(self, '_server_park_waits', None) or {})
         return report
 
@@ -8108,6 +8113,7 @@ class DjinnServer:
                     'SESSION_CLEANUP_FAILED', f'session finalization failed: {exc}')
         return result
     
+    @restore_diagnostics.foreground_request(forward=True)
     async def _handle_execute_model(self, request: Dict) -> Dict:
         """Handle model execution request - uses HybridExecutor (v2.3) with async execution."""
         if request_lifetime_v1_enabled():

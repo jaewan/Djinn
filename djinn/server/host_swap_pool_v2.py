@@ -1057,6 +1057,7 @@ class HostSwapPool:
         retain_mapping: bool = False,
         restore_token: Optional[Any] = None,
         chunk_hook=None,
+        restore_trace=None,
     ) -> Optional[Any]:
         """
         Restore KV cache from pinned host memory back to GPU.
@@ -1132,7 +1133,12 @@ class HostSwapPool:
             def move_tensors_to_gpu():
                 # Two passes: every destination is allocated before the first
                 # copy (and before any chunk yield), then the copies are issued.
+                if restore_trace is not None:
+                    restore_trace["allocation_start"] = time.monotonic()
                 gpu_data = _map_kv_tensors(source, allocate_on_gpu)
+                if restore_trace is not None:
+                    restore_trace.update(allocation_end=time.monotonic(), tensor_count=len(pairs),
+                                         prefix_layout=mapping.prefix_layout)
                 # Destinations are allocated on restore_stream but consumed on
                 # the compute stream(s) and the caller's stream: mark them used
                 # there, so a block freed by compute is not reused by a later
@@ -1148,6 +1154,12 @@ class HostSwapPool:
                     # it must not be allocated after other work was admitted.
                     chunk_hook.disable('staging_copy')
                 copy_2d = copy2d.copy_2d
+                timing = None
+                if restore_trace is not None:
+                    restore_trace["copy_submit_start"] = time.monotonic()
+                    if cuda_destinations:
+                        timing = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+                        timing[0].record()
                 for data, gpu_tensor in pairs:
                     if chunk_hook is not None:
                         chunk_hook.before_copy(data.numel() * data.element_size(), self.restore_stream)
@@ -1155,6 +1167,11 @@ class HostSwapPool:
                         if chunk_hook is not None and not gpu_tensor.is_contiguous():
                             chunk_hook.disable('runtime_fallback')
                         gpu_tensor.copy_(data, non_blocking=True)
+                if restore_trace is not None:
+                    if timing is not None:
+                        timing[1].record()
+                        restore_trace["_copy_events"] = timing
+                    restore_trace["copy_submit_end"] = time.monotonic()
                 return gpu_data
 
             restore_event = torch.cuda.Event() if torch.cuda.is_available() else None
