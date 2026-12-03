@@ -6017,6 +6017,7 @@ class DjinnServer:
     async def _execute_model_steps_inner(self, request, parked, public_id=None):
         opening = None
         opening_hit = False
+        private_opening = False
         executor_start = time.time()
         provisional_controller = provisional_step = None
         try:
@@ -6274,7 +6275,8 @@ class DjinnServer:
                         refusal, restored = restore_exc, False
                         _forget_frames(refusal)
                         while (_capacity_refusal(refusal)
-                               and await self._pressure_park(exclude_session=session_id, record=request)):
+                               and await self._pressure_park(exclude_session=session_id, record=request,
+                                                              demand=getattr(refusal, 'park_demand', None))):
                             try:
                                 bytes_restored = await kv_manager.restore_kv_from_host(
                                     session_id, publication_guard=session_publication_guard)
@@ -6504,7 +6506,7 @@ class DjinnServer:
             launch_state = {'started': False}
 
             async def _run_forward():
-                nonlocal completed_kv_state, provisional_controller, provisional_step, opening, opening_hit
+                nonlocal completed_kv_state, provisional_controller, provisional_step, opening, opening_hit, private_opening
                 launch_state['started'] = False
                 cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
                 if cohort is not None:
@@ -6587,7 +6589,7 @@ class DjinnServer:
                                                     fingerprint, gpu_index,
                                                     last_token_only=last_token_only,
                                                     read_only_probe=retained_probe)
-                        public_key = hit = None
+                        public_key = hit = private_turn = None
                         if (public_id is not None and type(executor) is HybridExecutor and last_token_only
                                 and kv_session is not None and kv_session.content_version == 0
                                 and not kv_session.had_authoritative_kv and plan.step_kv is not None
@@ -6598,7 +6600,11 @@ class DjinnServer:
                                 hit = self._public_prefix_index.residents.get(public_key)
                                 if hit is not None and not hit.owners:
                                     hit = None
-                                if not protect_opening(plan, hit, hit.size if hit else plan.step_kv.first):
+                                physical = os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1"
+                                if physical and hit is None:
+                                    private_turn = plan.reservation_kwargs.get("next_turn")
+                                if not protect_opening(plan, hit, hit.size if hit else plan.step_kv.first,
+                                                       physical=physical):
                                     public_key = hit = None
                         active_opening = getattr(kv_session, 'public_opening', None)
                         if active_opening is not None and not kv_probe and plan.step_kv is not None:
@@ -6635,9 +6641,17 @@ class DjinnServer:
                                 donor_bytes=parked.donor_bytes)
                         if step_trace is not None:
                             reservation_kwargs = dict(reservation_kwargs, restore_trace=step_trace)
+                        if public_key is not None and private_turn is not None:
+                            from .kv_placement_policy import admit_cold_opening
+                            reservation = admit_cold_opening(controller, reservation_kwargs, private_turn)
+                        else:
+                            reservation = controller.reservation(**reservation_kwargs)
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
-                                controller.reservation(**reservation_kwargs), \
+                                reservation as admission, \
                                 (parked.completion(executor.vmu.device) if parked is not None else nullcontext()):
+                            if admission is False:
+                                public_key = None
+                                private_opening = True
                             launch_state['started'] = True
                             if step_trace is not None:
                                 step_trace["executor_enter"] = time.monotonic()
@@ -6805,7 +6819,8 @@ class DjinnServer:
                     _forget_frames(rejection)
                     return ok
                 while (retriable(refusal)
-                       and await self._pressure_park(exclude_session=session_id, record=request)):
+                       and await self._pressure_park(exclude_session=session_id, record=request,
+                                                      demand=getattr(refusal.__cause__, 'park_demand', None))):
                     try:
                         execution_result, execution_metrics = await _run_forward()
                         if kv_probe:
@@ -6962,6 +6977,7 @@ class DjinnServer:
                 'duration_ms': getattr(execution_metrics, 'duration_ms', 0.0),
                 'executor_time_ms': executor_time,  # INSTRUMENTATION: Total executor time
                 **({'public_prefix_hit': opening_hit} if opening is not None else {}),
+                **({'public_prefix_private_fallback': True} if private_opening else {}),
                 # Sum of disjoint scheduler and forward-GPU admission waits.
                 # Excludes ingress, restore and response publication/transport.
                 'queue_latency_ms': queue_latency_ms,
@@ -7663,7 +7679,7 @@ class DjinnServer:
             return 'V1 activation directives support plain forwards and probes only'
         return None
 
-    async def _pressure_park(self, *, exclude_session, record=None):
+    async def _pressure_park(self, *, exclude_session, record=None, demand=None):
         """Park one idle resident session of another tenant to relieve memory pressure.
 
         design_pressure_park_20261201: least recently used first; only an
@@ -7733,7 +7749,13 @@ class DjinnServer:
                     continue
                 yield sid
             yield from recent
-        for sid in ordered():
+        if demand is not None:
+            from .kv_placement_policy import rank_victims
+            ranked = rank_victims(candidates, sessions, demand, time.monotonic() - min_idle)
+            victim_order = (sid for _, sid in ranked)
+        else:
+            victim_order = ordered()
+        for sid in victim_order:
             if sessions.get(sid) is None or not resident(sid, sessions[sid]):
                 continue          # the candidate list is a snapshot; re-check before acting
             if sid in waiters:
@@ -7766,6 +7788,8 @@ class DjinnServer:
                 continue
             stats['parks'] += 1
             stats['bytes'] += moved
+            released = int(placement.get('freed_device_bytes', moved))
+            stats['released_kv_bytes'] = stats.get('released_kv_bytes', 0) + released
             parked.append(sid)
             logger.info("Pressure park: %s (for %s)", sid[:12], str(exclude_session)[:12])
             return sid
@@ -7955,6 +7979,8 @@ class DjinnServer:
         stats = self.__dict__.setdefault('_idle_park_stats', {
             'passes': 0, 'scheduled': 0, 'parks': 0, 'bytes': 0, 'failed': 0,
             'unconfirmed': 0, 'no_victim': 0, 'errors': 0})
+        from .kv_placement_policy import recoverable_bytes
+        physical = os.environ.get('DJINN_KV_PHYSICAL_PLACEMENT') == '1'
         pending = self.__dict__.setdefault('_idle_parking', {})   # sid -> (park_id, bytes, started)
         min_idle = float(os.environ.get('DJINN_IDLE_PARK_MIN_IDLE_MS', '100')) / 1000.0
         backoff = self.__dict__.setdefault('_idle_park_backoff', {})     # sid -> retry-after time
@@ -8014,8 +8040,11 @@ class DjinnServer:
                         break
                     victim = None
                     earliest = None
-                    for last, sid in sorted((_last_session_activity(sess, clock_offset), sid)
-                                            for sid, sess in resident.items()):
+                    candidates = sorted((_last_session_activity(sess, clock_offset), sid)
+                                        for sid, sess in resident.items())
+                    if physical:
+                        candidates.sort(key=lambda item: recoverable_bytes(resident[item[1]]) == 0)
+                    for last, sid in candidates:
                         sess = resident[sid]
                         if (sid in tried or sid in pending or _client_ticket_outstanding(sess)
                                 or sid in (getattr(self, '_server_park_waiters', None) or {})
@@ -8029,9 +8058,9 @@ class DjinnServer:
                         if size <= 0:
                             continue
                         if last + min_idle > now:
-                            # LRU order: all later candidates are at least as recent.
-                            earliest = last + min_idle
-                            break
+                            wake = last + min_idle
+                            earliest = wake if earliest is None else min(earliest, wake)
+                            continue
                         victim = (sid, epoch, size)
                         break
                     if victim is None:
@@ -8069,14 +8098,18 @@ class DjinnServer:
                         stats['parks'] += 1
                         # This is the session's resident KV charge; the copy
                         # payload can exclude unused append capacity.
+                        if physical:
+                            receipt = getattr(resident[sid], 'last_park_release', None)
+                            size = receipt[1] if receipt and receipt[0] == park_id else 0
                         stats['bytes'] += size
                         parked_since += size
                     elif (result.get('status') == 'ok' and result.get('kv_action') == 'evicted'
                           and int(result.get('kv_bytes') or 0) > 0):
                         # A synchronous fallback stamped its origin at KV commit.
                         stats['parks'] += 1
-                        stats['bytes'] += int(result['kv_bytes'])
-                        parked_since += int(result['kv_bytes'])
+                        released = int(placement.get('freed_device_bytes', 0) if physical else result['kv_bytes'])
+                        stats['bytes'] += released
+                        parked_since += released
                     else:
                         stats['failed'] += 1
                         backoff[sid] = time.monotonic() + 5.0

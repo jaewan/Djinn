@@ -103,7 +103,22 @@ class PublicPrefixIndex:
             yield
 
 
-def protect_opening(plan, hit, prefix_bytes):
+@asynccontextmanager
+async def borrow_parked_opening(session):
+    """Pin this exact park's original immutable image while another resident owns it."""
+    ticket, reference = session.parked_opening
+    opening = reference() if ticket == session.park_ticket else None
+    if opening is None or not opening.owners:
+        yield None
+        return
+    opening.pending += 1
+    try:
+        yield opening
+    finally:
+        opening.pending -= 1
+
+
+def protect_opening(plan, hit, prefix_bytes, *, physical=False):
     """Keep enough growth for every resident to replace its shared prefix on the next append."""
     kw = plan.reservation_kwargs
     if not kw.get("require_next") or "next_turn" not in kw:
@@ -111,6 +126,15 @@ def protect_opening(plan, hit, prefix_bytes):
     transient,growth,kv_transient,tokens = kw["next_turn"]
     # Conservatively reserve the additional private image even if this owner
     # later proves to be the final owner. Actual CUDA free bytes drive admission.
+    if physical:
+        # A cold Llama opening has no incoming KV or writable append buffer.
+        # Its private forecast already includes the new contiguous allocation
+        # while the original prefix is live. Keeping the original after commit
+        # changes the allocation's lifetime, not the forward's physical peak.
+        # Only KV scratch may be reclassified; workspace is never discounted.
+        converted = min(prefix_bytes, kv_transient)
+        transient -= converted
+        kv_transient -= converted
     kw["next_turn"] = (transient,growth+prefix_bytes,kv_transient,tokens)
     if hit:
         kw.update(required_bytes=0,persistent_bytes=0,durable_bytes=0)

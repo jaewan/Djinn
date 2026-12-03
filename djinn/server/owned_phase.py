@@ -394,6 +394,13 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                           "KV placement did not reach the requested phase; completed placements remain authoritative",
                           phase=phase, session_id=sid, progress=progress)
         moved = progress.get("kv_bytes", 0)
+        if phase == "COMPUTE" and moved:
+            restored_session = getattr(kv, "_sessions", {}).get(sid)
+            source = getattr(restored_session, "last_restore_source", None)
+            if source:
+                progress["kv_restore_source"] = source
+                if source == "resident_public":
+                    progress["kv_transferred_bytes"] = 0
         target = "resident" if phase == "COMPUTE" else "swapped"
         if residency not in {"absent", target}:
             progress["kv_action"] = (

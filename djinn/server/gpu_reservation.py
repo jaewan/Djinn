@@ -783,12 +783,19 @@ class GpuReservationController:
                     self._refusal_log.append(refusal)
                 self._rejected += 1
                 self._interval_rejected += 1
-                raise GpuReservationRejected(
+                error = GpuReservationRejected(
                     phase=phase,
                     required_bytes=required_free,
                     free_bytes=int(free_bytes),
                     safety_margin_bytes=self.safety_margin_bytes,
                 )
+                if os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1":
+                    from .kv_placement_policy import ParkDemand
+                    error.park_demand = ParkDemand.snapshot(
+                        int(free_bytes) - self.safety_margin_bytes, required, persistent + durable,
+                        self._guaranteed, session_id, next_turn if require_next else None,
+                        need_after is not None, need_all is not None)
+                raise error
             self._admitted += 1
             self._interval_admitted += 1
             self._active += 1
