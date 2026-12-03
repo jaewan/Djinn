@@ -468,7 +468,8 @@ class HybridExecutor:
                                         compact_last_logits: bool = False,
                                         opening_timeline_path: Optional[str] = None,
                                         opening_handoff: bool = False,
-                                        borrowed_read: bool = False) -> Union[torch.Tensor, List]:
+                                        borrowed_read: bool = False,
+                                        preserve_patch_placement: bool = False) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -611,6 +612,7 @@ class HybridExecutor:
             # request that reuses this cached model.
             activation_session = ActivationSession(gpu_model, activation_directives,
                                                    capture_budget=capture_budget,
+                                                   preserve_patch_placement=preserve_patch_placement,
                                                    values=activation_values)
             head_length = None
             window = None

@@ -6475,6 +6475,9 @@ class DjinnServer:
             executor = get_hybrid_executor()
             layer_probe = False
             retained_probe = kv_probe and v1_hold is not None
+            from .activation_hooks import ordinary_patch_read_enabled
+            preserve_patch = (retained_probe and parked is None and type(executor) is HybridExecutor
+                              and ordinary_patch_read_enabled(request))
             if parked is not None:
                 from .probe_kv import HostProbeKV, prepare_probe_kv
                 cache = prepare_probe_kv(model, parked.pairs, _input_token_count(inputs),
@@ -6671,6 +6674,7 @@ class DjinnServer:
                                     return_lazy=False,
                                     execution_phase=execution_phase,
                                     **({'borrowed_read': True} if borrowed else {}),
+                                    **({'preserve_patch_placement': True} if preserve_patch else {}),
                                     **({'opening_handoff': True}
                                        if handoff_enabled and type(executor) is HybridExecutor and v1_hold is not None
                                        and not kv_probe and phase_alias in prefill_phases and step_context == 0

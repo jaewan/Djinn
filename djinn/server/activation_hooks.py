@@ -16,8 +16,9 @@ a handle, exactly as ``djinn.persist`` gives it one.
 
 Ownership follows the store's existing rules: a capture writes under the session
 named in the directive and a patch borrows under it, so the store refuses a
-directive that names another tenant's state, and a parked activation is restored
-on the worker rather than at the client.
+directive that names another tenant's state. A worker normally restores a parked
+activation. DJINN_TRANSIENT_PATCH_READ=1 lets an ordinary exact-version probe
+stage its host donor for the hook while preserving the stored placement.
 
 V1 directives can fence a stored name with an integer ``expected_version``.
 Creating a bank requires -1 on every destination and publishes version 0 for
@@ -35,7 +36,7 @@ Deliberate limits:
   expressible here.
 - Capturing and patching the same module in one pass is refused rather than
   given an invented precedence.
-- A patch requires exact dtype and device agreement with the live activation.
+- A patch executes with the live activation's exact dtype and device.
   Casting silently would make a precision change look like a modelling result.
 """
 
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import threading
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -72,6 +74,18 @@ _ACTIVE_HOOKS_LOCK = threading.Lock()
 # The key under which the client's directives ride inside the executor's input
 # dict, mirroring the existing ``_generation_params`` convention.
 DIRECTIVES_INPUT_KEY = "_activation_directives"
+
+
+def ordinary_patch_read_enabled(request):
+    """Called after V1 validates the ordinary read-only KV probe and its owner."""
+    if os.environ.get("DJINN_TRANSIENT_PATCH_READ") != "1":
+        return False
+    directives = request.get(DIRECTIVES_INPUT_KEY) or {}
+    patches = directives.get("patch") or []
+    return (bool(patches) and not directives.get("capture")
+            and "_patch_grid" not in request
+            and "parked_probe" not in (request.get("_stage_options") or {})
+            and all("expected_version" in item and "value" not in item for item in patches))
 
 
 class ActivationDirectiveError(ValueError):
@@ -177,6 +191,7 @@ class ActivationSession:
         store: Any = None,
         values: Optional[Dict[str, torch.Tensor]] = None,
         capture_budget: int = 0,
+        preserve_patch_placement: bool = False,
     ) -> None:
         self._model = model
         self._directives = directives or {}
@@ -196,6 +211,7 @@ class ActivationSession:
         # growth; captures within it are checked physically only, anything
         # beyond it is admitted in full at its site.
         self._capture_budget = max(0, int(capture_budget))
+        self._preserve_patch_placement = preserve_patch_placement
         self._pending_conditional_modules = set()
 
     @property
@@ -475,6 +491,18 @@ class ActivationSession:
             if snapshot is not None:
                 yield snapshot.to(store.device, non_blocking=True)
                 return
+            if self._preserve_patch_placement:
+                from .completion_safe_launch import quarantine_if_completion_unknown
+                pins = contextlib.ExitStack()
+                try:
+                    handles = pins.enter_context(store.borrow_many_for_execution(
+                        session_id=session_id, expected_versions={state_id: expected_version},
+                        preserve_placement=True))
+                    yield handles[state_id]
+                finally:
+                    if not quarantine_if_completion_unknown(pins):
+                        pins.close()
+                return
             with store.borrow_many_for_execution(session_id=session_id,
                                                  expected_versions={state_id: expected_version}) as handles:
                 yield handles[state_id]
@@ -524,7 +552,10 @@ class ActivationSession:
                         f"activation is {activation.dtype}; casting would disguise a "
                         "precision change as a modelling result"
                     )
-                if source.device != activation.device:
+                stage_host = (self._preserve_patch_placement and source.device.type == "cpu"
+                              and activation.device.type == "cuda" and value_name is None
+                              and "expected_version" in directive)
+                if source.device != activation.device and not stage_host:
                     raise ActivationDirectiveError(
                         f"patch source for {module_path} is on {source.device} but the "
                         f"activation is on {activation.device}"
@@ -559,18 +590,21 @@ class ActivationSession:
                 indexed_source = positions is not None and source.shape[-2] != len(positions)
                 extra_slice_bytes = (source.shape[0] * len(positions) * source.shape[-1]
                                      * source.element_size() if indexed_source else 0)
-                with device_allocation_preflight(
-                    activation.device,
-                    activation.numel() * activation.element_size() + extra_slice_bytes,
-                    phase="activation_patch",
-                ):
+                scratch_bytes = activation.nbytes + extra_slice_bytes + (source.nbytes if stage_host else 0)
+                with device_allocation_preflight(activation.device, scratch_bytes, phase="activation_patch"), \
+                        (_staged_patch(source, activation) if stage_host
+                         else contextlib.nullcontext((source, None))) as (source, owners):
                     # Out-of-place so no earlier observer's tensor is modified.
                     patched = activation.clone(memory_format=torch.contiguous_format)
+                    if owners is not None:
+                        owners.append(patched)
                     if positions is None:
                         patched.copy_(source)
                         replaced = list(range(activation.shape[-2]))
                     else:
                         slice_source = source[:, positions, :] if indexed_source else source
+                        if owners is not None and indexed_source:
+                            owners.append(slice_source)
                         patched[:, positions, :] = slice_source
                         replaced = positions
                 if "expected_version" in directive:
@@ -604,6 +638,24 @@ class ActivationSession:
                 for key in self._claimed:
                     _ACTIVE_HOOKS.pop(key, None)
             self._claimed.clear()
+
+
+@contextlib.contextmanager
+def _staged_patch(host, activation):
+    """Keep the pinned borrow and every overlapping allocation through this stream's last use."""
+    from .completion_safe_launch import assert_gpu_completion_known, mark_gpu_completion_unknown
+    assert_gpu_completion_known()
+    stream = torch.cuda.current_stream(activation.device)
+    staged = torch.empty_like(host, device=activation.device, memory_format=torch.contiguous_format)
+    owners = [host, activation, staged]
+    try:
+        staged.copy_(host, non_blocking=True)
+        yield staged, owners
+    finally:
+        try:
+            stream.synchronize()
+        except BaseException as error:
+            mark_gpu_completion_unknown(error, owners=owners)
 
 
 def _state_exists(store: Any, state_id: str, session_id: str) -> bool:
