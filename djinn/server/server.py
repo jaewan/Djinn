@@ -6744,16 +6744,16 @@ class DjinnServer:
                                        and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
                                        else {}),
                                 )
-                        if split_forward is not None:
-                            if not getattr(measured, "success", False):
-                                raise StatePublicationConflict("split forward did not complete")
-                            if split_forward.layer != len(split_forward.base):
-                                raise StatePublicationConflict("split forward visited an incomplete layer set")
-                            result["past_key_values"] = None if kv_probe else split_forward.seal()
-                            if step_trace is not None:
-                                step_trace.update(split_kv=True, split_scratch_bytes=step_kv.transient,
-                                                  split_suffix_bytes=step_kv.persistent,
-                                                  measured_peak_mb=measured.memory_peak_mb)
+                            if split_forward is not None:
+                                if not getattr(measured, "success", False):
+                                    raise StatePublicationConflict("split forward did not complete")
+                                if split_forward.layer != len(split_forward.base):
+                                    raise StatePublicationConflict("split forward visited an incomplete layer set")
+                                result["past_key_values"] = None if kv_probe else split_forward.seal()
+                                if step_trace is not None:
+                                    step_trace.update(split_kv=True, split_scratch_bytes=step_kv.transient,
+                                                      split_suffix_bytes=step_kv.persistent,
+                                                      measured_peak_mb=measured.memory_peak_mb)
                         if step_trace is not None:
                             step_trace.update(executor_return=time.monotonic(),
                                               device_complete=getattr(measured, '_device_complete_at', None),
