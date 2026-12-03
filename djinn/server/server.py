@@ -6276,7 +6276,8 @@ class DjinnServer:
                         _forget_frames(refusal)
                         while (_capacity_refusal(refusal)
                                and await self._pressure_park(exclude_session=session_id, record=request,
-                                                              demand=getattr(refusal, 'park_demand', None))):
+                                                              **({'demand': refusal.park_demand}
+                                                                 if hasattr(refusal, 'park_demand') else {}))):
                             try:
                                 bytes_restored = await kv_manager.restore_kv_from_host(
                                     session_id, publication_guard=session_publication_guard)
@@ -6820,7 +6821,8 @@ class DjinnServer:
                     return ok
                 while (retriable(refusal)
                        and await self._pressure_park(exclude_session=session_id, record=request,
-                                                      demand=getattr(refusal.__cause__, 'park_demand', None))):
+                                                      **({'demand': refusal.__cause__.park_demand}
+                                                         if hasattr(refusal.__cause__, 'park_demand') else {}))):
                     try:
                         execution_result, execution_metrics = await _run_forward()
                         if kv_probe:
