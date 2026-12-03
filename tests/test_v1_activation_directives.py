@@ -17,7 +17,7 @@ def _server(monkeypatch, enabled):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     server = object.__new__(DjinnServer)
-    server._deployment_profile = configured_profile(env)
+    server._deployment_profile = configured_profile()
     return server
 
 
