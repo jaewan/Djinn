@@ -2,11 +2,13 @@
 
 import asyncio
 from contextlib import ExitStack, contextmanager
+import hashlib
+import json
 import time
 
 import torch
 
-from djinn.core.patch_grid_contract import MAX_RESPONSE_BYTES, SCHEMA, validate_grid
+from djinn.core.patch_grid_contract import MAX_RESPONSE_BYTES, SCHEMA, cut_name, donor_name, validate_grid
 from djinn.backend.runtime.host_memory import get_host_memory_budget, HostMemoryRejected
 from .gpu_reservation import device_allocation_preflight, get_gpu_reservation_controller, GpuReservationRejected
 from .gpu_serialization import gpu_execution_guard
@@ -21,6 +23,8 @@ from .persistent_state_store import (
 # The unit of GPU scheduling is one independent intervention. A test-only
 # whole-request control changes this constant without changing the wire API.
 _BRANCHES_PER_TURN = 1
+# The matched two-pass experimental control changes only this switch.
+_FUSE_MATCHING_INPUTS = True
 
 
 def validate_call(request):
@@ -47,15 +51,15 @@ def validate_call(request):
     ):
         raise ValueError("patch grid requires a plain generic session request")
     inputs = request.get("inputs", {})
-    ids = inputs.get("input_ids")
-    if (
-        set(inputs) != {"input_ids"}
-        or not torch.is_tensor(ids)
+    keys = {"input_ids", "source_ids"} if spec["op"] == "prepare" else {"input_ids"}
+    if set(inputs) != keys or any(
+        not torch.is_tensor(ids)
         or ids.device.type != "cpu"
         or ids.dtype != torch.long
         or ids.ndim != 2
         or ids.shape[0] != 1
         or not 1 <= ids.shape[1] <= 1024
+        for ids in inputs.values()
     ):
         raise ValueError("expected one unpadded int64 CPU input_ids sequence of at most 1024 positions")
     directives = request.get("_activation_directives")
@@ -154,8 +158,8 @@ def _layout(model, ids, branches, output):
 
 
 @torch.inference_mode()
-def _capture_recipient(model, ids, targets):
-    cuts, context = {}, {}
+def _capture_recipient(model, ids, targets, *, cut_buffers=None):
+    cuts, context = {} if cut_buffers is None else cut_buffers, {}
     with ExitStack() as hooks:
         for i, block in enumerate(model.transformer.h):
             if i > min(targets):
@@ -167,11 +171,131 @@ def _capture_recipient(model, ids, targets):
             if i in targets:
 
                 def save_cut(module, args, result, index=i):
-                    cuts[index] = result[0].clone()
+                    if cut_buffers is None:
+                        cuts[index] = result[0].clone()
+                    else:
+                        cuts[index].copy_(result[0])
 
                 hooks.callback(block.register_forward_hook(save_cut).remove)
         model.transformer(input_ids=ids, use_cache=False)
     return cuts, context
+
+
+def _origin(fingerprint, placement, numerics, ids, key, layers, output_attentions):
+    fields = [SCHEMA, fingerprint, placement, numerics, key, layers, bool(output_attentions)]
+    signature = hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode())
+    signature.update(ids.contiguous().numpy().tobytes())
+    return signature.hexdigest()
+
+
+def _plain_context(model, first_layer):
+    kwargs = {"use_cache": False, "output_attentions": bool(model.config.output_attentions)}
+    return dict.fromkeys(range(first_layer + 1, len(model.transformer.h)), ((), kwargs))
+
+
+@torch.inference_mode()
+def _joint_captures(model, device, source, target, spec):
+    layers, position = spec["targets"], spec["position"] % source.shape[1]
+    packed = torch.empty((len(layers), target.shape[1], model.config.n_embd), device=device, dtype=torch.float32)
+    buffers = {layer: packed[i : i + 1] for i, layer in enumerate(layers)}
+    donors = {}
+    fused = _FUSE_MATCHING_INPUTS and torch.equal(source, target)
+    with ExitStack() as hooks:
+        for layer in spec["sources"]:
+
+            def save_donor(module, args, result, index=layer):
+                donors[index] = result[0][:, position : position + 1].clone()
+
+            hooks.callback(model.transformer.h[layer].register_forward_hook(save_donor).remove)
+        if fused:
+            _, context = _capture_recipient(model, target.to(device), layers, cut_buffers=buffers)
+        else:
+            model.transformer(input_ids=source.to(device), use_cache=False)
+    if not fused:
+        _, context = _capture_recipient(model, target.to(device), layers, cut_buffers=buffers)
+    # Only reconstruct default scalar block arguments on a later call. Refuse
+    # any actual mask, past, or other dependency that would need retained storage.
+    plain = _plain_context(model, min(layers))
+    for layer, (args, kwargs) in context.items():
+        if args or {k: v for k, v in kwargs.items() if v is not None} != plain[layer][1]:
+            raise ValueError("unqualified block arguments in prepared recipient")
+    return donors, packed, 1 if fused else 2
+
+
+async def _prepare(request):
+    from .model_cache_v23 import get_model_cache_v23
+
+    spec, hold, fingerprint = request["_patch_grid"], request["_v1_hold"], request["fingerprint"]
+    source, target = (request["inputs"][k] for k in ("source_ids", "input_ids"))
+    owner, key = hold.lease.session_id, spec["key"]
+    cache, store = get_model_cache_v23(), get_persistent_state_store()
+    started = time.monotonic_ns()
+    async with gpu_execution_guard(phase="patch_grid", deadline=hold.deadline_monotonic):
+        hold.check()
+        model = cache.get_model(fingerprint)
+        with cache.placement_lease(fingerprint, expected_model=model) as lease, store.request_scope(hold):
+            device, _, _ = _layout(model, target, [(None, 0, t) for t in spec["targets"]], "display")
+            if (
+                max(spec["sources"]) >= len(model.transformer.h)
+                or source.shape[1] > model.config.n_positions
+                or source.min().item() < 0
+                or source.max().item() >= model.config.vocab_size
+                or not -source.shape[1] <= spec["position"] < source.shape[1]
+            ):
+                raise ValueError("source token, length, layer or donor position outside the registered model")
+            placement, numerics = lease.identity, _numerics(device)
+            origin = _origin(
+                fingerprint, placement, numerics, target, key, spec["targets"], model.config.output_attentions
+            )
+            cut_id = cut_name(key)
+            names = [donor_name(key, layer) for layer in spec["sources"]] + [cut_id]
+            store.check_activation_versions(owner, [(name, -1) for name in names])
+            row_bytes = 4 * model.config.n_embd
+            cut_bytes = row_bytes * target.shape[1] * len(spec["targets"])
+            state_bytes = cut_bytes + row_bytes * len(spec["sources"])
+            workspace = get_gpu_reservation_controller().workspace_estimate(
+                "unknown", max(source.shape[1], target.shape[1]), 0
+            )
+            # Stage one bank while the store makes its independently owned copy.
+            with device_allocation_preflight(
+                device, workspace + state_bytes, phase="grid_joint_prepare", persistent_bytes=state_bytes
+            ):
+                clean_start = time.monotonic_ns()
+                with _completed(device, (model, source, target)):
+                    donors, cuts, passes = _joint_captures(model, device, source, target, spec)
+                clean_ms = (time.monotonic_ns() - clean_start) / 1e6
+                captures = [(donor_name(key, layer), None, donors[layer], True) for layer in spec["sources"]]
+                captures.append((cut_id, None, cuts, True))
+                hold.check()
+                store.create_capture_bank(owner, captures, origins={cut_id: origin})
+    report = dict(
+        schema=SCHEMA,
+        output="prepared",
+        key=key,
+        origin=origin,
+        version=0,
+        placement=placement,
+        numerics=numerics,
+        hidden_size=model.config.n_embd,
+        clean_forwards=passes,
+        clean_block_calls=passes * len(model.transformer.h),
+        cut_bytes=cut_bytes,
+        donor_bytes=state_bytes - cut_bytes,
+        clean_ms=clean_ms,
+        prepare_ms=(time.monotonic_ns() - started) / 1e6,
+    )
+    return dict(status="success", result=None, metrics={"patch_grid": report})
+
+
+async def _discard(request):
+    spec, hold = request["_patch_grid"], request["_v1_hold"]
+    store = get_persistent_state_store()
+    async with gpu_execution_guard(phase="patch_grid", deadline=hold.deadline_monotonic):
+        with store.request_scope(hold):
+            store.release(
+                state_id=cut_name(spec["key"]), session_id=hold.lease.session_id, expected_origin=spec["origin"]
+            )
+    return dict(status="success", result=None, metrics={"patch_grid": dict(schema=SCHEMA, output="discarded")})
 
 
 @torch.inference_mode()
@@ -233,23 +357,56 @@ async def _evaluate_charged(request, temporary):
             request["_compact_host_output"] = host_output
             versions = {name: version for name, version, _ in branches}
             context_bytes = 4 * model.config.n_embd * (len(targets) * ids.shape[1] + len(versions))
+            prepared = spec.get("prepared")
+            donor_names = tuple(versions)
+            binding = {}
+            if prepared is not None:
+                cut_id = cut_name(prepared["key"])
+                versions[cut_id] = 0
+                binding["expected_origins"] = {
+                    cut_id: _origin(
+                        fingerprint,
+                        placement,
+                        numerics,
+                        ids,
+                        prepared["key"],
+                        prepared["targets"],
+                        model.config.output_attentions,
+                    )
+                }
             workspace = get_gpu_reservation_controller().workspace_estimate("unknown", ids.shape[1], 0)
             with device_allocation_preflight(device, workspace, phase="grid_prepare", persistent_bytes=context_bytes):
                 with (
                     store.request_scope(hold),
                     store.borrow_many_for_execution(
-                        session_id=owner, expected_versions=versions, preserve_placement=True
+                        session_id=owner, expected_versions=versions, preserve_placement=True, **binding
                     ) as borrowed,
                 ):
                     with _completed(device, (model, ids, borrowed, host_output)), torch.inference_mode():
                         if any(
-                            v.shape != (1, 1, model.config.n_embd) or v.dtype != torch.float32
-                            for v in borrowed.values()
+                            borrowed[k].shape != (1, 1, model.config.n_embd) or borrowed[k].dtype != torch.float32
+                            for k in donor_names
                         ):
                             raise ValueError("grid donor must be one FP32 residual row of the target width")
                         # Independent snapshots allow a concurrent recapture between branches.
-                        donors = {k: v.to(device=device, copy=True) for k, v in borrowed.items()}
-                        cuts, context = _capture_recipient(model, ids.to(device), targets)
+                        donors = {k: borrowed[k].to(device=device, copy=True) for k in donor_names}
+                        if prepared is None:
+                            cuts, context = _capture_recipient(model, ids.to(device), targets)
+                        else:
+                            bank, layers = borrowed[cut_id], prepared["targets"]
+                            if bank.dtype != torch.float32 or bank.shape != (
+                                len(layers),
+                                ids.shape[1],
+                                model.config.n_embd,
+                            ):
+                                raise ValueError("prepared recipient cut shape or dtype changed")
+                            cuts = {
+                                t: bank[i : i + 1].to(device=device, copy=True)
+                                for i, t in enumerate(layers)
+                                if t in targets
+                            }
+                            del bank
+                            context = _plain_context(model, min(targets))
     del borrowed
     if output == "rows":
         result = torch.empty((len(branches), model.config.vocab_size), dtype=torch.float32, device="cpu")
@@ -260,7 +417,7 @@ async def _evaluate_charged(request, temporary):
         }
     else:
         result = None
-    block_calls = len(model.transformer.h)
+    block_calls = 0 if prepared is not None else len(model.transformer.h)
     branch_start = time.monotonic_ns()
     for offset in range(0, len(branches), _BRANCHES_PER_TURN):
         async with gpu_execution_guard(**guard):
@@ -293,6 +450,7 @@ async def _evaluate_charged(request, temporary):
         placement=placement,
         numerics=numerics,
         target_block_calls=block_calls,
+        prepared_recipient=prepared is not None,
         prepare_start_ns=start,
         branches_start_ns=branch_start,
         finish_ns=time.monotonic_ns(),
@@ -317,6 +475,10 @@ async def execute_grid(server, request):
             response["metrics"]["patch_grid"] = dict(schema=SCHEMA, output="ack")
         return response
     try:
+        if spec["op"] == "prepare":
+            return await _prepare(request)
+        if spec["op"] == "discard":
+            return await _discard(request)
         return await _evaluate(request)
     except StateVersionConflict as exc:
         return server._v1_error(

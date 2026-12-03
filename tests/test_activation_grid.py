@@ -1,7 +1,7 @@
 """Exact branch replay, grid admission and version snapshots on the normal V1 contract."""
 
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -174,3 +174,107 @@ async def test_snapshot_is_stable_after_other_work_and_stale_read_fails(monkeypa
         await task
     assert not lock.locked() and "_compact_host_output" not in req
     assert budget.snapshot()["pending_bytes"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_source,force_two", [(True, False), (True, True), (False, False)])
+async def test_joint_bank_is_exact_private_and_releasable(monkeypatch, same_source, force_two):
+    from djinn.core.patch_grid_contract import cut_name, donor_name
+    from djinn.server import model_cache_v23
+    from djinn.server.persistent_state_store import PersistentStateStore, StateVersionConflict, StateOwnershipViolation
+
+    model = make_model()
+    store = PersistentStateStore(device="cpu")
+    owner = "alice"
+    key = "a" * 32
+    hold = SimpleNamespace(check=lambda: None, deadline_monotonic=1e20, lease=SimpleNamespace(session_id=owner))
+    placement = dict(incarnation=1)
+
+    @contextmanager
+    def borrow_model(fingerprint, expected=None, expected_model=None):
+        assert fingerprint == "f" and expected_model is model
+        if expected is not None and expected != placement:
+            raise ValueError("stale placement")
+        yield SimpleNamespace(identity=placement)
+
+    monkeypatch.setattr(
+        model_cache_v23,
+        "get_model_cache_v23",
+        lambda: SimpleNamespace(get_model=lambda _: model, placement_lease=borrow_model),
+    )
+    monkeypatch.setattr(patch_grid, "get_persistent_state_store", lambda: store)
+    monkeypatch.setattr(store, "request_scope", lambda _: nullcontext())
+    monkeypatch.setattr(patch_grid, "_FUSE_MATCHING_INPUTS", not force_two)
+    lock = asyncio.Lock()
+    monkeypatch.setattr(patch_grid, "gpu_execution_guard", lambda **kwargs: lock)
+    ids = torch.tensor([[4, 1, 5, 9]])
+    source = ids.clone() if same_source else torch.tensor([[2, 1, 0]])
+    prep = dict(schema=SCHEMA, op="prepare", key=key, sources=[0, 1], targets=[0, 2], position=-2)
+    req = dict(
+        _patch_grid=prep,
+        _v1_hold=hold,
+        inputs=dict(input_ids=ids, source_ids=source),
+        fingerprint="f",
+        _execution_phase="generic",
+    )
+    patch_grid.validate_call(req)
+    calls = []
+    original = model.transformer.forward
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model.transformer, "forward", counted)
+    report = (await patch_grid._prepare(req))["metrics"]["patch_grid"]
+    expected_passes = 1 if same_source and not force_two else 2
+    assert len(calls) == report["clean_forwards"] == expected_passes
+    assert report["cut_bytes"] == 2 * ids.shape[1] * model.config.n_embd * 4
+    assert len(store._entries) == 3
+    with pytest.raises(StateVersionConflict):
+        await patch_grid._prepare(req)
+    assert len(calls) == expected_passes
+    # Re-read real source activations independently of the combined capture.
+    with torch.inference_mode():
+        reference_donors = {}
+        with ExitStack() as hooks:
+            for i in (0, 1):
+
+                def capture(module, args, out, layer=i):
+                    reference_donors[layer] = out[0][:, -2:-1].clone()
+
+                hooks.callback(model.transformer.h[i].register_forward_hook(capture).remove)
+            model(source)
+    branches = [[donor_name(key, 1), 0, 2], [donor_name(key, 0), 0, 0], [donor_name(key, 1), 0, 2]]
+    fixed = dict(
+        spec(branches), prepared=dict(key=key, targets=[0, 2]), placement=placement, numerics=report["numerics"]
+    )
+    read = dict(req, inputs=dict(input_ids=ids), _patch_grid=fixed)
+    patch_grid.validate_call(read)
+    before = len(calls)
+    got = await patch_grid._evaluate(read)
+    assert len(calls) == before and got["metrics"]["patch_grid"]["prepared_recipient"]
+    assert torch.equal(
+        got["result"],
+        torch.stack([oracle(model, ids, reference_donors[s], t)[0, -1] for s, t in [(1, 2), (0, 0), (1, 2)]]),
+    )
+    read.pop("_compact_host_output").release()
+    with pytest.raises(ValueError, match="derivation"):
+        await patch_grid._evaluate(dict(read, inputs=dict(input_ids=ids.flip(1))))
+    foreign_hold = SimpleNamespace(check=lambda: None, deadline_monotonic=1e20, lease=SimpleNamespace(session_id="bob"))
+    with pytest.raises(StateOwnershipViolation):
+        await patch_grid._evaluate(dict(read, _v1_hold=foreign_hold))
+    with pytest.raises(ValueError, match="stale placement"):
+        await patch_grid._evaluate(dict(read, _patch_grid=dict(fixed, placement=dict(incarnation=4))))
+    discard = dict(read, _patch_grid=dict(schema=SCHEMA, op="discard", key=key, origin=report["origin"]))
+    await patch_grid._discard(discard)
+    await patch_grid._discard(discard)
+    assert cut_name(key) not in store._entries and len(store._entries) == 2
+    # Recycling a cut name at version zero via the generic state API must not
+    # turn an unrelated tensor into a certified clean recipient.
+    store.persist(state_id=cut_name(key), session_id=owner, tensor=torch.zeros((2, 4, model.config.n_embd)))
+    with pytest.raises(ValueError, match="derivation"):
+        await patch_grid._evaluate(read)
+    with pytest.raises(ValueError, match="derivation"):
+        await patch_grid._discard(discard)
+    assert store.release_session(owner) == 3

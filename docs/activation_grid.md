@@ -22,3 +22,21 @@ djinn.close_session(session_id, epoch=0)
 Supply unpadded CPU `torch.int64` token IDs of shape `[1, sequence]`. Inputs, donor IDs and their observed versions are fixed when the plan is constructed. A successful execution also binds subsequent inspections to the registered placement and numerical settings. A concurrent revision can finish while a running grid holds its private snapshot. A later read of a superseded named version raises an error. To revise, call `capture_grid_donors(..., [layer], position=position, replace=old_handle)` and construct a plan with the returned handle. Create a distinct donor name when the application needs to keep both versions available.
 
 The qualified recipient is resident Hugging Face GPT-2 with Transformers 4.44.2, FP32 SDPA, unmodified evaluation modules, highest FP32 matmul precision and a single unpadded sequence. A branch replaces the residual output of a named block at the final token. The vocabulary head uses the full sequence shape. The display returns one int32 token and one FP32 probability per branch, using worker-host CPU softmax. A full inspection recomputes its branch and incurs the full output transfer. Request-local cuts and donor snapshots expire at completion. The worker bounds output size and accounts CPU readouts against its shared host budget. Each GPU turn obtains the same execution guard as ordinary model traffic.
+
+### Joint preparation
+
+When the source, recipient and intervention pairs are already known, prepare them in one request. The named worker advertises `joint_prepare` in its `patch_grid` capability. Equal input tokens on the registered model share one clean forward. Different input tokens use two. Returned donors are ordinary versioned session handles.
+
+```python
+with djinn.session(session_id=session_id, epoch=0, phase="generic"):
+    donors, plan = djinn.prepare_activation_grid(
+        model, source_ids, target_ids, [(0, 2), (3, 2), (7, 5)], position=-1
+    )
+    heatmap = plan.run()
+    detail = plan.inspect(1)
+    plan.release_preparation()
+    rebuilt_detail = plan.inspect(1)
+djinn.close_session(session_id, epoch=0)
+```
+
+Joint preparation charges the session for one private FP32 recipient residual per distinct target layer and one row per source layer. `plan.preparation_metrics` reports both byte counts and the number of clean forwards. Display and later inspections snapshot only the required layers and donor versions. The worker binds the cuts to the exact recipient tokens, layer list, model placement and numerical settings. Release is idempotent, retains the donors and lets later calls rebuild the recipient. Session close or expiry releases the entire bank. The preparation belongs to this live worker. A detached or imported cut without its original derivation is refused.

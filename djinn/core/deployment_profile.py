@@ -134,7 +134,7 @@ class DeploymentProfile:
                     from .patch_grid_contract import SCHEMA, MAX_BRANCHES
                     result['patch_grid'] = dict(schema=SCHEMA, max_branches=MAX_BRANCHES,
                         adapter='resident_gpt2_4.44.2_fp32_sdpa', position='last',
-                        outputs=['display', 'rows', 'full'], donor_versions='required')
+                        outputs=['display', 'rows', 'full'], donor_versions='required', joint_prepare=True)
                 configured = self.configuration[_PROFILE_ENV.index('DJINN_MODEL_STEP_REQUIRED')]
                 result["model_step"] = dict(
                     schema="djinn.model-step/1", scope="single_live_worker",

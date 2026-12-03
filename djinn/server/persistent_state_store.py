@@ -114,6 +114,9 @@ class StateEntry:
     # Internal externally-owned placement may reserve before a copy finishes.
     # Keep that charge with the entry even if the copy's completion is unknown.
     placement_host_reserved_bytes: Optional[int] = field(default=None, repr=False, compare=False)
+    # Worker-only derivation identity. A new generic entry cannot impersonate
+    # a prepared result by recreating its former name and version zero.
+    capture_origin: Optional[str] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.borrow_condition = threading.Condition(self.lock)
@@ -369,7 +372,7 @@ class PersistentStateStore:
                     raise StateOwnershipViolation("activation belongs to a different session incarnation")
                 self._check_capture_version(state_id, expected, entry.version if entry else -1)
 
-    def create_capture_bank(self, session_id, captures):
+    def create_capture_bank(self, session_id, captures, *, origins=None):
         """Install a bank of previously absent names under one lease publication guard."""
         from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
         from .gpu_reservation import persistent_growth_admitted
@@ -385,6 +388,7 @@ class PersistentStateStore:
                 state_id=state_id, session_id=session_id, name=name,
                 device_tensor=resident, host_tensor=None, residency=Residency.RESIDENT,
                 nbytes_value=_tensor_nbytes(resident), publication_lease=lease, publication_epoch=epoch,
+                capture_origin=origins.get(state_id) if origins else None,
             )
         registered = []
         with self._state_publication_guard(session_id, epoch, lease), self._lock:
@@ -734,6 +738,7 @@ class PersistentStateStore:
         session_id: str,
         expected_versions: Dict[str, int],
         preserve_placement: bool = False,
+        expected_origins: Optional[Dict[str, str]] = None,
     ) -> Iterator[Dict[str, torch.Tensor]]:
         """Pin one version-consistent multi-state snapshot for computation.
 
@@ -746,6 +751,8 @@ class PersistentStateStore:
         """
         if not expected_versions:
             raise ValueError("a state snapshot requires at least one state")
+        if expected_origins and not expected_origins.keys() <= expected_versions.keys():
+            raise ValueError("derivation checks require a versioned state")
         self._ensure_not_exporting(session_id)
         self._require_live_session(session_id)
         ordered_ids = sorted(expected_versions)
@@ -760,6 +767,9 @@ class PersistentStateStore:
                     raise StateNotFound("state changed while capturing execution snapshot")
             for entry in entries:
                 expected = expected_versions[entry.state_id]
+                if (expected_origins and entry.state_id in expected_origins
+                        and entry.capture_origin != expected_origins[entry.state_id]):
+                    raise ValueError("prepared state does not match its derivation")
                 if isinstance(expected, bool) or not isinstance(expected, int):
                     raise TypeError(
                         f"expected version for {entry.state_id} must be an integer"
@@ -1282,7 +1292,7 @@ class PersistentStateStore:
                     total += int(entry.nbytes)
         return total
 
-    def release(self, *, state_id: str, session_id: str) -> bool:
+    def release(self, *, state_id: str, session_id: str, expected_origin: Optional[str] = None) -> bool:
         """Destroy the owner's state.  Absent is idempotent; foreign is refused."""
         from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
         from .completion_safe_launch import assert_gpu_completion_known
@@ -1299,6 +1309,8 @@ class PersistentStateStore:
             raise StateOwnershipViolation(f"state {state_id} belongs to another session")
 
         with entry.lock:
+            if expected_origin is not None and entry.capture_origin != expected_origin:
+                raise ValueError("prepared state does not match its derivation")
             self._drain_borrows_locked(entry)
             # Cleanup also uses this path after ACTIVE -> DEAD. Hold identity
             # without requiring a live lease, and retire its reference before

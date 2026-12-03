@@ -4,7 +4,7 @@ import uuid
 
 import torch
 
-from ...core.patch_grid_contract import SCHEMA, validate_grid
+from ...core.patch_grid_contract import MAX_BRANCHES, SCHEMA, donor_name, validate_grid
 from ...core.persistent_state import (
     PersistentTensor,
     adopt_remote_state,
@@ -21,7 +21,7 @@ def _owner():
     return current_session_id(), epoch
 
 
-def _submit(fingerprint, input_ids, spec, owner, directives=None):
+def _submit(fingerprint, input_ids, spec, owner, directives=None, *, source_ids=None):
     from ...backend.runtime.blocking_async_bridge import run_coroutine_blocking
 
     validate_grid(spec)
@@ -31,10 +31,11 @@ def _submit(fingerprint, input_ids, spec, owner, directives=None):
     if directives is not None:
         hints["activation_directives"] = directives
     # Older model-v1 workers refuse the stage marker before executing any effects.
+    inputs = {"input_ids": input_ids}
+    if source_ids is not None:
+        inputs["source_ids"] = source_ids
     value, metrics = run_coroutine_blocking(
-        _require_coordinator().execute_remote_model(
-            fingerprint, {"input_ids": input_ids}, semantic_hints=hints, return_metrics=True
-        )
+        _require_coordinator().execute_remote_model(fingerprint, inputs, semantic_hints=hints, return_metrics=True)
     )
     report = metrics.get("patch_grid") or {}
     if report.get("schema") != SCHEMA:
@@ -111,6 +112,60 @@ def capture_grid_donors(model, input_ids, layers, *, position, replace=None):
     return bank
 
 
+def prepare_activation_grid(model, source_ids, target_ids, layer_pairs, *, position):
+    """Eagerly prepare private donors and reusable recipient cuts. Return (donors, grid)."""
+    owner, source, target = _owner(), _ids(source_ids), _ids(target_ids)
+    pairs = list(layer_pairs)
+    if not 1 <= len(pairs) <= MAX_BRANCHES or any(
+        not isinstance(pair, (list, tuple)) or len(pair) != 2 or any(type(i) is not int or i < 0 for i in pair)
+        for pair in pairs
+    ):
+        raise ValueError("expected ordered (source layer, recipient layer) pairs")
+    if type(position) is not int or not -source.shape[1] <= position < source.shape[1]:
+        raise ValueError("donor position is outside the source sequence")
+    sources, targets = sorted({s for s, _ in pairs}), sorted({t for _, t in pairs})
+    key = uuid.uuid4().hex
+    spec = dict(schema=SCHEMA, op="prepare", key=key, position=position, sources=sources, targets=targets)
+    validate_grid(spec)
+    config = model.model.config
+    width = config.n_embd
+    value, metrics = _submit(model.register(), target, spec, owner, source_ids=source)
+    report = metrics["patch_grid"]
+    if (
+        value is not None
+        or report.get("output") != "prepared"
+        or report.get("key") != key
+        or report.get("version") != 0
+        or report.get("hidden_size") != width
+        or report.get("cut_bytes") != len(targets) * target.shape[1] * width * 4
+        or report.get("donor_bytes") != len(sources) * width * 4
+        or not isinstance(report.get("placement"), dict)
+        or not isinstance(report.get("numerics"), dict)
+    ):
+        raise RuntimeError("incomplete joint activation preparation")
+    discard = dict(schema=SCHEMA, op="discard", key=key, origin=report.get("origin"))
+    validate_grid(discard)
+    donors = {
+        s: adopt_remote_state(
+            state_id=donor_name(key, s),
+            session_id=owner[0],
+            epoch=owner[1],
+            name=None,
+            shape=torch.Size((1, 1, width)),
+            dtype=torch.float32,
+            version=0,
+        )
+        for s in sources
+    }
+    plan = ActivationGrid(model, target, [(donors[s], t) for s, t in pairs])
+    plan._prepared = dict(key=key, targets=targets)
+    plan._discard = discard
+    plan._placement = dict(report["placement"])
+    plan._numerics = dict(report["numerics"])
+    plan.preparation_metrics = dict(report)
+    return donors, plan
+
+
 class ActivationGrid:
     """Freeze a recipient and ordered (donor handle, target layer) interventions.
 
@@ -131,6 +186,9 @@ class ActivationGrid:
         self._fingerprint = model.register()
         self._placement = None
         self._numerics = None
+        self._prepared = None
+        self._discard = None
+        self.preparation_metrics = None
         self.last_metrics = None
 
     def _run(self, branches, output):
@@ -138,6 +196,8 @@ class ActivationGrid:
         if self._placement is not None:
             spec["placement"] = self._placement
             spec["numerics"] = self._numerics
+        if self._prepared is not None:
+            spec["prepared"] = self._prepared
         result, metrics = _submit(self._fingerprint, self._input_ids, spec, self._owner)
         report = metrics["patch_grid"]
         if (
@@ -191,3 +251,12 @@ class ActivationGrid:
         if type(index) is not int or not 0 <= index < len(self._branches):
             raise IndexError("grid intervention index out of bounds")
         return self._run([self._branches[index]], "full")
+
+    def release_preparation(self):
+        """Release the private recipient cuts. Later calls rebuild them from the fixed inputs."""
+        if self._discard is None:
+            return
+        value, metrics = _submit(self._fingerprint, self._input_ids, self._discard, self._owner)
+        if value is not None or metrics["patch_grid"].get("output") != "discarded":
+            raise RuntimeError("worker did not acknowledge release of the prepared recipient")
+        self._prepared = self._discard = None
