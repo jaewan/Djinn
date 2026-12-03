@@ -8,6 +8,7 @@ handle instead of returning something that looks usable.
 """
 
 import threading
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -15,6 +16,8 @@ import torch.nn as nn
 
 import djinn
 from djinn.frontend.core.activation_patch import (
+    CAPTURES_METRICS_KEY,
+    DIRECTIVES_HINT_KEY,
     ActivationPatchError,
     active_directive_count,
     pending_directives,
@@ -155,20 +158,14 @@ def test_capture_stays_incomplete_when_the_worker_reports_nothing():
         assert capture.completed is False
 
 
-def test_capture_adopts_the_worker_report(monkeypatch):
-    """Shape and dtype come from the worker, which is the only authority."""
-    import djinn.core.persistent_state as persistent_state
+@pytest.fixture
+def local_capture_client(monkeypatch):
+    """Use real handles while substituting for the coordinator and lease service."""
+    monkeypatch.setattr("djinn.core.persistent_state._require_coordinator", Mock())
+    monkeypatch.setattr("djinn.core.session_lease.get_session_lease_renewer", Mock())
 
-    adopted = {}
 
-    def fake_adopt(*, state_id, session_id, name, shape, dtype):
-        adopted.update(
-            state_id=state_id, session_id=session_id, shape=shape, dtype=dtype
-        )
-        return _FakeHandle(state_id=state_id, session_id=session_id)
-
-    monkeypatch.setattr(persistent_state, "adopt_remote_state", fake_adopt)
-
+def test_capture_adopts_a_legacy_worker_report(local_capture_client):
     wrapper = _Wrapper()
     with djinn.capture_activation(wrapper, "h.0", name="mid") as capture:
         settle_captures(
@@ -185,9 +182,61 @@ def test_capture_adopts_the_worker_report(monkeypatch):
         )
         assert capture.completed is True
         assert capture.handle.state_id == capture.state_id
-        assert adopted["shape"] == torch.Size([1, 5, 768])
-        assert adopted["dtype"] is torch.float16
+        assert capture.handle.shape == torch.Size([1, 5, 768])
+        assert capture.handle.dtype is torch.float16
+        assert capture.handle.version == 0
+        assert "version" not in capture.worker_report
         assert capture.worker_report["nbytes"] == 7680
+
+
+def test_two_forwards_adopt_worker_versions_and_old_handle_patches_current_value(
+    local_capture_client, monkeypatch
+):
+    from djinn.frontend.core.model_loader_interceptor import DjinnModelWrapper
+    from djinn.server.activation_hooks import ActivationSession
+    from djinn.server.persistent_state_store import PersistentStateStore
+
+    store = PersistentStateStore(device="cpu")
+
+    async def execute_locally(model, inputs, *, model_id, hints, return_metrics):
+        with ActivationSession(model, hints[DIRECTIVES_HINT_KEY], store=store) as hooks:
+            result = model(inputs["input_ids"])
+        return result, {CAPTURES_METRICS_KEY: hooks.captures}
+
+    manager = Mock(execute_model=execute_locally)
+    monkeypatch.setattr(
+        "djinn.core.enhanced_model_manager.get_model_manager", lambda: manager
+    )
+    model = DjinnModelWrapper(nn.Sequential(nn.Identity()), "capture-test")
+    with djinn.capture_activation(model, "0") as capture:
+        model(torch.full((1, 1, 1), 17.0))
+        original = capture.handle
+        assert original.version == capture.worker_report["version"] == 0
+        model(torch.full((1, 1, 1), 29.0))
+        assert capture.handle.state_id == original.state_id
+        assert capture.handle.version == capture.worker_report["version"] == 1
+
+    assert original.version == 0
+    with djinn.patch_activation(model, "0", original):
+        assert model(torch.zeros(1, 1, 1)).item() == 29.0
+
+
+@pytest.mark.parametrize("invalid_version", [None, False, -1, 1.5, "1"])
+def test_invalid_capture_version_preserves_last_observation(
+    local_capture_client, invalid_version
+):
+    with djinn.capture_activation(_Wrapper(), "h.0") as capture:
+        report = {
+            "state_id": capture.state_id, "shape": [1], "dtype": "float32", "version": 0
+        }
+        settle_captures({"activation_captures": [report]})
+        original = capture.handle
+        with pytest.raises(ActivationPatchError, match="version"):
+            settle_captures(
+                {"activation_captures": [{**report, "version": invalid_version}]}
+            )
+        assert capture.handle is original
+        assert capture.worker_report == report
 
 
 def test_unknown_reported_dtype_is_refused(monkeypatch):

@@ -239,6 +239,9 @@ class ActivationCapture:
     def handle(self):
         """The worker-resident activation, as a persistent-state handle.
 
+        The handle records the version the worker reported for this forward.
+        Older workers that omit the version use the legacy default of zero.
+
         Raises:
             ActivationPatchError: if no forward pass ran inside the capture
                 context, or the worker did not report the capture. Returning
@@ -297,14 +300,20 @@ class ActivationCapture:
             raise ActivationPatchError(
                 f"worker reported an unknown activation dtype {report.get('dtype')!r}"
             )
-        self._worker_report = dict(report)
+        version = report.get("version", 0)
+        if type(version) is not int or version < 0:
+            raise ActivationPatchError(
+                f"worker reported an invalid activation version {version!r}"
+            )
         self._handle = adopt_remote_state(
             state_id=self._state_id,
             session_id=self._session_id,
             name=self._name,
             shape=shape,
             dtype=dtype,
+            version=version,
         )
+        self._worker_report = dict(report)
         logger.debug(
             "Adopted captured activation %s from %s: %s %s",
             self._state_id,
