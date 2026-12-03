@@ -33,14 +33,18 @@ def test_divergent_exact_writers_and_single_scratch(device):
             inputs = ids(count)
             old = versions[index]
             forward = SplitForward(old, count, False)
-            actual = model(inputs, use_cache=True, past_key_values=forward)
+            plan = profile(model, 111, old.get_seq_length() - 111, count)
+            with forward.retain_until_complete():
+                actual = model(inputs, use_cache=True, past_key_values=forward)
+                if device == "cuda":
+                    torch.cuda.current_stream().synchronize()
+                versions[index] = forward.seal()
+                assert sum(t.nbytes for t in forward.scratch) == plan.transient
+            assert forward.scratch is None and not forward.tail
+            assert versions[index].tail_bytes == plan.persistent
             expected = model(inputs, use_cache=True, past_key_values=references[index])
             assert torch.equal(actual.logits, expected.logits)
             references[index] = expected.past_key_values
-            versions[index] = forward.seal()
-            plan = profile(model, 111, old.get_seq_length() - 111, count)
-            assert versions[index].tail_bytes == plan.persistent
-            assert sum(t.nbytes for t in forward.scratch) == plan.transient
             assert all(
                 torch.equal(torch.cat((base, tail), dim=-2), ref)
                 for pair in zip(prefix, versions[index].tail, references[index].to_legacy_cache())
