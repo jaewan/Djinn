@@ -282,7 +282,7 @@ async def test_joint_bank_is_exact_private_and_releasable(monkeypatch, same_sour
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "condition", ["enabled", "unsupported", "host_pressure", "device_pressure", "cancel", "flush_error"]
+    "condition", ["enabled", "unsupported", "host_pressure", "device_pressure", "cancel", "flush_error", "peer_window", "cancel_window"]
 )
 async def test_grouped_display_preserves_order_lifetime_and_fallback(monkeypatch, condition):
     from djinn.backend.runtime.host_memory import HostMemoryBudget
@@ -333,8 +333,24 @@ async def test_grouped_display_preserves_order_lifetime_and_fallback(monkeypatch
     monkeypatch.setattr(patch_grid._GroupedDisplay, "write", observed)
     hold = SimpleNamespace(check=lambda: None, deadline_monotonic=1e20, lease=SimpleNamespace(session_id="alice"))
     req = dict(_patch_grid=spec(branches, "display"), _v1_hold=hold, inputs=dict(input_ids=ids), fingerprint="f")
-    task = asyncio.create_task(patch_grid._evaluate(req, grouped_display=True))
-    if condition == "cancel":
+    windows = []
+    original_window = patch_grid._service_ready_io
+
+    async def observe_window():
+        assert not lock.locked()
+        windows.append(len(windows))
+        if condition == "cancel_window":
+            asyncio.current_task().cancel()
+        await original_window()
+
+    monkeypatch.setattr(patch_grid, "_service_ready_io", observe_window)
+    responsive = condition in ("peer_window", "cancel_window")
+    task = asyncio.create_task(patch_grid._evaluate(req, grouped_display=True, responsive_display=responsive))
+    if condition == "cancel_window":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(windows) == 1
+    elif condition == "cancel":
         await asyncio.wait_for(pending.wait(), 2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -345,10 +361,26 @@ async def test_grouped_display_preserves_order_lifetime_and_fallback(monkeypatch
     else:
         response = await task
         value, stats = response["result"], response["metrics"]["patch_grid"]
-        assert stats["head_groups"] == (2 if condition == "enabled" else None)
+        assert stats["head_groups"] == (2 if condition in ("enabled", "peer_window") else None)
+        assert len(windows) == stats.get("ready_io_windows", 0) == (len(branches) - 1 if responsive else 0)
         ref = [oracle(model, ids, bank[name], layer)[0, -1].softmax(-1).max(0) for name, _, layer in branches]
         assert torch.equal(value["token_ids"], torch.stack([idx for _, idx in ref]).int())
         assert torch.equal(value["probabilities"], torch.stack([score for score, _ in ref]))
         req.pop("_compact_host_output").release()
     assert not lock.locked() and "_compact_host_output" not in req
     assert budget.snapshot()["reserved_bytes"] == 0
+
+
+def test_responsive_display_requires_frozen_named_grid_profile():
+    from djinn.core.deployment_profile import configured_profile, ProfileConfigurationChanged
+
+    env = dict(DJINN_DEPLOYMENT_PROFILE="model-v1", DJINN_REQUEST_LIFETIME_V1="1",
+               DJINN_V1_ACTIVATION_DIRECTIVES="1", DJINN_SERIALIZE_GPU_EXECUTION="1", DJINN_PATCH_GRID="1")
+    before = configured_profile(env)
+    assert not before.manifest()["patch_grid"]["responsive_display"]
+    env["DJINN_PATCH_GRID_RESPONSIVE"] = "1"
+    with pytest.raises(ProfileConfigurationChanged):
+        before.check_configuration(env)
+    assert configured_profile(env).manifest()["patch_grid"]["responsive_display"]
+    del env["DJINN_PATCH_GRID"]
+    assert not configured_profile(env).responsive_grid_display

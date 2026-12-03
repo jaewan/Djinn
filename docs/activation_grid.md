@@ -43,8 +43,14 @@ Joint preparation charges the session for one private FP32 recipient residual pe
 
 ### Grouped compact display
 
-Set `DJINN_PATCH_GRID_GROUPED_DISPLAY=1` on a named grid worker to enable the optional display strategy. Its `patch_grid` capability advertises `grouped_display`. Use the existing `plan.run("display")` call. A request still gives up the GPU after each intervention. Up to four independent last-position vectors share one full-shape vocabulary projection. Token IDs and FP32 probabilities retain their original order. Use `plan.last_metrics["head_groups"]` to see the number of grouped projections. An ordinary projection reports `None`.
+Set `DJINN_PATCH_GRID_GROUPED_DISPLAY=1` on a named grid worker to enable the optional display strategy. Its `patch_grid` capability advertises `grouped_display`. Use the existing `plan.run("display")` call. The request releases the GPU guard after each intervention. Up to four independent last-position vectors share one full-shape vocabulary projection. Token IDs and FP32 probabilities retain their original order. Use `plan.last_metrics["head_groups"]` to see the number of grouped projections. An ordinary projection reports `None`.
 
 The qualified configurations use a resident FP32 GPT-2 SDPA model on an NVIDIA A40 with PyTorch 2.8.0+cu128, Transformers 4.44.2, the stock contiguous, bias-free 50,257-token linear projection, and the study's numerical settings. The qualified (hidden width, prompt length) combinations are (768, 14), (768, 15), (1024, 28) and (1024, 46). Other geometries, a single intervention, and requests for rows or full inspection use the ordinary readout. The switch defaults to off.
 
 The worker reserves one extra GPU tensor of shape `[1, prompt_length, hidden_width]` and host scratch for the additional vocabulary rows. If those reservations fail at preparation, it uses ordinary display for the request. Cancellation discards partial groups. Previously returned results and donor versions follow the existing grid contract.
+
+### Giving ready notebook requests time to run
+
+Set `DJINN_PATCH_GRID_RESPONSIVE=1` on a named grid worker to opt in. The worker advertises `responsive_display` and serves the existing `plan.run("display")` call. After a completed intervention and before starting the next, it releases the placement lease, branch workspace and GPU guard. It gives the event loop eight opportunities to run ready callbacks. A peer request can progress through frame decoding, admission and reply delivery during these turns. Each turn uses a zero-duration yield. Another session still needs to acquire the same GPU guard to execute.
+
+The policy applies to multi-intervention display. It works independently of grouped projection and preserves each request's donor versions and branch order. `plan.last_metrics["ready_io_windows"]` counts the windows when used. Correctness relies on the existing per-intervention fence and private snapshots. A long individual intervention or a busy peer can still delay service. The switch defaults to off.

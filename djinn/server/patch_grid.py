@@ -25,6 +25,14 @@ from .persistent_state_store import (
 _BRANCHES_PER_TURN = 1
 # The matched two-pass experimental control changes only this switch.
 _FUSE_MATCHING_INPUTS = True
+# A ready frame traverses several asyncio callbacks (read, admission and reply).
+# Bound the opportunities granted to those tasks between scientific interventions.
+_READY_IO_TURNS = 8
+
+
+async def _service_ready_io():
+    for _ in range(_READY_IO_TURNS):
+        await asyncio.sleep(0)
 
 
 def validate_call(request):
@@ -381,10 +389,12 @@ def _try_grouped_display(model, device, tokens, branches, workspace, budget, own
     return _GroupedDisplay(model.lm_head, buffer, width)
 
 
-async def _evaluate(request, *, grouped_display=False):
+async def _evaluate(request, *, grouped_display=False, responsive_display=False):
     with ExitStack() as temporary:
         try:
-            return await _evaluate_charged(request, temporary, grouped_display=grouped_display)
+            return await _evaluate_charged(
+                request, temporary, grouped_display=grouped_display, responsive_display=responsive_display
+            )
         except BaseException:
             lease = request.pop("_compact_host_output", None)
             if lease is not None:
@@ -392,7 +402,7 @@ async def _evaluate(request, *, grouped_display=False):
             raise
 
 
-async def _evaluate_charged(request, temporary, *, grouped_display=False):
+async def _evaluate_charged(request, temporary, *, grouped_display=False, responsive_display=False):
     from .model_cache_v23 import get_model_cache_v23
 
     spec, hold = request["_patch_grid"], request["_v1_hold"]
@@ -495,6 +505,7 @@ async def _evaluate_charged(request, temporary, *, grouped_display=False):
         result = None
     block_calls = 0 if prepared is not None else len(model.transformer.h)
     branch_start = time.monotonic_ns()
+    service_windows = 0
     for offset in range(0, len(branches), _BRANCHES_PER_TURN):
         async with gpu_execution_guard(**guard):
             hold.check()
@@ -522,6 +533,11 @@ async def _evaluate_charged(request, temporary, *, grouped_display=False):
                         block_calls += len(model.transformer.h) - layer - 1
                         # Let independent connections submit even in the whole-grid diagnostic.
                         await asyncio.sleep(0)
+        if responsive_display and output == "display" and offset + _BRANCHES_PER_TURN < len(branches):
+            # Work here holds no GPU guard, placement lease, or branch workspace.
+            # Donor and recipient snapshots remain privately owned by the request.
+            await _service_ready_io()
+            service_windows += 1
     hold.check()
     host_output.commit(result.values() if isinstance(result, dict) else [result])
     metrics = dict(
@@ -537,6 +553,8 @@ async def _evaluate_charged(request, temporary, *, grouped_display=False):
         branches_start_ns=branch_start,
         finish_ns=time.monotonic_ns(),
     )
+    if service_windows:
+        metrics["ready_io_windows"] = service_windows
     return dict(status="success", result=result, metrics={"patch_grid": metrics})
 
 
@@ -561,7 +579,10 @@ async def execute_grid(server, request):
             return await _prepare(request)
         if spec["op"] == "discard":
             return await _discard(request)
-        return await _evaluate(request, grouped_display=server._route_profile().grouped_grid_display)
+        profile = server._route_profile()
+        return await _evaluate(
+            request, grouped_display=profile.grouped_grid_display, responsive_display=profile.responsive_grid_display
+        )
     except StateVersionConflict as exc:
         return server._v1_error(
             "STATE_VERSION_CONFLICT",
