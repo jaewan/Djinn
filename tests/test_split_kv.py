@@ -120,3 +120,38 @@ def test_cancelled_joined_candidate_drops_unpublished_buffers():
             raise CancelledError
     assert forward.scratch is None and not forward.tail
     assert old.get_seq_length() == 3 and torch.count_nonzero(base) == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_base_retirement_keeps_live_split_writer():
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+    from djinn.server.public_prefix import ResidentOpening
+    from djinn.server.state_publication import CompletedState, StateCompletion
+
+    manager = KVSessionManager()
+    cache = ((torch.zeros(1, 2, 3, 4), torch.ones(1, 2, 3, 4)),)
+    base = ResidentOpening(("public",), {
+        "past_key_values": cache, "logits": torch.zeros(1, 1, 8)}, None, 3)
+
+    async def publish(owner, value):
+        identity = await manager.capture_publication_identity(owner)
+        proof = CompletedState.capture(identity, value, owner=value,
+                                       completion=StateCompletion.cpu(), store_owned=True)
+        return await manager.update_kv(
+            owner, value, expected_identity=identity, completed_state=proof, public_opening=base)
+
+    for name in ("reader", "writer"):
+        await manager.get_or_create(name, -1)
+        await publish(name, cache)
+    state = SplitKV(base, ((torch.ones(1, 2, 1, 4), torch.zeros(1, 2, 1, 4)),))
+    writer = await publish("writer", state)
+    assert writer.content_version == 2 and manager.stats["kv_bytes_pinned"] == base.size + state.tail_bytes
+    forward = SplitForward(state, 1, True)
+    await manager.close_session("reader")
+    assert base.owners == 1 and writer.kv_cache is state
+    with forward.retain_until_complete():
+        new = torch.zeros(1, 2, 1, 4)
+        actual, _ = forward.update(new, new, 0)
+        assert torch.equal(actual, torch.cat((cache[0][0], state.tail[0][0], new), dim=-2))
+    await manager.close_session("writer")
+    assert base.owners == 0 and manager.stats["kv_bytes_pinned"] == 0
