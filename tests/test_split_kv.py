@@ -178,3 +178,22 @@ def test_dense_restore_preview_uses_same_repriced_turn():
     assert dense.peak > 0 and repriced["demand_bytes"] >= ordinary["demand_bytes"]
     alias, growth = manager.restore_turn_profile(state, pool, controller, 24, object())
     assert alias == ordinary["next_turn"] and growth is None
+
+
+def test_legacy_kv_geometry_does_not_require_transformers(monkeypatch):
+    import builtins
+
+    from djinn.server.kv_append import kv_tokens
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+
+    original = builtins.__import__
+
+    def no_transformers(name, *args, **kwargs):
+        if name == "transformers" or name.startswith("transformers."):
+            raise ModuleNotFoundError(name)
+        return original(name, *args, **kwargs)
+
+    tensor = torch.zeros(1, 2, 8, 4)
+    monkeypatch.setattr(builtins, "__import__", no_transformers)
+    assert kv_tokens(((tensor, tensor),)) == 8
+    assert KVSessionManager()._estimate_size_bytes(tensor) == tensor.nbytes
