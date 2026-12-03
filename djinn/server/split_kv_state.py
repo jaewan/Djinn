@@ -36,4 +36,3 @@ class SplitKV:
     @property
     def tail_bytes(self):
         return sum(t.untyped_storage().nbytes() for pair in self.tail for t in pair)
-
