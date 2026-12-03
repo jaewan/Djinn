@@ -702,6 +702,7 @@ def _idle_rig(monkeypatch, harness, *, free, demand):
         from djinn.server.multi_tenant.kv_session_manager import get_kv_session_manager
         sess = get_kv_session_manager()._sessions[sid]
         sess.background_park = ("p-" + sid, "moved", None)
+        sess.last_park_release = ("p-" + sid, sess.bytes_used)
         sess.is_swapped = True
         free[0] += sess.bytes_used
         return {"status": "ok", "kv_action": "parking",
@@ -1147,7 +1148,10 @@ async def test_unknown_phase_ids_leave_no_recency_or_kv_manager(monkeypatch, mod
 
 
 @pytest.mark.asyncio
-async def test_after_a_flush_that_frees_too_little_the_pass_parks_the_shortfall_then_flushes_again(monkeypatch, model):
+@pytest.mark.parametrize("first_releases_bytes", [True, False])
+async def test_after_a_flush_that_frees_too_little_the_pass_parks_the_shortfall_then_flushes_again(monkeypatch, model, first_releases_bytes):
+    if not first_releases_bytes:
+        monkeypatch.setenv("DJINN_KV_PHYSICAL_PLACEMENT", "1")
     harness, caches, request = _handler(monkeypatch, model)
     try:
         for sid in ("a", "b", "c", "d"):
@@ -1162,8 +1166,11 @@ async def test_after_a_flush_that_frees_too_little_the_pass_parks_the_shortfall_
 
         async def committing(server, req, *, origin="client"):     # the park commits, as joined
             calls.append((req["session_id"], req.get("kv_park"), origin))
-            caches._sessions[req["session_id"]].is_swapped = True
-            caches._sessions[req["session_id"]].background_park = ("p", "moved", None)
+            session = caches._sessions[req["session_id"]]
+            session.is_swapped = True
+            session.background_park = ("p", "moved", None)
+            released = session.bytes_used if first_releases_bytes or req["session_id"] != "a" else 0
+            session.last_park_release = ("p", released)
             return {"status": "ok", "kv_action": "parking", "kv_placement": {"park_id": "p"}}
         monkeypatch.setattr(owned_phase, "handle_owned_phase", committing)
 
@@ -1174,7 +1181,8 @@ async def test_after_a_flush_that_frees_too_little_the_pass_parks_the_shortfall_
         await _idle_pass(harness.server)
         # Shortfall 250 - 60 = 190 bytes: two parks of 100, then one more flush, then stop -
         # never every idle session (re-review: parks free into the cache, not the driver).
-        assert [c[0] for c in calls] == ["a", "b"], calls
+        expected = ["a", "b"] if first_releases_bytes else ["a", "b", "c"]
+        assert [c[0] for c in calls] == expected, calls
         assert flushes == [False, True]
         assert harness.server._idle_park_stats["flush_short"] == 1
     finally:
