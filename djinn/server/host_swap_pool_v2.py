@@ -879,8 +879,20 @@ class HostSwapPool:
                 from .copy2d import copy_2d
                 nonlocal cuda_work_possible, staging_lease
                 staging = None
+                device_stage = None
                 pending = []
                 used = 0
+
+                from .gpu_reservation import get_gpu_reservation_controller
+                controller = get_gpu_reservation_controller()
+                largest = max(_host_tensors(data_to_swap), key=lambda t: t.nbytes)
+                free, _ = torch.cuda.mem_get_info(gpu_device)
+                if free >= controller.safety_margin_bytes + largest.nbytes:
+                    # This scratch is local to the swap stream. Split parks
+                    # hold the execution guard until its transfer fence.
+                    device_stage = torch.empty(largest.numel(), dtype=largest.dtype,
+                                               device=f"cuda:{gpu_device}")
+                    staged_sources.append(device_stage)
 
                 def flush():
                     nonlocal used
@@ -941,16 +953,22 @@ class HostSwapPool:
                             target = region.tensor_like(template, region_offsets[output_index])
                         output_index += 1
                         staged_destinations.append(target)
-                        offset = 0
-                        for source in (prefix, suffix):
-                            length = source.shape[-2]
-                            destination = target.narrow(-2, offset, length)
-                            cuda_work_possible = True
-                            if destination.is_contiguous() and source.is_contiguous():
-                                destination.copy_(source, non_blocking=True)
-                            elif not copy_2d(destination, source):
-                                stage(destination, source)
-                            offset += length
+                        cuda_work_possible = True
+                        if device_stage is not None:
+                            packed = device_stage[:template.numel()].view(template.shape)
+                            packed.narrow(-2, 0, prefix.shape[-2]).copy_(prefix)
+                            packed.narrow(-2, prefix.shape[-2], suffix.shape[-2]).copy_(suffix)
+                            target.copy_(packed, non_blocking=True)
+                        else:
+                            offset = 0
+                            for source in (prefix, suffix):
+                                length = source.shape[-2]
+                                destination = target.narrow(-2, offset, length)
+                                if destination.is_contiguous() and source.is_contiguous():
+                                    destination.copy_(source, non_blocking=True)
+                                elif not copy_2d(destination, source):
+                                    stage(destination, source)
+                                offset += length
                         pair.append(target)
                     output.append(tuple(pair))
                 flush()

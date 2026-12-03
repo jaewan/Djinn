@@ -61,8 +61,8 @@ def test_dense_physical_span_accepts_permutation_and_rejects_holes():
         dense_span(value[:, :, :, ::2])
 
 
-@pytest.mark.parametrize("slab_bytes", [0, 512, 1 << 20])
-def test_split_park_packs_exact_history_in_host_pool(monkeypatch, slab_bytes):
+@pytest.mark.parametrize("slab_bytes,host_stage", [(0, False), (512, True), (1 << 20, False), (0, True)])
+def test_split_park_packs_exact_history_in_host_pool(monkeypatch, slab_bytes, host_stage):
     if not torch.cuda.is_available():
         pytest.skip("real pinned CUDA copy")
     from djinn.server.host_swap_pool_v2 import HostSwapPool
@@ -79,6 +79,8 @@ def test_split_park_packs_exact_history_in_host_pool(monkeypatch, slab_bytes):
     state = SplitKV(SimpleNamespace(cache=prefix, length=7), tail)
     expected = tuple(tuple(torch.cat((p, t), dim=-2).cpu() for p, t in zip(a, b))
                      for a, b in zip(prefix, tail))
+    if host_stage:
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda *args: (0, 0))
     assert pool.allocate_and_swap("split", state, 0) == sum(
         t.nbytes for pair in expected for t in pair)
     image = pool.get_swapped_data("split")
