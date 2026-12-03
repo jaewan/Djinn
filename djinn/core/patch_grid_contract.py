@@ -13,10 +13,12 @@ def validate_grid(spec):
             raise ValueError("unexpected capture acknowledgement option")
         return
     required = {"schema", "op", "output", "branches"}
-    if set(spec) - {"placement"} != required or spec["op"] != "evaluate":
+    if set(spec) - {"placement", "numerics"} != required or spec["op"] != "evaluate":
         raise ValueError("invalid patch grid operation")
     if "placement" in spec and not isinstance(spec["placement"], dict):
         raise ValueError("expected a model placement identity")
+    if "numerics" in spec and not isinstance(spec["numerics"], dict):
+        raise ValueError("expected numerical execution settings")
     if spec["output"] not in ("display", "rows", "full"):
         raise ValueError("unknown patch grid readout")
     branches = spec["branches"]

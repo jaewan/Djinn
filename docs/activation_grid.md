@@ -1,0 +1,24 @@
+# Remote activation grids
+
+A CPU notebook can submit independent residual-stream interventions to a Djinn GPU worker in one request. The worker keeps the donor activations, reuses the recipient layers below each intervention, and admits GPU work from other sessions between branches. The named `model-v1` worker must have `DJINN_V1_ACTIVATION_DIRECTIVES=1` and `DJINN_PATCH_GRID=1`. Its capabilities report includes `patch_grid`.
+
+```python
+import djinn
+import torch
+from transformers import AutoModelForCausalLM
+
+await djinn.init_async(server_address=worker_address, auto_connect=True, intercept_huggingface=True)
+model = AutoModelForCausalLM.from_pretrained("gpt2", revision=checkpoint_revision)
+with djinn.session(session_id=session_id, epoch=0, phase="generic"):
+    donors = djinn.capture_grid_donors(model, source_ids, [0, 3, 7], position=-1)
+    plan = djinn.ActivationGrid(model, target_ids, [(donors[s], t) for s in donors for t in (2, 5, 9)])
+    heatmap = plan.run()
+    token_ids, probabilities = heatmap["token_ids"], heatmap["probabilities"]
+    final_rows = plan.run("rows")
+    complete_logits = plan.inspect(0)
+djinn.close_session(session_id, epoch=0)
+```
+
+Supply unpadded CPU `torch.int64` token IDs of shape `[1, sequence]`. Inputs, donor IDs and their observed versions are fixed when the plan is constructed. A successful execution also binds subsequent inspections to the registered placement and numerical settings. A concurrent revision can finish while a running grid holds its private snapshot. A later read of a superseded named version raises an error. To revise, call `capture_grid_donors(..., [layer], position=position, replace=old_handle)` and construct a plan with the returned handle. Create a distinct donor name when the application needs to keep both versions available.
+
+The qualified recipient is resident Hugging Face GPT-2 with Transformers 4.44.2, FP32 SDPA, unmodified evaluation modules, highest FP32 matmul precision and a single unpadded sequence. A branch replaces the residual output of a named block at the final token. The vocabulary head uses the full sequence shape. The display returns one int32 token and one FP32 probability per branch, using worker-host CPU softmax. A full inspection recomputes its branch and incurs the full output transfer. Request-local cuts and donor snapshots expire at completion. The worker bounds output size and accounts CPU readouts against its shared host budget. Each GPU turn obtains the same execution guard as ordinary model traffic.
