@@ -4967,8 +4967,16 @@ class DjinnServer:
         """Attach stage-execution metadata derived from serializer extras."""
         if not extras:
             return
+        if 'patch_grid' in extras:
+            if not self._route_profile().patch_grid:
+                raise ValueError('patch grid is unavailable on this worker')
+            from djinn.core.patch_grid_contract import SCHEMA, validate_grid
+            if extras.get('stage') != SCHEMA:
+                raise ValueError('missing required patch grid protocol marker')
+            validate_grid(extras['patch_grid'])
+            request['_patch_grid'] = extras['patch_grid']
         stage = extras.get('stage')
-        if stage:
+        if stage and '_patch_grid' not in request:
             request['_stage'] = stage
         stage_opts = extras.get('stage_options')
         if stage_opts:
@@ -5972,6 +5980,9 @@ class DjinnServer:
 
     async def _execute_model_impl(self, request: Dict) -> Dict:
         """Run either a normal step or the opt-in combined parked read."""
+        if '_patch_grid' in request:
+            from .patch_grid import execute_grid
+            return await execute_grid(self, request)
         options = request.get('_stage_options') or {}
         spec = options.get('parked_probe')
         if os.environ.get('DJINN_PARKED_PROBE') != '1' and 'parked_probe' not in options:
@@ -7556,6 +7567,14 @@ class DjinnServer:
                     'V1 continuation supports non-generation forward/capture/resume only')
             request['_continuation'] = continuation
         directives = request.get('_activation_directives')
+        if '_patch_grid' in request:
+            from .patch_grid import validate_call
+            try:
+                if not self._route_profile().patch_grid:
+                    raise ValueError('worker has not enabled patch grids')
+                validate_call(request)
+            except ValueError as exc:
+                return None, None, self._v1_error('PATCH_GRID_INVALID', str(exc))
         if directives is not None:
             error = self._v1_activation_directive_error(request, directives, session_id)
             if error is not None:

@@ -48,6 +48,7 @@ _PROFILE_ENV = (
     "DJINN_MODEL_STEP_REQUIRED",
     "DJINN_DONOR_PREFIX_ENABLED",
     "DJINN_V1_ACTIVATION_DIRECTIVES",
+    "DJINN_PATCH_GRID",
 )
 
 
@@ -87,6 +88,11 @@ class DeploymentProfile:
             return True  # Existing handlers retain their compatibility policy.
         return opcode in (_COMMON | (_REMOTE if self.name == "managed-tensor-v1" else _MODEL))
 
+    @property
+    def patch_grid(self):
+        return (self.name == 'model-v1' and self.v1_activation_directives and self.serialized_gpu
+                and self.configuration[_PROFILE_ENV.index('DJINN_PATCH_GRID')] == '1')
+
     def manifest(self):
         routes = {}
         for opcode in MessageType:
@@ -124,6 +130,11 @@ class DeploymentProfile:
                 explicit_prompt_requires_semantic_phase=True,
             )
             if self.name == 'model-v1':
+                if self.patch_grid:
+                    from .patch_grid_contract import SCHEMA, MAX_BRANCHES
+                    result['patch_grid'] = dict(schema=SCHEMA, max_branches=MAX_BRANCHES,
+                        adapter='resident_gpt2_4.44.2_fp32_sdpa', position='last',
+                        outputs=['display', 'rows', 'full'], donor_versions='required')
                 configured = self.configuration[_PROFILE_ENV.index('DJINN_MODEL_STEP_REQUIRED')]
                 result["model_step"] = dict(
                     schema="djinn.model-step/1", scope="single_live_worker",

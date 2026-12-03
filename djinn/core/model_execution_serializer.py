@@ -238,6 +238,8 @@ class ModelExecutionSerializer:
         # explicit null/False/unknown values must reach validation, not vanish.
         if 'generation_projection' in metadata:
             extras['generation_projection'] = metadata['generation_projection']
+        if 'patch_grid' in metadata:
+            extras['patch_grid'] = metadata['patch_grid']
         if 'model_step' in metadata:
             extras['model_step'] = metadata['model_step']
         if 'capture_attempt' in metadata:
