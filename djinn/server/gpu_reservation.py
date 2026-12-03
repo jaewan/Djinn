@@ -425,6 +425,12 @@ class GpuReservationController:
                     self._guaranteed.pop(session_id, None)
                     self._rereserve.pop(session_id, None)
 
+    def record_restored_kv_profile(self, session_id, growth):
+        """Replace the parked split forecast when ordinary dense KV is published."""
+        with self._lock:
+            self._session_next_kv[session_id] = growth.peak
+            self._session_next_growth[session_id] = growth.persistent
+
     def note_session_resident(self, session_id: str, context: int, device: int = 0) -> None:
         with self._lock:
             last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
@@ -704,6 +710,8 @@ class GpuReservationController:
         free_bytes, _ = torch.cuda.mem_get_info(device)
         if restore_trace is not None:
             restore_trace.update(destination_bytes=persistent, next_turn=next_turn,
+                                 consumes_grant=consume, step_shape=step_shape,
+                                 current_workspace_bytes=transient,
                                  headroom_bytes=need_after, margin_bytes=self.safety_margin_bytes,
                                  demand_bytes=demand, free_before=int(free_bytes),
                                  shortfall_bytes=max(0, demand - int(free_bytes)), flush_ms=0.,

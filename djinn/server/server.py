@@ -468,7 +468,16 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
                    if callable(turn_forecast) else max(1, step_tokens))
     from .kv_append import KVGrowth, growth_split, step_and_turn_after
     step_kv = after = None
-    if step_tokens and read_only_probe:
+    from .split_kv import SplitForward, profile as split_profile
+    if step_tokens and type(past) is SplitForward:
+        base = past.state.opening.length
+        tail = step_context - base
+        step_kv = split_profile(model, base, tail, step_tokens)
+        if read_only_probe:
+            step_kv = KVGrowth(step_kv.transient, 0, 0)
+        else:
+            after = split_profile(model, base, tail + step_tokens, next_tokens)
+    elif step_tokens and read_only_probe:
         # The physical peak must fit. A probe never publishes suffix KV or
         # acquires a reservation for a hypothetical next turn.
         from .probe_kv import ProbeKV
@@ -827,7 +836,9 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
         # lend_append=False (probes, step 4c): the forward gets the stock
         # copying update, so it never claims or writes the authoritative
         # buffers' spare capacity; admission replays that copy as transient.
-        request_cache = _request_private_session_kv(cache_obj, lend_append=lend_append)
+        from .split_kv import SplitKV
+        request_cache = cache_obj if type(cache_obj) is SplitKV else _request_private_session_kv(
+            cache_obj, lend_append=lend_append)
     except (ImportError, TypeError) as exc:
         return _continuation_error(
             kv_session, "SESSION_CACHE_UNSUPPORTED", "cache_isolation_unsupported",
@@ -6478,7 +6489,34 @@ class DjinnServer:
             from .activation_hooks import ordinary_patch_read_enabled
             preserve_patch = (retained_probe and parked is None and type(executor) is HybridExecutor
                               and ordinary_patch_read_enabled(request))
-            if parked is not None:
+            from . import split_kv
+            from .hybrid_executor import last_position_head_enabled
+            source_opening = getattr(kv_session, "public_opening", None)
+            bound_cache = inputs.get("past_key_values")
+            split_forward = None
+            split_state = type(bound_cache) is split_kv.SplitKV
+            if split_state or (getattr(source_opening, "split", False) and not kv_probe):
+                from .public_prefix import execution_key
+                plain_split = (v1_hold is not None and type(executor) is HybridExecutor
+                               and split_kv.compatible(model)
+                               and source_opening is not None
+                               and execution_key(source_opening.key[0], model, kv_session.gpu_id) == source_opening.key
+                               and not any(request.get(k) for k in (
+                                   "_generation_params", "use_generate", "_continuation", "_stage",
+                                   "_capture_attempt", "_generation_response", "_session_finalize"))
+                               and (kv_probe or (request.get("_model_step_record") is not None
+                                   and not request.get("_activation_directives")
+                                   and request.get("_logits_reduction") == "last_token"
+                                   and last_position_head_enabled()))
+                               and not inputs.get("_generation_params")
+                               and _input_token_count(inputs) > 0)
+                if not plain_split:
+                    return self._v1_error("SESSION_CACHE_UNSUPPORTED", "split KV requires the qualified Llama forward")
+                split_source = bound_cache if split_state else split_kv.SplitKV(source_opening, ())
+                split_forward = split_kv.SplitForward(split_source, _input_token_count(inputs), kv_probe)
+                inputs["past_key_values"] = split_forward
+                layer_probe = kv_probe
+            elif parked is not None:
                 from .probe_kv import HostProbeKV, prepare_probe_kv
                 cache = prepare_probe_kv(model, parked.pairs, _input_token_count(inputs),
                                          device=executor.vmu.device, host_backed=True)
@@ -6594,6 +6632,7 @@ class DjinnServer:
                                                     last_token_only=last_token_only,
                                                     read_only_probe=retained_probe)
                         public_key = hit = private_turn = None
+                        split_opening = False
                         if (public_id is not None and type(executor) is HybridExecutor and last_token_only
                                 and kv_session is not None and kv_session.content_version == 0
                                 and not kv_session.had_authoritative_kv and plan.step_kv is not None
@@ -6607,11 +6646,22 @@ class DjinnServer:
                                 physical = os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1"
                                 if physical and hit is None:
                                     private_turn = plan.reservation_kwargs.get("next_turn")
-                                if not protect_opening(plan, hit, hit.size if hit else plan.step_kv.first,
-                                                       physical=physical):
+                                split_opening = (physical and split_kv.enabled() and split_kv.compatible(model)
+                                                 and (hit is None or getattr(hit, "split", False)))
+                                if split_opening:
+                                    kw = plan.reservation_kwargs
+                                    turn = kw["next_turn"]
+                                    suffix = split_kv.profile(model, plan.step_tokens, 0, plan.next_tokens)
+                                    kw["next_turn"] = (turn[0] - turn[2] + suffix.transient,
+                                                       suffix.persistent, suffix.transient, turn[3])
+                                    if hit is not None:
+                                        kw.update(required_bytes=0, persistent_bytes=0, durable_bytes=0)
+                                elif not protect_opening(plan, hit, hit.size if hit else plan.step_kv.first,
+                                                         physical=physical):
                                     public_key = hit = None
                         active_opening = getattr(kv_session, 'public_opening', None)
-                        if active_opening is not None and not kv_probe and plan.step_kv is not None:
+                        if (active_opening is not None and split_forward is None
+                                and not kv_probe and plan.step_kv is not None):
                             # The old prefix may survive publication in another session.
                             kw = plan.reservation_kwargs
                             extra = active_opening.size
@@ -6652,7 +6702,8 @@ class DjinnServer:
                             reservation = controller.reservation(**reservation_kwargs)
                         with model_cache.placement_lease(fingerprint, expected_model=model), \
                                 reservation as admission, \
-                                (parked.completion(executor.vmu.device) if parked is not None else nullcontext()):
+                                (parked.completion(executor.vmu.device) if parked is not None else nullcontext()), \
+                                (split_forward.retain_until_complete() if split_forward is not None else nullcontext()):
                             if admission is False:
                                 public_key = None
                                 private_opening = True
@@ -6693,6 +6744,16 @@ class DjinnServer:
                                        and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
                                        else {}),
                                 )
+                        if split_forward is not None:
+                            if not getattr(measured, "success", False):
+                                raise StatePublicationConflict("split forward did not complete")
+                            if split_forward.layer != len(split_forward.base):
+                                raise StatePublicationConflict("split forward visited an incomplete layer set")
+                            result["past_key_values"] = None if kv_probe else split_forward.seal()
+                            if step_trace is not None:
+                                step_trace.update(split_kv=True, split_scratch_bytes=step_kv.transient,
+                                                  split_suffix_bytes=step_kv.persistent,
+                                                  measured_peak_mb=measured.memory_peak_mb)
                         if step_trace is not None:
                             step_trace.update(executor_return=time.monotonic(),
                                               device_complete=getattr(measured, '_device_complete_at', None),
@@ -6757,7 +6818,14 @@ class DjinnServer:
                                 and getattr(measured, '_compact_original_sequence_length', None) == step_tokens):
                             from .public_prefix import ResidentOpening
                             opening = ResidentOpening(public_key, result, measured._state_completion_event, step_tokens)
+                            opening.split = split_opening
+                            if opening.split:
+                                for pair in split_kv.pairs(opening.cache):
+                                    for tensor in pair:
+                                        split_kv.dense_span(tensor)
                             opening.pending += 1
+                        if split_opening and public_key is not None and opening is None:
+                            raise StatePublicationConflict("split-priced opening produced no validated public base")
                         begin_step = getattr(controller, 'begin_session_step', None)
                         if (callable(begin_step) and session_id and kv_manager and not kv_probe
                                 and phase_alias in prefill_phases.union(decode_phases)
@@ -6768,9 +6836,16 @@ class DjinnServer:
                                 # The next forward receives a private wrapper with
                                 # the append update (a legacy tuple included), so
                                 # replay it as such.
-                                next_kv = _next_turn_kv(produced_kv, next_tokens, model, batch_size,
-                                                        plan.generation_steps)
-                                if opening is not None:
+                                if type(produced_kv) is split_kv.SplitKV:
+                                    base = produced_kv.opening.length
+                                    next_kv = split_kv.profile(
+                                        model, base, produced_kv.get_seq_length() - base, next_tokens)
+                                elif opening is not None and opening.split:
+                                    next_kv = split_kv.profile(model, opening.length, 0, next_tokens)
+                                else:
+                                    next_kv = _next_turn_kv(produced_kv, next_tokens, model, batch_size,
+                                                            plan.generation_steps)
+                                if opening is not None and not opening.split:
                                     from .kv_append import growth_split, KVGrowth
                                     private = _request_private_session_kv(produced_kv, lend_append=False)
                                     stock = growth_split(private, next_tokens, model=model, batch_size=batch_size)
@@ -6859,10 +6934,18 @@ class DjinnServer:
                             # exact history, not merely report successful logits.
                             # The returned wrapper is only a validation probe;
                             # the completion receipt remains bound to kv_cache.
-                            _request_private_session_kv(kv_cache, lend_append=False)
                             covered = kv_seq_length(kv_cache)
-                            pairs = (list(kv_cache) if type(kv_cache) is tuple else
-                                     list(zip(kv_cache.key_cache, kv_cache.value_cache)))
+                            if type(kv_cache) is split_kv.SplitKV:
+                                if (completed_kv_state is None or split_forward is None
+                                        or kv_cache.opening is not source_opening):
+                                    raise StatePublicationConflict("split KV lacks its bound completion")
+                                pairs = kv_cache.tail
+                                layer_length = covered - kv_cache.opening.length
+                            else:
+                                _request_private_session_kv(kv_cache, lend_append=False)
+                                pairs = (list(kv_cache) if type(kv_cache) is tuple else
+                                         list(zip(kv_cache.key_cache, kv_cache.value_cache)))
+                                layer_length = covered
                             config = getattr(model, 'config', None)
                             expected_layers = getattr(config, 'num_hidden_layers', None)
                             if expected_layers is None:
@@ -6879,7 +6962,7 @@ class DjinnServer:
                             if any(
                                 key.ndim != 4 or key.shape[0] != 1 or value.shape != key.shape
                                 or value.device != key.device or value.dtype != key.dtype
-                                or key.shape[-2] != covered
+                                or key.shape[-2] != layer_length
                                 or (type(kv_heads) is int and key.shape[1] != kv_heads)
                                 or (type(head_dim) is int and key.shape[-1] != head_dim)
                                 for key, value in pairs
@@ -6900,7 +6983,8 @@ class DjinnServer:
                             history_trusted=bool(
                                 reconciliation.get('_djinn_history_trusted')),
                             model_step=request.get('_model_step_record'),
-                            **({'public_opening': opening} if opening is not None else {}),
+                            **({'public_opening': opening} if opening is not None else
+                               {'public_opening': kv_cache.opening} if type(kv_cache) is split_kv.SplitKV else {}),
                             **({'retention_policy': self.tenant_resource_policy,
                                 'tenant_id': request.get('tenant_id', 'default')}
                                if v1_hold is not None else {}))

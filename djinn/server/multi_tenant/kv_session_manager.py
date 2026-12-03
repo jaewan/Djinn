@@ -89,6 +89,7 @@ class KVSession:
     retained_charge: Any = field(default=None, repr=False, compare=False)
     public_opening: Any = field(default=None, repr=False, compare=False)
     parked_opening: Any = field(default=None, repr=False, compare=False)
+    parked_split_priced: bool = field(default=False, repr=False, compare=False)
     last_restore_source: Optional[str] = field(default=None, compare=False)
     # Semantic version; residency changes do not rewrite the history.
     content_version: int = 0
@@ -564,7 +565,10 @@ class KVSessionManager:
             # or session-manager lock. Retain the old generation until retired.
             history = history.detach().reshape(-1) if torch.is_tensor(history) else None
             new_bytes = self._estimate_size_bytes(kv_gpu)
-            if public_opening is not None and (completed_state is None or kv_gpu is not public_opening.cache):
+            from djinn.server.split_kv import SplitKV
+            if public_opening is not None and (
+                    completed_state is None or (kv_gpu is not public_opening.cache
+                    and (type(kv_gpu) is not SplitKV or kv_gpu.opening is not public_opening))):
                 raise StatePublicationConflict('public prefix requires the completed, unchanged backing')
             charge = None
             committed = False
@@ -605,12 +609,13 @@ class KVSessionManager:
                         sess.retained_charge = charge
                         if old_public is not None:
                             old_public.owners -= 1
-                            old_bytes = old_public.size if old_public.owners == 0 else 0
+                            old_bytes -= old_public.size if old_public.owners else 0
                         added_bytes = new_bytes
                         if public_opening is not None:
-                            added_bytes = 0 if public_opening.owners else public_opening.size
+                            added_bytes -= public_opening.size if public_opening.owners else 0
                             public_opening.owners += 1
                         sess.parked_opening = None
+                        sess.parked_split_priced = False
                         sess.public_opening = public_opening
                         self.stats['kv_bytes_pinned'] += added_bytes - old_bytes
                         committed = True
@@ -683,7 +688,7 @@ class KVSessionManager:
                 public = sess.public_opening
                 if public is not None:
                     public.owners -= 1
-                    resident_bytes = 0 if public.owners else public.size
+                    resident_bytes -= public.size if public.owners else 0
                     sess.public_opening = None
                 self.stats['sessions_closed'] += 1
                 self.stats['kv_bytes_pinned'] = max(0, self.stats['kv_bytes_pinned'] - resident_bytes)
@@ -1003,6 +1008,9 @@ class KVSessionManager:
         A kv_append prefix view holds its whole buffer (reserved append
         capacity included), so count the backing storage, not just its tokens.
         """
+        from djinn.server.split_kv import SplitKV
+        if type(data) is SplitKV:
+            return data.opening.size + data.tail_bytes
         if isinstance(data, torch.Tensor):
             from djinn.server.kv_append import is_prefix_view
             if is_prefix_view(data):
@@ -1245,14 +1253,18 @@ class KVSessionManager:
                                                          publish, park_id=minted.park_id)
                                 public = sess.public_opening
                                 if public is not None:
-                                    if os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1":
+                                    from djinn.server.split_kv import SplitKV
+                                    sess.parked_split_priced = getattr(public, "split", False)
+                                    if (os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1"
+                                            and type(source) is not SplitKV):
                                         sess.parked_opening = (minted, weakref.ref(public))
                                     public.owners -= 1
                                     # publish subtracted one logical image; only the final
                                     # resident relinquishes a physical allocation.
+                                    private_bytes = sess.bytes_used - public.size
                                     released = 0 if public.owners else public.size
-                                    self.stats['kv_bytes_pinned'] += sess.bytes_used - released
-                                    freed_device_bytes = 0 if public.pending else released
+                                    self.stats['kv_bytes_pinned'] += public.size - released
+                                    freed_device_bytes = private_bytes + (0 if public.pending else released)
                                     sess.public_opening = None
                                 else:
                                     freed_device_bytes = sess.bytes_used
@@ -1538,13 +1550,25 @@ class KVSessionManager:
                 trace_kwargs = {"restore_trace": trace} if trace is not None else {}
                 # A restore is admitted only with its next turn guaranteed
                 # (otherwise the restored session could not take that turn).
+                dense_growth = None
+                next_turn = turn_cost(session_id, context) if callable(turn_cost) else None
+                if alias is None and sess.parked_split_priced:
+                    from djinn.server.kv_append import growth_split, lend
+                    from transformers.cache_utils import DynamicCache
+                    dense = DynamicCache.from_legacy_cache(pool.get_swapped_data(session_id))
+                    lend(dense)
+                    dense_growth = growth_split(dense, next_turn[3])
+                    if dense_growth is None:
+                        raise RuntimeError("dense restore has no qualified next-turn estimate")
+                    next_turn = (next_turn[0] - next_turn[2] + dense_growth.transient,
+                                 dense_growth.persistent, dense_growth.transient, next_turn[3])
                 with controller.reservation(
                     phase="restore", required_bytes=0,
                     persistent_bytes=0 if alias is not None else max(restore_bytes, device_bytes),
                     device=sess.gpu_id,
                     session_id=session_id,
                     **trace_kwargs,
-                    **({'next_turn': turn_cost(session_id, context), 'require_next': True}
+                    **({'next_turn': next_turn, 'require_next': True}
                        if callable(turn_cost) else
                        {'own_turn_workspace': turn(session_id, context)}),
                 ) if callable(turn) else controller.reservation(
@@ -1643,6 +1667,9 @@ class KVSessionManager:
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
                                 sess.parked_opening = None
+                                sess.parked_split_priced = False
+                                if dense_growth is not None:
+                                    controller.record_restored_kv_profile(session_id, dense_growth)
                                 sess.last_restore_source = "resident_public" if alias is not None else "host"
                                 if alias is not None:
                                     alias.owners += 1

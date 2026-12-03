@@ -76,7 +76,8 @@ def recoverable_bytes(session):
     public = getattr(session, "public_opening", None)
     if public is None:
         return max(0, int(getattr(session, "bytes_used", 0) or 0))
-    return public.size if public.owners == 1 and not public.pending else 0
+    return max(0, getattr(session, "bytes_used", public.size) - public.size) + (
+        public.size if public.owners == 1 and not public.pending else 0)
 
 
 def rank_victims(candidates, sessions, demand, recent_since):

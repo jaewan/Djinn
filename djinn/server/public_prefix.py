@@ -75,6 +75,7 @@ class ResidentOpening:
         self.length = length
         self.owners = 0
         self.pending = 0
+        self.split = False
         self.stores = {t.untyped_storage().data_ptr():t.untyped_storage().nbytes()
                        for t in state_tensors(self.cache)}
         self.size = sum(self.stores.values())
