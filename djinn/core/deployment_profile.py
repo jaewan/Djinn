@@ -49,6 +49,7 @@ _PROFILE_ENV = (
     "DJINN_DONOR_PREFIX_ENABLED",
     "DJINN_V1_ACTIVATION_DIRECTIVES",
     "DJINN_PATCH_GRID",
+    "DJINN_PATCH_GRID_GROUPED_DISPLAY",
 )
 
 
@@ -93,6 +94,10 @@ class DeploymentProfile:
         return (self.name == 'model-v1' and self.v1_activation_directives and self.serialized_gpu
                 and self.configuration[_PROFILE_ENV.index('DJINN_PATCH_GRID')] == '1')
 
+    @property
+    def grouped_grid_display(self):
+        return self.patch_grid and self.configuration[_PROFILE_ENV.index('DJINN_PATCH_GRID_GROUPED_DISPLAY')] == '1'
+
     def manifest(self):
         routes = {}
         for opcode in MessageType:
@@ -134,7 +139,8 @@ class DeploymentProfile:
                     from .patch_grid_contract import SCHEMA, MAX_BRANCHES
                     result['patch_grid'] = dict(schema=SCHEMA, max_branches=MAX_BRANCHES,
                         adapter='resident_gpt2_4.44.2_fp32_sdpa', position='last',
-                        outputs=['display', 'rows', 'full'], donor_versions='required', joint_prepare=True)
+                        outputs=['display', 'rows', 'full'], donor_versions='required', joint_prepare=True,
+                        grouped_display=self.grouped_grid_display)
                 configured = self.configuration[_PROFILE_ENV.index('DJINN_MODEL_STEP_REQUIRED')]
                 result["model_step"] = dict(
                     schema="djinn.model-step/1", scope="single_live_worker",

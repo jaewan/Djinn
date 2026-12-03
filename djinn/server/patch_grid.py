@@ -299,13 +299,18 @@ async def _discard(request):
 
 
 @torch.inference_mode()
-def _branch(model, cuts, context, donor, layer, output):
+def _normalized_branch(model, cuts, context, donor, layer):
     hidden = cuts[layer].clone()
     hidden[:, -1:, :].copy_(donor)
     for i in range(layer + 1, len(model.transformer.h)):
         args, kwargs = context[i]
         hidden = model.transformer.h[i](hidden, *args, **kwargs)[0]
-    logits = model.lm_head(model.transformer.ln_f(hidden))
+    return model.transformer.ln_f(hidden)
+
+
+@torch.inference_mode()
+def _branch(model, cuts, context, donor, layer, output):
+    logits = model.lm_head(_normalized_branch(model, cuts, context, donor, layer))
     if output == "full":
         return logits.cpu()
     row = logits[0, -1].cpu()
@@ -315,10 +320,71 @@ def _branch(model, cuts, context, donor, layer, output):
     return index.item(), value.item()
 
 
-async def _evaluate(request):
+# These head input geometries reproduced every FP32 vocabulary row against the
+# ungrouped forward in two independent probes. Unqualified geometry stays exact
+# through the ordinary full-shape projection.
+_GROUPED_DISPLAY_TOKENS = {768: {14, 15}, 1024: {28, 46}}
+
+
+def _grouped_display_supported(model, device, tokens, numerics):
+    return (
+        device.type == "cuda"
+        and torch.cuda.get_device_name(device) == "NVIDIA A40"
+        and numerics["torch"] == "2.8.0+cu128"
+        and not numerics["deterministic"]
+        and all(numerics[name] for name in ("flash", "memory_efficient", "math", "cudnn"))
+        and tokens in _GROUPED_DISPLAY_TOKENS.get(model.config.n_embd, ())
+        and type(model.lm_head) is torch.nn.Linear
+        and model.lm_head.bias is None
+        and model.lm_head.weight.shape == (50257, model.config.n_embd)
+        and model.lm_head.weight.is_contiguous()
+    )
+
+
+class _GroupedDisplay:
+    def __init__(self, head, buffer, width):
+        self.head = head
+        self.buffer = buffer
+        self.width = width
+        self.calls = 0
+
+    @torch.inference_mode()
+    def write(self, normalized, index, result):
+        count = index % self.width + 1
+        self.buffer[0, count - 1].copy_(normalized[0, -1])
+        if count < self.width and index + 1 < len(result["token_ids"]):
+            return
+        self.buffer[:, count:].zero_()
+        rows = self.head(self.buffer)[0, :count].cpu()
+        for at, row in enumerate(rows.unbind(), start=index + 1 - count):
+            score, token = row.softmax(dim=-1).max(dim=-1)
+            result["token_ids"][at], result["probabilities"][at] = token.item(), score.item()
+        self.calls += 1
+
+
+def _try_grouped_display(model, device, tokens, branches, workspace, budget, owner, temporary):
+    width = min(4, tokens, branches)
+    # The ordinary display already reserved one row and one softmax result.
+    extra_host = (width - 1) * 4 * model.config.vocab_size
+    buffer_bytes = 4 * tokens * model.config.n_embd
+    try:
+        with device_allocation_preflight(device, workspace, phase="grid_display_buffer", persistent_bytes=buffer_bytes):
+            lease = budget.reserve(owner, "grid_grouped_readout", extra_host)
+            try:
+                buffer = torch.empty((1, tokens, model.config.n_embd), device=device, dtype=torch.float32)
+            except BaseException:
+                _release_host_lease(lease)
+                raise
+    except (HostMemoryRejected, GpuReservationRejected, torch.cuda.OutOfMemoryError):
+        return None
+    temporary.callback(_release_host_lease, lease)
+    return _GroupedDisplay(model.lm_head, buffer, width)
+
+
+async def _evaluate(request, *, grouped_display=False):
     with ExitStack() as temporary:
         try:
-            return await _evaluate_charged(request, temporary)
+            return await _evaluate_charged(request, temporary, grouped_display=grouped_display)
         except BaseException:
             lease = request.pop("_compact_host_output", None)
             if lease is not None:
@@ -326,7 +392,7 @@ async def _evaluate(request):
             raise
 
 
-async def _evaluate_charged(request, temporary):
+async def _evaluate_charged(request, temporary, *, grouped_display=False):
     from .model_cache_v23 import get_model_cache_v23
 
     spec, hold = request["_patch_grid"], request["_v1_hold"]
@@ -407,6 +473,16 @@ async def _evaluate_charged(request, temporary):
                             }
                             del bank
                             context = _plain_context(model, min(targets))
+            grouped = None
+            if (
+                grouped_display
+                and output == "display"
+                and len(branches) > 1
+                and _grouped_display_supported(model, device, ids.shape[1], numerics)
+            ):
+                grouped = _try_grouped_display(
+                    model, device, ids.shape[1], len(branches), workspace, budget, owner, temporary
+                )
     del borrowed
     if output == "rows":
         result = torch.empty((len(branches), model.config.vocab_size), dtype=torch.float32, device="cpu")
@@ -429,15 +505,20 @@ async def _evaluate_charged(request, temporary):
                     for i in range(offset, min(offset + _BRANCHES_PER_TURN, len(branches))):
                         hold.check()
                         name, _, layer = branches[i]
-                        with _completed(device, (model, cuts, context, donors, host_output)):
-                            value = _branch(model, cuts, context, donors[name], layer, output)
-                        if output == "display":
-                            result["token_ids"][i], result["probabilities"][i] = value
-                        elif output == "rows":
-                            result[i].copy_(value)
-                        else:
-                            result = value
-                        del value
+                        with _completed(device, (model, cuts, context, donors, host_output, grouped)):
+                            if grouped is not None:
+                                hidden = _normalized_branch(model, cuts, context, donors[name], layer)
+                                grouped.write(hidden, i, result)
+                                del hidden
+                            else:
+                                value = _branch(model, cuts, context, donors[name], layer, output)
+                                if output == "display":
+                                    result["token_ids"][i], result["probabilities"][i] = value
+                                elif output == "rows":
+                                    result[i].copy_(value)
+                                else:
+                                    result = value
+                                del value
                         block_calls += len(model.transformer.h) - layer - 1
                         # Let independent connections submit even in the whole-grid diagnostic.
                         await asyncio.sleep(0)
@@ -451,6 +532,7 @@ async def _evaluate_charged(request, temporary):
         numerics=numerics,
         target_block_calls=block_calls,
         prepared_recipient=prepared is not None,
+        head_groups=grouped.calls if grouped is not None else None,
         prepare_start_ns=start,
         branches_start_ns=branch_start,
         finish_ns=time.monotonic_ns(),
@@ -479,7 +561,7 @@ async def execute_grid(server, request):
             return await _prepare(request)
         if spec["op"] == "discard":
             return await _discard(request)
-        return await _evaluate(request)
+        return await _evaluate(request, grouped_display=server._route_profile().grouped_grid_display)
     except StateVersionConflict as exc:
         return server._v1_error(
             "STATE_VERSION_CONFLICT",

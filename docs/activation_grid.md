@@ -40,3 +40,11 @@ djinn.close_session(session_id, epoch=0)
 ```
 
 Joint preparation charges the session for one private FP32 recipient residual per distinct target layer and one row per source layer. `plan.preparation_metrics` reports both byte counts and the number of clean forwards. Display and later inspections snapshot only the required layers and donor versions. The worker binds the cuts to the exact recipient tokens, layer list, model placement and numerical settings. Release is idempotent, retains the donors and lets later calls rebuild the recipient. Session close or expiry releases the entire bank. The preparation belongs to this live worker. A detached or imported cut without its original derivation is refused.
+
+### Grouped compact display
+
+Set `DJINN_PATCH_GRID_GROUPED_DISPLAY=1` on a named grid worker to enable the optional display strategy. Its `patch_grid` capability advertises `grouped_display`. Use the existing `plan.run("display")` call. A request still gives up the GPU after each intervention. Up to four independent last-position vectors share one full-shape vocabulary projection. Token IDs and FP32 probabilities retain their original order. Use `plan.last_metrics["head_groups"]` to see the number of grouped projections. An ordinary projection reports `None`.
+
+The qualified configurations use a resident FP32 GPT-2 SDPA model on an NVIDIA A40 with PyTorch 2.8.0+cu128, Transformers 4.44.2, the stock contiguous, bias-free 50,257-token linear projection, and the study's numerical settings. The qualified (hidden width, prompt length) combinations are (768, 14), (768, 15), (1024, 28) and (1024, 46). Other geometries, a single intervention, and requests for rows or full inspection use the ordinary readout. The switch defaults to off.
+
+The worker reserves one extra GPU tensor of shape `[1, prompt_length, hidden_width]` and host scratch for the additional vocabulary rows. If those reservations fail at preparation, it uses ordinary display for the request. Cancellation discards partial groups. Previously returned results and donor versions follow the existing grid contract.

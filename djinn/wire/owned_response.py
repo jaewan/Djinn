@@ -174,6 +174,31 @@ async def receive_model_body(loop, sock, length, *, hash_frame=False):
     )
 
 
+async def exchange_owned_model(loop, sock, request, *, hash_frame=False, on_request_sent=None):
+    """Exchange one bounded binary model frame on an exclusively owned connected socket.
+
+    The caller enforces the overall deadline, and discards the socket on any
+    failure. A lost reply never authorizes resending the request.
+    """
+    await loop.sock_sendall(sock, b'\x06' + len(request).to_bytes(8, 'big'))
+    view = memoryview(request)
+    for offset in range(0, len(view), IO_CHUNK_BYTES):
+        await loop.sock_sendall(sock, view[offset:offset + IO_CHUNK_BYTES])
+    if on_request_sent is not None:
+        on_request_sent()
+    header = bytearray(9)
+    await receive_into(loop, sock, header)
+    kind, length = struct.unpack('>BQ', header)
+    if kind == 6:
+        result = await receive_model_body(loop, sock, length, hash_frame=hash_frame)
+        return kind, result
+    if kind != 255 or length > MAX_CONTROL_BYTES:
+        raise ValueError('unexpected model response message or oversized error')
+    error = bytearray(length)
+    await receive_into(loop, sock, error)
+    return kind, bytes(error)
+
+
 async def request_owned_model(server_address, request, *, timeout=None, hash_frame=False, on_request_sent=None):
     """Send EXECUTE_MODEL and receive its complete owned result or error bytes.
 
@@ -200,23 +225,10 @@ async def request_owned_model(server_address, request, *, timeout=None, hash_fra
         async with asyncio.timeout(timeout):
             started = time.perf_counter()
             await loop.sock_connect(sock, (host, port))
-            await loop.sock_sendall(sock, b'\x06' + len(request).to_bytes(8, 'big'))
-            view = memoryview(request)
-            for offset in range(0, len(view), IO_CHUNK_BYTES):
-                await loop.sock_sendall(sock, view[offset:offset + IO_CHUNK_BYTES])
-            if on_request_sent is not None:
-                on_request_sent()
-            header = bytearray(9)
-            await receive_into(loop, sock, header)
-            kind, length = struct.unpack('>BQ', header)
-            if kind == 6:
-                result = await receive_model_body(loop, sock, length, hash_frame=hash_frame)
-                result.timings_ms['request_through_return_ms'] = (time.perf_counter() - started) * 1000
-                return kind, result
-            if kind != 255 or length > MAX_CONTROL_BYTES:
-                raise ValueError('unexpected model response message or oversized error')
-            error = bytearray(length)
-            await receive_into(loop, sock, error)
-            return kind, bytes(error)
+            kind, value = await exchange_owned_model(
+                loop, sock, request, hash_frame=hash_frame, on_request_sent=on_request_sent)
+            if isinstance(value, OwnedModelResponse):
+                value.timings_ms['request_through_return_ms'] = (time.perf_counter() - started) * 1000
+            return kind, value
     finally:
         sock.close()

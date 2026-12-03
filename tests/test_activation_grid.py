@@ -278,3 +278,77 @@ async def test_joint_bank_is_exact_private_and_releasable(monkeypatch, same_sour
     with pytest.raises(ValueError, match="derivation"):
         await patch_grid._discard(discard)
     assert store.release_session(owner) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition", ["enabled", "unsupported", "host_pressure", "device_pressure", "cancel", "flush_error"]
+)
+async def test_grouped_display_preserves_order_lifetime_and_fallback(monkeypatch, condition):
+    from djinn.backend.runtime.host_memory import HostMemoryBudget
+    from djinn.server import model_cache_v23
+    from djinn.server.gpu_reservation import GpuReservationRejected
+
+    model = make_model()
+    ids = torch.tensor([[4, 1, 5, 9]])
+    branches = [["a", 0, 0], ["b", 0, 2], ["a", 0, 1], ["b", 0, 0], ["a", 0, 2]]
+    bank = {"a": torch.ones(1, 1, 12), "b": torch.arange(12.0).view(1, 1, 12)}
+    placement = SimpleNamespace(identity={"incarnation": 1})
+    cache = SimpleNamespace(get_model=lambda _: model, placement_lease=lambda *args, **kwargs: nullcontext(placement))
+    store = SimpleNamespace(
+        request_scope=lambda _: nullcontext(), borrow_many_for_execution=lambda **kw: nullcontext(bank)
+    )
+    monkeypatch.setattr(model_cache_v23, "get_model_cache_v23", lambda: cache)
+    monkeypatch.setattr(patch_grid, "get_persistent_state_store", lambda: store)
+    lock = asyncio.Lock()
+    monkeypatch.setattr(patch_grid, "gpu_execution_guard", lambda **kwargs: lock)
+    # The baseline scratch (248 B) and result (40 B) fit, the extra 276 B do not.
+    budget = HostMemoryBudget(limit_bytes=300 if condition == "host_pressure" else 10_000)
+    monkeypatch.setattr(patch_grid, "get_host_memory_budget", lambda: budget)
+    if condition != "unsupported":
+        monkeypatch.setattr(patch_grid, "_grouped_display_supported", lambda *args: True)
+    original_preflight = patch_grid.device_allocation_preflight
+
+    @contextmanager
+    def preflight(device, nbytes, *, phase, persistent_bytes=0):
+        if condition == "device_pressure" and phase == "grid_display_buffer":
+            raise GpuReservationRejected(
+                phase=phase, required_bytes=persistent_bytes, free_bytes=0, safety_margin_bytes=0
+            )
+        with original_preflight(device, nbytes, phase=phase, persistent_bytes=persistent_bytes):
+            yield
+
+    monkeypatch.setattr(patch_grid, "device_allocation_preflight", preflight)
+    pending = asyncio.Event()
+    write = patch_grid._GroupedDisplay.write
+
+    def observed(self, normalized, index, result):
+        if index == 3 and condition == "flush_error":
+            raise RuntimeError("interrupted grouped flush")
+        write(self, normalized, index, result)
+        if index == 0:
+            assert self.calls == 0
+            pending.set()
+
+    monkeypatch.setattr(patch_grid._GroupedDisplay, "write", observed)
+    hold = SimpleNamespace(check=lambda: None, deadline_monotonic=1e20, lease=SimpleNamespace(session_id="alice"))
+    req = dict(_patch_grid=spec(branches, "display"), _v1_hold=hold, inputs=dict(input_ids=ids), fingerprint="f")
+    task = asyncio.create_task(patch_grid._evaluate(req, grouped_display=True))
+    if condition == "cancel":
+        await asyncio.wait_for(pending.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif condition == "flush_error":
+        with pytest.raises(RuntimeError, match="interrupted grouped flush"):
+            await task
+    else:
+        response = await task
+        value, stats = response["result"], response["metrics"]["patch_grid"]
+        assert stats["head_groups"] == (2 if condition == "enabled" else None)
+        ref = [oracle(model, ids, bank[name], layer)[0, -1].softmax(-1).max(0) for name, _, layer in branches]
+        assert torch.equal(value["token_ids"], torch.stack([idx for _, idx in ref]).int())
+        assert torch.equal(value["probabilities"], torch.stack([score for score, _ in ref]))
+        req.pop("_compact_host_output").release()
+    assert not lock.locked() and "_compact_host_output" not in req
+    assert budget.snapshot()["reserved_bytes"] == 0
