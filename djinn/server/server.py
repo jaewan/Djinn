@@ -5992,6 +5992,20 @@ class DjinnServer:
                 return await self._execute_model_steps(request)
 
     async def _execute_model_steps(self, request, parked=None):
+        path = os.environ.get('DJINN_PUBLIC_PREFIX_MANIFEST')
+        if path and parked is None:
+            from .public_prefix import PublicPrefixIndex, match
+            public_id = match(path, request)
+            if public_id is not None:
+                if not hasattr(self, '_public_prefix_index'):
+                    self._public_prefix_index = PublicPrefixIndex()
+                async with self._public_prefix_index.opening(public_id):
+                    return await self._execute_model_steps_inner(request, parked, public_id)
+        return await self._execute_model_steps_inner(request, parked)
+
+    async def _execute_model_steps_inner(self, request, parked, public_id=None):
+        opening = None
+        opening_hit = False
         executor_start = time.time()
         provisional_controller = provisional_step = None
         try:
@@ -6349,7 +6363,7 @@ class DjinnServer:
                     restore_attempted=restore_task is not None,
                     prompt_mode=request.get('_session_prompt', 'delta'),
                     strict_session=request_lifetime_v1_enabled(),
-                    lend_append=not kv_probe,
+                    lend_append=not kv_probe and getattr(kv_session, 'public_opening', None) is None,
                     parked_prefix=None if parked is None else parked.pairs,
                 )
                 if inputs is not None and probe_values:
@@ -6479,7 +6493,7 @@ class DjinnServer:
             launch_state = {'started': False}
 
             async def _run_forward():
-                nonlocal completed_kv_state, provisional_controller, provisional_step
+                nonlocal completed_kv_state, provisional_controller, provisional_step, opening, opening_hit
                 launch_state['started'] = False
                 cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
                 if cohort is not None:
@@ -6562,6 +6576,26 @@ class DjinnServer:
                                                     fingerprint, gpu_index,
                                                     last_token_only=last_token_only,
                                                     read_only_probe=retained_probe)
+                        public_key = hit = None
+                        if (public_id is not None and type(executor) is HybridExecutor and last_token_only
+                                and kv_session is not None and kv_session.content_version == 0
+                                and not kv_session.had_authoritative_kv and plan.step_kv is not None
+                                and plan.step_context == 0 and plan.generation_steps == 1):
+                            from .public_prefix import execution_key, protect_opening
+                            public_key = execution_key(public_id, model, gpu_index)
+                            if public_key is not None:
+                                hit = self._public_prefix_index.residents.get(public_key)
+                                if hit is not None and not hit.owners:
+                                    hit = None
+                                if not protect_opening(plan, hit, hit.size if hit else plan.step_kv.first):
+                                    public_key = hit = None
+                        active_opening = getattr(kv_session, 'public_opening', None)
+                        if active_opening is not None and not kv_probe and plan.step_kv is not None:
+                            # The old prefix may survive publication in another session.
+                            kw = plan.reservation_kwargs
+                            extra = active_opening.size
+                            kw['persistent_bytes'] += extra
+                            kw['required_bytes'] -= min(extra,plan.step_kv.transient)
                         # Never trust a client-supplied budget (review: an input key).
                         inputs.pop('_activation_capture_budget', None)
                         budget = plan.reservation_kwargs.get('durable_bytes', 0)
@@ -6598,31 +6632,37 @@ class DjinnServer:
                                 step_trace["executor_enter"] = time.monotonic()
                             if request.get('_offer_deadline'):
                                 request['_forward_started'] = time.monotonic()
-                            result, measured = await executor.execute_with_lazy_outputs(
-                                model=model,
-                                inputs=inputs,
-                                session_id=session_id,
-                                return_lazy=False,
-                                execution_phase=execution_phase,
-                                **({'borrowed_read': True} if borrowed else {}),
-                                **({'opening_handoff': True}
-                                   if handoff_enabled and type(executor) is HybridExecutor and v1_hold is not None
-                                   and not kv_probe and phase_alias in prefill_phases and step_context == 0
-                                   and step_tokens >= 1024 and kv_manager is not None
-                                   and any(sid != session_id and s.park_ticket is not None
-                                           for sid, s in list(kv_manager._sessions.items())) else {}),
-                                **({'opening_timeline_path': os.environ['DJINN_PREFILL_TIMELINE']}
-                                   if os.environ.get('DJINN_PREFILL_TIMELINE')
-                                   and type(executor) is HybridExecutor and v1_hold is not None
-                                   and phase_alias in prefill_phases and not kv_probe
-                                   and step_context == 0 and step_tokens > 1 else {}),
-                                **({'compact_last_logits': True}
-                                   if type(executor) is HybridExecutor
-                                   and v1_hold is not None
-                                   and request.get('_logits_reduction') == 'last_token'
-                                   and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
-                                   else {}),
-                            )
+                            if hit is not None:
+                                opening = hit
+                                opening.pending += 1
+                                opening_hit = True
+                                result, measured = hit.reply()
+                            else:
+                                result, measured = await executor.execute_with_lazy_outputs(
+                                    model=model,
+                                    inputs=inputs,
+                                    session_id=session_id,
+                                    return_lazy=False,
+                                    execution_phase=execution_phase,
+                                    **({'borrowed_read': True} if borrowed else {}),
+                                    **({'opening_handoff': True}
+                                       if handoff_enabled and type(executor) is HybridExecutor and v1_hold is not None
+                                       and not kv_probe and phase_alias in prefill_phases and step_context == 0
+                                       and step_tokens >= 1024 and kv_manager is not None
+                                       and any(sid != session_id and s.park_ticket is not None
+                                               for sid, s in list(kv_manager._sessions.items())) else {}),
+                                    **({'opening_timeline_path': os.environ['DJINN_PREFILL_TIMELINE']}
+                                       if os.environ.get('DJINN_PREFILL_TIMELINE')
+                                       and type(executor) is HybridExecutor and v1_hold is not None
+                                       and phase_alias in prefill_phases and not kv_probe
+                                       and step_context == 0 and step_tokens > 1 else {}),
+                                    **({'compact_last_logits': True}
+                                       if type(executor) is HybridExecutor
+                                       and v1_hold is not None
+                                       and request.get('_logits_reduction') == 'last_token'
+                                       and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
+                                       else {}),
+                                )
                         if step_trace is not None:
                             step_trace.update(executor_return=time.monotonic(),
                                               device_complete=getattr(measured, '_device_complete_at', None),
@@ -6680,6 +6720,14 @@ class DjinnServer:
                                 completed_kv_state = CompletedState.capture(
                                     kv_publication_identity, produced_kv,
                                     owner=result, completion=proof, vmu=executor.vmu)
+                        if (public_key is not None and opening is None and completed_kv_state is not None
+                                and set(result) == {'logits','past_key_values'}
+                                and result['logits'].device.type == 'cpu' and result['logits'].ndim == 3
+                                and tuple(result['logits'].shape[:2]) == (1,1)
+                                and getattr(measured, '_compact_original_sequence_length', None) == step_tokens):
+                            from .public_prefix import ResidentOpening
+                            opening = ResidentOpening(public_key, result, measured._state_completion_event, step_tokens)
+                            opening.pending += 1
                         begin_step = getattr(controller, 'begin_session_step', None)
                         if (callable(begin_step) and session_id and kv_manager and not kv_probe
                                 and phase_alias in prefill_phases.union(decode_phases)
@@ -6692,6 +6740,13 @@ class DjinnServer:
                                 # replay it as such.
                                 next_kv = _next_turn_kv(produced_kv, next_tokens, model, batch_size,
                                                         plan.generation_steps)
+                                if opening is not None:
+                                    from .kv_append import growth_split, KVGrowth
+                                    private = _request_private_session_kv(produced_kv, lend_append=False)
+                                    stock = growth_split(private, next_tokens, model=model, batch_size=batch_size)
+                                    if stock is None:
+                                        raise StatePublicationConflict('private next-turn dimensions are unavailable')
+                                    next_kv = KVGrowth(stock.peak, stock.persistent + opening.size, stock.first)
                                 provisional_controller = controller
                                 provisional_step = begin_step(
                                     session_id, execution_phase, step_tokens,
@@ -6813,9 +6868,12 @@ class DjinnServer:
                             history_trusted=bool(
                                 reconciliation.get('_djinn_history_trusted')),
                             model_step=request.get('_model_step_record'),
+                            **({'public_opening': opening} if opening is not None else {}),
                             **({'retention_policy': self.tenant_resource_policy,
                                 'tenant_id': request.get('tenant_id', 'default')}
                                if v1_hold is not None else {}))
+                        if opening is not None:
+                            self._public_prefix_index.residents[opening.key] = opening
                         if provisional_step is not None:
                             provisional_controller.commit_session_step(provisional_step)
                             provisional_step = None
@@ -6892,6 +6950,7 @@ class DjinnServer:
             response_metrics = {
                 'duration_ms': getattr(execution_metrics, 'duration_ms', 0.0),
                 'executor_time_ms': executor_time,  # INSTRUMENTATION: Total executor time
+                **({'public_prefix_hit': opening_hit} if opening is not None else {}),
                 # Sum of disjoint scheduler and forward-GPU admission waits.
                 # Excludes ingress, restore and response publication/transport.
                 'queue_latency_ms': queue_latency_ms,
@@ -7006,6 +7065,8 @@ class DjinnServer:
                 'message': message
             }
         finally:
+            if opening is not None:
+                opening.pending -= 1
             if provisional_step is not None:
                 provisional_controller.abort_session_step(provisional_step)
             if session_id:
