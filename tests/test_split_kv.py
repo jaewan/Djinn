@@ -81,3 +81,38 @@ def test_split_park_packs_exact_history_in_host_pool(monkeypatch):
     restored = pool.restore_and_copy("split", 0)
     torch.cuda.synchronize()
     assert all(torch.equal(x.cpu(), y) for a, b in zip(restored, expected) for x, y in zip(a, b))
+
+
+def test_failed_fence_quarantines_split_storage(monkeypatch):
+    from djinn.server import completion_safe_launch as completion
+    from djinn.server.completion_safe_launch import GpuCompletionUnknown
+
+    monkeypatch.setattr(completion, "_completion_fault", None)
+    monkeypatch.setattr(completion, "_quarantine", [])
+    opening = SimpleNamespace(cache=((torch.zeros((1, 2, 3, 4)),) * 2,), length=3)
+    forward = SplitForward(SplitKV(opening, ()), 1, False)
+    new = torch.ones((1, 2, 1, 4))
+    with pytest.raises(GpuCompletionUnknown):
+        with forward.retain_until_complete():
+            forward.update(new, new, 0)
+            completion.mark_gpu_completion_unknown(RuntimeError("indeterminate terminal event"))
+    assert forward in completion._quarantine
+    assert forward.scratch and forward.tail
+    with pytest.raises(GpuCompletionUnknown):
+        completion.assert_gpu_completion_known()
+
+
+def test_cancelled_joined_candidate_drops_unpublished_buffers():
+    from asyncio import CancelledError
+
+    base = torch.zeros((1, 2, 3, 4))
+    opening = SimpleNamespace(cache=((base, base.clone()),), length=3)
+    old = SplitKV(opening, ())
+    forward = SplitForward(old, 1, False)
+    new = torch.ones((1, 2, 1, 4))
+    with pytest.raises(CancelledError):
+        with forward.retain_until_complete():
+            forward.update(new, new, 0)
+            raise CancelledError
+    assert forward.scratch is None and not forward.tail
+    assert old.get_seq_length() == 3 and torch.count_nonzero(base) == 0
