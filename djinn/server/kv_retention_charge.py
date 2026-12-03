@@ -10,7 +10,7 @@ class KVRetentionCharge:
     @classmethod
     async def acquire(cls, kv, policy, tenant):
         from djinn.backend.runtime.host_memory import get_host_memory_budget
-        from .split_kv import SplitKV
+        from .split_kv_state import SplitKV
         if type(kv) is SplitKV:
             from .state_publication import state_tensors
             tensors = list(state_tensors(kv))

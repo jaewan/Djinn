@@ -104,12 +104,19 @@ class PublicPrefixIndex:
             yield
 
 
+def parked_opening(session):
+    if session.parked_opening is None:
+        return None
+    ticket, reference = session.parked_opening
+    opening = reference() if ticket == session.park_ticket else None
+    return opening if opening is not None and opening.owners else None
+
+
 @asynccontextmanager
 async def borrow_parked_opening(session):
     """Pin this exact park's original immutable image while another resident owns it."""
-    ticket, reference = session.parked_opening
-    opening = reference() if ticket == session.park_ticket else None
-    if opening is None or not opening.owners:
+    opening = parked_opening(session)
+    if opening is None:
         yield None
         return
     opening.pending += 1

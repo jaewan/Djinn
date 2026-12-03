@@ -565,7 +565,7 @@ class KVSessionManager:
             # or session-manager lock. Retain the old generation until retired.
             history = history.detach().reshape(-1) if torch.is_tensor(history) else None
             new_bytes = self._estimate_size_bytes(kv_gpu)
-            from djinn.server.split_kv import SplitKV
+            from djinn.server.split_kv_state import SplitKV
             if public_opening is not None and (
                     completed_state is None or (kv_gpu is not public_opening.cache
                     and (type(kv_gpu) is not SplitKV or kv_gpu.opening is not public_opening))):
@@ -1008,7 +1008,7 @@ class KVSessionManager:
         A kv_append prefix view holds its whole buffer (reserved append
         capacity included), so count the backing storage, not just its tokens.
         """
-        from djinn.server.split_kv import SplitKV
+        from djinn.server.split_kv_state import SplitKV
         if type(data) is SplitKV:
             return data.opening.size + data.tail_bytes
         if isinstance(data, torch.Tensor):
@@ -1253,7 +1253,7 @@ class KVSessionManager:
                                                          publish, park_id=minted.park_id)
                                 public = sess.public_opening
                                 if public is not None:
-                                    from djinn.server.split_kv import SplitKV
+                                    from djinn.server.split_kv_state import SplitKV
                                     sess.parked_split_priced = getattr(public, "split", False)
                                     if (os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1"
                                             and type(source) is not SplitKV):
@@ -1469,6 +1469,27 @@ class KVSessionManager:
             async with self._lock:
                 return _ticket_mismatch(self._sessions.get(session_id), ticket, pool_state)
 
+    @staticmethod
+    def restore_turn_profile(session, pool, controller, context, alias):
+        """Size the next turn of the exact resident representation after restore."""
+        turn_cost = getattr(controller, "turn_reservation", None)
+        next_turn = turn_cost(session.session_id, context) if callable(turn_cost) else None
+        if alias is not None or not session.parked_split_priced:
+            return next_turn, None
+        from djinn.server.kv_append import growth_split, lend
+        from transformers.cache_utils import DynamicCache
+
+        image = pool.get_swapped_data(session.session_id)
+        if image is None or next_turn is None:
+            raise RuntimeError("dense restore has no qualified source or next turn")
+        dense = DynamicCache.from_legacy_cache(image)
+        lend(dense)
+        growth = growth_split(dense, next_turn[3])
+        if growth is None:
+            raise RuntimeError("dense restore has no qualified next-turn estimate")
+        return (next_turn[0] - next_turn[2] + growth.transient,
+                growth.persistent, growth.transient, next_turn[3]), growth
+
     async def restore_kv_from_host(self, session_id: str, *, publication_guard=None,
                                    expected_ticket: Optional[KVParkTicket] = None) -> int:
         if diagnostics.tracing:
@@ -1550,18 +1571,8 @@ class KVSessionManager:
                 trace_kwargs = {"restore_trace": trace} if trace is not None else {}
                 # A restore is admitted only with its next turn guaranteed
                 # (otherwise the restored session could not take that turn).
-                dense_growth = None
-                next_turn = turn_cost(session_id, context) if callable(turn_cost) else None
-                if alias is None and sess.parked_split_priced:
-                    from djinn.server.kv_append import growth_split, lend
-                    from transformers.cache_utils import DynamicCache
-                    dense = DynamicCache.from_legacy_cache(pool.get_swapped_data(session_id))
-                    lend(dense)
-                    dense_growth = growth_split(dense, next_turn[3])
-                    if dense_growth is None:
-                        raise RuntimeError("dense restore has no qualified next-turn estimate")
-                    next_turn = (next_turn[0] - next_turn[2] + dense_growth.transient,
-                                 dense_growth.persistent, dense_growth.transient, next_turn[3])
+                next_turn, dense_growth = self.restore_turn_profile(
+                    sess, pool, controller, context, alias)
                 with controller.reservation(
                     phase="restore", required_bytes=0,
                     persistent_bytes=0 if alias is not None else max(restore_bytes, device_bytes),

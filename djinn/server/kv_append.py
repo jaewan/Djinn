@@ -574,7 +574,7 @@ def resident_bytes(cache) -> int:
 def _cache_tensors(cache):
     if cache is None:
         return []
-    from .split_kv import SplitKV
+    from .split_kv_state import SplitKV
     if type(cache) is SplitKV:
         return [t for group in (cache.base, cache.tail) for pair in group for t in pair]
     keys = getattr(cache, "key_cache", None)
@@ -587,8 +587,8 @@ def _cache_tensors(cache):
 
 def kv_tokens(cache) -> int:
     """Sequence length of a cache (0 when absent)."""
-    from .split_kv import SplitKV, SplitForward
-    if type(cache) in (SplitKV, SplitForward):
+    from .split_kv_state import SplitKV
+    if type(cache) is SplitKV:
         return cache.get_seq_length()
     tensors = [t for t in _cache_tensors(cache) if torch.is_tensor(t) and t.ndim == 4]
     return int(tensors[0].shape[-2]) if tensors else 0

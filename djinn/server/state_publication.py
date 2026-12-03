@@ -38,7 +38,7 @@ def state_tensors(value):
         for item in value.values():
             yield from state_tensors(item)
     else:
-        from .split_kv import SplitKV
+        from .split_kv_state import SplitKV
         if type(value) is SplitKV:
             yield from state_tensors((value.base, value.tail))
             return
@@ -74,7 +74,7 @@ def _signature(value):
             return (type(item).__name__, tuple(structure(child) for child in item))
         if type(item) is dict:
             return ('dict', tuple((key, structure(child)) for key, child in item.items()))
-        from .split_kv import SplitKV
+        from .split_kv_state import SplitKV
         if type(item) is SplitKV:
             return ('SplitKV', id(item.opening), structure(item.base), structure(item.tail))
         # state_tensors already admitted only exact DynamicCache here.

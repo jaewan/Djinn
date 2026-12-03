@@ -233,7 +233,6 @@ class RestoreDiagnostics:
     def observe_close(self, manager, ticket, record, owner=None):
         from .gpu_serialization import guard_available_for_maintenance
         from .host_swap_pool_v2 import peek_swap_pool
-        from .gpu_reservation import get_gpu_reservation_controller
         record["observed"] = time.monotonic()
         try:
             device, sid = record["device"], ticket.session_id
@@ -253,15 +252,27 @@ class RestoreDiagnostics:
             physical, context = pool.restore_device_bytes(sid)
             destination = max(pool.get_swapped_size_bytes(sid), physical)
             record["context_tokens"] = context
-            self.check_demand(get_gpu_reservation_controller(), sid, device, destination, context, record)
+            self._restoration_demand(manager, ticket, record, pool, device, destination, context)
         except Exception as exc:
             record.update(reason="observation_error", error=repr(exc))
         finally:
             self.records.append(record)
 
+    def _restoration_demand(self, manager, ticket, record, pool, device, destination, context):
+        from .gpu_reservation import get_gpu_reservation_controller
+        from .public_prefix import parked_opening
+
+        controller = get_gpu_reservation_controller()
+        session = manager._sessions[ticket.session_id]
+        alias = parked_opening(session)
+        next_turn, _ = manager.restore_turn_profile(session, pool, controller, context, alias)
+        record["dense_destination_bytes"] = destination
+        self.check_demand(controller, ticket.session_id, device,
+                          0 if alias is not None else destination, context, record, next_turn=next_turn)
+
     @staticmethod
-    def check_demand(controller, sid, device, destination, context, record):
-        preview = controller.preview_restore(sid, destination, context)
+    def check_demand(controller, sid, device, destination, context, record, *, next_turn=None):
+        preview = controller.preview_restore(sid, destination, context, next_turn=next_turn)
         free = int(torch.cuda.mem_get_info(device)[0])
         cached = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
         gap = max(0, preview["demand_bytes"] - free)
@@ -321,7 +332,7 @@ class RestoreDiagnostics:
                 work.cancel()
 
     async def reclaim(self, manager, ticket, record, owner):
-        from .gpu_reservation import get_gpu_reservation_controller
+        from .host_swap_pool_v2 import peek_swap_pool
         self.observe_close(manager, ticket, record, owner)
         if not record["eligible"]:
             return
@@ -337,8 +348,12 @@ class RestoreDiagnostics:
             if not self.current_ticket(manager, ticket):
                 record["reason"] = "stale_or_busy"
                 return False
-            self.check_demand(get_gpu_reservation_controller(), ticket.session_id, device,
-                              record["destination_bytes"], record["context_tokens"], record)
+            pool = peek_swap_pool()
+            if pool is None or pool.committed_park_id(ticket.session_id) != ticket.park_id:
+                record["reason"] = "mapping_changed"
+                return False
+            self._restoration_demand(manager, ticket, record, pool, device,
+                                     record["dense_destination_bytes"], record["context_tokens"])
             if record["eligible"]:
                 # The ready worker is committed in the same loop turn.
                 self.last_attempt = ticket

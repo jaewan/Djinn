@@ -455,9 +455,10 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
       is this session's own_turn_workspace.
     """
     from .kv_append import kv_tokens
+    from .split_kv import SplitForward, profile as split_profile
     past = inputs.get('past_key_values')
     step_tokens = _input_token_count(inputs)
-    step_context = kv_tokens(past)
+    step_context = past.get_seq_length() if type(past) is SplitForward else kv_tokens(past)
     gen_params = inputs.get('_generation_params') or {}
     generation_steps = (gen_params.get('max_new_tokens', 50)
                         if isinstance(gen_params, dict) and gen_params else 1)
@@ -468,7 +469,6 @@ def _plan_step_admission(controller, model, inputs, session_id, execution_phase,
                    if callable(turn_forecast) else max(1, step_tokens))
     from .kv_append import KVGrowth, growth_split, step_and_turn_after
     step_kv = after = None
-    from .split_kv import SplitForward, profile as split_profile
     if step_tokens and type(past) is SplitForward:
         base = past.state.opening.length
         tail = step_context - base
@@ -836,7 +836,7 @@ def _bind_session_kv(inputs: Dict, kv_session, *, restore_attempted: bool,
         # lend_append=False (probes, step 4c): the forward gets the stock
         # copying update, so it never claims or writes the authoritative
         # buffers' spare capacity; admission replays that copy as transient.
-        from .split_kv import SplitKV
+        from .split_kv_state import SplitKV
         request_cache = cache_obj if type(cache_obj) is SplitKV else _request_private_session_kv(
             cache_obj, lend_append=lend_append)
     except (ImportError, TypeError) as exc:

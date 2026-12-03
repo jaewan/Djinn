@@ -529,9 +529,9 @@ class GpuReservationController:
         transient, growth = (max(0, int(v)) for v in next_turn[:2])
         return max(max_t, transient) + sum_g + growth
 
-    def preview_restore(self, session_id, destination, context):
+    def preview_restore(self, session_id, destination, context, *, next_turn=None):
         """Read the current ledger without settling, granting or recording demand."""
-        turn = self.turn_reservation(session_id, context)
+        turn = next_turn if next_turn is not None else self.turn_reservation(session_id, context)
         own = self.guaranteed(session_id)
         headroom = (0 if own is not None and destination <= own[1] else
                     self._post_growth_headroom(session_id, turn))

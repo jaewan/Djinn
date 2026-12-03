@@ -737,7 +737,7 @@ class HostSwapPool:
         if type(managed) is not bool or managed != (park_token is not None):
             raise TypeError('managed KV park requires exactly one owner token')
         from djinn.backend.runtime.host_memory import HostMemoryRejected
-        from .split_kv import SplitKV, dense_span
+        from .split_kv_state import SplitKV, dense_span
         split = kv_cache_gpu if type(kv_cache_gpu) is SplitKV else None
 
         def refuse_failure(error):
@@ -769,8 +769,6 @@ class HostSwapPool:
                     data_to_swap, data_type = self._prepare_for_swap(kv_cache_gpu)
                     _require_cuda_source(data_to_swap, gpu_device, self.swap_stream)
                 else:
-                    if self._slab is None:
-                        raise ValueError("split KV park needs the pinned KV slab")
                     for source in (split.base, split.tail):
                         _require_cuda_source(source, gpu_device, self.swap_stream)
                     data_to_swap = tuple(tuple(torch.empty(
@@ -822,15 +820,9 @@ class HostSwapPool:
                     sources = list(_host_tensors(data_to_swap))
                     region_dense = [is_prefix_view(t) for t in sources]
                     region_offsets, region_bytes = region_layout(sources, region_dense)
-                    if split is not None:
-                        staging_layout = max(
-                            (dense_span(t) for source in (split.base, split.tail)
-                             for pair in source for t in pair), key=lambda t: t.numel())
-                        staging_offset = (region_bytes + 63) // 64 * 64
-                        region_bytes = staging_offset + staging_layout.nbytes
                     region = self._slab.allocate(region_bytes)
                     if region is None:
-                        if strict_slab or split is not None:
+                        if strict_slab:
                             self.stats['prepin_strict_rejections'] += 1
                             _note_refusal(refusal, 'slab_exhausted')
                             return 0
@@ -860,6 +852,7 @@ class HostSwapPool:
 
         # -- Phase 2: allocation and copy issue without the lock ---------------
         staged_sources, staged_destinations = [], []
+        staging_lease = None
         cuda_work_possible = False
         try:
             def move_tensor_to_cpu(data):
@@ -883,29 +876,84 @@ class HostSwapPool:
                 return cpu_buf
 
             def pack_split():
-                nonlocal cuda_work_possible
-                staging = region.tensor_like(staging_layout, staging_offset, dense=True)
-                staged_destinations.append(staging)
+                from .copy2d import copy_2d
+                nonlocal cuda_work_possible, staging_lease
+                staging = None
+                pending = []
+                used = 0
+
+                def flush():
+                    nonlocal used
+                    if pending:
+                        torch.cuda.current_stream(gpu_device).synchronize()
+                    for target, source in pending:
+                        target.copy_(source)
+                    pending.clear()
+                    used = 0
+
+                def stage(target, source):
+                    nonlocal staging, staging_lease, used
+                    flat = dense_span(source)
+                    if staging is None:
+                        largest = max(
+                            (dense_span(t) for group in (split.base, split.tail)
+                             for pair in group for t in pair), key=lambda t: t.numel())
+                        from .pinned_kv_slab import region_layout
+                        batch_bytes = max(largest.nbytes, min(64 << 20, largest.nbytes * 4))
+                        for nbytes in dict.fromkeys((batch_bytes, largest.nbytes)):
+                            layout = torch.empty(nbytes // largest.element_size(), dtype=largest.dtype,
+                                                 device="meta")
+                            _, extent = region_layout((layout,))
+                            scratch_region = self._slab.allocate(extent) if self._slab is not None else None
+                            if scratch_region is not None:
+                                staging = scratch_region.tensor_like(layout, 0)
+                                break
+                            if not strict_slab:
+                                try:
+                                    staging_lease = self._host_budget.reserve(
+                                        f"kv-swap:{session_id}", "kv_swap_staging", extent)
+                                except HostMemoryRejected:
+                                    continue
+                                staging = torch.empty(layout.shape, dtype=layout.dtype, pin_memory=True, device="cpu")
+                                break
+                        if staging is None:
+                            raise HostMemoryRejected("HOST_PAYLOAD_LIMIT: split KV staging is unavailable")
+                        staged_destinations.append(staging)
+                    if flat.dtype != staging.dtype:
+                        raise TypeError("split KV staging requires one dtype")
+                    if used + flat.numel() > staging.numel():
+                        flush()
+                    window = staging.narrow(0, used, flat.numel())
+                    window.copy_(flat, non_blocking=True)
+                    pending.append((target, window.as_strided(source.shape, source.stride(),
+                                                               window.storage_offset())))
+                    used += flat.numel()
+
                 output = []
+                output_index = 0
                 for templates, base, tail in zip(data_to_swap, split.base, split.tail, strict=True):
                     pair = []
                     for template, prefix, suffix in zip(templates, base, tail, strict=True):
-                        target = region.tensor_like(template, region_offsets[len(staged_destinations) - 1])
+                        if region is None:
+                            target = torch.empty(template.shape, dtype=template.dtype,
+                                                 device="cpu", pin_memory=True)
+                        else:
+                            target = region.tensor_like(template, region_offsets[output_index])
+                        output_index += 1
                         staged_destinations.append(target)
                         offset = 0
-                        for tensor in (prefix, suffix):
-                            flat = dense_span(tensor)
-                            cuda_work_possible |= flat.is_cuda
-                            scratch = staging[:flat.numel()]
-                            # Matching contiguous spans avoid hidden CUDA packing.
-                            # A blocking copy lets the CPU consume and reuse the slot.
-                            scratch.copy_(flat)
-                            length = tensor.shape[-2]
-                            target[..., offset:offset + length, :].copy_(
-                                scratch.as_strided(tensor.shape, tensor.stride()))
+                        for source in (prefix, suffix):
+                            length = source.shape[-2]
+                            destination = target.narrow(-2, offset, length)
+                            cuda_work_possible = True
+                            if destination.is_contiguous() and source.is_contiguous():
+                                destination.copy_(source, non_blocking=True)
+                            elif not copy_2d(destination, source):
+                                stage(destination, source)
                             offset += length
                         pair.append(target)
                     output.append(tuple(pair))
+                flush()
                 return tuple(output)
 
             if chunk_hook is not None:
@@ -930,13 +978,16 @@ class HostSwapPool:
             else:
                 cpu_data = (pack_split() if split is not None else
                                 _map_kv_tensors(data_to_swap, move_tensor_to_cpu))
+            if staging_lease is not None:
+                staging_lease.release()
+                staging_lease = None
             host_lease.commit(() if region is not None else _host_tensors(cpu_data))
             # Bookkeeping before publication shares the rollback path.
             logger.info(
                 f"✅ Evicted KV to host: session_id={session_id[:12]}, "
                 f"size={size_mb:.1f}MB, type={data_type}")
         except BaseException as error:
-            owners = (self, kv_cache_gpu, staged_sources, staged_destinations, host_lease, mapping)
+            owners = (self, kv_cache_gpu, staged_sources, staged_destinations, host_lease, staging_lease, mapping)
             drained = False
             try:
                 if cuda_work_possible:
@@ -952,6 +1003,8 @@ class HostSwapPool:
                     self.stats["current_swapped_mb"] = self._reserved_mb()
                 if drained:
                     try:
+                        if staging_lease is not None:
+                            staging_lease.release()
                         host_lease.release()
                     except BaseException as fence_error:
                         from .completion_safe_launch import mark_gpu_completion_unknown

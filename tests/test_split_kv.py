@@ -61,15 +61,17 @@ def test_dense_physical_span_accepts_permutation_and_rejects_holes():
         dense_span(value[:, :, :, ::2])
 
 
-def test_split_park_packs_exact_history_in_host_pool(monkeypatch):
+@pytest.mark.parametrize("slab_bytes", [0, 512, 1 << 20])
+def test_split_park_packs_exact_history_in_host_pool(monkeypatch, slab_bytes):
     if not torch.cuda.is_available():
         pytest.skip("real pinned CUDA copy")
     from djinn.server.host_swap_pool_v2 import HostSwapPool
     from djinn.server.pinned_kv_slab import PinnedKVSlab
 
-    monkeypatch.setenv("DJINN_KV_HOST_PREPIN_STRICT", "1")
+    monkeypatch.setenv("DJINN_KV_HOST_PREPIN_STRICT", "0")
+    monkeypatch.setenv("DJINN_KV_HOST_PREPIN", "0")
     pool = HostSwapPool(pool_size_gb=0.01)
-    pool._slab = PinnedKVSlab(1 << 20)
+    pool._slab = PinnedKVSlab(slab_bytes) if slab_bytes else None
     prefix = tuple(tuple(torch.randn((1, 7, 2, 8), device="cuda").transpose(1, 2)
                          for _ in range(2)) for _ in range(3))
     tail = tuple(tuple(torch.randn((1, 2, 3, 8), device="cuda")
@@ -155,3 +157,22 @@ async def test_shared_base_retirement_keeps_live_split_writer():
         assert torch.equal(actual, torch.cat((cache[0][0], state.tail[0][0], new), dim=-2))
     await manager.close_session("writer")
     assert base.owners == 0 and manager.stats["kv_bytes_pinned"] == 0
+
+
+def test_dense_restore_preview_uses_same_repriced_turn():
+    from djinn.server.gpu_reservation import GpuReservationController
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+
+    manager = KVSessionManager()
+    controller = GpuReservationController(safety_margin_bytes=1024)
+    controller.note_session_step("writer", "prefill", 16, 24)
+    image = ((torch.zeros(1, 2, 24, 4), torch.zeros(1, 2, 24, 4)),)
+    pool = SimpleNamespace(get_swapped_data=lambda sid: image)
+    state = SimpleNamespace(session_id="writer", parked_split_priced=True)
+    next_turn, dense = manager.restore_turn_profile(state, pool, controller, 24, None)
+    ordinary = controller.preview_restore("writer", 1536, 24)
+    repriced = controller.preview_restore("writer", 1536, 24, next_turn=next_turn)
+    assert repriced["next_turn"] == next_turn
+    assert dense.peak > 0 and repriced["demand_bytes"] >= ordinary["demand_bytes"]
+    alias, growth = manager.restore_turn_profile(state, pool, controller, 24, object())
+    assert alias == ordinary["next_turn"] and growth is None
