@@ -238,14 +238,22 @@ class ModelExecutionSerializer:
         # explicit null/False/unknown values must reach validation, not vanish.
         if 'generation_projection' in metadata:
             extras['generation_projection'] = metadata['generation_projection']
+        if 'patch_grid' in metadata:
+            extras['patch_grid'] = metadata['patch_grid']
         if 'model_step' in metadata:
             extras['model_step'] = metadata['model_step']
+        if 'model_step_receipt' in metadata:
+            extras['model_step_receipt'] = metadata['model_step_receipt']
         if 'capture_attempt' in metadata:
             extras['capture_attempt'] = metadata['capture_attempt']
         # Step 4c probe mark. Same allowlist hazard: dropped here, a hooked
         # probe reaches the server as a hooked publishing step and is refused.
         if 'kv_probe' in metadata:
             extras['kv_probe'] = metadata['kv_probe']
+        if 'kv_read' in metadata:
+            extras['kv_read'] = metadata['kv_read']
+        if 'choice_ids' in metadata:
+            extras['choice_ids'] = metadata['choice_ids']
         # Presence matters for the strict model contract: null is invalid and
         # an internal spelling must be rejected, not silently treated as delta.
         for key in ('session_prompt', '_session_prompt', 'execution_phase', '_execution_phase', '_worker_id'):

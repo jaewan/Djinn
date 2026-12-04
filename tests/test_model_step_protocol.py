@@ -151,6 +151,83 @@ def test_uncommitted_attempt_has_distinct_sequence_and_fences_legacy(model_step_
     asyncio.run(run())
 
 
+def test_malformed_choice_is_refused_before_admission_then_real_append_succeeds(model_step_fixture):
+    harness, caches, _model, calls, request = model_step_fixture
+    harness.server._deployment_profile.check_configuration = lambda: None
+
+    async def run():
+        assert (await harness.server._handle_execute_model(request([1, 2], 1, 0)))['status'] == 'success'
+        malformed = request([3], 2, 1)
+        malformed.update(_choice_ids=[-1], _logits_reduction='last_token')
+        refusal = await harness.server._handle_execute_model(malformed)
+        assert refusal['code'] == 'KV_CHOICE_INVALID'
+        assert refusal['metrics']['model_step_pre_admission'] == {
+            'worker_epoch': 'worker-a', 'sequence': 2, 'base_version': 1}
+        assert len(calls) == 1
+        appended = await harness.server._handle_execute_model(request([3], 2, 1))
+        assert appended['status'] == 'success' and appended['metrics']['model_step']['version'] == 2
+        assert caches._sessions['owner'].token_ids.tolist() == [1, 2, 3]
+        for item in harness.server._model_steps.records():
+            if item.expiry is not None:
+                item.expiry.cancel()
+            harness.server._retire_model_step(item)
+        await caches.close_session('owner')
+        await harness.server._drain_v1_output_charges()
+    asyncio.run(run())
+
+
+def test_gathered_choice_commits_and_allows_a_following_real_append(model_step_fixture):
+    harness, caches, model, _calls, request = model_step_fixture
+    harness.server._deployment_profile.check_configuration = lambda: None
+
+    async def run():
+        first = await harness.server._handle_execute_model(request([1, 2], 1, 0))
+        assert first['status'] == 'success'
+        packet = request([3, 4], 2, 1)
+        packet.update(_choice_ids=[9, 4, 2, 7], _logits_reduction='last_token')
+        answer = await harness.server._handle_execute_model(packet)
+        assert answer['status'] == 'success' and answer['metrics']['model_step']['version'] == 2
+        assert answer['metrics']['logits_d2h_bytes'] == 0
+        with torch.inference_mode():
+            scores = model(torch.tensor([[1, 2, 3, 4]])).logits[0, -1, [9, 4, 2, 7]]
+        assert answer['result'].item() == [9, 4, 2, 7][scores.argmax().item()]
+        appended = await harness.server._handle_execute_model(request([5], 3, 2))
+        assert appended['status'] == 'success' and appended['metrics']['model_step']['version'] == 3
+        assert caches._sessions['owner'].token_ids.tolist() == [1, 2, 3, 4, 5]
+        for item in harness.server._model_steps.records():
+            if item.expiry is not None:
+                item.expiry.cancel()
+            harness.server._retire_model_step(item)
+        await caches.close_session('owner')
+        await harness.server._drain_v1_output_charges()
+    asyncio.run(run())
+
+
+def test_version_only_open_is_replayable_and_next_append_is_real(model_step_fixture):
+    harness, caches, _model, calls, request = model_step_fixture
+    harness.server._deployment_profile.check_configuration = lambda: None
+
+    async def run():
+        packet = request([1, 2], 1, 0)
+        packet.update(_model_step_receipt='version_only', _logits_reduction='last_token')
+        first = await harness.server._handle_execute_model(packet)
+        assert first['status'] == 'success' and first['result'] is None
+        assert first['metrics']['model_step_receipt'] == 'version_only'
+        again = await harness.server._handle_execute_model(dict(packet))
+        assert again['result'] is None and again['metrics']['model_step']['version'] == 1
+        assert len(calls) == 1
+        appended = await harness.server._handle_execute_model(request([3], 2, 1))
+        assert appended['status'] == 'success' and appended['metrics']['model_step']['version'] == 2
+        assert caches._sessions['owner'].token_ids.tolist() == [1, 2, 3]
+        for item in harness.server._model_steps.records():
+            if item.expiry is not None:
+                item.expiry.cancel()
+            harness.server._retire_model_step(item)
+        await caches.close_session('owner')
+        await harness.server._drain_v1_output_charges()
+    asyncio.run(run())
+
+
 def test_ack_and_expiry_preserve_inflight_transport_ownership(model_step_fixture):
     harness, caches, _model, calls, request = model_step_fixture
 

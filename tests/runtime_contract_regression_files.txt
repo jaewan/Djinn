@@ -74,6 +74,11 @@ tests/test_launch_thread_mode.py
 tests/test_v1_activation_directives.py
 tests/test_activation_client_d6.py
 tests/test_v1_probe_step.py
+tests/test_conditional_probe_capture.py
 tests/test_model_compact_output.py
 tests/test_admission_estimator.py
 tests/test_pressure_park.py
+tests/test_asplos_m0_activation_hooks.py
+tests/test_asplos_m0_activation_directives.py
+tests/test_activation_allocation_preflight.py
+tests/test_probe_kv.py

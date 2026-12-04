@@ -16,8 +16,18 @@ a handle, exactly as ``djinn.persist`` gives it one.
 
 Ownership follows the store's existing rules: a capture writes under the session
 named in the directive and a patch borrows under it, so the store refuses a
-directive that names another tenant's state, and a parked activation is restored
-on the worker rather than at the client.
+directive that names another tenant's state. A worker normally restores a parked
+activation. DJINN_TRANSIENT_PATCH_READ=1 lets an ordinary exact-version probe
+stage its host donor for the hook while preserving the stored placement.
+
+V1 directives can fence a stored name with an integer ``expected_version``.
+Creating a bank requires -1 on every destination and publishes version 0 for
+every name together. A single replacement advances the matched version by one.
+A stored patch can pin a nonnegative version. The worker returns the published
+versions in ``activation_captures`` and the consumed versions in
+``activation_reads``. A stale duplicate receives ``STATE_VERSION_CONFLICT``
+with the first conflicting name and its expected and actual versions. A lost
+reply can therefore be followed by an exact-version read in the live epoch.
 
 Deliberate limits:
 
@@ -26,7 +36,7 @@ Deliberate limits:
   expressible here.
 - Capturing and patching the same module in one pass is refused rather than
   given an invented precedence.
-- A patch requires exact dtype and device agreement with the live activation.
+- A patch executes with the live activation's exact dtype and device.
   Casting silently would make a precision change look like a modelling result.
 """
 
@@ -34,11 +44,13 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import threading
 from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
+from djinn.core.activation_positions import normalize_activation_positions
 from .gpu_reservation import device_allocation_preflight
 
 logger = logging.getLogger(__name__)
@@ -62,6 +74,18 @@ _ACTIVE_HOOKS_LOCK = threading.Lock()
 # The key under which the client's directives ride inside the executor's input
 # dict, mirroring the existing ``_generation_params`` convention.
 DIRECTIVES_INPUT_KEY = "_activation_directives"
+
+
+def ordinary_patch_read_enabled(request):
+    """Called after V1 validates the ordinary read-only KV probe and its owner."""
+    if os.environ.get("DJINN_TRANSIENT_PATCH_READ") != "1":
+        return False
+    directives = request.get(DIRECTIVES_INPUT_KEY) or {}
+    patches = directives.get("patch") or []
+    return (bool(patches) and not directives.get("capture")
+            and "_patch_grid" not in request
+            and "parked_probe" not in (request.get("_stage_options") or {})
+            and all("expected_version" in item and "value" not in item for item in patches))
 
 
 class ActivationDirectiveError(ValueError):
@@ -145,36 +169,10 @@ def _replace(output: Any, index: int, replacement: torch.Tensor) -> Any:
 def _normalize_positions(
     positions: Optional[Sequence[Any]], sequence_length: int, what: str
 ) -> Optional[List[int]]:
-    """Validate token positions against a real sequence length.
-
-    ``None`` means every position.  An out-of-range position is refused rather
-        than clamped: a patch that quietly lands somewhere else is worse than a
-    failed request.
-    """
-    if positions is None:
-        return None
-    if isinstance(positions, (int, str)) or not isinstance(positions, Sequence):
-        raise ActivationDirectiveError(
-            f"{what} positions must be a sequence of integers, got {positions!r}"
-        )
-    normalized: List[int] = []
-    for raw in positions:
-        try:
-            index = int(raw)
-        except (TypeError, ValueError) as exc:
-            raise ActivationDirectiveError(
-                f"{what} position {raw!r} is not an integer"
-            ) from exc
-        if index < 0:
-            index += sequence_length
-        if not 0 <= index < sequence_length:
-            raise ActivationDirectiveError(
-                f"{what} position {raw!r} is outside the sequence length {sequence_length}"
-            )
-        normalized.append(index)
-    if not normalized:
-        raise ActivationDirectiveError(f"{what} positions list is empty")
-    return normalized
+    try:
+        return normalize_activation_positions(positions, sequence_length)
+    except ValueError as exc:
+        raise ActivationDirectiveError(f"{what}: {exc}") from exc
 
 
 class ActivationSession:
@@ -193,6 +191,7 @@ class ActivationSession:
         store: Any = None,
         values: Optional[Dict[str, torch.Tensor]] = None,
         capture_budget: int = 0,
+        preserve_patch_placement: bool = False,
     ) -> None:
         self._model = model
         self._directives = directives or {}
@@ -203,6 +202,7 @@ class ActivationSession:
         self._returns: List[tuple] = []
         self._handles: List[Any] = []
         self._captures: List[Dict[str, Any]] = []
+        self._reads: List[Dict[str, Any]] = []
         # Modules this session has claimed, so __exit__ releases exactly those.
         self._claimed: List[int] = []
         # Captures taken during the forward, published only if it succeeds.
@@ -211,6 +211,8 @@ class ActivationSession:
         # growth; captures within it are checked physically only, anything
         # beyond it is admitted in full at its site.
         self._capture_budget = max(0, int(capture_budget))
+        self._preserve_patch_placement = preserve_patch_placement
+        self._pending_conditional_modules = set()
 
     @property
     def captures(self) -> List[Dict[str, Any]]:
@@ -220,6 +222,11 @@ class ActivationSession:
         know in advance, and the client needs them to build a usable handle.
         """
         return list(self._captures)
+
+    @property
+    def reads(self) -> List[Dict[str, Any]]:
+        """Stored versions whose borrow actually supplied a patch."""
+        return list(self._reads)
 
     @property
     def returned_states(self) -> List[tuple]:
@@ -243,6 +250,9 @@ class ActivationSession:
     def __exit__(self, exc_type, exc, tb) -> None:
         try:
             if exc_type is None:
+                if self._pending_conditional_modules:
+                    missing = ", ".join(sorted(self._pending_conditional_modules))
+                    raise ActivationDirectiveError(f"conditional modules did not run: {missing}")
                 self._commit_captures()
         finally:
             self._staged.clear()
@@ -262,6 +272,17 @@ class ActivationSession:
         if not self._staged:
             return
         store = self._resolved_store()
+        if len(self._staged) > 1 and all(item["condition"] == {"expected_version": -1}
+                                         for item in self._staged):
+            session_id = self._staged[0]["session_id"]
+            if any(item["session_id"] != session_id for item in self._staged):
+                raise ActivationDirectiveError("a conditional bank must belong to one session")
+            entries = store.create_capture_bank(session_id, (
+                (item["state_id"], item["name"], item["tensor"], item["admitted"])
+                for item in self._staged))
+            for item in self._staged:
+                self._record_capture(item, entries[item["state_id"]])
+            return
         committed = []
         try:
             self._commit_staged(store, committed)
@@ -291,16 +312,19 @@ class ActivationSession:
                     session_id=item["session_id"],
                     tensor=item["tensor"],
                     name=item["name"],
+                    **item.get("condition", {}),
                 )
             committed.append(item)
-            record = {k: v for k, v in item.items() if k not in ("tensor", "existed", "admitted")}
-            record["nbytes"] = int(entry.nbytes)
-            self._captures.append(record)
-            logger.info(
-                "Captured activation %s from %s for session %s (%s, %d bytes)",
-                item["state_id"], item["module"], item["session_id"],
-                tuple(item["shape"]), entry.nbytes,
-            )
+            self._record_capture(item, entry)
+
+    def _record_capture(self, item, entry):
+        record = {k: v for k, v in item.items() if k not in ("tensor", "existed", "admitted", "condition")}
+        if hasattr(entry, "version"):
+            record["version"] = entry.version
+        record["nbytes"] = int(entry.nbytes)
+        self._captures.append(record)
+        logger.info("Captured activation %s from %s for session %s (%s, %d bytes)",
+                    item["state_id"], item["module"], item["session_id"], tuple(item["shape"]), entry.nbytes)
 
     def _resolved_store(self):
         if self._store is not None:
@@ -336,10 +360,24 @@ class ActivationSession:
             self._claim(_resolve_module(self._model, module_path), module_path, owner)
 
         store = self._resolved_store()
+        conditional = [directive for directive in captures + patches if "expected_version" in directive]
+        if conditional:
+            owners = {directive["session_id"] for directive in conditional}
+            if len(owners) != 1:
+                raise ActivationDirectiveError("conditional activations must belong to one session")
+            store.check_activation_versions(owners.pop(), (
+                (directive["state_id"], directive["expected_version"]) for directive in conditional
+            ))
+            self._pending_conditional_modules = {str(directive["module"]) for directive in conditional}
         for directive in captures:
             self._install_capture(store, directive)
         for directive in patches:
             self._install_patch(store, directive)
+
+    def _mark_conditional_module(self, module_path):
+        if module_path not in self._pending_conditional_modules:
+            raise ActivationDirectiveError(f"conditional module ran more than once: {module_path}")
+        self._pending_conditional_modules.remove(module_path)
 
     def _owner_label(self) -> str:
         """Identify the requester, for the conflict message.
@@ -382,19 +420,23 @@ class ActivationSession:
         module = _resolve_module(self._model, module_path)
 
         def hook(_module, _args, output):
-            activation = _select(output, index)
-            positions = _normalize_positions(
-                positions_spec, activation.shape[-2], f"capture {module_path}"
-            )
-            selected_bytes = (activation.numel() * activation.element_size()
-                              if positions is None else
-                              activation.shape[0] * len(positions)
-                              * activation.shape[-1] * activation.element_size())
-            # Advanced indexing allocates a slice, then persist clones it. Price
-            # both live allocations before making either; whole capture needs
-            # only the store's independent snapshot. This is not model workspace.
-            # The indexed slice (if any) is transient; the store's snapshot is
-            # persistent state and must keep guaranteed sessions covered (I3).
+            if "expected_version" in directive:
+                self._mark_conditional_module(module_path)
+            activation = _select(output, index).detach()
+            positions = None
+            elements = activation.numel()
+            if positions_spec is not None:
+                if activation.ndim != 3:
+                    raise ActivationDirectiveError(
+                        f"indexed capture of {module_path} expects a (batch, sequence, hidden) "
+                        f"activation, got shape {tuple(activation.shape)}"
+                    )
+                positions = _normalize_positions(
+                    positions_spec, activation.shape[1], f"capture {module_path}"
+                )
+                elements = activation.shape[0] * len(positions) * activation.shape[2]
+            selected_bytes = elements * activation.element_size()
+            # The private hook snapshot and the store's durable copy coexist at publication.
             admitted = selected_bytes <= self._capture_budget
             if admitted:
                 self._capture_budget -= selected_bytes
@@ -404,10 +446,14 @@ class ActivationSession:
                 # capture may then rely on that budget (review adm_review F2').
                 self._capture_budget = 0
             with self._admitted_scope(admitted), device_allocation_preflight(
-                activation.device, 0 if positions is None else selected_bytes,
+                activation.device, selected_bytes,
                 phase="activation_capture", persistent_bytes=selected_bytes,
             ):
-                snapshot = activation if positions is None else activation[:, positions, :]
+                if positions is None:
+                    # Later modules can modify this very storage in-place.
+                    snapshot = activation.clone(memory_format=torch.contiguous_format)
+                else:
+                    snapshot = activation[:, positions, :]
             # Staged, not persisted: the reference keeps the values alive until
             # the forward has succeeded (_commit_captures publishes them).
             self._staged.append(
@@ -420,9 +466,11 @@ class ActivationSession:
                     "shape": list(snapshot.shape),
                     "dtype": str(snapshot.dtype),
                     "name": name,
-                    "tensor": snapshot.detach(),
+                    "tensor": snapshot,
                     "existed": _state_exists(store, state_id, session_id),
                     "admitted": admitted,
+                    "condition": {"expected_version": directive["expected_version"]}
+                                 if "expected_version" in directive else {},
                 }
             )
             # Capture observes; it must not alter the forward pass.
@@ -433,9 +481,31 @@ class ActivationSession:
             self._returns.append((state_id, session_id))
 
     @contextlib.contextmanager
-    def _patch_source(self, store, state_id, session_id, value_name):
+    def _patch_source(self, store, state_id, session_id, value_name, expected_version=None):
         if value_name is not None:
             yield self._values[value_name]
+            return
+        if expected_version is not None:
+            from .parked_probe import current_source
+            snapshot = current_source(session_id, state_id, expected_version)
+            if snapshot is not None:
+                yield snapshot.to(store.device, non_blocking=True)
+                return
+            if self._preserve_patch_placement:
+                from .completion_safe_launch import quarantine_if_completion_unknown
+                pins = contextlib.ExitStack()
+                try:
+                    handles = pins.enter_context(store.borrow_many_for_execution(
+                        session_id=session_id, expected_versions={state_id: expected_version},
+                        preserve_placement=True))
+                    yield handles[state_id]
+                finally:
+                    if not quarantine_if_completion_unknown(pins):
+                        pins.close()
+                return
+            with store.borrow_many_for_execution(session_id=session_id,
+                                                 expected_versions={state_id: expected_version}) as handles:
+                yield handles[state_id]
             return
         # borrow_for_execution restores a parked value on the worker and
         # returns the live tensor, so no bytes travel to the client.
@@ -464,6 +534,8 @@ class ActivationSession:
         module = _resolve_module(self._model, module_path)
 
         def hook(_module, _args, output):
+            if "expected_version" in directive:
+                self._mark_conditional_module(module_path)
             activation = _select(output, index)
             if activation.dim() != 3:
                 raise ActivationDirectiveError(
@@ -473,14 +545,17 @@ class ActivationSession:
             positions = _normalize_positions(
                 positions_spec, activation.shape[-2], f"patch {module_path}"
             )
-            with self._patch_source(store, state_id, session_id, value_name) as source:
+            with self._patch_source(store, state_id, session_id, value_name, directive.get("expected_version")) as source:
                 if source.dtype != activation.dtype:
                     raise ActivationDirectiveError(
                         f"patch source for {module_path} is {source.dtype} but the live "
                         f"activation is {activation.dtype}; casting would disguise a "
                         "precision change as a modelling result"
                     )
-                if source.device != activation.device:
+                stage_host = (self._preserve_patch_placement and source.device.type == "cpu"
+                              and activation.device.type == "cuda" and value_name is None
+                              and "expected_version" in directive)
+                if source.device != activation.device and not stage_host:
                     raise ActivationDirectiveError(
                         f"patch source for {module_path} is on {source.device} but the "
                         f"activation is on {activation.device}"
@@ -515,20 +590,27 @@ class ActivationSession:
                 indexed_source = positions is not None and source.shape[-2] != len(positions)
                 extra_slice_bytes = (source.shape[0] * len(positions) * source.shape[-1]
                                      * source.element_size() if indexed_source else 0)
-                with device_allocation_preflight(
-                    activation.device,
-                    activation.numel() * activation.element_size() + extra_slice_bytes,
-                    phase="activation_patch",
-                ):
+                scratch_bytes = activation.nbytes + extra_slice_bytes + (source.nbytes if stage_host else 0)
+                with device_allocation_preflight(activation.device, scratch_bytes, phase="activation_patch"), \
+                        (_staged_patch(source, activation) if stage_host
+                         else contextlib.nullcontext((source, None))) as (source, owners):
                     # Out-of-place so no earlier observer's tensor is modified.
                     patched = activation.clone(memory_format=torch.contiguous_format)
+                    if owners is not None:
+                        owners.append(patched)
                     if positions is None:
                         patched.copy_(source)
                         replaced = list(range(activation.shape[-2]))
                     else:
                         slice_source = source[:, positions, :] if indexed_source else source
+                        if owners is not None and indexed_source:
+                            owners.append(slice_source)
                         patched[:, positions, :] = slice_source
                         replaced = positions
+                if "expected_version" in directive:
+                    # Reaching this point required the borrow to validate and pin
+                    # exactly this version, including when the tensor was parked.
+                    self._reads.append({"state_id": state_id, "version": directive["expected_version"]})
 
                 logger.info(
                     "Patched %s positions %s of %s from state %s",
@@ -556,6 +638,24 @@ class ActivationSession:
                 for key in self._claimed:
                     _ACTIVE_HOOKS.pop(key, None)
             self._claimed.clear()
+
+
+@contextlib.contextmanager
+def _staged_patch(host, activation):
+    """Keep the pinned borrow and every overlapping allocation through this stream's last use."""
+    from .completion_safe_launch import assert_gpu_completion_known, mark_gpu_completion_unknown
+    assert_gpu_completion_known()
+    stream = torch.cuda.current_stream(activation.device)
+    staged = torch.empty_like(host, device=activation.device, memory_format=torch.contiguous_format)
+    owners = [host, activation, staged]
+    try:
+        staged.copy_(host, non_blocking=True)
+        yield staged, owners
+    finally:
+        try:
+            stream.synchronize()
+        except BaseException as error:
+            mark_gpu_completion_unknown(error, owners=owners)
 
 
 def _state_exists(store: Any, state_id: str, session_id: str) -> bool:

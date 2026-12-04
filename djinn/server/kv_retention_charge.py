@@ -10,22 +10,29 @@ class KVRetentionCharge:
     @classmethod
     async def acquire(cls, kv, policy, tenant):
         from djinn.backend.runtime.host_memory import get_host_memory_budget
-        from djinn.server.host_swap_pool_v2 import _is_hf_cache, _dynamic_cache_to_legacy
-        if _is_hf_cache(kv):
-            kv = _dynamic_cache_to_legacy(kv)
-        import torch
-        def leaves(value):
-            if torch.is_tensor(value):
-                yield value
-            elif isinstance(value, dict):
-                for item in value.values():
-                    yield from leaves(item)
-            elif isinstance(value, (tuple, list)):
-                for item in value:
-                    yield from leaves(item)
-            elif value is not None:
-                raise TypeError('unsupported semantic KV retention structure')
-        tensors = list(leaves(kv))
+        from .split_kv_state import SplitKV
+        if type(kv) is SplitKV:
+            from .state_publication import state_tensors
+            tensors = list(state_tensors(kv))
+        else:
+            from djinn.server.host_swap_pool_v2 import _is_hf_cache, _dynamic_cache_to_legacy
+            if _is_hf_cache(kv):
+                kv = _dynamic_cache_to_legacy(kv)
+            import torch
+
+            def leaves(value):
+                if torch.is_tensor(value):
+                    yield value
+                elif isinstance(value, dict):
+                    for item in value.values():
+                        yield from leaves(item)
+                elif isinstance(value, (tuple, list)):
+                    for item in value:
+                        yield from leaves(item)
+                elif value is not None:
+                    raise TypeError('unsupported semantic KV retention structure')
+
+            tensors = list(leaves(kv))
         host = get_host_memory_budget().retain('semantic_kv', 'retained_kv',
                                               [t for t in tensors if t.device.type == 'cpu'])
         storages = {(t.device, t.untyped_storage().data_ptr()): t.untyped_storage().nbytes()

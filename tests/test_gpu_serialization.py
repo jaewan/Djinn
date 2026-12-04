@@ -1,4 +1,6 @@
 import asyncio
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +42,38 @@ async def test_queue_deadline_is_typed_and_does_not_steal_lock():
     release.set()
     await task
     assert not serialization.get_gpu_execution_lock().locked()
+
+
+@pytest.mark.asyncio
+async def test_expired_parked_reader_cannot_start_through_the_ordinary_queue():
+    # No opener owns the guard any more. A free lock must still respect the original offer.
+    async with serialization.gpu_execution_guard():
+        pass
+    retired_window = SimpleNamespace(owner=object())
+    with pytest.raises(GpuQueueRejected):
+        async with serialization.parked_reader_guard(retired_window, "reader", time.monotonic() - 1,
+                                                      lambda _: True, phase="probe", timeout_seconds=1):
+            pytest.fail("expired reader acquired an ordinary turn")
+    assert not serialization.get_gpu_execution_lock().locked()
+
+
+@pytest.mark.asyncio
+async def test_absolute_deadline_on_late_wakeup_returns_acquired_lock(monkeypatch):
+    now = 10.
+    deadline = now + 1.
+    monkeypatch.setattr(serialization, "time", SimpleNamespace(monotonic=lambda: now))
+
+    class DelayedWakeup(asyncio.Lock):
+        async def acquire(self):
+            nonlocal now
+            result = await super().acquire()
+            now = deadline
+            return result
+
+    lock = DelayedWakeup()
+    with pytest.raises(asyncio.TimeoutError):
+        await serialization.acquire_before_deadline(lock, deadline)
+    assert not lock.locked()
 
 
 @pytest.mark.asyncio

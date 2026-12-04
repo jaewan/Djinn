@@ -125,6 +125,59 @@ def test_capture_is_a_snapshot_not_an_alias():
     assert torch.equal(store.read(state_id="s1", session_id=SESSION), expected)
 
 
+@pytest.mark.parametrize("shape", [(), (3,), (2, 3), (1, 2, 3), (1, 2, 3, 4)])
+def test_whole_capture_precedes_downstream_in_place_mutation(shape):
+    model = nn.Sequential(nn.Identity(), nn.ReLU(inplace=True))
+    store = _store()
+    before = torch.full(shape, -2.)
+    directives = {"capture": [{"module": "0", "state_id": "row", "session_id": SESSION}]}
+    with ActivationSession(model, directives, store=store):
+        output = model(before.clone())
+        assert not store.has_session_entries(SESSION)
+    assert torch.equal(output, torch.zeros_like(before))
+    assert torch.equal(store.read(state_id="row", session_id=SESSION), before)
+
+
+@pytest.mark.parametrize("shape", [(2, 3), (1, 2, 3, 4)])
+def test_positions_require_batch_sequence_hidden_capture(shape):
+    model = nn.Sequential(nn.Identity())
+    store = _store()
+    directive = dict(module="0", state_id="row", session_id=SESSION, positions=[1])
+    with pytest.raises(ActivationDirectiveError, match="batch, sequence, hidden"):
+        with ActivationSession(model, {"capture": [directive]}, store=store):
+            model(torch.ones(shape))
+    assert not store.has_session_entries(SESSION)
+
+
+@pytest.mark.parametrize("operation", ["capture", "patch"])
+@pytest.mark.parametrize("positions", [[1.5], [True], ["1"], [1, 1], [-1, 3]])
+def test_raw_token_positions_reject_ambiguous_rows(operation, positions):
+    model = nn.Sequential(nn.Identity())
+    store = _store()
+    directive = dict(module="0", state_id="row", session_id=SESSION, positions=positions)
+    with pytest.raises(ActivationDirectiveError, match="integer|duplicate"):
+        with ActivationSession(model, {operation: [directive]}, store=store):
+            model(torch.zeros(1, 4, 3))
+    assert not store.has_session_entries(SESSION)
+    assert not model[0]._forward_hooks
+
+
+def test_negative_positions_preserve_order_in_capture_and_patch():
+    model = nn.Sequential(nn.Identity())
+    store = _store()
+    original = torch.arange(12.).reshape(1, 4, 3)
+    directive = dict(module="0", state_id="row", session_id=SESSION, positions=[-1, 0])
+    with ActivationSession(model, {"capture": [directive]}, store=store) as session:
+        model(original)
+    assert session.captures[0]["positions"] == [3, 0]
+    assert torch.equal(store.read(state_id="row", session_id=SESSION), original[:, [3, 0]])
+    with ActivationSession(model, {"patch": [directive]}, store=store):
+        patched = model(torch.zeros_like(original))
+    reference = torch.zeros_like(original)
+    reference[:, [3, 0]] = original[:, [3, 0]]
+    assert torch.equal(patched, reference)
+
+
 def test_identity_patch_reproduces_the_unpatched_output_exactly():
     """The strongest available oracle: it needs no tolerance.
 

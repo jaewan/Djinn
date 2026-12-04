@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import os
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Dict, Iterator, Optional
@@ -424,6 +425,12 @@ class GpuReservationController:
                     self._guaranteed.pop(session_id, None)
                     self._rereserve.pop(session_id, None)
 
+    def record_restored_kv_profile(self, session_id, growth):
+        """Replace the parked split forecast when ordinary dense KV is published."""
+        with self._lock:
+            self._session_next_kv[session_id] = growth.peak
+            self._session_next_growth[session_id] = growth.persistent
+
     def note_session_resident(self, session_id: str, context: int, device: int = 0) -> None:
         with self._lock:
             last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
@@ -515,9 +522,31 @@ class GpuReservationController:
             costs = [cost for sid, cost in self._guaranteed.items() if sid != exclude]
         return (max((c[0] for c in costs), default=0), sum(c[1] for c in costs))
 
+    def _post_growth_headroom(self, session_id, next_turn):
+        max_t, sum_g = self._ledger(exclude=session_id)
+        if next_turn is None:
+            return max_t + sum_g
+        transient, growth = (max(0, int(v)) for v in next_turn[:2])
+        return max(max_t, transient) + sum_g + growth
+
+    def preview_restore(self, session_id, destination, context, *, next_turn=None):
+        """Read the current ledger without settling, granting or recording demand."""
+        turn = next_turn if next_turn is not None else self.turn_reservation(session_id, context)
+        own = self.guaranteed(session_id)
+        headroom = (0 if own is not None and destination <= own[1] else
+                    self._post_growth_headroom(session_id, turn))
+        return dict(destination_bytes=destination, next_turn=turn, headroom_bytes=headroom,
+                    margin_bytes=self.safety_margin_bytes,
+                    demand_bytes=destination + headroom + self.safety_margin_bytes)
+
     def settle_reservations(self) -> None:
-        """Re-reserve queued sessions' next turns. Call with the GPU guard held."""
+        """Renew resident turns at a quiescent entry under the GPU guard."""
         with self._lock:
+            # A nested allocation can hold the guard while another operation's
+            # temporaries are live, including the suspended prefill during a loan.
+            # Leave renewals queued until that outer CUDA reservation has exited.
+            if self._active:
+                return
             queued, self._rereserve = self._rereserve, {}
         for sid, device in queued.items():
             self.reserve_next_turn(sid, device=device)
@@ -590,6 +619,8 @@ class GpuReservationController:
         require_next: bool = False,
         step_shape: Optional[tuple] = None,
         durable_bytes: int = 0,
+        restore_trace: Optional[dict] = None,
+        borrowed_read: bool = False,
     ) -> Iterator[ReservationSample]:
         """Admit an operation needing ``required_bytes`` transient plus
         ``persistent_bytes`` that stay allocated afterwards (a restore, KV growth).
@@ -620,9 +651,11 @@ class GpuReservationController:
         required = transient + persistent + durable
         if next_turn is None and own_turn_workspace:
             next_turn, require_next = (int(own_turn_workspace), 0), True
-        # The caller holds the GPU guard: no other step is in flight, so queued
-        # re-reservations see a settled post-step state.
-        self.settle_reservations()
+        if borrowed_read:
+            if persistent or durable or require_next:
+                raise ValueError("a borrowed read cannot publish or reserve durable state")
+        else:
+            self.settle_reservations()
         own = self.guaranteed(session_id) if session_id else None
         if own is not None and step_shape is not None and len(own) >= 4:
             # Judge consumption on the KV profile and size the reservation was
@@ -632,17 +665,11 @@ class GpuReservationController:
                        and int(tokens) <= own[3])
         else:
             consume = own is not None and transient <= own[0] and persistent <= own[1]
-        headroom = 0
         need_after = None                    # bytes that must remain after the growth
         if not consume and (persistent or (require_next and next_turn is not None)):
             # A step without persistent growth leaves the post-step state as it
             # was (steps are serialized), so it only has to fit physically.
-            max_t, sum_g = self._ledger(exclude=session_id)
-            need_after = max_t + sum_g
-            if require_next and next_turn is not None:
-                t_next, g_next = (max(0, int(v)) for v in tuple(next_turn)[:2])
-                need_after = max(max_t, t_next) + sum_g + g_next
-            headroom = need_after
+            need_after = self._post_growth_headroom(session_id, next_turn if require_next else None)
 
         acquired = False
         if require_next and next_turn is not None and session_id and not consume:
@@ -664,8 +691,8 @@ class GpuReservationController:
         # The free bytes this admission needs (the bound insufficient() checks).
         # Logged only once admitted (a refused or impossible request must not pin
         # idle parking's target); it changes no decision here.
-        demand = (max(required, persistent + durable + max(need_after or 0, need_all or 0))
-                  + self.safety_margin_bytes)
+        required_free = max(required, persistent + durable + max(need_after or 0, need_all or 0))
+        demand = required_free + self.safety_margin_bytes
 
         if not torch.cuda.is_available():
             sample = ReservationSample(phase, required, 0, 0)
@@ -681,13 +708,20 @@ class GpuReservationController:
             return
 
         free_bytes, _ = torch.cuda.mem_get_info(device)
+        if restore_trace is not None:
+            restore_trace.update(destination_bytes=persistent, next_turn=next_turn,
+                                 consumes_grant=consume, step_shape=step_shape,
+                                 current_workspace_bytes=transient,
+                                 headroom_bytes=need_after, margin_bytes=self.safety_margin_bytes,
+                                 demand_bytes=demand, free_before=int(free_bytes),
+                                 shortfall_bytes=max(0, demand - int(free_bytes)), flush_ms=0.,
+                                 driver_bytes_returned=0)
+            restore_trace["reserved_before"] = torch.cuda.memory_reserved(device)
+            restore_trace["allocated_before"] = torch.cuda.memory_allocated(device)
+            restore_trace["cached_before"] = restore_trace["reserved_before"] - restore_trace["allocated_before"]
 
         def insufficient(free):
-            return (required + self.safety_margin_bytes > int(free)
-                    or (need_after is not None
-                        and int(free) - persistent - durable - self.safety_margin_bytes < need_after)
-                    or (need_all is not None
-                        and int(free) - persistent - durable - self.safety_margin_bytes < need_all))
+            return int(free) < demand
 
         def flush_could_help(free):
             # A flush returns at most the allocator's cached-but-unused bytes.
@@ -728,13 +762,21 @@ class GpuReservationController:
                 self._cache_reclaim_attempts += 1
             try:
                 with torch.cuda.device(device):
+                    if restore_trace is not None:
+                        restore_trace["flush_start"] = time.monotonic()
                     torch.cuda.empty_cache()
+                    if restore_trace is not None:
+                        restore_trace["flush_ms"] = 1000 * (time.monotonic() - restore_trace["flush_start"])
                 free_bytes, _ = torch.cuda.mem_get_info(device)
+                if restore_trace is not None:
+                    restore_trace["driver_bytes_returned"] = int(free_bytes) - restore_trace["free_before"]
                 refusal["flushed"] = True
             except Exception:
                 with self._lock:
                     self._cache_reclaim_errors += 1
                 # Keep the original insufficient observation and refuse below.
+        if restore_trace is not None:
+            restore_trace.update(free_after=int(free_bytes), admission_end=time.monotonic())
         sample = ReservationSample(
             phase=phase,
             required_bytes=required,
@@ -749,12 +791,19 @@ class GpuReservationController:
                     self._refusal_log.append(refusal)
                 self._rejected += 1
                 self._interval_rejected += 1
-                raise GpuReservationRejected(
+                error = GpuReservationRejected(
                     phase=phase,
-                    required_bytes=max(required, persistent + headroom),
+                    required_bytes=required_free,
                     free_bytes=int(free_bytes),
                     safety_margin_bytes=self.safety_margin_bytes,
                 )
+                if os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1":
+                    from .kv_placement_policy import ParkDemand
+                    error.park_demand = ParkDemand.snapshot(
+                        int(free_bytes) - self.safety_margin_bytes, required, persistent + durable,
+                        self._guaranteed, session_id, next_turn if require_next else None,
+                        need_after is not None, need_all is not None)
+                raise error
             self._admitted += 1
             self._interval_admitted += 1
             self._active += 1
@@ -802,6 +851,10 @@ class GpuReservationController:
             unknown = quarantine_if_completion_unknown((self, pending)) if pending else False
             for device, free_before in pending.items():
                 self._observe_boundary(device, free_before, unknown)
+
+    def observe_handoff_cut(self, device, free_at_cut):
+        """Preserve the frozen opener segment in the worker's allocator high-water."""
+        self._observe_boundary(device, free_at_cut, False)
 
     def _observe_boundary(self, device, free_before, completion_unknown):
         allocated = reserved = free_after = None

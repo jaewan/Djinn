@@ -125,6 +125,7 @@ def test_export_commit_transfers_to_retry_quota_and_cleanup_releases():
     store = parked_store(budget)
     bundle = store.export_session('s', 1)
     store.commit_export('s', 1, bundle.digest)
+    assert not store.has_session_entries('s')
     charge = store.stats()['receipt_bytes']
     assert charge > 0 and budget.snapshot()['reserved_bytes'] == charge
     assert store.stats()['export_reserved_bytes'] == 0
@@ -175,11 +176,13 @@ def test_import_receipt_shared_admission_and_cleanup():
     assert budget.snapshot()['reserved_bytes'] == 0
     target = PersistentStateStore(device='cpu', host_budget=HostMemoryBudget(16384))
     target.import_session(bundle)
+    assert target.has_session_entries('s')
     charge = target.stats()['receipt_bytes']
     assert target._host_budget.snapshot()['reserved_bytes'] == charge > 0
     assert target.import_session(bundle)['replayed']
     assert target._host_budget.snapshot()['reserved_bytes'] == charge
     target.release_session('s')
+    assert not target.has_session_entries('s')
     assert target._host_budget.snapshot()['reserved_bytes'] == 0
 
 
@@ -197,8 +200,34 @@ def test_import_publication_failure_rolls_back_common_receipt():
     target._entries = FailedPublication()
     with pytest.raises(RuntimeError, match='partial dictionary publication'):
         target.import_session(bundle)
+    assert not target.has_session_entries('s')
     assert target.inventory() == [] and target.stats()['receipt_bytes'] == 0
     assert budget.snapshot()['reserved_bytes'] == 0
+
+
+def test_one_sessions_placement_and_cleanup_only_visit_its_entries():
+    store = PersistentStateStore(device='cpu', host_budget=HostMemoryBudget(16384))
+    tensor = torch.tensor([1.0])
+    store.persist(session_id='bob', state_id='bob-x', tensor=tensor)
+    store.persist(session_id='alice', state_id='alice-b', tensor=tensor)
+    store.create_capture_bank('alice', [('alice-a', 'a', tensor, False)])
+    store.persist(session_id='alice', state_id='alice-a', tensor=tensor, expected_version=0)
+
+    class NoGlobalScan(dict):
+        def values(self):
+            pytest.fail("a session lookup scanned unrelated tenants")
+
+    store._entries = NoGlobalScan(store._entries)
+    assert [entry.state_id for entry in store._session_entries('alice')] == ['alice-a', 'alice-b']
+    store.park_session('alice')
+    assert store.session_stats('alice')['parked_states'] == 2
+    assert store.session_stats('bob')['resident_states'] == 1
+    store.restore_session('alice')
+    assert store.release(state_id='alice-b', session_id='alice')
+    assert store.has_session_entries('alice')
+    assert store.release_session('alice') == 1
+    assert not store.has_session_entries('alice')
+    assert store.has_session_entries('bob')
 
 
 def test_encoder_releases_last_raw_and_preserves_exact_wire_digest(monkeypatch):

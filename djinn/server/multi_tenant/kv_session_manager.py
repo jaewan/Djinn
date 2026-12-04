@@ -13,6 +13,8 @@ by keeping KV cache resident on GPU rather than transferring it every step.
 
 import asyncio
 import logging
+import os
+import weakref
 import time
 from contextlib import nullcontext, asynccontextmanager
 from dataclasses import asdict, dataclass, field
@@ -20,6 +22,7 @@ from typing import Dict, Optional, Any
 from uuid import uuid4
 
 import torch
+from djinn.server.restore_diagnostics import diagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +87,10 @@ class KVSession:
     _publication_lease: Any = field(default=None, repr=False, compare=False)
 
     retained_charge: Any = field(default=None, repr=False, compare=False)
+    public_opening: Any = field(default=None, repr=False, compare=False)
+    parked_opening: Any = field(default=None, repr=False, compare=False)
+    parked_split_priced: bool = field(default=False, repr=False, compare=False)
+    last_restore_source: Optional[str] = field(default=None, compare=False)
     # Semantic version; residency changes do not rewrite the history.
     content_version: int = 0
     # Use the same admission lock as the exact lease's request borrows when
@@ -102,6 +109,10 @@ class KVSession:
     # (park_id, outcome, reason) of the most recent background park; cleared
     # by a later content update or by the commit of a different park.
     background_park: Optional[tuple] = field(default=None, compare=False)
+    last_park_release: Optional[tuple] = field(default=None, compare=False)
+    park_origin: Optional[str] = field(default=None, compare=False)
+    # Parking recency belongs to this KV image's session, including while swapped.
+    last_activity_monotonic: Optional[float] = field(default=None, compare=False)
 
     def __post_init__(self):
         self.had_authoritative_kv = bool(self.had_authoritative_kv or self.kv_cache is not None)
@@ -242,6 +253,7 @@ class KVPlacementResult:
     ticket: Optional[KVParkTicket] = None
     incarnation: Optional[str] = None
     content_version: Optional[int] = None
+    freed_device_bytes: Optional[int] = None
 
     def __post_init__(self):
         if self.outcome not in PLACEMENT_OUTCOMES:
@@ -254,7 +266,9 @@ class KVPlacementResult:
                 'moved_bytes': self.moved_bytes,
                 'park_id': self.ticket.park_id if self.ticket else None,
                 'ticket': self.ticket.as_dict() if self.ticket else None,
-                'incarnation': self.incarnation, 'content_version': self.content_version}
+                'incarnation': self.incarnation, 'content_version': self.content_version,
+                **({'freed_device_bytes': self.freed_device_bytes}
+                   if self.freed_device_bytes is not None else {})}
 
 
 class StatePublicationConflictForPark(RuntimeError):
@@ -492,7 +506,7 @@ class KVSessionManager:
         self, session_id: str, kv_cache: Any, *, publication_guard=None,
         absorbed_token_ids: Any = None, history_trusted: bool = False,
         retention_policy=None, tenant_id="default", expected_identity=None,
-        completed_state=None, model_step=None,
+        completed_state=None, model_step=None, public_opening=None,
     ) -> KVSession:
         """Stage outside metadata locks, then commit one exact cache version.
 
@@ -551,6 +565,11 @@ class KVSessionManager:
             # or session-manager lock. Retain the old generation until retired.
             history = history.detach().reshape(-1) if torch.is_tensor(history) else None
             new_bytes = self._estimate_size_bytes(kv_gpu)
+            from djinn.server.split_kv_state import SplitKV
+            if public_opening is not None and (
+                    completed_state is None or (kv_gpu is not public_opening.cache
+                    and (type(kv_gpu) is not SplitKV or kv_gpu.opening is not public_opening))):
+                raise StatePublicationConflict('public prefix requires the completed, unchanged backing')
             charge = None
             committed = False
             try:
@@ -571,6 +590,7 @@ class KVSessionManager:
                         old_history = sess.token_ids
                         was_swapped = sess.is_swapped
                         old_bytes = 0 if was_swapped else sess.bytes_used
+                        old_public = sess.public_opening
                         sess.kv_cache = kv_gpu
                         sess.token_ids = history
                         sess.token_ids_trusted = bool(history is not None and
@@ -587,7 +607,17 @@ class KVSessionManager:
                         if model_step is not None:
                             model_step.committed_publication(sess.content_version)
                         sess.retained_charge = charge
-                        self.stats['kv_bytes_pinned'] += new_bytes - old_bytes
+                        if old_public is not None:
+                            old_public.owners -= 1
+                            old_bytes -= old_public.size if old_public.owners else 0
+                        added_bytes = new_bytes
+                        if public_opening is not None:
+                            added_bytes -= public_opening.size if public_opening.owners else 0
+                            public_opening.owners += 1
+                        sess.parked_opening = None
+                        sess.parked_split_priced = False
+                        sess.public_opening = public_opening
+                        self.stats['kv_bytes_pinned'] += added_bytes - old_bytes
                         committed = True
                 if was_swapped:
                     swap_pool = peek_swap_pool()
@@ -655,6 +685,11 @@ class KVSessionManager:
                         del self._sessions[session_id]
                 old_kv, old_history, charge = sess.kv_cache, sess.token_ids, sess.retained_charge
                 resident_bytes = sess.bytes_used if old_kv is not None else 0
+                public = sess.public_opening
+                if public is not None:
+                    public.owners -= 1
+                    resident_bytes -= public.size if public.owners else 0
+                    sess.public_opening = None
                 self.stats['sessions_closed'] += 1
                 self.stats['kv_bytes_pinned'] = max(0, self.stats['kv_bytes_pinned'] - resident_bytes)
                 sess.kv_cache = None
@@ -669,7 +704,10 @@ class KVSessionManager:
             if charge is not None:
                 await await_uninterruptibly(charge.release())
             del old_kv, old_history
-            return resident_bytes + host_bytes
+            if diagnostics.mode != "off" or diagnostics.tracing:
+                diagnostics.resident_released(self, session_id, sess.gpu_id, resident_bytes)
+            released = 0 if public is not None and public.pending else resident_bytes
+            return released + host_bytes
 
     async def start_cleanup(self) -> None:
         """Start periodic cleanup task for idle sessions."""
@@ -970,6 +1008,9 @@ class KVSessionManager:
         A kv_append prefix view holds its whole buffer (reserved append
         capacity included), so count the backing storage, not just its tokens.
         """
+        from djinn.server.split_kv_state import SplitKV
+        if type(data) is SplitKV:
+            return data.opening.size + data.tail_bytes
         if isinstance(data, torch.Tensor):
             from djinn.server.kv_append import is_prefix_view
             if is_prefix_view(data):
@@ -1071,23 +1112,25 @@ class KVSessionManager:
         return None
 
     async def park_kv_to_host(self, session_id: str, *, publication_guard=None,
-                              require_unbound: bool = False) -> KVPlacementResult:
+                              require_unbound: bool = False, origin: Optional[str] = None) -> KVPlacementResult:
         """Park one session's KV and report a typed outcome with an exact ticket.
 
         With a publication guard, the park is bound to that exact lease and
         epoch at entry and again inside the commit critical section; a guard
         that lost authority yields ``stale`` and the staged copy is discarded.
+        A supplied origin belongs to the new committed ticket. A refusal or
+        an already parked image keeps its existing ownership.
         Cancellation after the copy is joined still commits or rolls back, then
         re-raises. Unknown device completion yields ``indeterminate`` with all
         owners quarantined by the fence path.
         """
         async with self._session_operation(session_id):
             return await self._park_under_gate(session_id, publication_guard=publication_guard,
-                                               require_unbound=require_unbound)
+                                               require_unbound=require_unbound, origin=origin)
 
     async def _park_under_gate(self, session_id: str, *, publication_guard=None,
                                require_unbound: bool = False,
-                               park_id: Optional[str] = None) -> KVPlacementResult:
+                               park_id: Optional[str] = None, origin: Optional[str] = None) -> KVPlacementResult:
         """park_kv_to_host's body; the caller holds this session's operation gate.
 
         ``park_id`` pre-assigns the committed park identity (background parks
@@ -1166,6 +1209,7 @@ class KVSessionManager:
             finally:
                 fence()
         ticket, conflict = None, None
+        freed_device_bytes = None
         try:
             async with gpu_execution_guard(phase='kv_evict'):
                 # Chunked (DJINN_KV_TRANSFER_CHUNK_BYTES > 0): queued non-transfer
@@ -1174,7 +1218,7 @@ class KVSessionManager:
                 if actual_bytes > 0:
                     committed = False
                     async def commit_park():
-                        nonlocal committed, ticket
+                        nonlocal committed, ticket, freed_device_bytes
                         async with self._lock:
                             with publication_guard() if publication_guard is not None else nullcontext():
                                 if (self._sessions.get(session_id) is not sess
@@ -1187,22 +1231,44 @@ class KVSessionManager:
                                                       revision, park_id or uuid4().hex)
                                 def publish():
                                     old = (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                           self.stats['kv_bytes_pinned'], sess.background_park)
+                                           self.stats['kv_bytes_pinned'], sess.background_park, sess.park_origin)
                                     try:
                                         sess.is_swapped = True
-                                        self.stats['kv_bytes_pinned'] -= actual_bytes
+                                        self.stats['kv_bytes_pinned'] -= sess.bytes_used
                                         sess.kv_cache = None
                                         sess.park_ticket = minted
+                                        # Ownership belongs to this publication, even if
+                                        # the later capture mover fails or its caller leaves.
+                                        if origin is not None:
+                                            sess.park_origin = origin
                                         if (sess.background_park is not None
                                                 and sess.background_park[0] != minted.park_id):
                                             # A newer park supersedes an older background record.
                                             sess.background_park = None
                                     except BaseException:
                                         (sess.is_swapped, sess.kv_cache, sess.park_ticket,
-                                         self.stats['kv_bytes_pinned'], sess.background_park) = old
+                                         self.stats['kv_bytes_pinned'], sess.background_park, sess.park_origin) = old
                                         raise
                                 pool.commit_managed_park(session_id, actual_bytes, park_token,
                                                          publish, park_id=minted.park_id)
+                                public = sess.public_opening
+                                if public is not None:
+                                    from djinn.server.split_kv_state import SplitKV
+                                    sess.parked_split_priced = getattr(public, "split", False)
+                                    if (os.environ.get("DJINN_KV_PHYSICAL_PLACEMENT") == "1"
+                                            and type(source) is not SplitKV):
+                                        sess.parked_opening = (minted, weakref.ref(public))
+                                    public.owners -= 1
+                                    # publish subtracted one logical image; only the final
+                                    # resident relinquishes a physical allocation.
+                                    private_bytes = sess.bytes_used - public.size
+                                    released = 0 if public.owners else public.size
+                                    self.stats['kv_bytes_pinned'] += public.size - released
+                                    freed_device_bytes = private_bytes + (0 if public.pending else released)
+                                    sess.public_opening = None
+                                else:
+                                    freed_device_bytes = sess.bytes_used
+                                sess.last_park_release = (minted.park_id, freed_device_bytes)
                                 ticket, committed = minted, True
                                 from djinn.server.gpu_reservation import get_gpu_reservation_controller
                                 _note_admission(get_gpu_reservation_controller(), 'session_released', session_id)
@@ -1220,7 +1286,8 @@ class KVSessionManager:
         if cancellation is not None:
             raise cancellation
         if ticket is not None:
-            return KVPlacementResult('moved', moved_bytes=actual_bytes, ticket=ticket, **info)
+            return KVPlacementResult('moved', moved_bytes=actual_bytes, ticket=ticket,
+                                     freed_device_bytes=freed_device_bytes, **info)
         if isinstance(conflict, SessionLeaseInvalid):
             return KVPlacementResult('stale', conflict.reason, **info)
         if conflict is not None:
@@ -1281,7 +1348,7 @@ class KVSessionManager:
                             ticket = None
                     if ticket is None:
                         result = await self._park_under_gate(session_id,
-                                                             publication_guard=publication_guard)
+                                                             publication_guard=publication_guard, origin=origin)
                         ready.set_result((result, False))
                         return result
                     ready.set_result((KVPlacementResult(
@@ -1393,13 +1460,44 @@ class KVSessionManager:
 
     async def check_park_ticket(self, session_id: str, ticket: KVParkTicket) -> Optional[str]:
         """None if ticket names the live committed park; otherwise the stale reason."""
+        started = time.monotonic() if diagnostics.tracing else None
         async with self._session_operation(session_id):
+            if started is not None:
+                diagnostics.records.append(dict(event="ticket_check", ticket=ticket.as_dict(),
+                                                start=started, acquired=time.monotonic()))
             pool_state = await _pool_mapping_state(session_id)
             async with self._lock:
                 return _ticket_mismatch(self._sessions.get(session_id), ticket, pool_state)
 
+    @staticmethod
+    def restore_turn_profile(session, pool, controller, context, alias):
+        """Size the next turn of the exact resident representation after restore."""
+        turn_cost = getattr(controller, "turn_reservation", None)
+        next_turn = turn_cost(session.session_id, context) if callable(turn_cost) else None
+        if alias is not None or not session.parked_split_priced:
+            return next_turn, None
+        from djinn.server.kv_append import growth_split, lend
+        from transformers.cache_utils import DynamicCache
+
+        image = pool.get_swapped_data(session.session_id)
+        if image is None or next_turn is None:
+            raise RuntimeError("dense restore has no qualified source or next turn")
+        dense = DynamicCache.from_legacy_cache(image)
+        lend(dense)
+        growth = growth_split(dense, next_turn[3])
+        if growth is None:
+            raise RuntimeError("dense restore has no qualified next-turn estimate")
+        return (next_turn[0] - next_turn[2] + growth.transient,
+                growth.persistent, growth.transient, next_turn[3]), growth
+
     async def restore_kv_from_host(self, session_id: str, *, publication_guard=None,
                                    expected_ticket: Optional[KVParkTicket] = None) -> int:
+        if diagnostics.tracing:
+            with diagnostics.restore(session_id, expected_ticket) as trace:
+                return await self._restore(session_id, publication_guard, expected_ticket, trace)
+        return await self._restore(session_id, publication_guard, expected_ticket, None)
+
+    async def _restore(self, session_id, publication_guard, expected_ticket, trace):
         """Restore KV with one authoritative image throughout cancellation.
 
         The pool keeps its host mapping until the copy's completion fence and
@@ -1419,6 +1517,8 @@ class KVSessionManager:
         from djinn.server.transfer_chunks import run_with_guard_yields
 
         async with self._session_operation(session_id):
+            if trace is not None:
+                trace["session_acquired"] = time.monotonic()
             pool_state = (await _pool_mapping_state(session_id)
                           if expected_ticket is not None else None)
             async with self._lock:
@@ -1440,7 +1540,15 @@ class KVSessionManager:
                                        and sess._publication_lease is not None)
                     identity = self._publication_identity(sess, publication_guard)
             pool = get_swap_pool()
-            async with gpu_execution_guard(phase="kv_restore"):
+            if trace is not None:
+                trace.update(guard_requested=time.monotonic(), device=sess.gpu_id,
+                             ticket=sess.park_ticket.as_dict() if sess.park_ticket else None)
+            from djinn.server.public_prefix import borrow_parked_opening
+            borrowing = borrow_parked_opening(sess) if sess.parked_opening is not None else nullcontext()
+            async with gpu_execution_guard(phase="kv_restore"), borrowing as alias:
+                if trace is not None:
+                    trace["guard_acquired"] = time.monotonic()
+                    diagnostics.sample(trace, "before_restore")
                 restore_bytes = pool.get_swapped_size_bytes(session_id)
                 if restore_bytes <= 0:
                     raise RuntimeError(
@@ -1460,13 +1568,18 @@ class KVSessionManager:
                 # future work will fit. A refusal leaves the session parked.
                 turn = getattr(controller, 'turn_workspace', None)
                 turn_cost = getattr(controller, 'turn_reservation', None)
+                trace_kwargs = {"restore_trace": trace} if trace is not None else {}
                 # A restore is admitted only with its next turn guaranteed
                 # (otherwise the restored session could not take that turn).
+                next_turn, dense_growth = self.restore_turn_profile(
+                    sess, pool, controller, context, alias)
                 with controller.reservation(
                     phase="restore", required_bytes=0,
-                    persistent_bytes=max(restore_bytes, device_bytes), device=sess.gpu_id,
+                    persistent_bytes=0 if alias is not None else max(restore_bytes, device_bytes),
+                    device=sess.gpu_id,
                     session_id=session_id,
-                    **({'next_turn': turn_cost(session_id, context), 'require_next': True}
+                    **trace_kwargs,
+                    **({'next_turn': next_turn, 'require_next': True}
                        if callable(turn_cost) else
                        {'own_turn_workspace': turn(session_id, context)}),
                 ) if callable(turn) else controller.reservation(
@@ -1481,11 +1594,14 @@ class KVSessionManager:
                             restored = pool.restore_and_copy(
                                 session_id, sess.gpu_id, events, retain_mapping=True,
                                 restore_token=restore_token,
+                                **trace_kwargs,
                                 **({'chunk_hook': chunk_hook} if chunk_hook is not None else {}),
                             )
                             return restored
                         finally:
                             try:
+                                if trace is not None:
+                                    trace["fence_start"] = time.monotonic()
                                 if events:
                                     for event in events:
                                         event.synchronize()
@@ -1499,9 +1615,21 @@ class KVSessionManager:
                                 # keep its GPU allocations alive indefinitely.
                                 mark_gpu_completion_unknown(
                                     error, owners=(self, sess, pool, events, restored, restore_token))
+                            finally:
+                                if trace is not None:
+                                    trace["fence_end"] = time.monotonic()
+                                    timing = trace.pop("_copy_events", None)
+                                    if timing is not None:
+                                        try:
+                                            trace["device_copy_ms"] = timing[0].elapsed_time(timing[1])
+                                        except RuntimeError as exc:
+                                            trace["timing_error"] = str(exc)
 
                     try:
-                        restored, cancellation = await run_with_guard_yields(restore_and_fence, kind='restore')
+                        if alias is None:
+                            restored, cancellation = await run_with_guard_yields(restore_and_fence, kind='restore')
+                        else:
+                            restored, cancellation = alias.cache, None
                         if restored is None:
                             raise RuntimeError(
                                 f"KV restore failed for swapped session {session_id}: "
@@ -1512,6 +1640,9 @@ class KVSessionManager:
                             if not hasattr(restored, "get_seq_length"):
                                 raise RuntimeError("KV reconstruction did not return a DynamicCache")
                         pool.validate_managed_restore(session_id, restore_token, restored)
+                        if alias is not None:
+                            # The checked wrapper has the same tensors. Publish the original identity.
+                            restored = alias.cache
                         size_bytes = self._estimate_size_bytes(restored)
                         if publication_guard is not None and cancellation is not None:
                             raise cancellation
@@ -1527,7 +1658,7 @@ class KVSessionManager:
                                 def publish():
                                     old = (sess.kv_cache, sess.had_authoritative_kv, sess.is_swapped,
                                            sess.bytes_used, self.stats['kv_bytes_pinned'], sess.park_ticket,
-                                           sess.last_restored_park_id)
+                                           sess.last_restored_park_id, sess.park_origin)
                                     try:
                                         sess.kv_cache = restored
                                         sess.had_authoritative_kv = True
@@ -1535,17 +1666,29 @@ class KVSessionManager:
                                         # Resident again: whoever parked it last no longer matters.
                                         sess.park_origin = None
                                         sess.bytes_used = size_bytes
-                                        self.stats['kv_bytes_pinned'] += size_bytes
+                                        if alias is None or not alias.owners:
+                                            self.stats['kv_bytes_pinned'] += size_bytes
                                         sess.last_restored_park_id = (sess.park_ticket.park_id
                                                                       if sess.park_ticket else None)
                                         sess.park_ticket = None
                                     except BaseException:
                                         (sess.kv_cache, sess.had_authoritative_kv, sess.is_swapped,
                                          sess.bytes_used, self.stats['kv_bytes_pinned'],
-                                         sess.park_ticket, sess.last_restored_park_id) = old
+                                         sess.park_ticket, sess.last_restored_park_id, sess.park_origin) = old
                                         raise
                                 mapping = pool.finish_managed_restore(session_id, restore_token, publish)
+                                sess.parked_opening = None
+                                sess.parked_split_priced = False
+                                if dense_growth is not None:
+                                    controller.record_restored_kv_profile(session_id, dense_growth)
+                                sess.last_restore_source = "resident_public" if alias is not None else "host"
+                                if alias is not None:
+                                    alias.owners += 1
+                                    sess.public_opening = alias
+                                    self.stats['public_restore_hits'] = self.stats.get('public_restore_hits', 0) + 1
                                 committed = True
+                                if trace is not None:
+                                    trace.update(published=time.monotonic(), restored_bytes=size_bytes)
                         _note_admission(controller, 'note_session_resident', session_id, context,
                                         device=sess.gpu_id)
                         # Drop the last host owner outside metadata/lease locks.

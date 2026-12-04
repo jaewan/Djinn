@@ -67,6 +67,64 @@ The pool keeps its `int` return for compatibility but writes a reason into an
 optional `refusal` dict on every zero return (`already_swapped`,
 `session_limit`, `memory_limit`, `unsupported_type`, `copy_failed`).
 
+`DJINN_KV_RETAIN_SHARED_IDLE=1` lets the background headroom pass skip a reader
+whose published KV is entirely backed by an immutable allocation held by another
+resident. The pass continues its victim search with the current free bytes and
+next-turn reservations. It indexes backing owners once per resident snapshot,
+prefers an eligible owner whose park can release bytes immediately, and, when
+actual demand exceeds available headroom, may park an entirely eligible group
+through its final owner. It rechecks the group and grants after each park and
+credits only the release recorded for the matching park. An explicit `IO_WAIT`
+still completes the host copy and issues a park receipt for that version.
+The pass waits until the GPU guard is idle before draining shared owners, so a
+forward's temporary workspace is not mistaken for a lasting shortfall.
+
+## Exact-version remote reads
+
+Workers advertising `djinn.kv-read/1` accept `ModelStepClient.read_choice` on
+an existing version. A remote caller supplies the model fingerprint, expected
+version, suffix IDs and allowed token IDs. The worker returns the allowed token
+with the highest last-position score and breaks ties in the caller's order.
+
+```python
+token_id, metrics = await client.read_choice(fingerprint, client.version, suffix_ids, choice_ids)
+version_read = metrics['kv_read']['version']
+```
+
+`read_logits` has the same version check and returns the whole vocabulary at the
+last position. Both methods preserve the committed KV, write sequence and live
+write grant. `retry()` resends the original bytes and checks the same version
+again. An intervening append makes that retry stale. A concurrent mutation can
+produce a busy refusal. `execute()` continues to require a committed step on
+success. An execute caller can request a compact committed answer by supplying
+`choice_ids` together with `logits_reduction='last_token'` in `options`.
+The worker refuses these requests on a compatibility route, validates the
+worker epoch, model/tenant owner and live KV version under the request hold,
+and builds the receipt from those observations. A full read must produce an
+identified, floating-point vocabulary logits tensor with one final position.
+
+For qualified outputs, choice scores are gathered on the producing stream
+before transfer to the host; the usual completion fence and host-output lease
+cover the gathered tensor. Full rows remain available to other callers and for
+shared openings. `logits_d2h_bytes` reports the logits transfer performed by the
+qualified executor (zero on CPU or an opening-cache hit). Invalid compact-write
+envelopes are rejected before client pending state is created; a worker's
+definitive pre-admission refusal also leaves that attempt number available.
+Transport loss retains the exact original request for replay.
+
+Workers advertising `djinn.model-step-version-only/1` can return a committed
+opening receipt without transmitting its logits:
+
+```python
+_, metrics = await client.execute(fingerprint, inputs, phase='prefill',
+                                  options={'logits_reduction': 'last_token'},
+                                  version_only=True)
+```
+
+The receipt is restricted to a clean initial opening. It carries the normal
+committed model-step identity and participates in the same identical-request
+replay protocol after a lost reply.
+
 ## Legacy entry points
 
 * `evict_kv_to_host(session_id) -> int` becomes a wrapper over the typed park.

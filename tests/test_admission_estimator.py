@@ -85,3 +85,18 @@ def test_capture_bytes_are_admitted_as_durable_growth(llama):
     # Durable growth (never consumes a guarantee), rows x hidden x fp16.
     assert hooked.reservation_kwargs["durable_bytes"] == (512 + 4) * 256 * 2
     assert plain.reservation_kwargs["durable_bytes"] == 0
+    assert (hooked.reservation_kwargs["required_bytes"] - plain.reservation_kwargs["required_bytes"]
+            == hooked.reservation_kwargs["durable_bytes"])
+
+
+def test_conditional_bank_reserves_its_temporary_snapshots(llama):
+    c = controller(llama)
+    inputs = {"input_ids": torch.ones(1, 8, dtype=torch.long)}
+    plain = _plan_step_admission(c, llama, inputs, "s", "probe", "m")
+    inputs["_activation_directives"] = {"capture": [
+        {"module": f"model.layers.{i}", "state_id": f"row{i}", "session_id": "s",
+         "positions": [0], "expected_version": -1} for i in range(2)]}
+    plan = _plan_step_admission(c, llama, inputs, "s", "probe", "m")
+    actual = plan.reservation_kwargs
+    assert actual["durable_bytes"] == 2 * 256 * 2
+    assert actual["required_bytes"] - plain.reservation_kwargs["required_bytes"] == actual["durable_bytes"]

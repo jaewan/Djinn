@@ -114,6 +114,9 @@ class StateEntry:
     # Internal externally-owned placement may reserve before a copy finishes.
     # Keep that charge with the entry even if the copy's completion is unknown.
     placement_host_reserved_bytes: Optional[int] = field(default=None, repr=False, compare=False)
+    # Worker-only derivation identity. A new generic entry cannot impersonate
+    # a prepared result by recreating its former name and version zero.
+    capture_origin: Optional[str] = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.borrow_condition = threading.Condition(self.lock)
@@ -176,6 +179,7 @@ class PersistentStateStore:
         self._shared_receipt_quota = self._host_budget.quota_account(
             f'state-receipts:{id(self):x}', 'state_receipts')
         self._entries: Dict[str, StateEntry] = {}
+        self._session_state_ids: dict[str, set[str]] = {}
         # Successful imports are immutable receipts keyed by bundle digest.
         # They make acknowledgement-loss retries effect-free.
         self._import_receipts: Dict[str, Dict[str, Any]] = {}
@@ -233,6 +237,7 @@ class PersistentStateStore:
         session_id: str,
         tensor: torch.Tensor,
         name: Optional[str] = None,
+        expected_version: Optional[int] = None,
     ) -> StateEntry:
         """Place a snapshot on the worker device, replacing the owner's value."""
         if not torch.is_tensor(tensor):
@@ -252,6 +257,8 @@ class PersistentStateStore:
                 raise StateOwnershipViolation(
                     f"state {state_id} belongs to another session"
                 )
+            if existing is None:
+                self._check_capture_version(state_id, expected_version, -1)
 
         resident = self._copy_to_device(tensor)
         entry = StateEntry(
@@ -284,6 +291,7 @@ class PersistentStateStore:
                         raise RuntimeError(
                             f"state {state_id} changed during persist replacement"
                         )
+                    self._check_capture_version(state_id, expected_version, existing.version)
                     if existing.residency is Residency.PARKED:
                         released_host_bytes = existing.nbytes
                     # Keep the owner of all outstanding borrow pins/events.
@@ -308,6 +316,8 @@ class PersistentStateStore:
                     )
                 raced = self._entries.get(state_id)
                 if raced is not None:
+                    if raced.session_id == session_id and raced.publication_lease is lease:
+                        self._check_capture_version(state_id, expected_version, raced.version)
                     raise RuntimeError(f"state {state_id} was concurrently persisted")
                 if self._session_manager is not None:
                     request_hold = self._request_hold(session_id)
@@ -319,7 +329,7 @@ class PersistentStateStore:
                             f"session {session_id} expired while persisting {state_id}"
                         )
                 try:
-                    self._entries[state_id] = entry
+                    self._publish_entries_locked(session_id, {state_id: entry})
                 except BaseException:
                     if self._session_manager is not None:
                         self._session_manager.release_ref(session_id, state_id)
@@ -334,6 +344,79 @@ class PersistentStateStore:
             self.device,
         )
         return entry
+
+    @staticmethod
+    def _check_capture_version(state_id, expected, actual):
+        if expected is not None and (type(expected) is not int or expected < -1):
+            raise ValueError("expected capture version must be -1 or a nonnegative integer")
+        if expected is not None and expected != actual:
+            raise StateVersionConflict(f"state {state_id} is at version {actual}, expected {expected}",
+                                       state_id=state_id, expected=expected, actual=actual)
+
+    def check_activation_versions(self, session_id, conditions):
+        """Check a probe's named inputs and destinations before materializing any captures.
+
+        A check at publication or borrow still decides the operation. This early
+        check also lets a delayed create describe the conflicting version without
+        allocating a new bank first. The absence sentinel is -1.
+        """
+        self._ensure_session_lease(session_id)
+        lease, epoch = self._capture_session_incarnation(session_id)
+        with self._state_publication_guard(session_id, epoch, lease), self._lock:
+            self._ensure_not_exporting(session_id)
+            for state_id, expected in conditions:
+                entry = self._entries.get(state_id)
+                if entry is not None and (entry.session_id != session_id
+                                          or entry.publication_lease is not lease
+                                          or entry.publication_epoch != epoch):
+                    raise StateOwnershipViolation("activation belongs to a different session incarnation")
+                self._check_capture_version(state_id, expected, entry.version if entry else -1)
+
+    def create_capture_bank(self, session_id, captures, *, origins=None):
+        """Install a bank of previously absent names under one lease publication guard."""
+        from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
+        from .gpu_reservation import persistent_growth_admitted
+        self._ensure_session_lease(session_id)
+        lease, epoch = self._capture_session_incarnation(session_id)
+        staged = {}
+        for state_id, name, tensor, admitted in captures:
+            if state_id in staged or state_id == LEASE_RENEW_STATE_ID:
+                raise ValueError("invalid or repeated capture name")
+            with persistent_growth_admitted() if admitted else nullcontext():
+                resident = self._copy_to_device(tensor)
+            staged[state_id] = StateEntry(
+                state_id=state_id, session_id=session_id, name=name,
+                device_tensor=resident, host_tensor=None, residency=Residency.RESIDENT,
+                nbytes_value=_tensor_nbytes(resident), publication_lease=lease, publication_epoch=epoch,
+                capture_origin=origins.get(state_id) if origins else None,
+            )
+        registered = []
+        with self._state_publication_guard(session_id, epoch, lease), self._lock:
+            self._ensure_not_exporting(session_id)
+            for state_id in staged:
+                existing = self._entries.get(state_id)
+                if existing is not None:
+                    if existing.session_id != session_id or existing.publication_lease is not lease:
+                        raise StateOwnershipViolation("capture name belongs to another session incarnation")
+                    self._check_capture_version(state_id, -1, existing.version)
+            hold = self._request_hold(session_id)
+            try:
+                if self._session_manager is not None:
+                    for entry in staged.values():
+                        if not self._session_manager.register_ref(
+                                session_id, entry.state_id, entry.nbytes, request_hold=hold):
+                            raise StateOwnershipViolation("session expired while creating capture bank")
+                        registered.append(entry.state_id)
+                if hold is not None:
+                    hold.check()
+                self._publish_entries_locked(session_id, staged)
+            except BaseException:
+                for state_id in registered:
+                    self._session_manager.release_ref(session_id, state_id)
+                raise
+        for entry in staged.values():
+            self._record("persist", session_id, state_id=entry.state_id, version=entry.version)
+        return staged
 
     def _adopt_completed_backing(self, *, state_id, session_id, tensor):
         """Internal handoff of a completed full storage without another copy.
@@ -359,7 +442,7 @@ class PersistentStateStore:
         with self._lock:
             if state_id in self._entries:
                 raise RuntimeError('backing already adopted')
-            self._entries[state_id] = entry
+            self._publish_entries_locked(session_id, {state_id: entry})
         return entry
 
     def _adopted_placement_entry(self, state_id, session_id):
@@ -654,6 +737,8 @@ class PersistentStateStore:
         *,
         session_id: str,
         expected_versions: Dict[str, int],
+        preserve_placement: bool = False,
+        expected_origins: Optional[Dict[str, str]] = None,
     ) -> Iterator[Dict[str, torch.Tensor]]:
         """Pin one version-consistent multi-state snapshot for computation.
 
@@ -666,6 +751,8 @@ class PersistentStateStore:
         """
         if not expected_versions:
             raise ValueError("a state snapshot requires at least one state")
+        if expected_origins and not expected_origins.keys() <= expected_versions.keys():
+            raise ValueError("derivation checks require a versioned state")
         self._ensure_not_exporting(session_id)
         self._require_live_session(session_id)
         ordered_ids = sorted(expected_versions)
@@ -680,6 +767,9 @@ class PersistentStateStore:
                     raise StateNotFound("state changed while capturing execution snapshot")
             for entry in entries:
                 expected = expected_versions[entry.state_id]
+                if (expected_origins and entry.state_id in expected_origins
+                        and entry.capture_origin != expected_origins[entry.state_id]):
+                    raise ValueError("prepared state does not match its derivation")
                 if isinstance(expected, bool) or not isinstance(expected, int):
                     raise TypeError(
                         f"expected version for {entry.state_id} must be an integer"
@@ -701,7 +791,14 @@ class PersistentStateStore:
             begun: list[StateEntry] = []
             try:
                 for entry in entries:
-                    tensors[entry.state_id] = self._begin_borrow_locked(entry)
+                    if preserve_placement:
+                        if entry.draining:
+                            raise StateNotFound(f"state {entry.state_id} is being released")
+                        tensor = self._backing_tensor(entry)
+                        self._pin_borrow_locked(entry)
+                    else:
+                        tensor = self._begin_borrow_locked(entry)
+                    tensors[entry.state_id] = tensor
                     begun.append(entry)
                     self._record("borrow_begin", session_id, state_id=entry.state_id)
             except BaseException:
@@ -737,10 +834,14 @@ class PersistentStateStore:
             entry.residency = Residency.RESIDENT
             entry.restores += 1
             self._release_host_bytes(entry.nbytes)
+        self._pin_borrow_locked(entry)
+        return tensor
+
+    @staticmethod
+    def _pin_borrow_locked(entry):
         entry.borrows += 1
         entry.active_borrows += 1
         entry.last_access = time.time()
-        return tensor
 
     @staticmethod
     def _finish_borrow_locked(entry: StateEntry, tensor: torch.Tensor) -> None:
@@ -1154,7 +1255,7 @@ class PersistentStateStore:
 
     def has_session_entries(self, session_id: str) -> bool:
         with self._lock:
-            return any(entry.session_id == session_id for entry in self._entries.values())
+            return session_id in self._session_state_ids
 
     def empty_transition(self, session_id: str, op: str) -> Optional[Dict[str, Any]]:
         """Result of park_session/restore_session for a session with no entries.
@@ -1191,7 +1292,7 @@ class PersistentStateStore:
                     total += int(entry.nbytes)
         return total
 
-    def release(self, *, state_id: str, session_id: str) -> bool:
+    def release(self, *, state_id: str, session_id: str, expected_origin: Optional[str] = None) -> bool:
         """Destroy the owner's state.  Absent is idempotent; foreign is refused."""
         from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
         from .completion_safe_launch import assert_gpu_completion_known
@@ -1208,6 +1309,8 @@ class PersistentStateStore:
             raise StateOwnershipViolation(f"state {state_id} belongs to another session")
 
         with entry.lock:
+            if expected_origin is not None and entry.capture_origin != expected_origin:
+                raise ValueError("prepared state does not match its derivation")
             self._drain_borrows_locked(entry)
             # Cleanup also uses this path after ACTIVE -> DEAD. Hold identity
             # without requiring a live lease, and retire its reference before
@@ -1240,7 +1343,7 @@ class PersistentStateStore:
                         entry.placement_host_reserved_bytes = charge - (before - self._host_reserved_bytes)
                 if self._session_manager is not None:
                     self._session_manager.release_ref(session_id, state_id)
-                del self._entries[state_id]
+                self._remove_entry_locked(entry)
 
         logger.info("Released state %s for session %s", state_id, session_id)
         self._record("release", session_id, state_id=state_id)
@@ -1560,7 +1663,7 @@ class PersistentStateStore:
                     if any(self._entries.get(entry.state_id) is not entry for entry in entries):
                         raise StateNotFound("source state changed while committing export")
                     for entry in entries:
-                        del self._entries[entry.state_id]
+                        self._remove_entry_locked(entry)
                         if entry.residency is Residency.PARKED:
                             host_bytes += entry.nbytes
                     self._release_host_bytes_locked(host_bytes)
@@ -1680,13 +1783,13 @@ class PersistentStateStore:
                         ):
                             raise RuntimeError(f"session {bundle.session_id} expired during import")
                         registered_refs.append(entry.state_id)
-                self._entries.update({entry.state_id: entry for entry in staged})
+                self._publish_entries_locked(bundle.session_id, {entry.state_id: entry for entry in staged})
                 self._import_receipts[bundle.digest] = receipt
             except BaseException:
                 # No state may remain if even dictionary publication fails.
                 for entry in staged:
                     if self._entries.get(entry.state_id) is entry:
-                        del self._entries[entry.state_id]
+                        self._remove_entry_locked(entry)
                 for state_id in registered_refs:
                     self._session_manager.release_ref(bundle.session_id, state_id)
                 if reserved:
@@ -1992,16 +2095,36 @@ class PersistentStateStore:
         self._max_host_reserved_bytes = max(
             self._max_host_reserved_bytes, self._host_reserved_bytes)
 
+    def _publish_entries_locked(self, session_id: str, staged: dict[str, StateEntry]) -> None:
+        """Publish names verified absent by the caller under the same lock."""
+        if not staged:
+            return
+        ids = self._session_state_ids.setdefault(session_id, set())
+        try:
+            ids.update(staged)
+            self._entries.update(staged)
+        except BaseException:
+            # Either update can run out of memory partway through a bank.
+            for state_id, entry in staged.items():
+                if self._entries.get(state_id) is entry:
+                    del self._entries[state_id]
+                ids.discard(state_id)
+            if not ids:
+                del self._session_state_ids[session_id]
+            raise
+
+    def _remove_entry_locked(self, entry: StateEntry) -> None:
+        del self._entries[entry.state_id]
+        ids = self._session_state_ids[entry.session_id]
+        ids.remove(entry.state_id)
+        if not ids:
+            del self._session_state_ids[entry.session_id]
+
     def _session_entries(self, session_id: str) -> list[StateEntry]:
         with self._lock:
-            return sorted(
-                (
-                    entry
-                    for entry in self._entries.values()
-                    if entry.session_id == session_id
-                ),
-                key=lambda entry: entry.state_id,
-            )
+            entries = [self._entries[state_id] for state_id in self._session_state_ids.get(session_id, ())]
+        # Stable order for callers that lock multiple entries.
+        return sorted(entries, key=lambda entry: entry.state_id)
 
     def _require(self, state_id: str, session_id: str) -> StateEntry:
         with self._lock:

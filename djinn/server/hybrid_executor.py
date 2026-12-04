@@ -351,6 +351,7 @@ class ExecutionMetrics:
     activation_values: Optional[Dict[str, Any]] = None
     activation_values_omitted: Optional[str] = None
     continuation: Optional[Dict[str, Any]] = None
+    activation_reads: Optional[List[Dict[str, Any]]] = None
 
 
 class StageType(Enum):
@@ -464,7 +465,12 @@ class HybridExecutor:
                                         session_id: Optional[str] = None,
                                         return_lazy: bool = True,
                                         execution_phase: Optional[str] = None,
-                                        compact_last_logits: bool = False) -> Union[torch.Tensor, List]:
+                                        compact_last_logits: bool = False,
+                                        compact_choice_ids: Optional[List[int]] = None,
+                                        opening_timeline_path: Optional[str] = None,
+                                        opening_handoff: bool = False,
+                                        borrowed_read: bool = False,
+                                        preserve_patch_placement: bool = False) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -489,6 +495,8 @@ class HybridExecutor:
             GpuCompletionUnknown, offloop_launch_requested, run_completion_safe)
         offloop_launch = offloop_launch_requested(model, inputs, return_lazy=return_lazy)
         completion_joined = False
+        trace_admission = os.environ.get("DJINN_STEP_ADMISSION_TRACE") == "1"
+        device_complete_at = None
         start_time = time.perf_counter()
         timing_breakdown = {}
         # The server serializes this region with its process-wide GPU guard.
@@ -502,6 +510,9 @@ class HybridExecutor:
         exec_stream = None
         compact_host_lease = None
         compact_original_length = None
+        choice_device_scores = None
+        choice_scores_gathered = False
+        logits_d2h_bytes = None
         
         try:
             phase_enum = self._resolve_phase(execution_phase, inputs)
@@ -596,7 +607,8 @@ class HybridExecutor:
             else:
                 placement = torch.device(getattr(self.vmu, 'device', 'cpu'))
                 cuda_device = placement if placement.type == 'cuda' else None
-            event = torch.cuda.Event() if cuda_device is not None else None
+            event = (torch.cuda.Event(enable_timing=True) if trace_admission else torch.cuda.Event()) if cuda_device is not None else None
+            start_event = torch.cuda.Event(enable_timing=True) if event is not None and trace_admission else None
 
             execution_output = None
             # Hooks are installed for the duration of the model call and removed
@@ -604,13 +616,35 @@ class HybridExecutor:
             # request that reuses this cached model.
             activation_session = ActivationSession(gpu_model, activation_directives,
                                                    capture_budget=capture_budget,
+                                                   preserve_patch_placement=preserve_patch_placement,
                                                    values=activation_values)
             head_length = None
+            window = None
+            forward_model = gpu_model
+            if (opening_handoff and offloop_launch and cuda_device is not None
+                    and compact_last_logits and not opening_timeline_path):
+                from .prefill_handoff import Window
+                from .stock_llama_launch import supports_plain_launch
+                if supports_plain_launch(gpu_model, gpu_inputs):
+                    window = Window(session_id, gpu_model, cuda_device, os.environ['DJINN_PREFILL_HANDOFF'],
+                                    owner_baseline=allocator_baseline_bytes)
+                    forward_model = window.forward
+            prefill_timeline = None
+            if (opening_timeline_path and cuda_device is not None
+                    and not activation_directives and continuation_request is None
+                    and not gpu_inputs.get("_generation_params") and hasattr(gpu_model, "lm_head")
+                    and hasattr(getattr(gpu_model, "model", None), "layers")
+                    and "input_ids" in gpu_inputs and gpu_inputs["input_ids"].shape[-1] > 1):
+                from .prefill_timeline import PrefillTimeline
+                prefill_timeline = PrefillTimeline(opening_timeline_path, session_id, int(gpu_inputs["input_ids"].shape[-1]))
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
                 nonlocal compact_host_lease, compact_original_length, head_length
+                nonlocal choice_device_scores, choice_scores_gathered, logits_d2h_bytes
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
+                    if start_event is not None:
+                        start_event.record(exec_stream)
                     with self._activation_request_scope(activation_request_hold), \
                             activation_session, torch.no_grad():
                         # OSDI FIX: Support token-by-token generation with KV cache tracking
@@ -641,9 +675,13 @@ class HybridExecutor:
                             # otherwise materialises 3.4 GiB of float32 logits
                             # that are discarded (statetenant v-* runs).
                             head_hook, head_length = _last_position_head(
-                                gpu_model, gpu_inputs, compact_last_logits, activation_directives)
+                                forward_model, gpu_inputs, compact_last_logits, activation_directives)
                             try:
-                                execution_output = gpu_model(**gpu_inputs)
+                                if prefill_timeline is None:
+                                    execution_output = forward_model(**gpu_inputs)
+                                else:
+                                    with prefill_timeline.observe(gpu_model):
+                                        execution_output = forward_model(**gpu_inputs)
                             finally:
                                 if head_hook is not None:
                                     head_hook.remove()
@@ -688,20 +726,45 @@ class HybridExecutor:
                         prepared_output = self._skeletonize(execution_output, session_id)
                     else:
                         selected = (self._compact_logits_candidate(
-                                        execution_output, single_row=head_length is not None)
+                                        execution_output, single_row=(head_length is not None
+                                                                      or compact_choice_ids is not None))
                                     if compact_last_logits else None)
+                        vocab = getattr(getattr(gpu_model, 'config', None), 'vocab_size', None)
+                        gather = (selected is not None and compact_choice_ids is not None
+                                  and type(vocab) is int and selected.shape[-1] == vocab
+                                  and selected.is_floating_point()
+                                  and max(compact_choice_ids) < vocab
+                                  and len(compact_choice_ids) < vocab
+                                  and set(execution_output) <= {'logits', 'past_key_values'})
                         if selected is None:
+                            logits = execution_output.get('logits') if isinstance(execution_output, dict) else None
+                            if torch.is_tensor(logits):
+                                logits_d2h_bytes = (logits.numel() * logits.element_size()
+                                                    if logits.device.type == 'cuda' else 0)
                             prepared_output = self._materialize_to_cpu(execution_output)
                         else:
                             from djinn.backend.runtime.host_memory import get_host_memory_budget
                             compact_original_length = (head_length if head_length is not None
                                                        else int(selected.shape[1]))
-                            nbytes = int(selected.shape[0] * selected.shape[2] * selected.element_size())
+                            nbytes = int((len(compact_choice_ids) if gather else selected.shape[2])
+                                         * selected.element_size())
                             compact_host_lease = get_host_memory_budget().reserve(
                                 'model_step', 'compact_model_output', nbytes)
-                            prepared_output = self._materialize_to_cpu(
-                                execution_output, compact_logits=selected)
-                            compact_host_lease.commit([prepared_output['logits']])
+                            if gather:
+                                # The gather and copy are issued on the producing stream;
+                                # the existing completion event fences both operations.
+                                choice_device_scores = selected[0, -1, compact_choice_ids]
+                                scores = self._materialize_to_cpu(choice_device_scores)
+                                prepared_output = {'choice_scores': scores}
+                                if 'past_key_values' in execution_output:
+                                    prepared_output['past_key_values'] = execution_output['past_key_values']
+                                compact_host_lease.commit([scores])
+                                choice_scores_gathered = True
+                            else:
+                                prepared_output = self._materialize_to_cpu(
+                                    execution_output, compact_logits=selected)
+                                compact_host_lease.commit([prepared_output['logits']])
+                            logits_d2h_bytes = nbytes if selected.device.type == 'cuda' else 0
                     timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
 
                     if event:
@@ -714,19 +777,33 @@ class HybridExecutor:
                 # the captured device; launch enters this long-lived stream.
 
                 def complete():
-                    nonlocal completion_joined
+                    nonlocal completion_joined, device_complete_at
                     if cuda_device is not None:
                         # Ring hooks issue H2D on auxiliary streams. Join the
                         # whole selected device after success OR partial launch,
                         # so abandoned lookahead copies are also terminal.
                         torch.cuda.synchronize(cuda_device)
                     completion_joined = True
+                    if trace_admission:
+                        device_complete_at = time.monotonic()
 
-                await run_completion_safe(launch, complete, cuda_device=cuda_device)
+                plain_default = False
+                if os.environ.get("DJINN_STOCK_LLAMA_LAUNCH") == "1":
+                    from .stock_llama_launch import supports_plain_launch
+                    plain_default = supports_plain_launch(gpu_model, gpu_inputs)
+                with window.open() if window else contextlib.nullcontext():
+                    await run_completion_safe(launch, complete, cuda_device=cuda_device,
+                                              cpu_default_is_immutable=plain_default)
             else:
                 launch()
                 if event and not event.query():
                     await loop.run_in_executor(None, event.synchronize)
+                if trace_admission:
+                    device_complete_at = time.monotonic()
+            if start_event is not None:
+                timing_breakdown['compute_stream_span'] = start_event.elapsed_time(event)
+            if prefill_timeline is not None:
+                prefill_timeline.write_after_completion()
             if event:
                 torch.cuda.current_stream().wait_event(event)
 
@@ -746,15 +823,21 @@ class HybridExecutor:
                 activation_session.returned_states, activation_request_hold)
 
             cleanup_start = time.perf_counter()
-            with self.vmu.lock:
-                self.vmu.reset_stack()
+            if not borrowed_read:
+                with self.vmu.lock:
+                    self.vmu.reset_stack()
             timing_breakdown['cleanup'] = (time.perf_counter() - cleanup_start) * 1000
 
             duration_ms = (time.perf_counter() - start_time) * 1000
             stats = self.vmu.get_stats()
-            allocator_transient_peak_mb = _end_cuda_allocator_window_mb(
-                allocator_baseline_bytes
-            )
+            if window and window.used:
+                peak = window.owner_peak_bytes
+                allocator_transient_peak_mb = peak / 1024**2 if peak is not None else None
+            else:
+                allocator_transient_peak_mb = _end_cuda_allocator_window_mb(allocator_baseline_bytes)
+            if borrowed_read and allocator_transient_peak_mb is not None:
+                from .prefill_handoff import current
+                current().record["reader_transient_peak_bytes"] = round(allocator_transient_peak_mb * 1024**2)
             
             metrics = ExecutionMetrics(
                 duration_ms=duration_ms,
@@ -768,6 +851,7 @@ class HybridExecutor:
                 plan_summary=plan.semantic_summary if plan else None,
                 timing_breakdown=dict(timing_breakdown),
                 activation_captures=activation_session.captures or None,
+                activation_reads=activation_session.reads or None,
                 activation_values=activation_values_out or None,
                 activation_values_omitted=activation_values_omitted,
                 continuation=continuation_result,
@@ -775,12 +859,17 @@ class HybridExecutor:
             # Private producer proof for worker-side state publication. The
             # existing execution fence has already been joined above; exposing
             # it adds no event, synchronization or wire-visible metric.
+            if trace_admission:
+                metrics._device_complete_at = device_complete_at
+                metrics._launch_context = ("stock_qualified" if plain_default else "scoped") if offloop_launch else "inline"
             metrics._state_completion_event = event if event_recorded else None
             metrics._allocator_telemetry_valid = allocator_transient_peak_mb is not None
             metrics._state_completion_device = (
                 exec_stream.device if exec_stream is not None else None)
             metrics._compact_output_lease = compact_host_lease
             metrics._compact_original_sequence_length = compact_original_length
+            metrics._choice_scores_gathered = choice_scores_gathered
+            metrics._logits_d2h_bytes = logits_d2h_bytes
 
             vmu_stats = self.vmu.get_stats()
             logger.info(

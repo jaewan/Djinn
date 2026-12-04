@@ -23,7 +23,7 @@ def _server(monkeypatch, enabled=True):
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     server = object.__new__(DjinnServer)
-    server._deployment_profile = configured_profile(env)
+    server._deployment_profile = configured_profile()
     return server
 
 
@@ -115,12 +115,17 @@ def _handler(monkeypatch, model):
             # Like HybridExecutor: directives and their inline values become hooks; everything
             # else private is dropped before the model call.
             from djinn.server.activation_hooks import ActivationSession, values_from_inputs
+            from djinn.server.persistent_state_store import get_persistent_state_store
             directives = inputs.get("_activation_directives")
             values = values_from_inputs(dict(inputs)) if directives else {}
             plain = {k: v for k, v in inputs.items() if not k.startswith("_")}
-            with ActivationSession(model, directives, values=values), torch.inference_mode():
+            store = get_persistent_state_store() if directives else None
+            scope = (store.request_scope(inputs.get("_activation_request_hold"))
+                     if hasattr(store, "request_scope") else nullcontext())
+            with scope, ActivationSession(model, directives, store=store, values=values) as hooks, torch.inference_mode():
                 result = model(**plain)
-            return result, SimpleNamespace(memory_peak_mb=0.0, duration_ms=0.0, success=True)
+            return result, SimpleNamespace(memory_peak_mb=0.0, duration_ms=0.0, success=True,
+                                           activation_captures=hooks.captures, activation_reads=hooks.reads)
 
     monkeypatch.setattr(model_cache_module, "get_model_cache_v23", lambda: Cache())
     monkeypatch.setattr(executor_module, "get_hybrid_executor", lambda: CpuExecutor())
@@ -143,6 +148,132 @@ def _logits(response):
     if torch.is_tensor(result):
         return result
     return result["logits"] if isinstance(result, dict) else result.logits
+
+
+@pytest.mark.asyncio
+async def test_exact_read_checks_owner_version_worker_and_concurrent_write(monkeypatch, model):
+    from djinn.core.choice_read import select_choice
+    import time
+
+    harness, caches, request = _handler(monkeypatch, model)
+    env = {'DJINN_MODEL_STEP_REQUIRED': '0'}
+    configure_launch_profile('model-v1', env)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    harness.server._deployment_profile = configured_profile()
+    harness.server._resource_reporter = SimpleNamespace(process_epoch="test-worker")
+    spec = {"worker_epoch": "test-worker", "version": 1}
+
+    async def read(**kwargs):
+        options = dict(_binary_protocol=True, _kv_read=spec, _session_prompt="delta",
+                       _choice_ids=[9, 4, 2, 7], _logits_reduction="last_token")
+        options.update(kwargs)
+        return await request("read", [4, 5], probe=True, **options)
+
+    try:
+        for sid in ("read", "isolated"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        actual = await read()
+        assert actual["status"] == "success", actual
+        isolated = await request("isolated", [4, 5])
+        token, _ = select_choice(_logits(isolated), [9, 4, 2, 7])
+        assert actual["result"].item() == token and actual["metrics"]["kv_read"] == spec
+        full = await request(
+            "read", [4, 5], probe=True, _binary_protocol=True, _kv_read=spec,
+            _session_prompt="delta", _logits_reduction="last_token")
+        assert full['status'] == 'success' and full['result'].shape == (1, 1, 97)
+        assert full['metrics']['output_descriptor']['payload_field'] == 'logits'
+        assert select_choice(torch.zeros(1, 1, 10), [9, 4, 2, 7])[0] == 9
+        assert (await read(_kv_read={**spec, "worker_epoch": "old"}))["code"] == "KV_READ_WORKER_EPOCH"
+        assert (await read(tenant_id="other"))["code"] == "KV_OWNER_MISMATCH"
+        hold = harness.manager.admit_request("read", 1, "concurrent-append", time.monotonic() + 10)
+        try:
+            busy = await read()
+            assert busy["code"] == "REQUEST_ADMISSION_REFUSED" and "SESSION_BUSY" in busy["message"]
+        finally:
+            hold.release()
+        assert caches._sessions["read"].content_version == 1
+        appended = await request("read", [4, 5])
+        assert torch.equal(_logits(appended), _logits(isolated))
+        assert (await read())["code"] == "KV_READ_VERSION_CONFLICT"
+        # A compatibility worker must not certify a caller-supplied epoch or version.
+        monkeypatch.setenv('DJINN_REQUEST_LIFETIME_V1', '0')
+        assert (await read())['code'] == 'KV_READ_UNSUPPORTED'
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_exact_full_read_rejects_hidden_states(monkeypatch):
+    from transformers import GPT2Model
+
+    model = GPT2Model(GPT2Config(vocab_size=97, n_positions=96, n_embd=16,
+                                 n_layer=2, n_head=2)).eval()
+    harness, caches, request = _handler(monkeypatch, model)
+    env = {'DJINN_MODEL_STEP_REQUIRED': '0'}
+    configure_launch_profile('model-v1', env)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    harness.server._deployment_profile = configured_profile()
+    harness.server._resource_reporter = SimpleNamespace(process_epoch='test-worker')
+    try:
+        assert (await request('hidden', [1, 2, 3]))['status'] == 'success'
+        result = await request('hidden', [4, 5], probe=True, _binary_protocol=True,
+                               _kv_read={'worker_epoch': 'test-worker', 'version': 1},
+                               _session_prompt='delta', _logits_reduction='last_token')
+        assert result['code'] == 'KV_READ_INVALID_OUTPUT'
+        assert caches._sessions['hidden'].content_version == 1
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_exact_read_holds_out_real_append_and_reopen_fences_old_epoch(monkeypatch, model):
+    import asyncio
+
+    harness, caches, request = _handler(monkeypatch, model)
+    env = {'DJINN_MODEL_STEP_REQUIRED': '0'}
+    configure_launch_profile('model-v1', env)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    harness.server._deployment_profile = configured_profile()
+    harness.server._resource_reporter = SimpleNamespace(process_epoch='test-worker')
+    identity = {'worker_epoch': 'test-worker', 'version': 1}
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = harness.server._run_with_qos
+
+    async def delayed(packet):
+        if packet.get('_kv_read'):
+            entered.set()
+            await release.wait()
+        return await original(packet)
+    monkeypatch.setattr(harness.server, '_run_with_qos', delayed)
+
+    async def read(epoch=1):
+        return await request('owner', [4, 5], probe=True, epoch=epoch,
+                             _binary_protocol=True, _kv_read=identity,
+                             _session_prompt='delta', _logits_reduction='last_token')
+    try:
+        assert (await request('owner', [1, 2, 3]))['status'] == 'success'
+        task = asyncio.create_task(read())
+        await asyncio.wait_for(entered.wait(), 2)
+        blocked = await request('owner', [6])
+        assert blocked['status'] == 'error' and 'SESSION_BUSY' in blocked['message']
+        release.set()
+        answer = await task
+        assert answer['status'] == 'success' and answer['metrics']['kv_read'] == identity
+        assert (await request('owner', [6]))['status'] == 'success'
+        assert (await read())['code'] == 'KV_READ_VERSION_CONFLICT'
+        closed = await harness.server._handle_close_session({'session_id': 'owner', 'epoch': 1})
+        assert closed['status'] == 'success'
+        reopened = await request('owner', [1, 2, 3], epoch=2)
+        assert reopened['status'] == 'success'
+        assert (await read())['code'] == 'STALE_EPOCH'
+        assert (await read(epoch=2))['metrics']['kv_read'] == identity
+        assert caches._sessions['owner'].content_version == 1
+    finally:
+        release.set()
+        harness.shutdown()
 
 
 @pytest.mark.asyncio

@@ -1497,7 +1497,7 @@ def test_legacy_finalize_close_is_not_wrapped_in_a_new_task():
     import inspect
     import re
 
-    source = inspect.getsource(server_module.DjinnServer._execute_model_impl)
+    source = inspect.getsource(server_module.DjinnServer._execute_model_steps_inner)
     wrapped = re.findall(
         r"_await_uninterruptibly\(\s*self\._close_session_resources\(", source)
     assert wrapped == [], "legacy finalize close must not run in a new task"
@@ -1846,7 +1846,7 @@ def test_restore_join_is_awaited_in_suppress_mode():
     import inspect
     import textwrap
 
-    source = textwrap.dedent(inspect.getsource(server_module.DjinnServer._execute_model_impl))
+    source = textwrap.dedent(inspect.getsource(server_module.DjinnServer._execute_model_steps_inner))
     tree = ast.parse(source)
     found = []
     for node in ast.walk(tree):

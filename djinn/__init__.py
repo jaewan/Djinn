@@ -111,6 +111,9 @@ from .frontend.core.capture import capture, get_graph, is_capturing
 # building and caching are client-side work on the remote materialization path,
 # so a pure client must be able to reach them without the server package.
 _LAZY_EXPORTS = {
+    'ActivationGrid': '.frontend.core.patch_grid',
+    'capture_grid_donors': '.frontend.core.patch_grid',
+    'prepare_activation_grid': '.frontend.core.patch_grid',
     'RemoteTensorSession': '.frontend.core.remote_tensor_rpc',
     'RemoteTensorPlan': '.frontend.core.remote_tensor_plan',
     'ModelStepClient': '.core.model_step_client',
@@ -774,6 +777,9 @@ __all__ = [
 
     # Tensor-level activation control
     'capture_activation',            # ✅ Keep a module's activation on the worker
+    'ActivationGrid',
+    'capture_grid_donors',
+    'prepare_activation_grid',
     'patch_activation',              # ✅ Substitute it into a later forward pass
     'ActivationCapture',             # ✅ Pending capture -> PersistentTensor handle
     'ActivationPatchError',          # ✅ Malformed or unsatisfiable directive

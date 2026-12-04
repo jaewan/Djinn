@@ -292,9 +292,12 @@ async def test_v1_server_shutdown_returns_incomplete_at_its_bound(
         await asyncio.Event().wait()
 
     server._close_v1_session = stuck_close
+    wakeup = asyncio.get_running_loop().call_later(10, server._kick_idle_park)
+    server._idle_park_wakeup = wakeup
     started = time.monotonic()
     assert await server.stop() is False
     assert time.monotonic() - started < .5
+    assert wakeup.cancelled()
     assert hold.lease.resource_borrows == 1
     hold.release()
 

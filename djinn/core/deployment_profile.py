@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import os
 
 from djinn.wire.transport.protocol import MessageType
+from .choice_read import READ_SCHEMA
 
 PROFILE_SCHEMA = "djinn.deployment-profile/1"
 PROFILE_NAMES = ("compatibility", "managed-tensor-v1", "model-v1")
@@ -48,6 +49,10 @@ _PROFILE_ENV = (
     "DJINN_MODEL_STEP_REQUIRED",
     "DJINN_DONOR_PREFIX_ENABLED",
     "DJINN_V1_ACTIVATION_DIRECTIVES",
+    "DJINN_PATCH_GRID",
+    "DJINN_PATCH_GRID_GROUPED_DISPLAY",
+    "DJINN_PATCH_GRID_RESPONSIVE",
+    "DJINN_KV_PHYSICAL_PLACEMENT",
 )
 
 
@@ -87,6 +92,19 @@ class DeploymentProfile:
             return True  # Existing handlers retain their compatibility policy.
         return opcode in (_COMMON | (_REMOTE if self.name == "managed-tensor-v1" else _MODEL))
 
+    @property
+    def patch_grid(self):
+        return (self.name == 'model-v1' and self.v1_activation_directives and self.serialized_gpu
+                and self.configuration[_PROFILE_ENV.index('DJINN_PATCH_GRID')] == '1')
+
+    @property
+    def grouped_grid_display(self):
+        return self.patch_grid and self.configuration[_PROFILE_ENV.index('DJINN_PATCH_GRID_GROUPED_DISPLAY')] == '1'
+
+    @property
+    def responsive_grid_display(self):
+        return self.patch_grid and self.configuration[_PROFILE_ENV.index("DJINN_PATCH_GRID_RESPONSIVE")] == "1"
+
     def manifest(self):
         routes = {}
         for opcode in MessageType:
@@ -124,6 +142,12 @@ class DeploymentProfile:
                 explicit_prompt_requires_semantic_phase=True,
             )
             if self.name == 'model-v1':
+                if self.patch_grid:
+                    from .patch_grid_contract import SCHEMA, MAX_BRANCHES
+                    result['patch_grid'] = dict(schema=SCHEMA, max_branches=MAX_BRANCHES,
+                        adapter='resident_gpt2_4.44.2_fp32_sdpa', position='last',
+                        outputs=['display', 'rows', 'full'], donor_versions='required', joint_prepare=True,
+                        grouped_display=self.grouped_grid_display, responsive_display=self.responsive_grid_display)
                 configured = self.configuration[_PROFILE_ENV.index('DJINN_MODEL_STEP_REQUIRED')]
                 result["model_step"] = dict(
                     schema="djinn.model-step/1", scope="single_live_worker",
@@ -131,7 +155,10 @@ class DeploymentProfile:
                     ordering="one_outstanding_attempt_per_session",
                     retry="identical_serialized_request", response="bounded_retained_reply",
                     worker_restart="unknown", session_epoch_advance="close_and_reopen",
+                    committed_open_receipt="djinn.model-step-version-only/1",
                 )
+                result['exact_version_read'] = dict(schema=READ_SCHEMA,
+                    outputs=['last_token', 'choice'], retry='recheck_exact_version')
                 prefix = self.configuration[_PROFILE_ENV.index('DJINN_DONOR_PREFIX_ENABLED')]
                 result['continuation'] = dict(
                     schema='recipient-continuation/1',

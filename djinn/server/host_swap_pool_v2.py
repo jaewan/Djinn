@@ -737,6 +737,8 @@ class HostSwapPool:
         if type(managed) is not bool or managed != (park_token is not None):
             raise TypeError('managed KV park requires exactly one owner token')
         from djinn.backend.runtime.host_memory import HostMemoryRejected
+        from .split_kv_state import SplitKV, dense_span
+        split = kv_cache_gpu if type(kv_cache_gpu) is SplitKV else None
 
         def refuse_failure(error):
             self.stats["swap_errors"] += 1
@@ -763,8 +765,16 @@ class HostSwapPool:
                 _note_refusal(refusal, 'session_limit')
                 return 0
             try:
-                data_to_swap, data_type = self._prepare_for_swap(kv_cache_gpu)
-                _require_cuda_source(data_to_swap, gpu_device, self.swap_stream)
+                if split is None:
+                    data_to_swap, data_type = self._prepare_for_swap(kv_cache_gpu)
+                    _require_cuda_source(data_to_swap, gpu_device, self.swap_stream)
+                else:
+                    for source in (split.base, split.tail):
+                        _require_cuda_source(source, gpu_device, self.swap_stream)
+                    data_to_swap = tuple(tuple(torch.empty(
+                        (*t.shape[:2], split.get_seq_length(), t.shape[-1]),
+                        device="meta", dtype=t.dtype) for t in pair) for pair in split.base)
+                    data_type = "tuple"
                 if isinstance(data_to_swap, torch.Tensor):
                     if data_to_swap.device.type != 'cuda':
                         logger.error(f"KV cache for {session_id[:12]} not on GPU: {data_to_swap.device}")
@@ -842,6 +852,7 @@ class HostSwapPool:
 
         # -- Phase 2: allocation and copy issue without the lock ---------------
         staged_sources, staged_destinations = [], []
+        staging_lease = None
         cuda_work_possible = False
         try:
             def move_tensor_to_cpu(data):
@@ -864,32 +875,137 @@ class HostSwapPool:
                     cpu_buf.copy_(data, non_blocking=True)
                 return cpu_buf
 
+            def pack_split():
+                from .copy2d import copy_2d
+                nonlocal cuda_work_possible, staging_lease
+                staging = None
+                device_stage = None
+                pending = []
+                used = 0
+
+                from .gpu_reservation import get_gpu_reservation_controller
+                controller = get_gpu_reservation_controller()
+                largest = max(_host_tensors(data_to_swap), key=lambda t: t.nbytes)
+                free, _ = torch.cuda.mem_get_info(gpu_device)
+                if free >= controller.safety_margin_bytes + largest.nbytes:
+                    # This scratch is local to the swap stream. Split parks
+                    # hold the execution guard until its transfer fence.
+                    device_stage = torch.empty(largest.numel(), dtype=largest.dtype,
+                                               device=f"cuda:{gpu_device}")
+                    staged_sources.append(device_stage)
+
+                def flush():
+                    nonlocal used
+                    if pending:
+                        torch.cuda.current_stream(gpu_device).synchronize()
+                    for target, source in pending:
+                        target.copy_(source)
+                    pending.clear()
+                    used = 0
+
+                def stage(target, source):
+                    nonlocal staging, staging_lease, used
+                    flat = dense_span(source)
+                    if staging is None:
+                        largest = max(
+                            (dense_span(t) for group in (split.base, split.tail)
+                             for pair in group for t in pair), key=lambda t: t.numel())
+                        from .pinned_kv_slab import region_layout
+                        batch_bytes = max(largest.nbytes, min(64 << 20, largest.nbytes * 4))
+                        for nbytes in dict.fromkeys((batch_bytes, largest.nbytes)):
+                            layout = torch.empty(nbytes // largest.element_size(), dtype=largest.dtype,
+                                                 device="meta")
+                            _, extent = region_layout((layout,))
+                            scratch_region = self._slab.allocate(extent) if self._slab is not None else None
+                            if scratch_region is not None:
+                                staging = scratch_region.tensor_like(layout, 0)
+                                break
+                            if not strict_slab:
+                                try:
+                                    staging_lease = self._host_budget.reserve(
+                                        f"kv-swap:{session_id}", "kv_swap_staging", extent)
+                                except HostMemoryRejected:
+                                    continue
+                                staging = torch.empty(layout.shape, dtype=layout.dtype, pin_memory=True, device="cpu")
+                                break
+                        if staging is None:
+                            raise HostMemoryRejected("HOST_PAYLOAD_LIMIT: split KV staging is unavailable")
+                        staged_destinations.append(staging)
+                    if flat.dtype != staging.dtype:
+                        raise TypeError("split KV staging requires one dtype")
+                    if used + flat.numel() > staging.numel():
+                        flush()
+                    window = staging.narrow(0, used, flat.numel())
+                    window.copy_(flat, non_blocking=True)
+                    pending.append((target, window.as_strided(source.shape, source.stride(),
+                                                               window.storage_offset())))
+                    used += flat.numel()
+
+                output = []
+                output_index = 0
+                for templates, base, tail in zip(data_to_swap, split.base, split.tail, strict=True):
+                    pair = []
+                    for template, prefix, suffix in zip(templates, base, tail, strict=True):
+                        if region is None:
+                            target = torch.empty(template.shape, dtype=template.dtype,
+                                                 device="cpu", pin_memory=True)
+                        else:
+                            target = region.tensor_like(template, region_offsets[output_index])
+                        output_index += 1
+                        staged_destinations.append(target)
+                        cuda_work_possible = True
+                        if device_stage is not None:
+                            packed = device_stage[:template.numel()].view(template.shape)
+                            packed.narrow(-2, 0, prefix.shape[-2]).copy_(prefix)
+                            packed.narrow(-2, prefix.shape[-2], suffix.shape[-2]).copy_(suffix)
+                            target.copy_(packed, non_blocking=True)
+                        else:
+                            offset = 0
+                            for source in (prefix, suffix):
+                                length = source.shape[-2]
+                                destination = target.narrow(-2, offset, length)
+                                if destination.is_contiguous() and source.is_contiguous():
+                                    destination.copy_(source, non_blocking=True)
+                                elif not copy_2d(destination, source):
+                                    stage(destination, source)
+                                offset += length
+                        pair.append(target)
+                    output.append(tuple(pair))
+                flush()
+                return tuple(output)
+
             if chunk_hook is not None:
                 from . import copy2d
-                if any(copy2d.stages(t) for t in _host_tensors(data_to_swap)):
+                if split is not None or any(copy2d.stages(t) for t in _host_tensors(data_to_swap)):
                     chunk_hook.disable('staging_copy')
             swap_event = torch.cuda.Event() if torch.cuda.is_available() else None
             if self.swap_stream:
                 with torch.cuda.stream(self.swap_stream):
-                    cpu_data = _map_kv_tensors(data_to_swap, move_tensor_to_cpu)
+                    cpu_data = (pack_split() if split is not None else
+                                _map_kv_tensors(data_to_swap, move_tensor_to_cpu))
                     # Record ON the swap stream so the event captures the D2H copies.
                     if swap_event:
                         swap_event.record(self.swap_stream)
                 # WS-1d: the caller frees the source as soon as it publishes; keep
                 # its blocks reserved until the swap stream has read them, and
                 # order the caller's stream behind the copy.
-                _record_source_stream(data_to_swap, self.swap_stream)
+                if split is None:
+                    _record_source_stream(data_to_swap, self.swap_stream)
                 if swap_event:
                     torch.cuda.current_stream().wait_event(swap_event)
             else:
-                cpu_data = _map_kv_tensors(data_to_swap, move_tensor_to_cpu)
+                cpu_data = (pack_split() if split is not None else
+                                _map_kv_tensors(data_to_swap, move_tensor_to_cpu))
+            if staging_lease is not None:
+                staging_lease.release()
+                staging_lease = None
             host_lease.commit(() if region is not None else _host_tensors(cpu_data))
             # Bookkeeping before publication shares the rollback path.
             logger.info(
                 f"✅ Evicted KV to host: session_id={session_id[:12]}, "
                 f"size={size_mb:.1f}MB, type={data_type}")
         except BaseException as error:
-            owners = (self, kv_cache_gpu, staged_sources, staged_destinations, host_lease, mapping)
+            owners = (self, kv_cache_gpu, staged_sources, staged_destinations, host_lease, staging_lease, mapping)
             drained = False
             try:
                 if cuda_work_possible:
@@ -905,6 +1021,8 @@ class HostSwapPool:
                     self.stats["current_swapped_mb"] = self._reserved_mb()
                 if drained:
                     try:
+                        if staging_lease is not None:
+                            staging_lease.release()
                         host_lease.release()
                     except BaseException as fence_error:
                         from .completion_safe_launch import mark_gpu_completion_unknown
@@ -994,6 +1112,17 @@ class HostSwapPool:
             mapping.restore_token = token
             return token
 
+    def pinned_read_pairs(self, session_id, token):
+        """Return the dense, immutable image covered by an existing managed pin."""
+        with self._lock:
+            mapping = self.swapped_sessions.get(session_id)
+            if (mapping is None or not mapping.managed or mapping.park_pending
+                    or mapping.restore_token is not token or mapping.cpu_data is None):
+                raise RuntimeError("parked read no longer owns this host image")
+            if mapping.data_type not in ("dynamic_cache", "legacy_tuple", "tuple", "legacy_list", "list"):
+                raise ValueError("parked read requires a decoder KV pair per layer")
+            return tuple(tuple(pair) for pair in mapping.cpu_data)
+
     def abort_managed_restore(self, session_id: str, token) -> None:
         """Unlock a host image only after the attempted copy is known complete."""
         with self._lock:
@@ -1057,6 +1186,7 @@ class HostSwapPool:
         retain_mapping: bool = False,
         restore_token: Optional[Any] = None,
         chunk_hook=None,
+        restore_trace=None,
     ) -> Optional[Any]:
         """
         Restore KV cache from pinned host memory back to GPU.
@@ -1132,7 +1262,12 @@ class HostSwapPool:
             def move_tensors_to_gpu():
                 # Two passes: every destination is allocated before the first
                 # copy (and before any chunk yield), then the copies are issued.
+                if restore_trace is not None:
+                    restore_trace["allocation_start"] = time.monotonic()
                 gpu_data = _map_kv_tensors(source, allocate_on_gpu)
+                if restore_trace is not None:
+                    restore_trace.update(allocation_end=time.monotonic(), tensor_count=len(pairs),
+                                         prefix_layout=mapping.prefix_layout)
                 # Destinations are allocated on restore_stream but consumed on
                 # the compute stream(s) and the caller's stream: mark them used
                 # there, so a block freed by compute is not reused by a later
@@ -1148,6 +1283,12 @@ class HostSwapPool:
                     # it must not be allocated after other work was admitted.
                     chunk_hook.disable('staging_copy')
                 copy_2d = copy2d.copy_2d
+                timing = None
+                if restore_trace is not None:
+                    restore_trace["copy_submit_start"] = time.monotonic()
+                    if cuda_destinations:
+                        timing = (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+                        timing[0].record()
                 for data, gpu_tensor in pairs:
                     if chunk_hook is not None:
                         chunk_hook.before_copy(data.numel() * data.element_size(), self.restore_stream)
@@ -1155,6 +1296,11 @@ class HostSwapPool:
                         if chunk_hook is not None and not gpu_tensor.is_contiguous():
                             chunk_hook.disable('runtime_fallback')
                         gpu_tensor.copy_(data, non_blocking=True)
+                if restore_trace is not None:
+                    if timing is not None:
+                        timing[1].record()
+                        restore_trace["_copy_events"] = timing
+                    restore_trace["copy_submit_end"] = time.monotonic()
                 return gpu_data
 
             restore_event = torch.cuda.Event() if torch.cuda.is_available() else None

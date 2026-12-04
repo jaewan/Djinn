@@ -107,8 +107,10 @@ def test_public_ticket_round_trip_with_real_managers(rig):
     assert parked['status'] == 'ok' and parked['kv_action'] == 'evicted'
     ticket = parked['kv_placement']['ticket']
     assert ticket['lease_epoch'] == 3 and rig.session.is_swapped
+    assert rig.session.park_origin == 'client'
     resumed = phase(rig, 'COMPUTE', kv_ticket=ticket)
     assert resumed['status'] == 'ok' and resumed['kv_action'] == 'restored'
+    assert rig.session.park_origin is None
     assert not rig.session.is_swapped and not rig.pool.swapped_sessions
     assert not rig.lease.resource_borrows
 

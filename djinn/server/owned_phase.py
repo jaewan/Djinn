@@ -46,7 +46,7 @@ async def handle_owned_phase(server, request, *, origin="client"):
     request; a server-initiated idle park passes "idle", which is labelled
     on the session only when this transition mints its own background park
     (never on a park the client already asked for); pressure parking passes
-    "pressure" and labels the session itself once bytes moved. Any origin
+    "pressure" and labels the exact KV image when its publication commits. Any origin
     other than "client" leaves the label untouched up front. Python argument
     only."""
     from .session_manager import get_session_manager, SessionState
@@ -249,7 +249,8 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
             progress["kv_placement"] = placement.as_dict()
         if phase == "IO_WAIT" and kv is not None and not background:
             # Bound to this hold's exact lease and epoch at entry and commit.
-            placement = await kv.park_kv_to_host(sid, publication_guard=publication_guard)
+            placement = await kv.park_kv_to_host(sid, publication_guard=publication_guard,
+                                                 **({"origin": origin} if origin is not None else {}))
             progress["kv_bytes"] = placement.moved_bytes
             progress["kv_placement"] = placement.as_dict()
         if placement is not None:
@@ -393,6 +394,13 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                           "KV placement did not reach the requested phase; completed placements remain authoritative",
                           phase=phase, session_id=sid, progress=progress)
         moved = progress.get("kv_bytes", 0)
+        if phase == "COMPUTE" and moved:
+            restored_session = getattr(kv, "_sessions", {}).get(sid)
+            source = getattr(restored_session, "last_restore_source", None)
+            if source:
+                progress["kv_restore_source"] = source
+                if source == "resident_public":
+                    progress["kv_transferred_bytes"] = 0
         target = "resident" if phase == "COMPUTE" else "swapped"
         if residency not in {"absent", target}:
             progress["kv_action"] = (

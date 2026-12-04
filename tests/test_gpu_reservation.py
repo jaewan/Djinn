@@ -48,6 +48,41 @@ def test_reservation_is_released_on_failure(monkeypatch):
     assert controller.stats()["active"] == 0
 
 
+@pytest.mark.parametrize("peer, expected", [(False, 108), (True, 117)])
+def test_durable_consumption_refusal_reports_exact_resident_bound(monkeypatch, peer, expected):
+    from djinn.server.gpu_reservation import torch
+
+    free = 1000
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _device: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (free, 1000))
+    controller = GpuReservationController(safety_margin_bytes=7)
+    monkeypatch.setattr(controller, "_observe_boundary", lambda *args: None)
+    with controller.reservation(phase="prefill", session_id="resident", required_bytes=0,
+                                next_turn=(90, 5), require_next=True):
+        pass
+    if peer:
+        with controller.reservation(phase="prefill", session_id="peer", required_bytes=0,
+                                    next_turn=(70, 9), require_next=True):
+            pass
+    # Consumption fits the requester's guarantee. Durable growth still owes
+    # 3 + 10 + max(T) + sum(G), plus the separately reported margin.
+    operation = dict(phase="probe", session_id="resident", required_bytes=0,
+                     persistent_bytes=3, durable_bytes=10)
+    free = expected + 6
+    with pytest.raises(GpuReservationRejected) as captured:
+        with controller.reservation(**operation):
+            pytest.fail("admitted below the guaranteed bound")
+    assert captured.value.response()["metrics"] == {
+        "phase": "probe", "free_bytes": free, "required_bytes": expected, "safety_margin_bytes": 7,
+    }
+    free = expected + 7
+    with controller.reservation(**operation):
+        pass
+
+
 def test_measured_workspace_only_increases_highwater():
     controller = GpuReservationController(safety_margin_bytes=0)
     initial = controller.workspace_bytes("prefill")

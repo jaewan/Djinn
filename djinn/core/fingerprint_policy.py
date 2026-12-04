@@ -184,7 +184,7 @@ class FingerprintPolicy:
         
         # Known public models
         known_public = {
-            'gpt2', 'gpt2-medium', 'gpt2-large', 'gpt2-xl',
+            'gpt2', 'gpt2-medium', 'gpt2-large', 'gpt2-xl', 'distilgpt2',
             'bert-base-uncased', 'bert-large-uncased',
             'roberta-base', 'roberta-large',
             't5-small', 't5-base', 't5-large',
