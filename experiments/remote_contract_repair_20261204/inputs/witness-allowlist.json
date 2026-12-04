@@ -1,0 +1,14 @@
+{
+  "public_openings": [
+    {
+      "model": "llama3-8b",
+      "sha256": "74fe80b5cacd7019adbbb2ad569afa171bfe111479c3ddd878d380b04e4f3dc4",
+      "tokens": 2048
+    },
+    {
+      "model": "llama3-8b",
+      "sha256": "b5a04f8dd35f226c3fa116d304613cdb69fa930bd829dfc41658ee903c82ab91",
+      "tokens": 2048
+    }
+  ]
+}

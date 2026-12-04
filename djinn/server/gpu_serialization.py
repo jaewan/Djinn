@@ -298,7 +298,8 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None, d
 
 
 @contextlib.asynccontextmanager
-async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout_seconds):
+async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout_seconds,
+                              fallback_deadline=True):
     """Delegate the still-locked guard to the sole reader at a fenced cut."""
     global _owner_task
     if deadline is not None and timeout_seconds is not None:
@@ -315,5 +316,6 @@ async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout
                 finally:
                     _owner_task = window.owner
                 return
-    async with gpu_execution_guard(phase=phase, timeout_seconds=timeout_seconds, deadline=deadline):
+    async with gpu_execution_guard(phase=phase, timeout_seconds=timeout_seconds,
+                                   deadline=deadline if fallback_deadline else None):
         yield

@@ -469,6 +469,7 @@ class HybridExecutor:
                                         compact_choice_ids: Optional[List[int]] = None,
                                         opening_timeline_path: Optional[str] = None,
                                         opening_handoff: bool = False,
+                                        opening_handoff_deadline: Optional[float] = None,
                                         borrowed_read: bool = False,
                                         preserve_patch_placement: bool = False) -> Union[torch.Tensor, List]:
         """
@@ -627,7 +628,8 @@ class HybridExecutor:
                 from .stock_llama_launch import supports_plain_launch
                 if supports_plain_launch(gpu_model, gpu_inputs):
                     window = Window(session_id, gpu_model, cuda_device, os.environ['DJINN_PREFILL_HANDOFF'],
-                                    owner_baseline=allocator_baseline_bytes)
+                                    owner_baseline=allocator_baseline_bytes,
+                                    owner_deadline=opening_handoff_deadline)
                     forward_model = window.forward
             prefill_timeline = None
             if (opening_timeline_path and cuda_device is not None

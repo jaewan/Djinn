@@ -1,0 +1,59 @@
+{
+  "davis": {
+    "development": [
+      "parkour",
+      "drift-chicane",
+      "car-shadow",
+      "judo",
+      "dance-twirl",
+      "kite-surf"
+    ],
+    "sealed": [
+      "gold-fish",
+      "camel",
+      "lab-coat",
+      "goat",
+      "soapbox",
+      "pigs",
+      "libby",
+      "dogs-jump",
+      "drift-straight",
+      "car-roundabout",
+      "blackswan",
+      "scooter-black",
+      "breakdance",
+      "loading",
+      "bmx-trees",
+      "bike-packing",
+      "horsejump-high",
+      "shooting",
+      "cows",
+      "motocross-jump",
+      "dog",
+      "paragliding-launch",
+      "india",
+      "mbike-trick"
+    ]
+  },
+  "quality": {
+    "development": [
+      "591d47722951a285a4f9add90f1ff9329b124006042713dffd307fe5fb9b5897",
+      "f0aeb55e543385f8900bcc54f75c7b70ee0406716f9885358f5924ab84d89bdb",
+      "63a37ed7366309c6324ecc10737ee9770a0d836ebc3d4002cc082039d5cf0d15"
+    ],
+    "sealed": [
+      "f897dcde0b911e6c322488726f72eb2bfde83fe1e23db44081252986716911a3",
+      "1cd59f6d4038bb37e8cd6bd1b3ccab3d44d57aa9149d3004957c36afa96c4509",
+      "540ce503fc45a56f05f3f8a288275f54ba657db7e2dbb25b57d5f22726626e04",
+      "d68297ffcae74002ab86bb9dca0ef2bfc1cda3c4134e4e2f2ceac70a3277f421",
+      "821c5164f023a769a2da78227c25f3c05f0c31714dbde552e6b279724770c73e",
+      "ecb2007e23c310bf1e0b984316244756ee79de0ce952d61fbc23b073978c5a5e",
+      "a3e28e568060a0c007d048fc96ed134e248ac86e5bcffa2b875111723b95b1d6",
+      "7655bedcfae2230f35cacf33d0f18d9d6529461db21e12195246bf9a8a529c92",
+      "b27c1b04a39de871096311717057688c10346a15af188fdf5000ded2a150ab0b",
+      "52aa543fd356864a657a96f7831e550f65d0a4f8ab8813ad6715055a69aef3a3",
+      "6ba33df615a99781b0314d26672a580540864816568d75aa9548c981e546d51c",
+      "27ff6e59cc2cddf54d9f55a4dc94985c9c45e9d0d63d5dd6091f4bd9b72adb9a"
+    ]
+  }
+}
