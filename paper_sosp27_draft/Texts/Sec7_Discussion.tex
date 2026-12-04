@@ -1,0 +1,51 @@
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\heading{Scope of the evidence.} The original evaluation in
+\S\ref{sec:eval} uses one NVIDIA A40, scripted same-host clients, two 7--8B
+models, and synthetic token identifiers; its main configuration has three
+runs per system and its variations have one.  Later development experiments
+used independent CPU-only notebooks on a separate host and published
+Patchscopes grids on the same GPU type.  Their 2\,s and 250\,ms deadlines and
+arrival offsets were imposed by the study.  Their small worker-block counts do
+not establish a sustained-throughput or tail-latency advantage, and other GPUs,
+models and deployment populations remain untested.
+
+\heading{Strong alternatives and negative evidence.} An informed remote PyTorch
+worker can retain compact donors and recipient state and can apply the same
+branch-level scheduling.  In the published-grid development experiment it
+matched all 12 joint completions and served the peer faster.  In a separate
+document-handoff replay, both native and \sys improved from 1/12 to 11/12
+joint completions.  Earlier group-placement screens did not recover a joint
+deadline on their tested document or video inputs; their held-out sets remained
+sealed.  A prior independent-arrival document pilot produced 1/12 in each of
+three arms and did not satisfy its projected-power gate.  A separate held-out
+document study returned 8/24 successes for each \sys variant and 9/24 for
+native, missing the prespecified improvement claim.  These outcomes limit the
+evidence; they do not establish that one framework is generally faster.
+
+\heading{No out-of-memory is observed, not proven.} Admission relies on empirical estimates of
+transient memory. We saw no out-of-memory failure in any run, but we have not stress-tested
+adversarial request mixes, and other processes on the GPU can invalidate the ledger.
+
+\heading{One executor per GPU.} \sys runs one forward at a time. This keeps hooks isolated and results
+reproducible, but it limits how many tenants can be active at once and is why busy agents belong on a
+batching engine (\S\ref{sec:eval:boundary}).
+
+\heading{The cost of the boundary.} Every step pays a remote call, and every parked session a restore.
+At $2\times$ the isolated step this keeps \sys within 4--15 points of an in-process cache on our
+workloads; at $1.5\times$, and for short steps, it does not (\S\ref{sec:eval:cost}). Tenants that
+signal idleness fare better at tight bounds than tenants that do not.
+
+\heading{When to use \sys.} When tenants' state is an immutable prefix, a prefix cache is simpler and
+faster. \sys is for tenants whose state is mutable or is not a prefix, such as captured activations
+reused across steps or a context that advances between probes, and that need that state to be
+exact under retries, races and parking.
+
+\section{Conclusion}
+
+\sys lets GPU-free tenants that need a model's internals share one GPU and one copy of the weights by
+owning their per-session tensor state as leased far memory: named explicitly, parked and restored
+exactly, mutated only by current requests, and admitted fail-closed. On two models every result of
+twelve concurrent stateful tenants was bitwise identical to running alone and every injected fault
+left the faulted session exact, at the price of a remote call and a restore per step that we measured.

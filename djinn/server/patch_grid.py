@@ -306,6 +306,21 @@ async def _discard(request):
     return dict(status="success", result=None, metrics={"patch_grid": dict(schema=SCHEMA, output="discarded")})
 
 
+async def _keep(request):
+    """Validate the exact prepared state without releasing or copying it."""
+    spec, hold = request["_patch_grid"], request["_v1_hold"]
+    store = get_persistent_state_store()
+    name = cut_name(spec["key"])
+    async with gpu_execution_guard(phase="patch_grid", deadline=hold.deadline_monotonic):
+        hold.check()
+        with store.request_scope(hold), store.borrow_many_for_execution(
+            session_id=hold.lease.session_id, expected_versions={name: 0},
+            expected_origins={name: spec["origin"]}, preserve_placement=True,
+        ):
+            hold.check()
+    return dict(status="success", result=None, metrics={"patch_grid": dict(schema=SCHEMA, output="kept")})
+
+
 @torch.inference_mode()
 def _normalized_branch(model, cuts, context, donor, layer):
     hidden = cuts[layer].clone()
@@ -579,6 +594,8 @@ async def execute_grid(server, request):
             return await _prepare(request)
         if spec["op"] == "discard":
             return await _discard(request)
+        if spec["op"] == "keep":
+            return await _keep(request)
         profile = server._route_profile()
         return await _evaluate(
             request, grouped_display=profile.grouped_grid_display, responsive_display=profile.responsive_grid_display

@@ -1,0 +1,49 @@
+{
+  "active_skips": 1,
+  "protected_writer": true,
+  "independent_peer": true,
+  "five_idle_returned": 5,
+  "entrant_bytes": 6904414208,
+  "five_idle_append_observations": [
+    {
+      "sid": "idle-0",
+      "append_input_tokens": 3,
+      "kv_length_before": 2048,
+      "kv_length_after": 2051,
+      "allocation_bytes_before": 268435456,
+      "allocation_bytes_after": 285605888
+    },
+    {
+      "sid": "idle-1",
+      "append_input_tokens": 3,
+      "kv_length_before": 2048,
+      "kv_length_after": 2051,
+      "allocation_bytes_before": 268435456,
+      "allocation_bytes_after": 285605888
+    },
+    {
+      "sid": "idle-2",
+      "append_input_tokens": 3,
+      "kv_length_before": 2048,
+      "kv_length_after": 2051,
+      "allocation_bytes_before": 268435456,
+      "allocation_bytes_after": 285605888
+    },
+    {
+      "sid": "idle-3",
+      "append_input_tokens": 3,
+      "kv_length_before": 2048,
+      "kv_length_after": 2051,
+      "allocation_bytes_before": 268435456,
+      "allocation_bytes_after": 285605888
+    },
+    {
+      "sid": "idle-4",
+      "append_input_tokens": 3,
+      "kv_length_before": 2048,
+      "kv_length_after": 2051,
+      "allocation_bytes_before": 268435456,
+      "allocation_bytes_after": 285605888
+    }
+  ]
+}

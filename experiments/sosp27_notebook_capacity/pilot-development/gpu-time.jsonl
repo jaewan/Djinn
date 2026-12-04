@@ -1,0 +1,10 @@
+{"event": "start", "run": "20261204T233605128616-oracle", "action": "oracle", "arm": null, "utc": 1796427365.269266, "already_charged_seconds": 36.54602566361427, "remaining_seconds": 7163.453974336386}
+{"event": "end", "run": "20261204T233605128616-oracle", "action": "oracle", "arm": null, "utc": 1796427372.0033967, "seconds": 6.733723618090153, "status": "ok", "owners": []}
+{"event": "start", "run": "20261204T233620705027-solo-native", "action": "solo", "arm": "native", "utc": 1796427380.8476489, "already_charged_seconds": 43.279749281704426, "remaining_seconds": 7156.720250718296}
+{"event": "end", "run": "20261204T233620705027-solo-native", "action": "solo", "arm": "native", "utc": 1796427401.6899838, "seconds": 20.83987271785736, "status": "ok", "owners": []}
+{"event": "start", "run": "20261204T233725710050-trial-retained", "action": "trial", "arm": "retained", "utc": 1796427445.8611417, "already_charged_seconds": 64.11962199956179, "remaining_seconds": 7135.880378000438}
+{"event": "end", "run": "20261204T233725710050-trial-retained", "action": "trial", "arm": "retained", "utc": 1796427629.2333312, "seconds": 183.36139045655727, "status": "ok", "owners": []}
+{"event": "start", "run": "20261204T234029279332-trial-release", "action": "trial", "arm": "release", "utc": 1796427629.3983393, "already_charged_seconds": 247.48101245611906, "remaining_seconds": 6952.518987543881}
+{"event": "end", "run": "20261204T234029279332-trial-release", "action": "trial", "arm": "release", "utc": 1796427811.7107444, "seconds": 182.29803835600615, "status": "ok", "owners": []}
+{"event": "start", "run": "20261204T234331745691-trial-native", "action": "trial", "arm": "native", "utc": 1796427811.8416362, "already_charged_seconds": 429.7790508121252, "remaining_seconds": 6770.220949187875}
+{"event": "end", "run": "20261204T234331745691-trial-native", "action": "trial", "arm": "native", "utc": 1796427919.3451807, "seconds": 107.499801710248, "status": "ok", "owners": []}

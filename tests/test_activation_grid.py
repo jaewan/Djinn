@@ -267,9 +267,20 @@ async def test_joint_bank_is_exact_private_and_releasable(monkeypatch, same_sour
     with pytest.raises(ValueError, match="stale placement"):
         await patch_grid._evaluate(dict(read, _patch_grid=dict(fixed, placement=dict(incarnation=4))))
     discard = dict(read, _patch_grid=dict(schema=SCHEMA, op="discard", key=key, origin=report["origin"]))
+    keep = dict(read, _patch_grid=dict(discard["_patch_grid"], op="keep"))
+    patch_grid.validate_call(keep)
+    assert (await patch_grid._keep(keep))["metrics"]["patch_grid"]["output"] == "kept"
+    assert cut_name(key) in store._entries
+    with pytest.raises(StateOwnershipViolation):
+        await patch_grid._keep(dict(keep, _v1_hold=foreign_hold))
+    with pytest.raises(ValueError, match="derivation"):
+        await patch_grid._keep(dict(keep, _patch_grid=dict(keep["_patch_grid"], origin="0" * 64)))
     await patch_grid._discard(discard)
     await patch_grid._discard(discard)
     assert cut_name(key) not in store._entries and len(store._entries) == 2
+    from djinn.server.persistent_state_store import StateNotFound
+    with pytest.raises(StateNotFound):
+        await patch_grid._keep(keep)
     # Recycling a cut name at version zero via the generic state API must not
     # turn an unrelated tensor into a certified clean recipient.
     store.persist(state_id=cut_name(key), session_id=owner, tensor=torch.zeros((2, 4, model.config.n_embd)))

@@ -43,9 +43,9 @@ def validate_grid(spec):
         ):
             raise ValueError("invalid joint preparation")
         return
-    if spec.get("op") == "discard":
+    if spec.get("op") in ("discard", "keep"):
         if set(spec) != {"schema", "op", "key", "origin"} or not _key(spec["key"], 32) or not _key(spec["origin"], 64):
-            raise ValueError("invalid prepared cut release")
+            raise ValueError("invalid prepared cut lifecycle operation")
         return
     required = {"schema", "op", "output", "branches"}
     if set(spec) - {"placement", "numerics", "prepared"} != required or spec["op"] != "evaluate":

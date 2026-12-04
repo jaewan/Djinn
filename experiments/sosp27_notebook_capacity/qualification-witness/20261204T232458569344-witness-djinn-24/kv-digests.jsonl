@@ -1,0 +1,10 @@
+{"op": "park", "session": "idle-0", "t": 36106500127337775, "digest": null, "outcome": "moved", "park_id": "84f6dac1e70e465b933ca02ad8ef7956", "prefix_layout": false, "origin": "idle"}
+{"op": "park", "session": "idle-1", "t": 36106500153358882, "digest": null, "outcome": "moved", "park_id": "cdc976504390488b859afe4e6a26bf3f", "prefix_layout": false, "origin": "idle"}
+{"op": "park", "session": "idle-2", "t": 36106500177594526, "digest": null, "outcome": "moved", "park_id": "4aecd426320944b6994e18fa38e55ec1", "prefix_layout": false, "origin": "idle"}
+{"op": "park", "session": "idle-3", "t": 36106500202698998, "digest": null, "outcome": "moved", "park_id": "f2406cd065a04062bb8e6563429d1280", "prefix_layout": false, "origin": "idle"}
+{"op": "park", "session": "idle-4", "t": 36106500225921885, "digest": null, "outcome": "moved", "park_id": "190f7080fd7a4c698527764a0205e3bc", "prefix_layout": false, "origin": "idle"}
+{"op": "restore", "session": "idle-0", "t": 36106500496344569, "digest": null}
+{"op": "restore", "session": "idle-1", "t": 36106500647978702, "digest": null}
+{"op": "restore", "session": "idle-2", "t": 36106500793848298, "digest": null}
+{"op": "restore", "session": "idle-3", "t": 36106500941279631, "digest": null}
+{"op": "restore", "session": "idle-4", "t": 36106501092735919, "digest": null}

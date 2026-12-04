@@ -132,6 +132,9 @@ def witness(run):
     assert len(returning) == 5 and all(r['version'] == 1 and r.get('append_version') == 2
                                        and r.get('append_digest') for r in returning)
     assert len({r['append_digest'] for r in returning}) == 1
+    inputs = json.loads((HERE / 'inputs/witness.json').read_text())
+    read_tokens, opening_tokens = len(inputs['writes'][1]), len(inputs['prefixes'][0])
+    assert read_tokens == 3
     assert any(r['event'] == 'active_verified' and r['version'] == 1 and r['writer_version'] == 2 for r in client)
     assert any(r['event'] == 'active_drained' for r in client)
     assert any(r['event'] == 'five_idle_drained' for r in client)
@@ -139,13 +142,32 @@ def witness(run):
                for o in (active, five))
     assert active['grants'] == active['grants_after'] and active['peer']['bytes'] == 64 << 20
     trace = rows(run / 'backing-lifetime.jsonl')
+    lengths = []
+    for row in returning:
+        changes = [r for r in trace if r['sid'] == row['sid']
+                   and r['event'] in ('update_kv_begin', 'update_kv_end')
+                   and r['owners'].get(row['sid'], {}).get('version') in (1, 2)]
+        before = next(r['owners'][row['sid']] for r in changes
+                      if r['event'] == 'update_kv_begin' and r['owners'][row['sid']]['version'] == 1)
+        after = next(r['owners'][row['sid']] for r in changes
+                     if r['event'] == 'update_kv_end' and r['owners'][row['sid']]['version'] == 2)
+        kv_before, kv_after = before.get('kv_length'), after.get('kv_length')
+        if kv_before is not None or kv_after is not None:
+            assert (kv_before, kv_after) == (opening_tokens, opening_tokens + read_tokens)
+            assert (row['kv_length_before'], row['kv_length_after'], row['append_input_tokens']) == (
+                kv_before, kv_after, read_tokens)
+        lengths.append(dict(sid=row['sid'], append_input_tokens=read_tokens,
+                            kv_length_before=kv_before, kv_length_after=kv_after,
+                            allocation_bytes_before=before['logical_bytes'],
+                            allocation_bytes_after=after['logical_bytes']))
     skipped = [r for r in trace if r['event'] == 'retained' and r.get('ineligible')
                and any(r['owners'][sid]['request_borrows'] for sid in r['ineligible'])]
     assert skipped, 'no traced skip while a co-owner held a live request'
     assert len([r for r in five['after_owners'].values() if r['parked']]) == 5
     assert five['peer']['bytes'] == five['seed']['bytes']
     return dict(active_skips=len(skipped), protected_writer=True, independent_peer=True,
-                five_idle_returned=len(returning), entrant_bytes=five['peer']['bytes'])
+                five_idle_returned=len(returning), entrant_bytes=five['peer']['bytes'],
+                five_idle_append_observations=lengths)
 
 
 def guardrails(run):

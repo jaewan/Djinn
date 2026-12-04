@@ -79,11 +79,17 @@ async def main(_args):
         for client in clients:
             token, metrics = await client.read_choice('llama3-8b', 1, READ, CHOICES)
             assert 'ABCD'[CHOICES.index(token)] == read_ref['letter'] and metrics['kv_read']['version'] == 1
+            before = (await rpc(MessageType.RESOURCE_REPORT, {'shared_state_observe': True}))['owners'][client.session_id]
             continued = await step(client, READ)
             assert continued['version'] == 2 and continued['digest'] == read_ref['digest']
+            after = (await rpc(MessageType.RESOURCE_REPORT, {'shared_state_observe': True}))['owners'][client.session_id]
+            assert before['version'] == 1 and before['kv_length'] == len(PREFIX)
+            assert after['version'] == 2 and after['kv_length'] == before['kv_length'] + len(READ)
             assert (await close(client.session_id))['status'] == 'success'
             emit('return_verified', sid=client.session_id, version=1, token=token,
-                 append_version=continued['version'], append_digest=continued['digest'])
+                 append_version=continued['version'], append_digest=continued['digest'],
+                 append_input_tokens=len(READ), kv_length_before=before['kv_length'],
+                 kv_length_after=after['kv_length'])
     finally:
         for client in clients:
             await close(client.session_id)

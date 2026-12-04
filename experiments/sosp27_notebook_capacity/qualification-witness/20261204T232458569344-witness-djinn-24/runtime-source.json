@@ -1,0 +1,13 @@
+{
+  "base": "02485ef6e87235ff29114d823935a4d76dbf421d",
+  "files": {
+    "djinn/core/patch_grid_contract.py": "566ce314459530dfa5700a2183cba429cbade886e83fcb12d0b40ae14006116c",
+    "djinn/frontend/core/patch_grid.py": "d475c1eab26347149b583dc26f37e452c2fcd8e56f08ca18541507e268677854",
+    "djinn/server/gpu_serialization.py": "03e6897802cecb66c040bc8f72ebc9b23751d101f56d7c2f33174042f5fcbe6b",
+    "djinn/server/patch_grid.py": "8115498d118dc0f70ef9390f5a5121090a7cb3e7806a97680ce7cbd512218409",
+    "djinn/server/server.py": "fdd884c4fd2c14bd4f85829be45f1954d97c4525c598ea288d70c42f50efa000",
+    "tests/test_activation_grid.py": "ddb028111a51243aa311b3bf6d90301352100a8e642304b7bddff1ac25af0ebd",
+    "tests/test_exact_prefill_handoff.py": "bdcb40bdcf575c56c69fbeea86e33185a641a15f066f1cab1616cde86175dbe6",
+    "tests/test_remote_handoff_comparison.py": "d0b7dea5816d01cbd2c62bba262d88c28ce3747f231e940a10e6778e21c0681b"
+  }
+}

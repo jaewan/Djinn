@@ -14,7 +14,7 @@ import torch
 from djinn.server import kv_placement_policy as policy
 from djinn.server.gpu_reservation import get_gpu_reservation_controller
 from djinn.server.gpu_serialization import gpu_execution_guard
-from djinn.server.multi_tenant.kv_session_manager import get_kv_session_manager
+from djinn.server.multi_tenant.kv_session_manager import get_kv_session_manager, kv_seq_length
 from djinn.server.server import DjinnServer
 
 deferred_dispatch_trace = []
@@ -46,6 +46,7 @@ def snapshot(kv):
         rows[sid] = dict(
             version=s.content_version,
             parked=s.is_swapped,
+            kv_length=kv_seq_length(s.kv_cache),
             logical=s.bytes_used,
             stores=stores,
             release=policy.recoverable_bytes(s) if not s.is_swapped else 0,
@@ -144,6 +145,7 @@ def install_lifetime_trace():
             owners[name] = dict(
                 backing=backing, resident=session.kv_cache is not None and not session.is_swapped,
                 generation=session.incarnation, version=session.content_version,
+                kv_length=kv_seq_length(session.kv_cache),
                 stores=identity.stores if identity else None, pending=identity.pending if identity else 0,
                 operation_busy=kv.session_operation_busy(name),
                 request_borrows=lease.resource_borrows if lease else 0,

@@ -260,3 +260,12 @@ class ActivationGrid:
         if value is not None or metrics["patch_grid"].get("output") != "discarded":
             raise RuntimeError("worker did not acknowledge release of the prepared recipient")
         self._prepared = self._discard = None
+
+    def keep_preparation(self):
+        """Check the retained recipient under the same owner and derivation."""
+        if self._discard is None:
+            raise RuntimeError("no prepared recipient is available")
+        spec = dict(self._discard, op="keep")
+        value, metrics = _submit(self._fingerprint, self._input_ids, spec, self._owner)
+        if value is not None or metrics["patch_grid"].get("output") != "kept":
+            raise RuntimeError("worker did not acknowledge the prepared recipient")

@@ -159,6 +159,59 @@ async def test_reader_that_misses_loan_deadline_still_finishes_on_the_normal_que
 
 
 @pytest.mark.asyncio
+async def test_refused_loan_charges_its_wait_to_the_callers_queue_timeout(monkeypatch):
+    from contextlib import asynccontextmanager
+    from djinn.server import gpu_serialization as guard
+    from djinn.server.gpu_reservation import GpuQueueRejected
+
+    monkeypatch.setenv('DJINN_SERIALIZE_GPU_EXECUTION', '1')
+    monkeypatch.setattr(guard, '_lock', asyncio.Lock())
+    monkeypatch.setattr(guard, '_owner_task', None)
+    async with guard.gpu_execution_guard():
+        owner = asyncio.current_task()
+
+        class RefusedWindow:
+            @asynccontextmanager
+            async def borrow(self, *_args):
+                await asyncio.sleep(.04)
+                yield False
+
+        window = RefusedWindow()
+        window.owner = owner
+
+        async def reader():
+            async with guard.parked_reader_guard(window, 'reader', time.monotonic() + .2,
+                                                 lambda _: False, phase='read', timeout_seconds=.06,
+                                                 fallback_deadline=False):
+                pytest.fail('reader exceeded its original queue timeout')
+
+        started = time.monotonic()
+        with pytest.raises(GpuQueueRejected):
+            await reader()
+        assert time.monotonic() - started < .5
+        assert guard.gpu_guard_owned_by_current_task()
+    assert not guard.get_gpu_execution_lock().locked()
+
+
+@pytest.mark.asyncio
+async def test_noncandidate_exact_reader_obeys_its_queue_timeout(monkeypatch):
+    from djinn.server import gpu_serialization as guard
+    from djinn.server.gpu_reservation import GpuQueueRejected
+
+    monkeypatch.setenv('DJINN_SERIALIZE_GPU_EXECUTION', '1')
+    monkeypatch.setattr(guard, '_lock', asyncio.Lock())
+    monkeypatch.setattr(guard, '_owner_task', None)
+    async with guard.gpu_execution_guard():
+        window = SimpleNamespace(owner=object())
+        with pytest.raises(GpuQueueRejected):
+            async with guard.parked_reader_guard(window, 'reader', time.monotonic() + 1,
+                                                 lambda _: False, phase='read', timeout_seconds=.02,
+                                                 fallback_deadline=False):
+                pytest.fail('reader entered a held guard')
+        assert guard.gpu_guard_owned_by_current_task()
+
+
+@pytest.mark.asyncio
 async def test_native_owner_keeps_its_slot_while_a_single_reader_borrows(monkeypatch, tmp_path):
     study = Path(__file__).resolve().parents[1] / 'experiments/remote_contract_repair_20261204'
     monkeypatch.syspath_prepend(str(study))

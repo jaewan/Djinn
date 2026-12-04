@@ -1,0 +1,18 @@
+{
+  "answer_experiment.py": "ccafc2c9eb3b3f68878664e536359134e238ab9c01aadaf41a2f64545a70c9f9",
+  "campaign_dispatch.py": "a8528aba92d265c24f67294c526f442ce01be227fa9c7872880aed46993f13fb",
+  "campaign_features.py": "dfa25a1c297a322dd802db6ab059f5864f1de98d424b672bfe9214bc88996927",
+  "dispatch_experiment.py": "ebabfa13f793f5a62745cc0650d92d88de09aa1336d6b386c744f803e283d76b",
+  "guardrails.py": "bb069f2de826ed4c4c65d3985761793f5fd4c5bbb5ebc04c176b8d5717b249d3",
+  "launch.py": "3128941a30e6f00d91ba1c3978a1266b0ff4f039c7c43d1d04184ec9bbc4c53e",
+  "native_handoff_worker.py": "b7815711703ed10d89dd25f0b7e5b447f6e96d1ebc6db2cf2570bae44d260b65",
+  "native_worker.py": "92e21e73c10525d9227b024f6cd5ca4fdacb482832263844bbc114f00b0d041a",
+  "prototype_experiment.py": "240301bdc8c3c8e4cc0d394857cbe25d1f8b5c905aef27ccb4ebb775f50dcc24",
+  "quality_client.py": "c66b83ea28049bc14a52b5714451b68c7e3793e0be2934e91fa88e5344a40d27",
+  "score.py": "9a507daf83299113df1f972ad429d3cf70448ab6c452cb299eb3733bf80d575f",
+  "score_handoff.py": "515ebfc2b746330995f29d64d0be79a6723c3cc9f3d235f2b8f27bc56533e8f2",
+  "select_handoff.py": "ce01763f3c68d97b35c8a6f95876b0af9a08397261415e8b391d8235389fdb8b",
+  "wire.py": "b2b9618cd5e1bf65a0d1c790561490e137d1544561ccd73acb2f6088a370cd3d",
+  "witness.py": "95e15e1533527109b48af25e840131756a0275e9c77f6f076d904dde2bc2b751",
+  "worker_probe.py": "8f91a066ab1ac6218db5ca4fe0f257ae804d2c7896657d3e97bc87d06e679eaf"
+}

@@ -1,0 +1,24 @@
+% Working draft; claims and limits are mapped to sources in CLAIM_EVIDENCE.md.
+\begin{abstract}
+Researchers working from GPU-free notebooks need to preserve more than model
+weights between cells: they may capture an activation, display a grid of
+interventions, and later inspect a complete result while other researchers use
+the same accelerator.  A remote PyTorch service can explicitly retain this
+state, but must implement its ownership, versioning, placement, and failure
+handling.  \sys provides these mechanisms in a shared model runtime.  It
+associates per-session KV and activation state with owner epochs and versions,
+coordinates access and GPU completion, and admits or refuses work under a
+memory budget.
+
+We evaluate exact state reuse and the costs of the runtime against both
+same-host controls and a hand-tuned remote PyTorch coordinator.  In a
+cross-host development study of three published Patchscopes grids, both \sys
+and the specialist completed all 12 paired notebook and peer offers by the
+study deadlines under branch-level scheduling; the specialist served peers
+faster.  In a separate document-handoff development replay, an optional
+layer-boundary handoff increased joint deadline completions from 1/12 to 11/12
+for each worker.  These small controlled studies show neither a general
+capacity advantage nor a held-out performance lead.  We describe the
+remaining fixed-budget, open-loop comparison needed to determine how much
+exact, deadline-meeting notebook work each system can complete.
+\end{abstract}

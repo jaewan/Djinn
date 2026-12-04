@@ -1,0 +1,311 @@
+% Every number: ../CLAIMS_EVIDENCE_20261201.md and the RESULTS.md files it names; curves: data/*.csv (scripts/make_data.py)
+\section{Evaluation}
+\label{sec:eval}
+
+We ask five questions. Is per-session state exact under concurrency and parking
+(\S\ref{sec:eval:exact})? Does the contract hold under faults (\S\ref{sec:eval:faults})? How many
+stateful tenants does \sys serve under a memory budget, and at what latency, compared with a
+host-offloading prefix cache (\S\ref{sec:eval:density})? What does server-held state buy when it is
+not a prefix (\S\ref{sec:eval:patching})? Where does the remaining time go
+(\S\ref{sec:eval:cost})? We close with the boundary of the design, busy agents
+(\S\ref{sec:eval:boundary}).
+
+\subsection{Setup}
+\label{sec:eval:setup}
+
+\heading{Hardware and models.} One NVIDIA A40 (48\,GB), PyTorch 2.8 and transformers 4.44, fp16,
+SDPA attention. Llama-3-8B (GQA; 128\,KiB of KV per token) and Llama-2-7B (multi-head attention;
+512\,KiB per token). Clients run on the same host over loopback.
+
+\heading{Workload.} Twelve stateful tensor-level tenants per run (sixteen in one variation). Each
+tenant prefills a context once (7{,}168 tokens for Llama-3-8B, 2{,}048 for Llama-2-7B; about 1\,GiB of KV
+either way) and then runs steps of 512 new tokens on top of it with a hook at a random layer: 70\%
+capture the layer's output and return it, 30\% patch it with a client-supplied value. Think times
+between steps are lognormal (median 28\,s). Tenants start over the first 5\,s; each run
+lasts 420\,s and the first 60\,s are excluded. Token identifiers are synthetic; exactness does
+not depend on their values.
+
+\heading{Memory budget.} A ballast process holds all but $B$ bytes of the GPU, so every system sees
+the same budget; $B = 24$\,GiB unless stated (one variation uses 22\,GiB). Only about 8\,GiB of it
+is left for per-session state beside the weights, so the twelve sessions' contexts do not fit at once.
+
+\heading{Systems.} \emph{\sys (signals)}: tenants send \textsc{io\_wait} after each step and
+\textsc{compute} before the next. \emph{\sys (never signals)}: tenants send no hints; \sys infers
+idleness. Both run probes against the kept context. \emph{Offloading cache}: an in-process hook
+service with a per-tenant prefix cache that keeps up to $k$ prefixes on the GPU and writes evicted
+prefixes through to pinned host memory, as a KV-offloading cache such as LMCache does; $k$ is set
+from the budget (7 prefixes for Llama-3-8B, 6 for Llama-2-7B). It runs in the same process as the
+model, with no remote call, and keeps no mutable per-session state.
+
+\heading{Metric.} For each step we compute its slowdown: its latency divided by the median latency
+of the same step class run alone in the offloading cache (179\,ms for Llama-3-8B, 124\,ms for
+Llama-2-7B). We report the share of steps whose slowdown is at most $s$; refused or failed steps
+count as misses.
+
+\heading{Caveats.} All results are from one GPU type with scripted clients; the main configuration
+has three runs per system (seeds 1--3) and each variation one run.
+
+\subsection{Exactness under concurrency and parking}
+\label{sec:eval:exact}
+
+We run each tenant's sequence of steps once alone to obtain reference results, then run all
+tenants concurrently under the 24\,GiB budget, without hints, so that \sys parks and restores
+sessions continually, and compare every result bit for bit. Step $k$ of each tenant captures
+an activation (returned) and then patches the same layer with the activation \emph{stored} by step
+$k-1$, so a stored capture is read after its session's KV has been parked and restored. Two agents
+generate 48 tokens each with pauses, so their KV is parked and restored mid-generation while it
+changes. Inputs differ in every step, so a stale or swapped result would differ; we checked that
+every tenant's reference results are pairwise distinct. A digest of every KV park and restore is
+compared as well.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrr}
+\toprule
+ & Llama-3-8B & Llama-2-7B \\
+\midrule
+Captures equal to running alone & 119/119 & 120/120 \\
+Capture-step logits equal & 119/119 & 120/120 \\
+Patched from step $k{-}1$'s stored capture & 119/119 & 120/120 \\
+Agent token sequences and final logits equal & 2/2 & 2/2 \\
+KV park/restore round trips byte-identical & 184/184 & 150/150 \\
+\quad of which background idle parks & 76 & 56 \\
+Agent parks/restores mid-generation & 16 & 16 \\
+\bottomrule
+\end{tabular}
+\caption{Exactness of per-session state with twelve concurrent tensor-level tenants and two agents
+under a 24\,GiB budget, no hints. Every comparison is bitwise.}
+\label{tab:exact}
+\end{table}
+
+Table~\ref{tab:exact} shows that every comparison was bitwise equal on both models. To stress
+parking, this experiment uses think times of 0.5--4\,s rather than the trace's. The checker is not
+vacuous: our first Llama-3-8B run reported 7 mismatches, all of patches whose source capture had
+been refused earlier, so the stored value was legitimately older; our second failed because our
+agent client did not retry a typed busy refusal. Both were defects of the checker; we report the
+corrected third run.
+
+\subsection{Faults}
+\label{sec:eval:faults}
+
+We inject six classes of faults against a live session and compare the session's next results with
+those of an unfaulted twin session (Table~\ref{tab:faults}). In every case the faulted session
+continued bitwise equal to its twin and every error was typed. We ran all six on the evaluated build (and earlier on two previous builds, with the same
+outcomes). The protocol costs at most 1.7\,ms per decode step (48.36 vs.\ 46.69\,ms, medians of 20;
+an upper bound, since it includes saving the step's KV).
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{p{0.42\columnwidth}p{0.48\columnwidth}}
+\toprule
+Fault & Outcome in \sys \\
+\midrule
+Reply lost after the step ran; client retries & retained result returned, step not re-executed \\
+Write from a closed session's old epoch arrives after reopen & \textsc{stale\_epoch}; new state untouched \\
+Two clients send different steps for one session concurrently & one commits, the other \textsc{id\_conflict} (never executed); history advances once \\
+Deadline expires while queued, or during a 7k-token prefill & \textsc{request\_deadline\_exceeded}; nothing published \\
+Tenant asks for more capture memory than fits & \textsc{resource\_exhausted} before allocating; co-tenants bitwise unaffected \\
+Hooked request fails mid-forward after staging a capture & earlier stored value intact \\
+\bottomrule
+\end{tabular}
+\caption{Injected faults. In every case the next results equal an unfaulted twin's.}
+\label{tab:faults}
+\end{table}
+
+The baselines are not exposed to these hazards because they keep no mutable server-side state: a
+stateless hook service re-executes a retried request, and a content-addressed prefix cache holds only
+immutable data. The point of Table~\ref{tab:faults} is not that the alternatives corrupt state, but
+that \sys keeps server-held, mutable state that the alternatives do not offer, and keeps it exact.
+
+\subsection{Density and latency under a memory budget}
+\label{sec:eval:density}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=0.98\columnwidth, height=4.6cm, xmin=1, xmax=5, ymin=0, ymax=100,
+  xlabel={Slowdown bound $s$ (vs.\ isolated step)}, ylabel={Steps within $s$ (\%)},
+  legend pos=south east, legend style={font=\scriptsize}, tick label style={font=\scriptsize},
+  label style={font=\small}, grid=major, grid style={gray!20}]
+\addplot[thick, black] table[x=s, y=cache, col sep=comma] {data/cdf_llama3.csv};
+\addplot[thick, blue] table[x=s, y=signals, col sep=comma] {data/cdf_llama3.csv};
+\addplot[thick, red, dashed] table[x=s, y=never, col sep=comma] {data/cdf_llama3.csv};
+\addplot[thin, black, dotted] table[x=s, y=cache, col sep=comma] {data/cdf_llama2.csv};
+\addplot[thin, blue, dotted] table[x=s, y=signals, col sep=comma] {data/cdf_llama2.csv};
+\addplot[thin, red, dotted] table[x=s, y=never, col sep=comma] {data/cdf_llama2.csv};
+\legend{Offloading cache, \sys signals, \sys never signals}
+\end{axis}
+\end{tikzpicture}
+\caption{Share of steps within $s$ times the isolated step, twelve tenants, 24\,GiB. Thick: Llama-3-8B,
+three runs pooled (about 400 steps per system); dotted: Llama-2-7B, one run (136--137 steps).}
+\label{fig:cdf}
+\end{figure}
+
+Figure~\ref{fig:cdf} shows the distribution of slowdowns. On Llama-3-8B (three runs pooled) the
+offloading cache completes 96.7\% of steps within $2\times$ the isolated step and 94.0\% within
+$1.5\times$; \sys completes 89.9\% and 81.6\% when tenants signal idleness, and 89.1\% and 63.9\%
+when they never do. Without hints, \sys parked 132--141 sessions per run in the background between
+requests and only 5--10 inside requests, and no request was refused for finding its session
+mid-park. On Llama-2-7B the picture at $2\times$ is similar (94.9\% vs.\ 91.9\% and 83.8\%), while at
+$1.5\times$ \sys meets almost no steps (0\% and 6.6\% vs.\ 74.5\%); \S\ref{sec:eval:cost} explains why.
+No \sys run had an out-of-memory failure; one to nine steps per run were refused with a typed error
+when memory ran short.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+ & \multicolumn{2}{c}{Cache} & \multicolumn{2}{c}{\sys signals} & \multicolumn{2}{c}{\sys never} \\
+Condition & 1.5$\times$ & 2$\times$ & 1.5$\times$ & 2$\times$ & 1.5$\times$ & 2$\times$ \\
+\midrule
+Seed 1 & 95.3 & 98.4 & 83.5 & 88.2 & 70.1 & 91.3 \\
+Seed 2 & 94.2 & 97.1 & 86.1 & 92.7 & 56.6 & 86.0 \\
+Seed 3 & 92.4 & 94.7 & 75.2 & 88.7 & 65.4 & 90.2 \\
+16 tenants & 97.5 & 100 & 83.7 & 93.4 & 67.3 & 85.5 \\
+22\,GiB budget & 96.1 & 98.4 & 70.1 & 91.3 & 68.3 & 92.1 \\
+\bottomrule
+\end{tabular}
+\caption{Steps within $1.5\times$ and $2\times$ the isolated step (\%), Llama-3-8B; one run per row.}
+\label{tab:sweep}
+\end{table}
+
+Table~\ref{tab:sweep} varies the seed, the number of tenants and the budget. Across all rows \sys
+stays within 4--15 points of the cache at $2\times$; the two \sys variants are indistinguishable at
+$2\times$ across seeds (88--93\% and 86--91\%), while at $1.5\times$ the variant with hints stays ahead.
+
+\heading{Tenants that never signal.} Inferring idleness took three design iterations, each found by
+measurement. Parking other sessions \emph{inside} requests on demand cost about 0.065\,s per step;
+moving parks into a background pass helped only once the pass could park sessions whose small
+captures stay on the GPU (in our workload every tenant keeps one), and only once returning freed
+memory to the driver moved off the request path: before that, every request paid a 54\,ms allocator
+flush. Together these moved the never-signal variant from about 50\% to about 90\% of steps within
+$2\times$, and making a request wait out a park of its own session, instead of refusing it, removed
+the one failed step every earlier run had.
+
+\subsection{State that is not a prefix: activation patching}
+\label{sec:eval:patching}
+
+The density workload reuses an immutable prefix, which is the case a prefix cache is built for. We
+therefore also run activation patching, the standard interpretability workflow of capturing a clean
+run and patching its activations into a corrupted run layer by layer~\cite{meng2022rome,
+nanda2023transformerlens}. Each of twelve tenants keeps its 7{,}168-token context; its first step runs
+512 clean tokens and captures the residual output of all 32 layers (128\,MiB); each later step runs
+512 corrupted tokens with one layer (or a span of eight layers) patched from the clean capture, sweeping
+the layers, with the same think times as before (24\,GiB budget, 420\,s, one run per cell). We compare
+four arms on the same trace. \emph{\sys, stored}: patches name the captures \sys holds. \emph{\sys,
+inline}: the client keeps the returned captures and sends the needed layers with every step (the
+server holds the same captures, so memory is equal and only data movement differs). \emph{Cache,
+recompute}: the in-process hook service with the prefix cache keeps no activations, so each patched
+request first recomputes the clean forward to capture the layers and then runs the patched forward,
+as a multi-invoke request to a stateless service does. \emph{Cache, inline}: the same service with the
+clean activations handed to it in-process; no remote design can do better, so it is a bound, not a
+deployable option. Slowdowns are against a patched step run alone in the cache service.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{llrrr}
+\toprule
+Patch & Arm & Median & $\le1.5\times$ & $\le2\times$ \\
+\midrule
+1 layer & Cache, recompute & 0.393\,s & 0.0 & 28.1 \\
+(4\,MiB) & Cache, inline (bound) & 0.226\,s & 93.8 & 96.1 \\
+ & \sys, stored & 0.249\,s & 86.7 & 93.8 \\
+ & \sys, inline & 0.263\,s & 60.5 & 90.7 \\
+\midrule
+8 layers & Cache, recompute & 0.389\,s & 0.0 & 28.1 \\
+(32\,MiB) & Cache, inline (bound) & 0.232\,s & 94.5 & 96.1 \\
+ & \sys, stored & 0.253\,s & 91.4 & 94.5 \\
+ & \sys, inline & 0.398\,s & 0.0 & 11.0 \\
+\bottomrule
+\end{tabular}
+\caption{Activation patching, Llama-3-8B, twelve tenants, 24\,GiB: patched steps (about 128 per arm)
+within $s\times$ an isolated patched step (0.180\,s and 0.189\,s) (\%). One run per row; every step
+of every run succeeded.}
+\label{tab:patch}
+\end{table}
+
+Table~\ref{tab:patch} shows the result. A service that keeps no activations pays the clean forward again
+on every patched step, 1.7$\times$ the step time even in-process, so only 28\% of its steps fall within
+$2\times$. \sys patches from captures it already holds: one forward plus a restore and a remote call,
+within 21--23\,ms of the in-process bound at the median and 94--95\% of steps within $2\times$. Where the
+state lives matters once it is large: with the clean activations held by the client, a one-layer patch
+(4\,MiB per step) costs 14\,ms more than patching from server-held state, but an eight-layer patch
+(32\,MiB per step) costs 145\,ms more and drops the share within $2\times$ from 94.5\% to 11\%. We did not
+record outputs in these runs; exactness of patches from stored captures is the subject of
+\S\ref{sec:eval:exact}.
+
+\subsection{Where the time goes}
+\label{sec:eval:cost}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrr}
+\toprule
+Component of a step (Llama-3-8B, median) & signals & never \\
+\midrule
+Forward pass on the GPU & 0.171\,s & 0.174\,s \\
+Restore of the session's KV (about 1\,GiB) & 0.050\,s & 0.060\,s \\
+Remote call, serialization, returned capture & 0.020\,s & 0.019\,s \\
+Waiting for the GPU & $\approx$0 & $\approx$0 \\
+\midrule
+In-process cache hit, for comparison & \multicolumn{2}{c}{0.179\,s end to end} \\
+\bottomrule
+\end{tabular}
+\caption{Per-step time in \sys from server-side marks, from two instrumented diagnostic runs on
+earlier builds: signals from a run before idle parking existed; never signals from the idle-parking
+prototype with the off-path flush (restore = per-step lock time). Not from the evaluated build.}
+\label{tab:cost}
+\end{table}
+
+Table~\ref{tab:cost} decomposes a \sys step. GPU queueing is negligible at this load; the forward
+pass equals the in-process one; the difference is a restore of the session's state on every step
+it was parked, plus the remote call. With a 179\,ms reference the $1.5\times$ bound is 269\,ms and a
+\sys step takes 250--258\,ms at the median, leaving little slack; with Llama-2-7B the reference step is 124\,ms,
+the bound 186\,ms, and even the fastest tenth of \sys steps take 192\,ms. The restore is the price of
+keeping twelve 1\,GiB contexts in 8\,GiB of free GPU memory; the remote call is the price of GPU-free
+clients. The in-process cache pays neither because it runs inside the model's process and keeps
+more prefixes resident.
+
+\subsection{Boundary: busy agents}
+\label{sec:eval:boundary}
+
+For agents that generate tokens continuously and want nothing else, a batching engine is the right
+tool. Against vLLM with LMCache for agents (alongside a hook service for tensor tenants), \sys met the
+$2\times$ bound for 21\% of agent turns with four tenants and none with eight or twelve, versus
+76--86\% for the composition, because \sys executes one forward at a time and pays a remote call per
+token. This experiment used an earlier build of \sys in which tensor steps were stateless; we report
+it to delimit the design, not as a comparison \sys is meant to win.
+
+\subsection{When physical ownership changes admission}
+\label{sec:eval:physical-admission}
+
+In a constructed A40 pressure case with an earlier shared owner, pricing the
+last resident reference reduced Bob's median wait from 195.9 to 136.1\,ms.
+An optimized native owner took 129.0\,ms. At 19.5\,GiB in the scientific
+replay, native finished 36 of 36 investigations and the improved \sys finished
+zero. In a separate MEMIT~\cite{meng2023memit} experiment, native PyTorch with reusable covariance
+factors and independent CUDA streams served all 16 original-version reads
+within their deadlines. We closed the MEMIT performance study after this result.
+
+We then tested whether admission needed to park a complete group of owners.
+Four sessions held two 256\,MiB KV backings. One session had an outstanding
+operation. Across four randomized opening orders, single-owner selection
+copied an extra owner once. All 32 subsequent private writes across the two
+policies matched isolation. On development documents from L-Eval
+QuALITY~\cite{an2024leval}, we used Llama-3-8B with fixed-choice decoding.
+With deadlines set at twice the native solo 95th percentile,
+two of 18 offered episodes exposed an eligible group during ordinary
+admission at 24\,GiB. Giving that group priority in the six burst episodes
+recovered zero joint deadlines. On the 12 five-reader schedules, a native
+coordinator tuned on development data met every deadline in all 12 episodes.
+It waited up to 35\,ms before a cold prefill to serve already offered private
+questions. Single-owner \sys and first-come native each finished zero jointly.
+Across both five-user DAVIS episodes, the four upstream
+MiVOS~\cite{cheng2021mivos} memory profiles showed no shared GPU
+frame or feature storage between annotators at the measured boundaries.
+Allowing native to reuse immutable RGB frames shared up to 475\,MiB and
+delivered all 80 masks without a capacity refusal. All masks matched
+isolation, and each episode included a late interaction.
+These controlled arrivals delimit the development workload. The frequency of
+such overlap in deployed services remains open.
+% Evidence: workload_validation_20261203/{physical_placement_a40,memit_native_a40,shared_state_gate_a40}/REPORT.md

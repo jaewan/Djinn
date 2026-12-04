@@ -6602,12 +6602,6 @@ class DjinnServer:
                         handoff_enabled = configured_path()
                     reader_candidate = False
                     exact_handoff = (handoff_enabled and os.environ.get('DJINN_EXACT_READ_HANDOFF') == '1')
-                    if exact_handoff and request.get('_kv_read') is not None:
-                        # The 179 ms deadline bounds the optional loan. A reader
-                        # that cannot borrow still completes on the ordinary
-                        # queue, where its lateness is observable to the caller.
-                        guard_options['timeout_seconds'] = None
-                        guard = gpu_execution_guard(**guard_options)
                     if (exact_handoff and parked is None and retained_probe and layer_probe
                             and request.get('_kv_read') is not None
                             and not request.get('_activation_directives')

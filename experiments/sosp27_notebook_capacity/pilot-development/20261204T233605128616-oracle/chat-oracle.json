@@ -1,0 +1,131 @@
+{
+  "model": "gpt2",
+  "revision": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+  "gpu": "NVIDIA A40",
+  "allocator_bytes": 4294967296,
+  "peer_oracle_sha256": "8c0647d1978e64d02660c70236bc691c00cd05e7848f9873949ae227ef8cab97",
+  "rows": [
+    {
+      "index": 520,
+      "row": "782d44a81f63cdb24af5871378ad1c5d2e7635d8dbee5e6c109eb4a6f26b0ce2",
+      "prefix_tokens": 31,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 521,
+      "row": "918c9b40817bb111be420c69d413f0ed88d2aea9e3b80db6fb39ae296bc3b1ec",
+      "prefix_tokens": 28,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 522,
+      "row": "0349de11e681aa75d38d4923f0fe949414f9a190dfbb07096a7b1d50eddd2268",
+      "prefix_tokens": 21,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 523,
+      "row": "24701e609dd89abca97d8c1e9c17c7a5735db8a4429dfdf4dcdee91f78d3d2c0",
+      "prefix_tokens": 30,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 524,
+      "row": "ade3577f157ad868cbc14e3422abd96f2b75101959dced10e9d579da8fb3b17b",
+      "prefix_tokens": 26,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 525,
+      "row": "65c59a34f376d3be0a9ef5b0f9c209a4ea9d5c6bb387629134c5fd658ba977bc",
+      "prefix_tokens": 26,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 526,
+      "row": "0eef0ecf03442c30e76b9fda766fa6dd60f9e6b4508f1470351228860e344b77",
+      "prefix_tokens": 28,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 527,
+      "row": "6427b1d0593a2366fa47ac5dbb3f04ab5bf8872d34f5ee754a3560342beff24f",
+      "prefix_tokens": 23,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 528,
+      "row": "3e5b0c8dae010a9c296b53a3e21aeb4473d2886a2e51d353c1e6c4af9c6025ac",
+      "prefix_tokens": 37,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 529,
+      "row": "d31459953916aadd0dd47f4413d3e969d4ba2f6844981af3c4ce0c0d231b4f9a",
+      "prefix_tokens": 33,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 530,
+      "row": "ee6348f94b440185d5c6017eb6f438d8be5ccb1ca8e9e824001d29f3a71a9f18",
+      "prefix_tokens": 20,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    },
+    {
+      "index": 531,
+      "row": "084555c6d1b923a71e70fa0d0a1af240d3a5e4d16228a7e311fb34837361d6ed",
+      "prefix_tokens": 22,
+      "suffix": [
+        198,
+        464,
+        318
+      ]
+    }
+  ],
+  "peak_allocated": 545790976,
+  "peak_reserved": 603979776
+}

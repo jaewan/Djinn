@@ -37,7 +37,18 @@ The placement witness recorded an actual skipped park with an active co-owner,
 an independent peer, the exact read, and the protected writer's full append.
 In a separate witness, five idle shared owners yielded enough memory to admit
 the 6,904,414,208-byte entrant; all five subsequently returned, read their
-exact version, and completed a matching 256-token append.
+exact version, and completed a matching **three-token** append. The original
+trace did not record actual KV sequence lengths, so it cannot establish the
+length change; its recorded allocation sizes must not be used as a proxy. The
+separate active-writer control used a 256-token append.
+
+On the repaired branch, a fresh separately metered witness observed the actual
+sequence lengths: each of the five returned owners advanced from 2,048 to 2,051
+tokens. All five outputs matched the isolated reference and all sessions
+closed. This new witness is distinct from the historical development replay;
+its [receipts and score](../sosp27_notebook_capacity/qualification-witness/witness-score.json)
+and [36.55-second GPU ledger](../sosp27_notebook_capacity/qualification-witness/gpu-time.jsonl)
+are charged to the new development allowance.
 
 | 12-episode placement replay | D2H KV bytes | H2D KV bytes | Timely opens | Timely answers | Joint episodes |
 | --- | ---: | ---: | ---: | ---: | ---: |

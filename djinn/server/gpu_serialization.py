@@ -300,10 +300,19 @@ async def gpu_execution_guard(*, phase: str = "unknown", timeout_seconds=None, d
 @contextlib.asynccontextmanager
 async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout_seconds,
                               fallback_deadline=True):
-    """Delegate the still-locked guard to the sole reader at a fenced cut."""
+    """Delegate the guard, charging time spent seeking a loan to the queue bound.
+
+    The optional loan may have an earlier offer/lease deadline than the normal
+    queue budget. A caller choosing ordinary-queue fallback may still complete
+    after that loan deadline, but may not restart or discard its queue timeout.
+    """
     global _owner_task
-    if deadline is not None and timeout_seconds is not None:
-        deadline = min(deadline, time.monotonic() + timeout_seconds)
+    queue_timeout = (float(timeout_seconds) if timeout_seconds is not None else
+                     float(os.environ.get("DJINN_GPU_QUEUE_TIMEOUT_SECONDS", "30")))
+    if not (queue_timeout > 0):
+        raise ValueError("GPU queue timeout must be positive")
+    queue_deadline = time.monotonic() + queue_timeout
+    deadline = min(deadline, queue_deadline) if deadline is not None else queue_deadline
     if _owner_task is window.owner and not guard_has_waiters():
         async with window.borrow(session, deadline, fits) as granted:
             if granted:
@@ -317,5 +326,5 @@ async def parked_reader_guard(window, session, deadline, fits, *, phase, timeout
                     _owner_task = window.owner
                 return
     async with gpu_execution_guard(phase=phase, timeout_seconds=timeout_seconds,
-                                   deadline=deadline if fallback_deadline else None):
+                                   deadline=deadline if fallback_deadline else queue_deadline):
         yield

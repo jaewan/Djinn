@@ -1,0 +1,81 @@
+{
+  "schema": "djinn.native-solo-rate/1",
+  "arm": "native",
+  "cycles": [
+    {
+      "rep": 0,
+      "case": 0,
+      "start_ns": 36107188677027585,
+      "end_ns": 36107189093291681,
+      "seconds": 0.416264096
+    },
+    {
+      "rep": 0,
+      "case": 1,
+      "start_ns": 36107189093392594,
+      "end_ns": 36107189224605577,
+      "seconds": 0.131212983
+    },
+    {
+      "rep": 0,
+      "case": 2,
+      "start_ns": 36107189224638322,
+      "end_ns": 36107189399437907,
+      "seconds": 0.174799585
+    },
+    {
+      "rep": 1,
+      "case": 0,
+      "start_ns": 36107189399478502,
+      "end_ns": 36107189816566168,
+      "seconds": 0.417087666
+    },
+    {
+      "rep": 1,
+      "case": 1,
+      "start_ns": 36107189816634414,
+      "end_ns": 36107189949436018,
+      "seconds": 0.132801604
+    },
+    {
+      "rep": 1,
+      "case": 2,
+      "start_ns": 36107189949461633,
+      "end_ns": 36107190126766172,
+      "seconds": 0.177304539
+    },
+    {
+      "rep": 2,
+      "case": 0,
+      "start_ns": 36107190126791465,
+      "end_ns": 36107190665492563,
+      "seconds": 0.538701098
+    },
+    {
+      "rep": 2,
+      "case": 1,
+      "start_ns": 36107190665550027,
+      "end_ns": 36107190805223819,
+      "seconds": 0.139673792
+    },
+    {
+      "rep": 2,
+      "case": 2,
+      "start_ns": 36107190805247430,
+      "end_ns": 36107190986904416,
+      "seconds": 0.181656986
+    }
+  ],
+  "completed": true,
+  "kernel": {
+    "frontend_ms": 9742.358996,
+    "observation": {
+      "host": "a401",
+      "pid": 2230560,
+      "cuda_build": null,
+      "visible_devices": 0,
+      "sdk_imported_worker": false
+    }
+  },
+  "native_solo_workflows_per_s": 3.8969434276163186
+}

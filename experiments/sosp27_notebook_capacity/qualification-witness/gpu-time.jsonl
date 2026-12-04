@@ -1,0 +1,2 @@
+{"event": "start", "run": "20261204T232458569344-witness-djinn-24", "utc": 1796426700.007245, "arm": "djinn", "action": "witness", "budget": "24", "host": "a402", "phase": "development", "stage": "features", "variant": "retain", "remaining_s": 1500}
+{"event": "end", "run": "20261204T232458569344-witness-djinn-24", "utc": 1796426736.55322, "seconds": 36.54602566361427, "status": "ok", "stage": "features", "owners": []}

@@ -16,6 +16,15 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def require_comparative_runs(runs, group):
+    required = [(kind, arm, '24', variant)
+                for arm in ('djinn', 'hf')
+                for kind, variant in (('dispatch', 'concurrent'), ('prototype', str(group)))]
+    missing = [key for key in required if key not in runs]
+    if missing:
+        raise ValueError(f'missing required comparative runs: {missing}')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--results', type=Path, required=True)
@@ -28,6 +37,7 @@ def main():
     selection = json.loads(selection_path.read_text())
     group = selection['selected_group_layers']
     assert group in (1, 2, 4)
+    require_comparative_runs(runs, group)
     for arms in selection['selection_evidence'].values():
         for arm, evidence in arms.items():
             run = root / evidence['run']
@@ -45,8 +55,6 @@ def main():
     for arm in ('djinn', 'hf'):
         base_key = ('dispatch', arm, '24', 'concurrent')
         candidate_key = ('prototype', arm, '24', str(group))
-        if candidate_key not in runs:
-            continue
         base = score.dispatch(runs[base_key], protocol, docs)
         candidate = score.dispatch(runs[candidate_key], protocol, docs)
         combined['dispatch'][arm + '-baseline'] = base

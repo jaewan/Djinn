@@ -1,0 +1,86 @@
+% Numbers: ../statetenant_20261130/THEORY_20261201.md (section 1), ../compbase_20261130/RESULTS.md
+\section{Background and Motivation}
+\label{sec:motivation}
+
+\subsection{Tenants that need a model's internals}
+\label{sec:motivation:tenants}
+
+We call a \emph{tensor-level tenant} a client that runs forward passes of a shared model and
+reads or modifies activations inside them. A session in the original synthetic workload prefills a long
+context once (7{,}168 tokens for Llama-3-8B), then repeatedly runs a step of 512 new tokens on top
+of that context with a hook at one layer that either captures the layer's output (and returns it)
+or patches it with a client-supplied value. Its imposed pauses are lognormal with a median of
+28\,s; they are not observed user think times. Related operations appear in activation patching and
+causal tracing~\cite{meng2022rome}, probing with many continuations of one context, model-editing
+pipelines that collect statistics before writing an edit~\cite{meng2023memit}, and agents that call
+tools between steps.
+
+Two properties make these tenants a GPU-sharing problem rather than a serving problem. First,
+each session holds \emph{per-session tensor state} that is large and expensive to rebuild: the KV
+cache of the context (128\,KiB per token for Llama-3-8B, 0.875\,GiB for 7{,}168 tokens; 512\,KiB per
+token for Llama-2-7B) and captured activations (4\,MiB for 512 positions of a 4{,}096-wide layer).
+Second, that state may be \emph{mutable} and \emph{named}: a session's KV advances when it publishes a
+step; a capture taken in one step is patched back in a later one; a probe must see the session's
+context without changing it.
+
+\subsection{Keeping state is worth it}
+
+Table~\ref{tab:retain} gives the cost of one step on an NVIDIA A40 for Llama-3-8B with a
+7{,}168-token context. Recomputing the context on every step costs 1{,}366\,ms; continuing from a
+kept context costs 179\,ms in-process. Restoring a parked context from pinned host memory takes
+55--64\,ms. Retention therefore beats recomputation by 5--8$\times$ per step, and parking idle
+state to host memory costs one restore per step, far less than recomputing it.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lr}
+\toprule
+Step (512 new tokens on a 7{,}168-token context) & ms \\
+\midrule
+In-process, context kept on the GPU (prefix cache hit) & 179 \\
+\sys, context kept on the GPU (remote call) & 202 \\
+\sys, context parked between steps and restored & 262--266 \\
+Restore of the 0.875\,GiB context alone & 55--64 \\
+Stateless: recompute the context every step & 1{,}366 \\
+\bottomrule
+\end{tabular}
+\caption{Cost of one tensor-level step, Llama-3-8B on an A40 (medians of 7--16 steps, single tenant).}
+\label{tab:retain}
+\end{table}
+
+\subsection{What the options give up}
+
+Table~\ref{tab:options} compares ways to host such tenants against five requirements: one copy of
+the weights (R1); server-held, mutable per-session state including activations (R2); exactness of
+that state across parking, concurrency and failures (R3); memory pressure that yields refusals
+rather than out-of-memory failures (R4); and no dependence on clients announcing idleness (R5).
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{lccccc}
+\toprule
+ & R1 & R2 & R3 & R4 & R5 \\
+\midrule
+Process per tenant (MPS, MIG, time slicing) & -- & \checkmark & n/a & -- & \checkmark \\
+Stateless hook service (NDIF-style) & \checkmark & -- & n/a & varies & \checkmark \\
+Serving engine (vLLM, SGLang) & \checkmark & KV only & n/a & \checkmark & \checkmark \\
+Prefix cache with host offload (LMCache) & \checkmark & immutable KV & n/a & \checkmark & \checkmark \\
+Custom remote coordinator & \checkmark & \checkmark & implementation-specific & implementation-specific & implementation-specific \\
+\sys & \checkmark & \checkmark & scoped contract & scoped admission & \checkmark \\
+\bottomrule
+\end{tabular}
+\caption{Requirements met by each option. ``n/a'': the option avoids the hazard by keeping no
+mutable server-side state; the client owns it instead.}
+\label{tab:options}
+\end{table*}
+
+These rows describe particular designs, not universal properties of products. A stateless hook
+service is \emph{safe by construction}: retries, stale clients and races cannot corrupt
+server-side state that does not exist. It pays for this with recomputation
+(Table~\ref{tab:retain}) and by shipping state through the client. A prefix cache with host
+offload obtains the economics of retention for state that is an immutable, content-addressed
+prefix, and in-process it is faster than \sys in the measured synthetic workload
+(\S\ref{sec:eval:density}). A custom coordinator can support mutable and non-prefix state,
+including named activations and exact version checks. Its correctness and admission properties
+depend on the implementation. The relevant comparison therefore includes an informed remote
+PyTorch coordinator as well as these narrower controls.

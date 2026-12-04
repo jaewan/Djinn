@@ -1,0 +1,33 @@
+% Citations to be checked against the papers before submission (related_work_20261130/SYNTHESIS.md lists sources)
+\section{Related Work}
+\label{sec:related}
+
+\heading{GPU sharing.} Process-level mechanisms (time slicing, MPS, MIG) and cluster schedulers that
+use framework knowledge, such as Gandiva~\cite{xiao2018gandiva}, AntMan~\cite{xiao2020antman} and
+Salus~\cite{yu2020salus}, share GPUs among trusted training or inference jobs and move whole jobs or
+their memory. They do not give independent tenants a named, exact unit of per-session state. Systems
+that pool memory across model engines, such as Prism~\cite{prism2026}, target LLM serving engines and do not
+host tenants that need activations.
+
+\heading{KV-cache management for paused requests.} InferCept~\cite{abhyankar2024infercept} swaps,
+preserves or discards the KV of requests paused for tool calls and overlaps swaps with computation;
+Continuum~\cite{continuum2025}, CachedAttention~\cite{gao2024cachedattention} and
+Pensieve~\cite{yu2025pensieve} keep or offload multi-turn context; LMCache~\cite{lmcache}, SGLang's
+hierarchical cache~\cite{zheng2024sglang} and Mooncake~\cite{qin2025mooncake} offload, share or
+disaggregate KV by content, and vLLM exposes connectors for such stores. These systems
+manage the KV of token-serving engines, where state is an immutable prefix and correctness under
+retries is not at stake. \sys's placement mechanisms are close to theirs; its contribution is the
+ownership of mutable, named state beyond KV for tenants that need model internals.
+
+\heading{Far memory, leases and exactly-once execution.} AIFM~\cite{ruan2020aifm} and
+Fastswap~\cite{amaro2020fastswap} move application objects or pages to remote memory;
+leases~\cite{gray1989leases, burrows2006chubby} bound how long a party may rely on state; RIFL~\cite{lee2015rifl}
+makes remote calls execute exactly once by recording completion and replaying results. \sys's mechanisms
+are these classic ideas; what is new is applying them together to GPU tensor state that tenants
+mutate and that moves between memory tiers while other tenants compute, where a retry, a stale
+client or a park in flight would otherwise corrupt or lose state silently.
+
+\heading{Access to model internals.} NDIF and nnsight~\cite{fiottokaufman2024nnsight} give remote,
+GPU-free users activation-level access to shared large models; requests run one at a time and keep no
+state between requests. TransformerLens~\cite{nanda2023transformerlens} offers the same access
+locally. \sys targets the concurrent, stateful version of this setting.
