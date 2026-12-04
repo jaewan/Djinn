@@ -757,6 +757,88 @@ async def test_idle_park_retains_only_the_exact_shared_backing(monkeypatch, mode
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('active', [False, True])
+async def test_shared_idle_parking_drains_only_a_fully_eligible_group(monkeypatch, model, active):
+    from djinn.server import owned_phase
+    harness, caches, request = _handler(monkeypatch, model)
+    monkeypatch.setenv('DJINN_KV_RETAIN_SHARED_IDLE', '1')
+    monkeypatch.setenv('DJINN_KV_PHYSICAL_PLACEMENT', '1')
+    hold = None
+    try:
+        members = [f'shared-{i}' for i in range(5)]
+        for sid in [*members, 'independent']:
+            assert (await request(sid, [1, 2, 3]))['status'] == 'success'
+            caches._sessions[sid].last_access = time.time() - 30
+            caches._sessions[sid].bytes_used = 100 if sid in members else 30
+        shared = [caches._sessions[sid] for sid in members]
+        opening = SimpleNamespace(cache=shared[0].kv_cache, owners=5, pending=0, size=100)
+        for session in shared:
+            session.public_opening = opening
+            session.kv_cache = opening.cache
+        states = {sid: (caches._sessions[sid].content_version,
+                        caches._sessions[sid].token_ids.tolist()) for sid in members}
+        free = [0]
+        _idle_rig(monkeypatch, harness, free=free, demand=100)
+        calls, decisions = [], []
+        harness.server._idle_park_observer = lambda event, sid, **kw: decisions.append((event, sid, kw))
+
+        async def park(server, req, *, origin):
+            sid = req['session_id']
+            session = caches._sessions[sid]
+            calls.append(sid)
+            release = session.bytes_used
+            if session.public_opening is not None:
+                opening.owners -= 1
+                session.public_opening = None
+                release = 100 if opening.owners == 0 else 0
+            session.is_swapped = True
+            session.background_park = ('p-' + sid, 'moved', None)
+            session.last_park_release = ('p-' + sid, release)
+            free[0] += release
+            return {'status': 'ok', 'kv_action': 'parking', 'kv_placement': {'park_id': 'p-' + sid}}
+
+        monkeypatch.setattr(owned_phase, 'handle_owned_phase', park)
+        if active:
+            hold = harness.manager.admit_request(members[-1], 1, 'active', time.monotonic() + 10)
+        await _idle_pass(harness.server)
+        assert calls[0] == 'independent'  # releases bytes immediately
+        if active:
+            assert calls == ['independent']
+            assert any(event == 'skip_shared' and members[-1] in detail['ineligible']
+                       for event, _, detail in decisions)
+            assert opening.owners == 5
+            assert harness.server._idle_park_stats['bytes'] == 30
+        else:
+            assert set(calls[1:]) == set(members) and len(calls) == 6
+            assert opening.owners == 0 and free[0] == 130
+            assert harness.server._idle_park_stats['bytes'] == 130
+            assert all((caches._sessions[sid].content_version,
+                        caches._sessions[sid].token_ids.tolist()) == states[sid] for sid in members)
+    finally:
+        if hold is not None:
+            hold.release()
+        harness.shutdown()
+
+
+@pytest.mark.parametrize('count', [128, 512, 1024])
+def test_resident_backing_discovery_reads_each_session_once(count):
+    from djinn.server.kv_placement_policy import resident_backing_groups
+
+    visits = []
+    opening = SimpleNamespace(cache=object())
+    class Session:
+        public_opening = opening
+        is_swapped = False
+        @property
+        def kv_cache(self):
+            visits.append(1)
+            return opening.cache
+    residents = {str(i): Session() for i in range(count)}
+    groups = resident_backing_groups(residents)
+    assert len(visits) == count and len(groups[id(opening)]) == count
+
+
+@pytest.mark.asyncio
 async def test_an_idle_pass_parks_least_recently_used_idle_sessions_until_the_target_is_free(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     try:

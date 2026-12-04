@@ -8103,7 +8103,8 @@ class DjinnServer:
         stats = self.__dict__.setdefault('_idle_park_stats', {
             'passes': 0, 'scheduled': 0, 'parks': 0, 'bytes': 0, 'failed': 0,
             'unconfirmed': 0, 'no_victim': 0, 'errors': 0})
-        from .kv_placement_policy import recoverable_bytes, resident_backing_coowners
+        from .kv_placement_policy import recoverable_bytes, resident_backing_groups
+        from .split_kv_state import SplitKV
         physical = os.environ.get('DJINN_KV_PHYSICAL_PLACEMENT') == '1'
         retain_shared = os.environ.get('DJINN_KV_RETAIN_SHARED_IDLE') == '1'
         pending = self.__dict__.setdefault('_idle_parking', {})   # sid -> (park_id, bytes, started)
@@ -8139,6 +8140,7 @@ class DjinnServer:
                         break
                     resident = {sid: sess for sid, sess in list(sessions.items())
                                 if sess.kv_cache is not None and not sess.is_swapped}
+                    backing_groups = resident_backing_groups(resident) if retain_shared else {}
                     spare = max((int(getattr(sess, 'bytes_used', 0) or 0) for sess in resident.values()),
                                 default=0)
                     if driver_only:
@@ -8167,8 +8169,9 @@ class DjinnServer:
                     earliest = None
                     candidates = sorted((_last_session_activity(sess, clock_offset), sid)
                                         for sid, sess in resident.items())
-                    if physical:
+                    if physical or retain_shared:
                         candidates.sort(key=lambda item: recoverable_bytes(resident[item[1]]) == 0)
+                    eligible = {}
                     for last, sid in candidates:
                         sess = resident[sid]
                         if (sid in tried or sid in pending or _client_ticket_outstanding(sess)
@@ -8186,13 +8189,38 @@ class DjinnServer:
                             wake = last + min_idle
                             earliest = wake if earliest is None else min(earliest, wake)
                             continue
-                        # Background headroom targets do not revoke a live
-                        # next-turn guarantee merely to move shared KV to host.
-                        # Actual admission refusals still use pressure placement.
-                        if retain_shared and resident_backing_coowners(sess, resident):
-                            stats['retained_shared'] = stats.get('retained_shared', 0) + 1
+                        eligible[sid] = (epoch, size)
+                    drainable = {}
+                    if retain_shared:
+                        for key, members in backing_groups.items():
+                            opening = resident[members[0]].public_opening
+                            drainable[key] = (opening.owners == len(members) and not opening.pending
+                                              and all(sid in eligible for sid in members))
+                    for last, sid in candidates:
+                        if sid not in eligible:
                             continue
-                        victim = (sid, epoch, size)
+                        sess = resident[sid]
+                        opening = getattr(sess, 'public_opening', None)
+                        shared_only = (opening is not None and opening.owners > 1
+                                       and sess.bytes_used == opening.size
+                                       and not (type(sess.kv_cache) is SplitKV and sess.kv_cache.tail))
+                        if (retain_shared and shared_only
+                                and (not (driver_only or free < demand)
+                                     or not drainable.get(id(opening), False))):
+                            stats['retained_shared'] = stats.get('retained_shared', 0) + 1
+                            observer = getattr(self, '_idle_park_observer', None)
+                            if observer is not None:
+                                members = backing_groups.get(id(opening), ())
+                                observer('skip_shared', sid, members=members,
+                                         ineligible=tuple(peer for peer in members if peer not in eligible),
+                                         free=free, demand=demand, pending=opening.pending,
+                                         owners=opening.owners)
+                            continue
+                        victim = (sid, *eligible[sid])
+                        observer = getattr(self, '_idle_park_observer', None)
+                        if observer is not None:
+                            observer('park_candidate', sid, free=free, demand=demand,
+                                     recoverable=recoverable_bytes(sess))
                         break
                     if victim is None:
                         stats['no_victim'] += 1
@@ -8229,16 +8257,15 @@ class DjinnServer:
                         stats['parks'] += 1
                         # This is the session's resident KV charge; the copy
                         # payload can exclude unused append capacity.
-                        if physical:
-                            receipt = getattr(resident[sid], 'last_park_release', None)
-                            size = receipt[1] if receipt and receipt[0] == park_id else 0
+                        receipt = getattr(resident[sid], 'last_park_release', None)
+                        size = receipt[1] if receipt and receipt[0] == park_id else 0
                         stats['bytes'] += size
                         parked_since += size
                     elif (result.get('status') == 'ok' and result.get('kv_action') == 'evicted'
                           and int(result.get('kv_bytes') or 0) > 0):
                         # A synchronous fallback stamped its origin at KV commit.
                         stats['parks'] += 1
-                        released = int(placement.get('freed_device_bytes', 0) if physical else result['kv_bytes'])
+                        released = int(placement.get('freed_device_bytes', 0) or 0)
                         stats['bytes'] += released
                         parked_since += released
                     else:

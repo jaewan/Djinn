@@ -80,24 +80,32 @@ def recoverable_bytes(session):
         public.size if public.owners == 1 and not public.pending else 0)
 
 
+def resident_backing_groups(residents):
+    """Index each exact resident backing in one pass over a stable snapshot."""
+    from .split_kv_state import SplitKV
+
+    groups = {}
+    for sid, session in residents.items():
+        opening = getattr(session, 'public_opening', None)
+        cache = session.kv_cache
+        if (opening is not None and not session.is_swapped
+                and (cache is opening.cache or (type(cache) is SplitKV and cache.opening is opening))):
+            groups.setdefault(id(opening), []).append(sid)
+    return {key: tuple(members) for key, members in groups.items()}
+
+
 def resident_backing_coowners(session, residents):
-    """Identify exact resident owners of a published immutable backing."""
+    """Compatibility helper for callers inspecting one backing."""
     from .split_kv_state import SplitKV
 
     opening = getattr(session, 'public_opening', None)
-    if opening is None or opening.owners < 2 or session.bytes_used != opening.size:
+    if (opening is None or opening.owners < 2 or session.bytes_used != opening.size
+            or (type(session.kv_cache) is SplitKV and session.kv_cache.tail)):
         return ()
-    if type(session.kv_cache) is SplitKV and session.kv_cache.tail:
+    members = resident_backing_groups(residents).get(id(opening), ())
+    if not any(residents[sid] is session for sid in members):
         return ()
-
-    def holds_opening(peer):
-        cache = peer.kv_cache
-        return (not peer.is_swapped and peer.public_opening is opening
-                and (cache is opening.cache or (type(cache) is SplitKV and cache.opening is opening)))
-
-    if not holds_opening(session):
-        return ()
-    return tuple(sid for sid, peer in residents.items() if peer is not session and holds_opening(peer))
+    return tuple(sid for sid in members if residents[sid] is not session)
 
 
 def rank_victims(candidates, sessions, demand, recent_since):
