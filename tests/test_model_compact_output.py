@@ -97,3 +97,39 @@ def test_last_position_head_is_on_by_default_and_skips_hooked_heads(monkeypatch)
     hook, length = _last_position_head(model, ids, True, None)
     assert length == 3
     hook.remove()
+
+
+def test_choice_scores_are_gathered_before_host_materialization(monkeypatch):
+    import djinn.backend.runtime.host_memory as host_memory
+    from djinn.core.choice_read import select_choice_scores
+
+    budget = HostMemoryBudget(1 << 20)
+    monkeypatch.setattr(host_memory, 'get_host_memory_budget', lambda: budget)
+    monkeypatch.setenv('DJINN_LAST_POSITION_HEAD', '0')
+    model, instance = tiny(), executor(monkeypatch)
+    tokens, choices = torch.tensor([[1, 2, 3, 4]]), [7, 2, 23, 1]
+    with torch.inference_mode():
+        expected = model(tokens).logits[0, -1, choices]
+    output, metrics = asyncio.run(instance.execute_with_lazy_outputs(
+        model, {'input_ids': tokens}, return_lazy=False, compact_last_logits=True,
+        compact_choice_ids=choices))
+    assert metrics.success and metrics._choice_scores_gathered
+    assert 'logits' not in output and output['past_key_values'] is not None
+    assert torch.equal(output['choice_scores'], expected)
+    assert budget.snapshot()['unique_storage_bytes'] == expected.numel() * expected.element_size()
+    assert metrics._logits_d2h_bytes == 0  # CPU execution performs no device copy
+    assert select_choice_scores(torch.tensor([2., 2., 1., 0.]), choices)[0] == choices[0]
+    with pytest.raises(ValueError, match='NaN'):
+        select_choice_scores(torch.tensor([0., float('nan'), 0., 0.]), choices)
+    metrics._compact_output_lease.release()
+
+
+def test_full_row_remains_available_when_no_choices_are_requested(monkeypatch):
+    import djinn.backend.runtime.host_memory as host_memory
+    budget = HostMemoryBudget(1 << 20)
+    monkeypatch.setattr(host_memory, 'get_host_memory_budget', lambda: budget)
+    output, metrics = asyncio.run(executor(monkeypatch).execute_with_lazy_outputs(
+        tiny(), {'input_ids': torch.tensor([[1, 2, 3]])}, return_lazy=False,
+        compact_last_logits=True))
+    assert not metrics._choice_scores_gathered and output['logits'].shape == (1, 1, 32)
+    metrics._compact_output_lease.release()

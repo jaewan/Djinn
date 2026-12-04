@@ -242,6 +242,8 @@ class ModelExecutionSerializer:
             extras['patch_grid'] = metadata['patch_grid']
         if 'model_step' in metadata:
             extras['model_step'] = metadata['model_step']
+        if 'model_step_receipt' in metadata:
+            extras['model_step_receipt'] = metadata['model_step_receipt']
         if 'capture_attempt' in metadata:
             extras['capture_attempt'] = metadata['capture_attempt']
         # Step 4c probe mark. Same allowlist hazard: dropped here, a hooked

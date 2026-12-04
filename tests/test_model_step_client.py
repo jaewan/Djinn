@@ -86,6 +86,63 @@ def test_choice_read_retry_keeps_the_write_version_and_sequence():
     asyncio.run(run())
 
 
+def test_invalid_compact_write_and_definitive_refusal_leave_sequence_available():
+    async def run():
+        coordinator = Coordinator()
+        client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        inputs = {'input_ids': torch.tensor([[1]])}
+        with pytest.raises(ValueError):
+            await client.execute('fp', inputs, phase='prefill',
+                                 options={'choice_ids': [-1], 'logits_reduction': 'last_token'})
+        assert not coordinator.requests and not client.has_pending_step
+        marker = {'worker_epoch': 'worker-a', 'sequence': 1, 'base_version': 0}
+        coordinator.responses = [Codec.serialize_execute_response(
+            None, metrics={'error_code': 'KV_CHOICE_INVALID', 'model_step_pre_admission': marker},
+            status='error', message='invalid'), response()]
+        with pytest.raises(ModelStepClientError):
+            await client.execute('fp', inputs, phase='prefill',
+                                 options={'choice_ids': [1, 2], 'logits_reduction': 'last_token'})
+        assert not client.has_pending_step and (client.sequence, client.version) == (1, 0)
+        await client.execute('fp', inputs, phase='prefill')
+        assert _sent_step(coordinator)['sequence'] == 1 and client.version == 1
+    asyncio.run(run())
+
+
+def test_full_read_refuses_an_unidentified_hidden_state():
+    async def run():
+        coordinator = Coordinator()
+        client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        identity = {'worker_epoch': 'worker-a', 'version': 1}
+        coordinator.responses = [Codec.serialize_execute_response(
+            torch.zeros(1, 2, 16), metrics={'kv_read': identity})]
+        with pytest.raises(ModelStepClientError, match='invalid vocabulary logits'):
+            await client.read_logits('fp', 1, [3, 4])
+        assert not client.has_pending_step
+    asyncio.run(run())
+
+
+def test_version_only_open_replays_lost_reply_and_preserves_the_next_append():
+    async def run():
+        coordinator = Coordinator()
+        client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        metrics = {'model_step': {'worker_epoch': 'worker-a', 'sequence': 1, 'base_version': 0,
+                                  'version': 1, 'effect': 'committed'},
+                   'model_step_receipt': 'version_only'}
+        coordinator.responses = [ConnectionResetError('lost'),
+                                 Codec.serialize_execute_response(None, metrics=metrics),
+                                 response(sequence=2, base=1)]
+        with pytest.raises(ConnectionResetError):
+            await client.execute('fp', {'input_ids': torch.tensor([[1, 2]])}, phase='prefill',
+                                 options={'logits_reduction': 'last_token'}, version_only=True)
+        result, receipt = await client.retry()
+        assert result is None and receipt['model_step']['version'] == 1
+        assert coordinator.requests[0] == coordinator.requests[1]
+        assert Codec.deserialize_execute_request(coordinator.requests[0])[3]['model_step_receipt'] == 'version_only'
+        await client.execute('fp', {'input_ids': torch.tensor([[3]])}, phase='prefill')
+        assert (client.version, client.sequence) == (2, 3)
+    asyncio.run(run())
+
+
 def test_committed_missing_answer_needs_explicit_acknowledgment():
     async def run():
         coordinator = Coordinator()

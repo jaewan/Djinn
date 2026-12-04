@@ -466,6 +466,7 @@ class HybridExecutor:
                                         return_lazy: bool = True,
                                         execution_phase: Optional[str] = None,
                                         compact_last_logits: bool = False,
+                                        compact_choice_ids: Optional[List[int]] = None,
                                         opening_timeline_path: Optional[str] = None,
                                         opening_handoff: bool = False,
                                         borrowed_read: bool = False,
@@ -509,6 +510,9 @@ class HybridExecutor:
         exec_stream = None
         compact_host_lease = None
         compact_original_length = None
+        choice_device_scores = None
+        choice_scores_gathered = False
+        logits_d2h_bytes = None
         
         try:
             phase_enum = self._resolve_phase(execution_phase, inputs)
@@ -636,6 +640,7 @@ class HybridExecutor:
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
                 nonlocal compact_host_lease, compact_original_length, head_length
+                nonlocal choice_device_scores, choice_scores_gathered, logits_d2h_bytes
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
                     if start_event is not None:
@@ -721,20 +726,45 @@ class HybridExecutor:
                         prepared_output = self._skeletonize(execution_output, session_id)
                     else:
                         selected = (self._compact_logits_candidate(
-                                        execution_output, single_row=head_length is not None)
+                                        execution_output, single_row=(head_length is not None
+                                                                      or compact_choice_ids is not None))
                                     if compact_last_logits else None)
+                        vocab = getattr(getattr(gpu_model, 'config', None), 'vocab_size', None)
+                        gather = (selected is not None and compact_choice_ids is not None
+                                  and type(vocab) is int and selected.shape[-1] == vocab
+                                  and selected.is_floating_point()
+                                  and max(compact_choice_ids) < vocab
+                                  and len(compact_choice_ids) < vocab
+                                  and set(execution_output) <= {'logits', 'past_key_values'})
                         if selected is None:
+                            logits = execution_output.get('logits') if isinstance(execution_output, dict) else None
+                            if torch.is_tensor(logits):
+                                logits_d2h_bytes = (logits.numel() * logits.element_size()
+                                                    if logits.device.type == 'cuda' else 0)
                             prepared_output = self._materialize_to_cpu(execution_output)
                         else:
                             from djinn.backend.runtime.host_memory import get_host_memory_budget
                             compact_original_length = (head_length if head_length is not None
                                                        else int(selected.shape[1]))
-                            nbytes = int(selected.shape[0] * selected.shape[2] * selected.element_size())
+                            nbytes = int((len(compact_choice_ids) if gather else selected.shape[2])
+                                         * selected.element_size())
                             compact_host_lease = get_host_memory_budget().reserve(
                                 'model_step', 'compact_model_output', nbytes)
-                            prepared_output = self._materialize_to_cpu(
-                                execution_output, compact_logits=selected)
-                            compact_host_lease.commit([prepared_output['logits']])
+                            if gather:
+                                # The gather and copy are issued on the producing stream;
+                                # the existing completion event fences both operations.
+                                choice_device_scores = selected[0, -1, compact_choice_ids]
+                                scores = self._materialize_to_cpu(choice_device_scores)
+                                prepared_output = {'choice_scores': scores}
+                                if 'past_key_values' in execution_output:
+                                    prepared_output['past_key_values'] = execution_output['past_key_values']
+                                compact_host_lease.commit([scores])
+                                choice_scores_gathered = True
+                            else:
+                                prepared_output = self._materialize_to_cpu(
+                                    execution_output, compact_logits=selected)
+                                compact_host_lease.commit([prepared_output['logits']])
+                            logits_d2h_bytes = nbytes if selected.device.type == 'cuda' else 0
                     timing_breakdown['skeletonization'] = (time.perf_counter() - skel_start) * 1000
 
                     if event:
@@ -838,6 +868,8 @@ class HybridExecutor:
                 exec_stream.device if exec_stream is not None else None)
             metrics._compact_output_lease = compact_host_lease
             metrics._compact_original_sequence_length = compact_original_length
+            metrics._choice_scores_gathered = choice_scores_gathered
+            metrics._logits_d2h_bytes = logits_d2h_bytes
 
             vmu_stats = self.vmu.get_stats()
             logger.info(

@@ -2511,7 +2511,8 @@ class DjinnServer:
                         if msg_type == MessageType.EXECUTE_MODEL and any(
                                 k in request for k in ('model_step', '_model_step', '_model_step_digest',
                                                        'capture_attempt', '_capture_attempt', '_capture_attempt_digest',
-                                                       'kv_read', '_kv_read', 'choice_ids', '_choice_ids')):
+                                                       'kv_read', '_kv_read', 'choice_ids', '_choice_ids',
+                                                       'model_step_receipt', '_model_step_receipt')):
                             raise ValueError('model-step, capture-attempt and versioned reads require the binary model protocol')
                         if (profile_ingress
                                 and type(request.get("_profile_tag")) is str):
@@ -5010,6 +5011,8 @@ class DjinnServer:
             request['epoch'] = extras.get('epoch')
         if 'model_step' in extras:
             request['_model_step'] = extras['model_step']
+        if 'model_step_receipt' in extras:
+            request['_model_step_receipt'] = extras['model_step_receipt']
         if 'capture_attempt' in extras:
             request['_capture_attempt'] = extras['capture_attempt']
         if extras.get('kv_probe') is True:
@@ -6187,7 +6190,8 @@ class DjinnServer:
                                 'KV version differs from the expected step version')
                         identity = (fingerprint, request.get('tenant_id', 'default'))
                         previous = getattr(kv_session, '_v1_model_owner', None)
-                        if previous is not None and previous != identity:
+                        if ((exact_read is not None and previous != identity)
+                                or (previous is not None and previous != identity)):
                             return self._v1_error('KV_OWNER_MISMATCH',
                                 'session KV belongs to another model or tenant')
                         if exact_read is not None and kv_session.content_version != exact_read['version']:
@@ -6752,6 +6756,12 @@ class DjinnServer:
                                        and request.get('_logits_reduction') == 'last_token'
                                        and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
                                        else {}),
+                                    **({'compact_choice_ids': request['_choice_ids']}
+                                       if type(executor) is HybridExecutor and v1_hold is not None
+                                       and '_choice_ids' in request and public_id is None
+                                       and request.get('_logits_reduction') == 'last_token'
+                                       and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
+                                       else {}),
                                 )
                             if split_forward is not None:
                                 if not getattr(measured, "success", False):
@@ -6929,13 +6939,20 @@ class DjinnServer:
 
             choice = None
             if '_choice_ids' in request:
-                from djinn.core.choice_read import select_choice
-                logits = self._sanitize_result_payload(execution_result)
-                descriptor = self._describe_result_payload(execution_result, logits) or {}
-                if descriptor.get('payload_field') != 'logits':
-                    return self._v1_error('KV_CHOICE_INVALID', 'model output lacks vocabulary logits')
+                from djinn.core.choice_read import select_choice, select_choice_scores
                 try:
-                    choice, _ = select_choice(logits, request['_choice_ids'])
+                    if getattr(execution_metrics, '_choice_scores_gathered', False):
+                        choice, _ = select_choice_scores(execution_result.get('choice_scores'),
+                                                         request['_choice_ids'])
+                    else:
+                        logits = self._sanitize_result_payload(execution_result)
+                        descriptor = self._describe_result_payload(execution_result, logits) or {}
+                        vocab = getattr(getattr(model, 'config', None), 'vocab_size', None)
+                        if (descriptor.get('payload_field') != 'logits'
+                                or not torch.is_tensor(logits) or logits.ndim != 3
+                                or (type(vocab) is int and logits.shape[-1] != vocab)):
+                            raise ValueError('model output lacks vocabulary logits')
+                        choice, _ = select_choice(logits, request['_choice_ids'])
                 except ValueError as exc:
                     return self._v1_error('KV_CHOICE_INVALID', str(exc))
 
@@ -7075,8 +7092,19 @@ class DjinnServer:
                 result_descriptor,
                 request.get('_logits_reduction'),
             )
+            if exact_read is not None and choice is None:
+                descriptor = result_descriptor or {}
+                vocab = getattr(getattr(model, 'config', None), 'vocab_size', None)
+                if (descriptor.get('payload_field') != 'logits'
+                        or descriptor.get('payload_reduction') != 'last_token'
+                        or not torch.is_tensor(result_payload) or result_payload.ndim != 3
+                        or tuple(result_payload.shape[:2]) != (1, 1)
+                        or result_payload.shape[2] < 1 or not result_payload.is_floating_point()
+                        or (type(vocab) is int and result_payload.shape[2] != vocab)):
+                    return self._v1_error('KV_READ_INVALID_OUTPUT',
+                                          'exact read did not produce one vocabulary logits row')
             original_length = getattr(execution_metrics, '_compact_original_sequence_length', None)
-            if original_length is not None:
+            if original_length is not None and not getattr(execution_metrics, '_choice_scores_gathered', False):
                 if (not result_descriptor or result_descriptor.get('payload_field') != 'logits'
                         or result_descriptor.get('payload_reduction') != 'last_token'):
                     raise RuntimeError('compact logits lost their response descriptor')
@@ -7117,9 +7145,27 @@ class DjinnServer:
             if kv_probe:
                 response_metrics['probe_kv_mode'] = 'host_layer_scratch' if parked is not None else 'layer_scratch' if layer_probe else 'stock'
             if exact_read is not None:
-                response_metrics['kv_read'] = dict(exact_read)
+                # Certify observations made under the exact live request hold,
+                # never the identity echoed by the caller.
+                with session_publication_guard():
+                    reporter = getattr(self, '_resource_reporter', None)
+                    live = getattr(kv_manager, '_sessions', {}).get(session_id)
+                    if (v1_hold is None or live is not kv_session or reporter is None
+                            or reporter.process_epoch != exact_read['worker_epoch']
+                            or live.content_version != exact_read['version']
+                            or getattr(live, '_v1_model_owner', None) !=
+                               (fingerprint, request.get('tenant_id', 'default'))):
+                        return self._v1_error('KV_READ_VERSION_CONFLICT',
+                                              'session identity changed before read completion')
+                    response_metrics['kv_read'] = dict(worker_epoch=reporter.process_epoch,
+                                                       version=live.content_version)
             if exact_read is not None or choice is not None or os.environ.get('DJINN_REMOTE_PATH_TRACE') == '1':
                 response_metrics['kv_publication_ms'] = publication_ms
+            logits_d2h_bytes = getattr(execution_metrics, '_logits_d2h_bytes', None)
+            if logits_d2h_bytes is not None:
+                response_metrics['logits_d2h_bytes'] = logits_d2h_bytes
+            elif opening_hit:
+                response_metrics['logits_d2h_bytes'] = 0
             if request.get('_forward_started'):
                 response_metrics['dispatch_times'] = dict(start=request['_forward_started'], terminal=time.monotonic(), deadline=request['_offer_deadline'])
             if '_step_admission' in request:
@@ -7150,6 +7196,11 @@ class DjinnServer:
             continuation_result = getattr(execution_metrics, 'continuation', None)
             if continuation_result is not None:
                 response_metrics['continuation'] = continuation_result
+
+            if request.get('_model_step_receipt') == 'version_only':
+                result_payload = None
+                response_metrics.pop('output_descriptor', None)
+                response_metrics['model_step_receipt'] = 'version_only'
 
             response = {
                 'status': 'success',
@@ -7690,6 +7741,20 @@ class DjinnServer:
             error = self._validate_choice_read(request, phase)
             if error is not None:
                 return None, None, error
+        if '_model_step_receipt' in request:
+            step = request.get('_model_step')
+            if (request['_model_step_receipt'] != 'version_only'
+                    or not request.get('_binary_protocol') or self._route_profile().name != 'model-v1'
+                    or not isinstance(step, dict) or step.get('base_version') != 0
+                    or phase not in {'prefill', 'llm_prefill'} or request.get('_session_prompt') != 'delta'
+                    or request.get('_logits_reduction') != 'last_token'
+                    or set(request.get('inputs', {})) != {'input_ids'}
+                    or any(request.get(key) for key in ('_choice_ids', '_kv_probe', '_async_mode',
+                        '_session_finalize', '_stage', '_stage_options', '_continuation',
+                        '_activation_directives', '_capture_attempt', '_patch_grid',
+                        '_generation_params', 'use_generate'))):
+                return None, None, self._v1_error('MODEL_STEP_RECEIPT_UNSUPPORTED',
+                                                  'version-only receipt requires a clean committed opening')
         continuation = request.get('_continuation')
         if continuation is not None:
             from .continuation_contract import ContinuationError, validate_request
@@ -8551,6 +8616,10 @@ class DjinnServer:
     @restore_diagnostics.foreground_request(forward=True)
     async def _handle_execute_model(self, request: Dict) -> Dict:
         """Handle model execution request - uses HybridExecutor (v2.3) with async execution."""
+        if (('_kv_read' in request or '_choice_ids' in request or '_model_step_receipt' in request)
+                and not request_lifetime_v1_enabled()):
+            return self._v1_error('KV_READ_UNSUPPORTED',
+                                  'exact reads and choices require the model-v1 request hold')
         if request_lifetime_v1_enabled():
             return await self._handle_execute_model_v1(request)
         from .completion_safe_launch import offloop_enabled, offloop_request_scope
@@ -8565,6 +8634,27 @@ class DjinnServer:
             return self._v1_error('SERVER_DRAINING', 'server is draining V1 requests')
         session_id, epoch, error = self._validate_v1_request(request)
         if error is not None:
+            # An invalid compact-write envelope is rejected for every
+            # byte-identical replay before a ledger entry can exist.
+            if (error.get('code') in {'KV_CHOICE_INVALID', 'KV_READ_UNSUPPORTED'}
+                    and '_choice_ids' in request and '_model_step' in request
+                    and '_kv_read' not in request):
+                from .model_step import ModelStepError, ModelStepIdentity
+                reporter = getattr(self, '_resource_reporter', None)
+                raw_sid = request.get('_session_id') or request.get('session_id')
+                raw_epoch = request.get('epoch')
+                try:
+                    if (reporter is None or not isinstance(raw_sid, str) or not raw_sid
+                            or type(raw_epoch) is not int or raw_epoch < 0):
+                        raise ValueError('invalid session identity')
+                    identity = ModelStepIdentity.parse(request['_model_step'], raw_sid,
+                                                       raw_epoch, reporter.process_epoch)
+                except (ValueError, ModelStepError):
+                    pass
+                else:
+                    error['metrics'] = {'model_step_pre_admission': dict(
+                        worker_epoch=reporter.process_epoch, sequence=identity.sequence,
+                        base_version=identity.base_version)}
             return error
         async_mode = bool(request.get('_async_mode', False))
         profile = getattr(self, '_deployment_profile', None)

@@ -18,6 +18,16 @@ def select_choice(logits, choices):
             or not logits.shape[1] or max(choices) >= logits.shape[-1]):
         raise ValueError('choice selection requires single-sequence vocabulary logits')
     scores = logits[0, -1, choices]
+    return select_choice_scores(scores, choices)
+
+
+def select_choice_scores(scores, choices):
+    """Select from already-gathered scores in the caller's order."""
+    import torch
+
+    if (not torch.is_tensor(scores) or scores.ndim != 1 or len(scores) != len(choices)
+            or not scores.is_floating_point()):
+        raise ValueError('choice selection requires one score per requested token')
     if torch.isnan(scores).any().item():
         raise ValueError('choice scores contain NaN')
     return choices[scores.argmax().item()], scores
