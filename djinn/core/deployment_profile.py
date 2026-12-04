@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import os
 
 from djinn.wire.transport.protocol import MessageType
+from .choice_read import READ_SCHEMA
 
 PROFILE_SCHEMA = "djinn.deployment-profile/1"
 PROFILE_NAMES = ("compatibility", "managed-tensor-v1", "model-v1")
@@ -155,6 +156,8 @@ class DeploymentProfile:
                     retry="identical_serialized_request", response="bounded_retained_reply",
                     worker_restart="unknown", session_epoch_advance="close_and_reopen",
                 )
+                result['exact_version_read'] = dict(schema=READ_SCHEMA,
+                    outputs=['last_token', 'choice'], retry='recheck_exact_version')
                 prefix = self.configuration[_PROFILE_ENV.index('DJINN_DONOR_PREFIX_ENABLED')]
                 result['continuation'] = dict(
                     schema='recipient-continuation/1',

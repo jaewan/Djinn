@@ -151,6 +151,51 @@ def _logits(response):
 
 
 @pytest.mark.asyncio
+async def test_exact_read_checks_owner_version_worker_and_concurrent_write(monkeypatch, model):
+    from djinn.core.choice_read import select_choice
+    import time
+
+    harness, caches, request = _handler(monkeypatch, model)
+    env = {'DJINN_MODEL_STEP_REQUIRED': '0'}
+    configure_launch_profile('model-v1', env)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    harness.server._deployment_profile = configured_profile()
+    harness.server._resource_reporter = SimpleNamespace(process_epoch="test-worker")
+    spec = {"worker_epoch": "test-worker", "version": 1}
+
+    async def read(**kwargs):
+        options = dict(_binary_protocol=True, _kv_read=spec, _session_prompt="delta",
+                       _choice_ids=[9, 4, 2, 7], _logits_reduction="last_token")
+        options.update(kwargs)
+        return await request("read", [4, 5], probe=True, **options)
+
+    try:
+        for sid in ("read", "isolated"):
+            assert (await request(sid, [1, 2, 3]))["status"] == "success"
+        actual = await read()
+        assert actual["status"] == "success", actual
+        isolated = await request("isolated", [4, 5])
+        token, _ = select_choice(_logits(isolated), [9, 4, 2, 7])
+        assert actual["result"].item() == token and actual["metrics"]["kv_read"] == spec
+        assert select_choice(torch.zeros(1, 1, 10), [9, 4, 2, 7])[0] == 9
+        assert (await read(_kv_read={**spec, "worker_epoch": "old"}))["code"] == "KV_READ_WORKER_EPOCH"
+        assert (await read(tenant_id="other"))["code"] == "KV_OWNER_MISMATCH"
+        hold = harness.manager.admit_request("read", 1, "concurrent-append", time.monotonic() + 10)
+        try:
+            busy = await read()
+            assert busy["code"] == "REQUEST_ADMISSION_REFUSED" and "SESSION_BUSY" in busy["message"]
+        finally:
+            hold.release()
+        assert caches._sessions["read"].content_version == 1
+        appended = await request("read", [4, 5])
+        assert torch.equal(_logits(appended), _logits(isolated))
+        assert (await read())["code"] == "KV_READ_VERSION_CONFLICT"
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_probe_leaves_the_session_untouched_and_later_steps_bitwise_equal(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     try:

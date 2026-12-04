@@ -80,6 +80,26 @@ def recoverable_bytes(session):
         public.size if public.owners == 1 and not public.pending else 0)
 
 
+def resident_backing_coowners(session, residents):
+    """Identify exact resident owners of a published immutable backing."""
+    from .split_kv_state import SplitKV
+
+    opening = getattr(session, 'public_opening', None)
+    if opening is None or opening.owners < 2 or session.bytes_used != opening.size:
+        return ()
+    if type(session.kv_cache) is SplitKV and session.kv_cache.tail:
+        return ()
+
+    def holds_opening(peer):
+        cache = peer.kv_cache
+        return (not peer.is_swapped and peer.public_opening is opening
+                and (cache is opening.cache or (type(cache) is SplitKV and cache.opening is opening)))
+
+    if not holds_opening(session):
+        return ()
+    return tuple(sid for sid, peer in residents.items() if peer is not session and holds_opening(peer))
+
+
 def rank_victims(candidates, sessions, demand, recent_since):
     def priority(item):
         last, sid = item

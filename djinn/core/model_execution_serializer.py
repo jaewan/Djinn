@@ -248,6 +248,10 @@ class ModelExecutionSerializer:
         # probe reaches the server as a hooked publishing step and is refused.
         if 'kv_probe' in metadata:
             extras['kv_probe'] = metadata['kv_probe']
+        if 'kv_read' in metadata:
+            extras['kv_read'] = metadata['kv_read']
+        if 'choice_ids' in metadata:
+            extras['choice_ids'] = metadata['choice_ids']
         # Presence matters for the strict model contract: null is invalid and
         # an internal spelling must be rejected, not silently treated as delta.
         for key in ('session_prompt', '_session_prompt', 'execution_phase', '_execution_phase', '_worker_id'):

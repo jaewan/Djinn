@@ -60,6 +60,32 @@ def test_retry_reuses_exact_serialized_request_after_lost_reply():
     asyncio.run(run())
 
 
+def test_choice_read_retry_keeps_the_write_version_and_sequence():
+    async def run():
+        coordinator = Coordinator()
+        client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+        identity = {'worker_epoch': 'worker-a', 'version': 1}
+        coordinator.responses = [response(), ConnectionResetError('lost'),
+                                 Codec.serialize_execute_response(torch.tensor([9]), {'kv_read': identity}),
+                                 response(sequence=2, base=1)]
+        await client.execute('fp', {'input_ids': torch.tensor([[1]])}, phase='prefill')
+        with pytest.raises(ConnectionResetError):
+            await client.read_choice('fp', 1, [2], [9, 8])
+        with pytest.raises(ModelStepClientError):
+            await client.execute('fp', {'input_ids': torch.tensor([[3]])}, phase='prefill')
+        token, metrics = await client.retry()
+        assert token == 9 and metrics['kv_read'] == identity
+        assert coordinator.requests[1] == coordinator.requests[2]
+        _, _, _, metadata = Codec.deserialize_execute_request(coordinator.requests[1])
+        assert metadata['kv_probe'] is True and metadata['kv_read'] == identity
+        assert metadata['choice_ids'] == [9, 8]
+        assert (client.version, client.sequence) == (1, 2)
+        await client.execute('fp', {'input_ids': torch.tensor([[3]])}, phase='prefill')
+        assert (client.version, client.sequence) == (2, 3)
+
+    asyncio.run(run())
+
+
 def test_committed_missing_answer_needs_explicit_acknowledgment():
     async def run():
         coordinator = Coordinator()

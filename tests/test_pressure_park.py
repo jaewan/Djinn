@@ -727,6 +727,36 @@ async def _idle_pass(server):
 
 
 @pytest.mark.asyncio
+async def test_idle_park_retains_only_the_exact_shared_backing(monkeypatch, model):
+    harness, caches, request = _handler(monkeypatch, model)
+    monkeypatch.setenv('DJINN_KV_RETAIN_SHARED_IDLE', '1')
+    try:
+        for sid, ids in [('alice', [1, 2, 3]), ('bob', [1, 2, 3]), ('private', [1, 2, 4])]:
+            assert (await request(sid, ids))['status'] == 'success'
+            session = caches._sessions[sid]
+            session.last_access = time.time() - 30
+            session.bytes_used = 100
+        alice, bob = (caches._sessions[sid] for sid in ('alice', 'bob'))
+        opening = SimpleNamespace(cache=alice.kv_cache, owners=2, pending=0, size=100)
+        alice.public_opening = bob.public_opening = opening
+        bob.kv_cache = alice.kv_cache
+        free = [0]
+        calls = _idle_rig(monkeypatch, harness, free=free, demand=100)
+        await _idle_pass(harness.server)
+        assert calls == [('private', 'background', 'idle')]
+        assert not alice.is_swapped and not bob.is_swapped
+
+        # A departed owner leaves the final backing reclaimable by the usual path.
+        bob.public_opening = None
+        bob.is_swapped = True
+        opening.owners = 1
+        await _idle_pass(harness.server)
+        assert calls[-1] == ('alice', 'background', 'idle')
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_an_idle_pass_parks_least_recently_used_idle_sessions_until_the_target_is_free(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     try:

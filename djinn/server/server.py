@@ -2510,8 +2510,9 @@ class DjinnServer:
                         request = SecureSerializer.deserialize_request(request_bytes)
                         if msg_type == MessageType.EXECUTE_MODEL and any(
                                 k in request for k in ('model_step', '_model_step', '_model_step_digest',
-                                                       'capture_attempt', '_capture_attempt', '_capture_attempt_digest')):
-                            raise ValueError('replayable model execution requires the binary model protocol')
+                                                       'capture_attempt', '_capture_attempt', '_capture_attempt_digest',
+                                                       'kv_read', '_kv_read', 'choice_ids', '_choice_ids')):
+                            raise ValueError('model-step, capture-attempt and versioned reads require the binary model protocol')
                         if (profile_ingress
                                 and type(request.get("_profile_tag")) is str):
                             completed_ns = time.perf_counter_ns()
@@ -5015,6 +5016,10 @@ class DjinnServer:
             # Step 4c: a continuation on the session's stored prefix that
             # never publishes (hooks allowed). Only a literal true marks one.
             request['_kv_probe'] = True
+        if 'kv_read' in extras:
+            request['_kv_read'] = extras['kv_read']
+        if 'choice_ids' in extras:
+            request['_choice_ids'] = extras['choice_ids']
         if extras.get('_worker_id') is not None:
             request['_worker_id'] = extras.get('_worker_id')
         # djinn.capture_activation / djinn.patch_activation directives. Each names
@@ -6157,6 +6162,7 @@ class DjinnServer:
             # Metadata the KV reconciliation produces for the code after
             # execution; never part of what the model is called with.
             reconciliation = {}
+            exact_read = request.get('_kv_read')
             gpu_index = self.capabilities.gpu_indices[0] if (self.capabilities and self.capabilities.gpu_indices) else 0
 
             if phase_alias in prefill_phases.union(decode_phases) and session_id:
@@ -6184,6 +6190,9 @@ class DjinnServer:
                         if previous is not None and previous != identity:
                             return self._v1_error('KV_OWNER_MISMATCH',
                                 'session KV belongs to another model or tenant')
+                        if exact_read is not None and kv_session.content_version != exact_read['version']:
+                            return self._v1_error('KV_READ_VERSION_CONFLICT',
+                                'session KV does not match the requested version')
                         if not request.get('_kv_probe'):
                             kv_session._v1_model_owner = identity
                 # Any continuation, not only a single-token decode. The KV
@@ -6918,6 +6927,19 @@ class DjinnServer:
             with session_publication_guard():
                 pass  # Also covers outputs without an extracted KV cache.
 
+            choice = None
+            if '_choice_ids' in request:
+                from djinn.core.choice_read import select_choice
+                logits = self._sanitize_result_payload(execution_result)
+                descriptor = self._describe_result_payload(execution_result, logits) or {}
+                if descriptor.get('payload_field') != 'logits':
+                    return self._v1_error('KV_CHOICE_INVALID', 'model output lacks vocabulary logits')
+                try:
+                    choice, _ = select_choice(logits, request['_choice_ids'])
+                except ValueError as exc:
+                    return self._v1_error('KV_CHOICE_INVALID', str(exc))
+
+            publication_started = time.perf_counter()
             # Step 4c (I9): a probe's candidate KV is never installed; it is
             # dropped with the request, and the session keeps its cache,
             # history, version and retained charge.
@@ -7009,6 +7031,7 @@ class DjinnServer:
                             'stateful semantic execution produced no KV cache')
                     logger.debug(f"⚠️ No KV cache found in execution result for session {session_id[:12]}")
             
+            publication_ms = (time.perf_counter() - publication_started) * 1000
             # ✅ CRITICAL FIX: Register activity REGARDLESS of KV extraction success
             # Activity tracking (idle detection) is orthogonal to KV caching
             # Sessions must be registered even if KV extraction failed
@@ -7058,6 +7081,9 @@ class DjinnServer:
                         or result_descriptor.get('payload_reduction') != 'last_token'):
                     raise RuntimeError('compact logits lost their response descriptor')
                 result_descriptor['original_sequence_length'] = original_length
+            if choice is not None:
+                result_payload = torch.tensor([choice], dtype=torch.int64, device='cpu')
+                result_descriptor = {'payload_field': 'token_id', 'payload_reduction': 'choice'}
             vmu_stats = get_vmu().get_stats()
             
             # INSTRUMENTATION: Extract queue latency from request metadata
@@ -7090,6 +7116,10 @@ class DjinnServer:
             timing_breakdown = getattr(execution_metrics, 'timing_breakdown', None)
             if kv_probe:
                 response_metrics['probe_kv_mode'] = 'host_layer_scratch' if parked is not None else 'layer_scratch' if layer_probe else 'stock'
+            if exact_read is not None:
+                response_metrics['kv_read'] = dict(exact_read)
+            if exact_read is not None or choice is not None or os.environ.get('DJINN_REMOTE_PATH_TRACE') == '1':
+                response_metrics['kv_publication_ms'] = publication_ms
             if request.get('_forward_started'):
                 response_metrics['dispatch_times'] = dict(start=request['_forward_started'], terminal=time.monotonic(), deadline=request['_offer_deadline'])
             if '_step_admission' in request:
@@ -7656,6 +7686,10 @@ class DjinnServer:
             return None, None, self._v1_error(
                 'SESSION_PHASE_REQUIRED',
                 'session_prompt requires a supported semantic KV execution phase')
+        if '_kv_read' in request or '_choice_ids' in request:
+            error = self._validate_choice_read(request, phase)
+            if error is not None:
+                return None, None, error
         continuation = request.get('_continuation')
         if continuation is not None:
             from .continuation_contract import ContinuationError, validate_request
@@ -8069,8 +8103,9 @@ class DjinnServer:
         stats = self.__dict__.setdefault('_idle_park_stats', {
             'passes': 0, 'scheduled': 0, 'parks': 0, 'bytes': 0, 'failed': 0,
             'unconfirmed': 0, 'no_victim': 0, 'errors': 0})
-        from .kv_placement_policy import recoverable_bytes
+        from .kv_placement_policy import recoverable_bytes, resident_backing_coowners
         physical = os.environ.get('DJINN_KV_PHYSICAL_PLACEMENT') == '1'
+        retain_shared = os.environ.get('DJINN_KV_RETAIN_SHARED_IDLE') == '1'
         pending = self.__dict__.setdefault('_idle_parking', {})   # sid -> (park_id, bytes, started)
         min_idle = float(os.environ.get('DJINN_IDLE_PARK_MIN_IDLE_MS', '100')) / 1000.0
         backoff = self.__dict__.setdefault('_idle_park_backoff', {})     # sid -> retry-after time
@@ -8151,6 +8186,12 @@ class DjinnServer:
                             wake = last + min_idle
                             earliest = wake if earliest is None else min(earliest, wake)
                             continue
+                        # Background headroom targets do not revoke a live
+                        # next-turn guarantee merely to move shared KV to host.
+                        # Actual admission refusals still use pressure placement.
+                        if retain_shared and resident_backing_coowners(sess, resident):
+                            stats['retained_shared'] = stats.get('retained_shared', 0) + 1
+                            continue
                         victim = (sid, epoch, size)
                         break
                     if victim is None:
@@ -8215,7 +8256,7 @@ class DjinnServer:
         probe carries no model step, generation or continuation, and sends a
         delta prompt.
         """
-        if not self._route_profile().v1_activation_directives:
+        if '_kv_read' not in request and not self._route_profile().v1_activation_directives:
             return 'V1 probes need the activation-directive opt-in'
         phase = (request.get('_execution_phase') or '').strip().lower()
         if phase not in {'prefill', 'llm_prefill'}:
@@ -8232,6 +8273,35 @@ class DjinnServer:
             # refused (bypassing the model-step protocol and the owner check);
             # async replay would return a retained result instead of rerunning.
             return 'a V1 probe cannot close its session or run asynchronously'
+        return None
+
+    def _validate_choice_read(self, request, phase):
+        from djinn.core.choice_read import token_ids
+
+        if (not request.get('_binary_protocol') or self._route_profile().name != 'model-v1'
+                or phase not in {'prefill', 'llm_prefill'} or request.get('_session_prompt') != 'delta'
+                or request.get('_logits_reduction') != 'last_token'
+                or any(request.get(key) for key in ('_async_mode', '_session_finalize',
+                    '_stage', '_stage_options', '_continuation', '_activation_directives',
+                    '_capture_attempt', '_patch_grid', '_generation_params', 'use_generate'))
+                or set(request.get('inputs', {})) != {'input_ids'}):
+            return self._v1_error('KV_READ_UNSUPPORTED', 'requires binary model-v1 delta prefill with token IDs')
+        if '_kv_read' in request:
+            identity = request['_kv_read']
+            if (not request.get('_kv_probe') or '_model_step' in request
+                    or not isinstance(identity, dict) or set(identity) != {'worker_epoch', 'version'}
+                    or type(identity['version']) is not int or identity['version'] < 1):
+                return self._v1_error('KV_READ_INVALID', 'requires an exact worker epoch and committed version')
+            reporter = getattr(self, '_resource_reporter', None)
+            if reporter is None or identity['worker_epoch'] != reporter.process_epoch:
+                return self._v1_error('KV_READ_WORKER_EPOCH', 'worker incarnation differs from the requested epoch')
+        elif '_model_step' not in request or request.get('_kv_probe'):
+            return self._v1_error('KV_CHOICE_INVALID', 'choice selection requires a model step or an exact-version read')
+        if '_choice_ids' in request:
+            try:
+                request['_choice_ids'] = token_ids(request['_choice_ids'])
+            except ValueError as exc:
+                return self._v1_error('KV_CHOICE_INVALID', str(exc))
         return None
 
     def _v1_deadline(self, request: Dict, *, started_at=None) -> float:
