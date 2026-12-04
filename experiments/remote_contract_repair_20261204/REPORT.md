@@ -116,4 +116,7 @@ The reproducible CPU outputs are [feature and dispatch scores](results/score.jso
 [handoff scores](results/handoff-score.json), and
 [handoff paired timelines](results/handoff-paired-timelines.json). The scorer
 checks frozen input and retained source-object hashes; see [README](README.md)
-for commands and the isolated prototype worktree.
+for commands and the isolated prototype worktree. The committed
+[evidence archive](evidence-development.tar.gz) retains those results and raw
+receipts; after extraction to a separate directory, both CPU scores and both
+paired timeline files reproduced byte-for-byte.

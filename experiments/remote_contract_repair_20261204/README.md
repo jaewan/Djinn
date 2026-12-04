@@ -6,10 +6,18 @@ reserve, the CPU client on `na1` (`a401`), and the A40 worker on `a402`. The
 frozen development inputs, isolated score oracle, and both offer schedules are
 in `inputs/`; their hashes are in `inputs/SHA256SUMS`.
 
+The committed `evidence-development.tar.gz` contains the retained receipts,
+traces, source objects, timelines, and shared ledger. In a fresh checkout,
+verify `evidence-development.sha256` and extract the archive in this study
+directory before running the scorers. The archive deliberately omits the
+temporary remote-host staging path.
+
 From the runtime worktree, recompute the existing measurements without a GPU:
 
 ```sh
 cd experiments/remote_contract_repair_20261204
+sha256sum -c evidence-development.sha256
+# In a fresh checkout only: tar -xzf evidence-development.tar.gz
 sha256sum -c inputs/SHA256SUMS
 python score.py --output results/score.json
 python select_handoff.py --results results --verify
