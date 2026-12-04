@@ -76,6 +76,12 @@ small 16-kernel-per-role bring-up exposed this problem, so those data are
 retained as diagnostics and must not be used to select the claim or estimate
 power. Only one representative kernel per role warms the worker; all
 participants otherwise use the same startup and model-registration policy.
+The first enlarged-pool attempt hit the CPU controller's 1,024-descriptor
+soft limit before registering any offer. It is retained as a failed, charged
+attempt. The controller now raises its own soft limit within the host's hard
+limit before starting any kernels and fails if that limit cannot be obtained.
+After one client has registered each model, up to eight CPU kernels start in
+parallel; all startup remains charged and the same rule applies to every arm.
 
 Report offered and completed exact workflows per GPU-hour, peer p95 including
 refusals as infinite latency, GPU and host memory, wire bytes, plus admission

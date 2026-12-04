@@ -5,13 +5,14 @@ resident-chat guard and end-to-end A40 launcher still need qualification.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 import hashlib
 import heapq
 import json
 from pathlib import Path
 import queue
+import resource
 import threading
 import time
 import uuid
@@ -174,6 +175,12 @@ def run_solo(args):
 
 
 def run(args):
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = max(4096, 32 * (args.alice_slots + args.peer_slots) + 256)
+    if hard != resource.RLIM_INFINITY and hard < needed:
+        raise RuntimeError(f'frontend requires at least {needed} file descriptors; hard limit is {hard}')
+    if soft < needed:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
     plan = json.loads(args.schedule.read_text())
     offers = plan['offers']
     if len({o['id'] for o in offers}) != len(offers):
@@ -201,6 +208,7 @@ def run(args):
         result['kernels'] = []
         live_pids = [os.getpid()]
         sampling_done = threading.Event()
+        sampling_errors = []
 
         def sample_host():
             while not sampling_done.wait(.5):
@@ -217,19 +225,58 @@ def run(args):
                         processes += 1
                     except (FileNotFoundError, ProcessLookupError):
                         continue
+                    except OSError as exc:
+                        sampling_errors.append(repr(exc))
+                        return
                 result['host_samples'].append(dict(ns=time.monotonic_ns(), process_count=processes,
                                                    sum_rss_bytes=rss, sum_peak_rss_bytes=hwm))
 
         sampler = threading.Thread(target=sample_host, daemon=True)
         sampler.start()
         stack.callback(lambda: (sampling_done.set(), sampler.join(timeout=2)))
-        for role, pool, count in (('alice', alice_pool, args.alice_slots), ('bob', peer_pool, args.peer_slots)):
-            for _ in range(count):
-                kernel = stack.enter_context(cpu_kernel())
-                info = initialize(kernel, args, role)
-                result['kernels'].append(info)
-                live_pids.append(info['observation']['pid'])
-                pool.put(kernel)
+        contexts, contexts_lock = [], threading.Lock()
+
+        def close_contexts():
+            errors = []
+            for context in reversed(contexts):
+                try:
+                    context.__exit__(None, None, None)
+                except Exception as exc:
+                    errors.append(repr(exc))
+            if errors:
+                raise RuntimeError('notebook kernel cleanup failed: ' + '; '.join(errors))
+
+        stack.callback(close_contexts)
+
+        def start_kernel(role):
+            context = cpu_kernel()
+            kernel = context.__enter__()
+            # Register ownership before initialization, including failures.
+            with contexts_lock:
+                contexts.append(context)
+            return kernel, initialize(kernel, args, role)
+
+        def install_kernel(pool, pair):
+            kernel, info = pair
+            result['kernels'].append(info)
+            live_pids.append(info['observation']['pid'])
+            pool.put(kernel)
+
+        # Register each model once before concurrent frontend starts; the
+        # remaining clients perform the same registration against warm models.
+        install_kernel(alice_pool, start_kernel('alice'))
+        install_kernel(peer_pool, start_kernel('bob'))
+        pending = [('alice', alice_pool)] * (args.alice_slots - 1)
+        pending += [('bob', peer_pool)] * (args.peer_slots - 1)
+        with ThreadPoolExecutor(max_workers=8) as starters:
+            futures = {starters.submit(start_kernel, role): pool for role, pool in pending}
+            try:
+                for future in as_completed(futures):
+                    install_kernel(futures[future], future.result())
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
         # Before any scheduled offer, preload both models and each peer path.
         for kernel in list(alice_pool.queue)[:1]:
             call(kernel, 'x.start_workflow(0)')
@@ -356,6 +403,8 @@ def run(args):
             future.result()
         for kernel in list(peer_pool.queue):
             call(kernel, 'x.close_checked()')
+        if sampling_errors or not result['host_samples']:
+            raise RuntimeError(f'client host memory sampling failed: {sampling_errors}')
         result['completed'] = True
         save()
 

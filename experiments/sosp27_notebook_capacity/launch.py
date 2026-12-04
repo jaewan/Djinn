@@ -266,12 +266,20 @@ def main():
     p.add_argument('--host', default='na1')
     p.add_argument('--libs', default='/tmp/djinn-a40-baselines.9FmGN6H0')
     args = p.parse_args()
+    args.out = args.out.resolve()
+    if args.out != (HERE / 'pilot-development').resolve():
+        p.error('all development attempts must share the pilot-development budget ledger')
     if socket.gethostname().split('.')[0] != 'a402' or args.alice_slots < 1 or args.peer_slots < 1:
         p.error('an a402 worker and positive frontend slot count are required')
     selected = args.arms.split(',')
     if not selected or len(set(selected)) != len(selected) or any(
             arm not in ('retained', 'release', 'native') for arm in selected):
         p.error('--arms must list distinct retained, release, or native arms')
+
+    def interrupted(signum, _frame):
+        raise KeyboardInterrupt(f'launcher received signal {signum}')
+
+    signal.signal(signal.SIGTERM, interrupted)
     if args.action == 'oracle':
         acquisition(args, 'oracle')
     else:
