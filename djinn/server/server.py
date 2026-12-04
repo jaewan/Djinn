@@ -8169,6 +8169,7 @@ class DjinnServer:
             'passes': 0, 'scheduled': 0, 'parks': 0, 'bytes': 0, 'failed': 0,
             'unconfirmed': 0, 'no_victim': 0, 'errors': 0})
         from .kv_placement_policy import recoverable_bytes, resident_backing_groups
+        from .gpu_serialization import gpu_guard_idle
         from .split_kv_state import SplitKV
         physical = os.environ.get('DJINN_KV_PHYSICAL_PLACEMENT') == '1'
         retain_shared = os.environ.get('DJINN_KV_RETAIN_SHARED_IDLE') == '1'
@@ -8269,9 +8270,16 @@ class DjinnServer:
                         shared_only = (opening is not None and opening.owners > 1
                                        and sess.bytes_used == opening.size
                                        and not (type(sess.kv_cache) is SplitKV and sess.kv_cache.tail))
+                        busy_gpu = retain_shared and shared_only and not gpu_guard_idle()
                         if (retain_shared and shared_only
                                 and (not (driver_only or free < demand)
-                                     or not drainable.get(id(opening), False))):
+                                     or not drainable.get(id(opening), False) or busy_gpu)):
+                            if busy_gpu and (driver_only or free < demand):
+                                # An in-flight forward temporarily consumes its
+                                # workspace. Wait for it to finish and measure
+                                # headroom again before draining shared owners.
+                                wake = now + max(0.05, min_idle)
+                                earliest = wake if earliest is None else min(earliest, wake)
                             stats['retained_shared'] = stats.get('retained_shared', 0) + 1
                             observer = getattr(self, '_idle_park_observer', None)
                             if observer is not None:
@@ -8279,7 +8287,7 @@ class DjinnServer:
                                 observer('skip_shared', sid, members=members,
                                          ineligible=tuple(peer for peer in members if peer not in eligible),
                                          free=free, demand=demand, pending=opening.pending,
-                                         owners=opening.owners)
+                                         owners=opening.owners, gpu_busy=busy_gpu)
                             continue
                         victim = (sid, *eligible[sid])
                         observer = getattr(self, '_idle_park_observer', None)

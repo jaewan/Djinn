@@ -76,6 +76,8 @@ actual demand exceeds available headroom, may park an entirely eligible group
 through its final owner. It rechecks the group and grants after each park and
 credits only the release recorded for the matching park. An explicit `IO_WAIT`
 still completes the host copy and issues a park receipt for that version.
+The pass waits until the GPU guard is idle before draining shared owners, so a
+forward's temporary workspace is not mistaken for a lasting shortfall.
 
 ## Exact-version remote reads
 

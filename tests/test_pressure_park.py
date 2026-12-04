@@ -839,6 +839,30 @@ def test_resident_backing_discovery_reads_each_session_once(count):
 
 
 @pytest.mark.asyncio
+async def test_shared_group_is_not_drained_while_gpu_work_temporarily_consumes_headroom(monkeypatch, model):
+    from djinn.server import gpu_serialization
+    harness, caches, request = _handler(monkeypatch, model)
+    monkeypatch.setenv('DJINN_KV_RETAIN_SHARED_IDLE', '1')
+    monkeypatch.setattr(gpu_serialization, 'gpu_guard_idle', lambda: False)
+    try:
+        for sid in ('a', 'b'):
+            assert (await request(sid, [1, 2, 3]))['status'] == 'success'
+            caches._sessions[sid].last_access = time.time() - 30
+            caches._sessions[sid].bytes_used = 100
+        a, b = caches._sessions['a'], caches._sessions['b']
+        opening = SimpleNamespace(cache=a.kv_cache, owners=2, pending=0, size=100)
+        a.public_opening = b.public_opening = opening
+        b.kv_cache = a.kv_cache
+        calls = _idle_rig(monkeypatch, harness, free=[0], demand=100)
+        await _idle_pass(harness.server)
+        assert calls == [] and not a.is_swapped and not b.is_swapped
+        assert harness.server._idle_park_stats['retained_shared'] >= 1
+        assert harness.server._idle_park_wakeup is not None
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_an_idle_pass_parks_least_recently_used_idle_sessions_until_the_target_is_free(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     try:
