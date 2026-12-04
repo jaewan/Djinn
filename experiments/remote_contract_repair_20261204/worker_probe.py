@@ -175,7 +175,9 @@ def install_lifetime_trace():
 
 def install_dispatch_timing():
     from functools import wraps
+    from contextlib import contextmanager
     from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+    from djinn.server import prefill_handoff
 
     handle = DjinnServer._handle_execute_model
     owned = DjinnServer._run_v1_owned
@@ -216,6 +218,39 @@ def install_dispatch_timing():
 
     KVSessionManager._park_under_gate = count_park
     KVSessionManager.restore_kv_from_host = count_restore
+
+    original_window = prefill_handoff.Window.open
+    original_grant = prefill_handoff.Window._grant
+    original_retire = prefill_handoff.Window._retire
+
+    def grant_snapshot():
+        controller = get_gpu_reservation_controller()
+        with controller._lock:
+            return {sid: list(value) for sid, value in controller._guaranteed.items()}
+
+    def traced_grant(window, index, resume):
+        before = grant_snapshot()
+        original_grant(window, index, resume)
+        if window.pending is not None and window.pending[4] is resume:
+            window.pending[0]['grants_at_cut'] = before
+
+    def traced_retire(window, ready):
+        if window.used and window.pending is not None and window.pending[1] is ready:
+            window.pending[0]['grants_before_resume'] = grant_snapshot()
+        return original_retire(window, ready)
+
+    prefill_handoff.Window._grant = traced_grant
+    prefill_handoff.Window._retire = traced_retire
+
+    @contextmanager
+    def trace_window(window):
+        try:
+            with original_window(window):
+                yield
+        finally:
+            deferred_dispatch_trace.append(dict(event='handoff_window', **window.record))
+
+    prefill_handoff.Window.open = trace_window
 
 
 def install_witness_barriers():

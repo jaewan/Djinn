@@ -6601,6 +6601,58 @@ class DjinnServer:
                         from .prefill_handoff import configured_path
                         handoff_enabled = configured_path()
                     reader_candidate = False
+                    exact_handoff = (handoff_enabled and os.environ.get('DJINN_EXACT_READ_HANDOFF') == '1')
+                    if exact_handoff and request.get('_kv_read') is not None:
+                        # The 179 ms deadline bounds the optional loan. A reader
+                        # that cannot borrow still completes on the ordinary
+                        # queue, where its lateness is observable to the caller.
+                        guard_options['timeout_seconds'] = None
+                        guard = gpu_execution_guard(**guard_options)
+                    if (exact_handoff and parked is None and retained_probe and layer_probe
+                            and request.get('_kv_read') is not None
+                            and not request.get('_activation_directives')
+                            and 0 < _input_token_count(inputs) <= 178
+                            and 0 < (request.get('_deadline_ms') or 0) <= 179):
+                        from . import prefill_handoff
+                        from .gpu_serialization import guard_has_waiters, parked_reader_guard
+                        from .probe_kv import ProbeKV
+                        window = prefill_handoff.current()
+                        probe_cache = inputs.get('past_key_values')
+                        if (window is not None and window.model is model and type(probe_cache) is ProbeKV
+                                and window.owner_deadline and not guard_has_waiters()):
+                            resident_image = kv_session.kv_cache
+                            identity = request['_kv_read']
+
+                            def fits_exact(attempt):
+                                with session_publication_guard():
+                                    if (getattr(kv_manager, '_sessions', {}).get(session_id) is not kv_session
+                                            or kv_session.kv_cache is not resident_image
+                                            or kv_session.is_swapped
+                                            or kv_session.content_version != identity['version']
+                                            or getattr(kv_session, '_v1_model_owner', None) !=
+                                               (fingerprint, request.get('tenant_id', 'default'))):
+                                        return False
+                                if guard_has_waiters() or not prefill_handoff.owner_can_yield(
+                                        window, window.owner_deadline, attempt, .179):
+                                    return False
+                                controller = get_gpu_reservation_controller()
+                                bounds = _plan_step_admission(controller, model, inputs, session_id, 'probe',
+                                    fingerprint, gpu_index, last_token_only=True, read_only_probe=True)
+                                allowance = int(os.environ.get('DJINN_EXACT_HANDOFF_WORKSPACE_BYTES', '0'))
+                                if allowance < 256 << 20:
+                                    return False
+                                required = max(bounds.reservation_kwargs['required_bytes'],
+                                               allowance + probe_cache.scratch_bytes())
+                                attempt.update(reader_tokens=_input_token_count(inputs),
+                                               scratch_bytes=probe_cache.scratch_bytes(),
+                                               workspace_allowance=allowance)
+                                return prefill_handoff.physical_fit(
+                                    gpu_index, required, controller.safety_margin_bytes, attempt)
+
+                            reader_candidate = True
+                            deadline = min(request['_offer_deadline'], v1_hold.deadline_monotonic)
+                            guard = parked_reader_guard(window, session_id, deadline, fits_exact,
+                                                        fallback_deadline=False, **guard_options)
                     if (handoff_enabled and parked is not None and layer_probe
                             and not request.get('_capture_attempt') and request.get('_logits_reduction') == 'last_token'
                             and 0 < _input_token_count(inputs) <= 16
@@ -6625,6 +6677,8 @@ class DjinnServer:
                         borrowed = reader_candidate and prefill_handoff.is_reader()
                         if step_trace is not None:
                             step_trace["guard_acquired"] = time.monotonic()
+                            if exact_handoff and request.get('_kv_read') is not None:
+                                step_trace['handoff_granted'] = borrowed
                         request['_gpu_guard_queue_latency_ms'] = (
                             time.perf_counter() - wait_start
                         ) * 1000.0
@@ -6743,8 +6797,11 @@ class DjinnServer:
                                        if handoff_enabled and type(executor) is HybridExecutor and v1_hold is not None
                                        and not kv_probe and phase_alias in prefill_phases and step_context == 0
                                        and step_tokens >= 1024 and kv_manager is not None
-                                       and any(sid != session_id and s.park_ticket is not None
+                                       and any(sid != session_id and (s.park_ticket is not None
+                                               or (exact_handoff and s.kv_cache is not None and not s.is_swapped))
                                                for sid, s in list(kv_manager._sessions.items())) else {}),
+                                    **({'opening_handoff_deadline': request.get('_offer_deadline')}
+                                       if exact_handoff and request.get('_offer_deadline') else {}),
                                     **({'opening_timeline_path': os.environ['DJINN_PREFILL_TIMELINE']}
                                        if os.environ.get('DJINN_PREFILL_TIMELINE')
                                        and type(executor) is HybridExecutor and v1_hold is not None

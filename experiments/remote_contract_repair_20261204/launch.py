@@ -99,7 +99,8 @@ def cleanup(p, group=False):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("out", type=Path)
-    p.add_argument("action", choices=("quality", "guardrails", "qualification", "dispatch", "witness"))
+    p.add_argument("action", choices=("quality", "guardrails", "qualification", "dispatch", "witness",
+                                      "calibration", "prototype"))
     p.add_argument("arm", choices=("djinn", "hf"))
     p.add_argument("--budget", choices=("24", "full"), default="24")
     p.add_argument("--variant", default="")
@@ -174,6 +175,10 @@ def main():
             raise RuntimeError("unclosed ledger entry requires reconciliation")
         used = sum(r.get("seconds", 0) for r in old)
         stage_used = sum(r.get("seconds", 0) for r in old if r.get("stage") == a.stage)
+        if a.action == 'prototype':
+            selection = json.loads((out / 'handoff-selection.json').read_text())
+            if a.stage != 'prototype' or str(selection['selected_group_layers']) != a.variant:
+                raise RuntimeError('prototype replay requires the frozen calibrated interval')
         remaining = min(60 * 60 - used,
                         {"features": 25 * 60, "dispatch": 15 * 60, "prototype": 20 * 60}[a.stage] - stage_used)
         if remaining < 45:
@@ -229,7 +234,7 @@ def main():
                             budget_bytes=budget,
                             text_cap_gb=15.05,
                             hbm_margin_gb=1,
-                            launch_thread=a.action == "dispatch",
+                            launch_thread=a.action in ("dispatch", "calibration", "prototype"),
                             worker_launcher=str(HERE / "worker_probe.py"),
                             public_prefix_manifest=HERE
                             / "inputs"
@@ -246,13 +251,18 @@ def main():
                             "TENSOR_STUDY_OBSERVATIONS": str(int(a.stage == "features")),
                             "DJINN_REMOTE_PATH_QUALIFY": str(int(a.action == "qualification")),
                             "DJINN_REMOTE_PATH_TRACE": str(int(a.action == "qualification")),
-                            "DJINN_STEP_ADMISSION_TRACE": str(int(a.action == "dispatch")),
+                            "DJINN_STEP_ADMISSION_TRACE": str(int(a.action in ("dispatch", "calibration", "prototype"))),
                             "DJINN_KV_RETAIN_SHARED_IDLE": str(int(a.variant != "baseline")),
-                            "DJINN_STUDY_DISPATCH": str(int(a.action == "dispatch")),
+                            "DJINN_STUDY_DISPATCH": str(int(a.action in ("dispatch", "calibration", "prototype"))),
                             "DJINN_STUDY_WITNESS": str(int(a.action == "witness")),
                             **({"DJINN_IDLE_PARK": "0"} if a.action == "witness" else {}),
                             **({"PILOT_REQUEST_LOG": "", "PILOT_LOOP_LAG": ""}
-                               if a.action == "dispatch" else {}),
+                               if a.action in ("dispatch", "calibration", "prototype") else {}),
+                            **({"DJINN_PREFILL_HANDOFF": "1", "DJINN_EXACT_READ_HANDOFF": "1",
+                                "DJINN_PREFILL_HANDOFF_GROUP": a.variant,
+                                "DJINN_PROBE_LAYER_KV": "1",
+                                "DJINN_EXACT_HANDOFF_WORKSPACE_BYTES": str(512 << 20)}
+                               if a.stage == "prototype" else {}),
                         }
 
                     # Also tear down a partially initialized runner.
@@ -275,7 +285,9 @@ def main():
                         owned.callback(ballast.stop, ballast.start(held, cwd=HARNESS))
                     env = dict(os.environ, CUDA_VISIBLE_DEVICES="0",
                                PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True",
-                               DJINN_STUDY_DISPATCH=str(int(a.action == "dispatch")))
+                               DJINN_STUDY_DISPATCH=str(int(a.action in ("dispatch", "calibration", "prototype"))),
+                               DJINN_PREFILL_HANDOFF_GROUP=a.variant,
+                               DJINN_EXACT_HANDOFF_WORKSPACE_BYTES=str(512 << 20))
                     log = owned.enter_context((run / "worker.log").open("x"))
                     worker = subprocess.Popen(
                         [
@@ -284,7 +296,7 @@ def main():
                             "8-11",
                             sys.executable,
                             "-Bu",
-                            HERE / "native_worker.py",
+                            HERE / ("native_handoff_worker.py" if a.stage == "prototype" else "native_worker.py"),
                             a.arm,
                             run,
                             str(budget or total),

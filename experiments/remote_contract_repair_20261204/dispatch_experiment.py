@@ -19,6 +19,7 @@ from djinn.wire.transport.protocol import MessageType
 
 PROTOCOL = None
 NATIVE_EPOCH = None
+USE_OFFER_DEADLINES = False
 CHOICES = DATA['choice_ids']
 
 
@@ -27,6 +28,8 @@ class Reader:
         self.arm, self.sid, self.doc, self.question = arm, sid, doc, question
         self.client = None
         self.opened = False
+        self.deadline_ms = None
+        self.deadline_at = None
 
     async def prepare(self):
         if self.arm == 'djinn':
@@ -38,14 +41,16 @@ class Reader:
             if op == 'open':
                 result, metrics = await self.client.execute(
                     'llama3-8b', {'input_ids': torch.tensor([row['ids']])},
-                    phase='prefill', options={'logits_reduction': 'last_token'}, version_only=True)
+                    phase='prefill', options={'logits_reduction': 'last_token'}, version_only=True,
+                    deadline_ms=self.deadline_ms)
                 assert result is None and metrics['model_step_receipt'] == 'version_only'
                 assert self.client.version == 1 and metrics['model_step']['version'] == 1
                 answer = {'version': 1, 'worker_epoch': metrics['model_step']['worker_epoch'],
                           'hit': bool(metrics.get('public_prefix_hit'))}
             elif op == 'answer':
                 token, metrics = await self.client.read_choice(
-                    'llama3-8b', 1, row['questions'][self.question]['suffix'], CHOICES)
+                    'llama3-8b', 1, row['questions'][self.question]['suffix'], CHOICES,
+                    deadline_ms=self.deadline_ms)
                 assert metrics['kv_read'] == {'worker_epoch': self.client.worker_epoch, 'version': 1}
                 answer = {'version': 1, 'worker_epoch': metrics['kv_read']['worker_epoch'],
                           'token': token, 'letter': 'ABCD'[CHOICES.index(token)]}
@@ -64,11 +69,14 @@ class Reader:
             }
             answer['client_send'] = self.client.coordinator.last_send
             answer['wire_bytes'] = self.client.coordinator.response_bytes
+            answer['handoff_granted'] = bool(trace.get('handoff_granted'))
+            answer['memory_peak_mb'] = metrics.get('memory_peak_mb')
             return answer
 
         if op == 'open':
             packet = {'op': op, 'sid': self.sid, 'doc': self.doc, 'q': self.question,
-                      'ids': row['ids'], 'worker_epoch': NATIVE_EPOCH}
+                      'ids': row['ids'], 'worker_epoch': NATIVE_EPOCH,
+                      **({'deadline_ms': self.deadline_ms} if self.deadline_ms is not None else {})}
             sent = time.monotonic()
             result = await asyncio.to_thread(call, packet)
             assert result['version'] == 1 and result['model_step_receipt'] == 'version_only'
@@ -78,7 +86,8 @@ class Reader:
             packet = {'op': op, 'sid': self.sid, 'doc': self.doc, 'q': self.question,
                       'suffix': row['questions'][self.question]['suffix'], 'binary': True,
                       'compact': True, 'commit': False, 'worker_epoch': NATIVE_EPOCH,
-                      'expected_version': 1}
+                      'expected_version': 1,
+                      **({'deadline_ms': self.deadline_ms} if self.deadline_ms is not None else {})}
             sent = time.monotonic()
             output, metrics, size = await asyncio.to_thread(call_answer, packet)
             token = int(output.item())
@@ -86,6 +95,8 @@ class Reader:
             assert metrics['worker_epoch'] == NATIVE_EPOCH
             return dict(version=1, worker_epoch=metrics['worker_epoch'], token=token,
                         letter='ABCD'[CHOICES.index(token)],
+                        handoff_granted=bool(metrics.get('handoff_granted')),
+                        memory_peak_mb=metrics.get('memory_peak_mb'),
                         worker_timing=metrics.get('worker_timing'), client_send=sent, wire_bytes=size)
         result = await asyncio.to_thread(call, {'op': 'close', 'sid': self.sid})
         return {'closed': True, 'remaining': result['remaining']}
@@ -111,6 +122,8 @@ class Dispatch:
         reader, op, queued, future = item
         sent = time.monotonic()
         try:
+            if USE_OFFER_DEADLINES and getattr(reader, 'deadline_at', None) is not None and op != 'close':
+                reader.deadline_ms = max(1, int(1000 * (reader.deadline_at - sent)))
             result = await reader.request(op)
             if op == 'open':
                 reader.opened = True
@@ -168,6 +181,7 @@ async def episode(arm, entry, concurrent):
             for op in ('open', 'answer'):
                 intended = base + row[op]
                 await due(intended)
+                reader.deadline_at = intended + PROTOCOL['deadline'][op]
                 result, sent, queued = await dispatch.submit(reader, op)
                 received = time.monotonic()
                 if op == 'answer':

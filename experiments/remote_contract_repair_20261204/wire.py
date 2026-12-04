@@ -137,6 +137,10 @@ if __name__ == "__main__":
         from dispatch_experiment import main
 
         asyncio.run(main(sys.argv[1:]))
+    elif sys.argv[1] in ("calibration", "prototype"):
+        from prototype_experiment import main
+
+        asyncio.run(main(sys.argv[1:]))
     elif sys.argv[1] in ("factorial", "qualification", "power-dev"):
         from answer_experiment import main
 

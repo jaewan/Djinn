@@ -16,6 +16,8 @@ group only when needed; and gathers requested choice scores on the producing
 GPU stream. Committed opens also negotiate a replayable version-only receipt.
 These changes are in the `work/remote-contract-repair-20261204` worktree. The
 optional prototype is isolated on `work/exact-prefill-handoff-20261204`.
+The later `asplos-resubmission` integration includes both while keeping the
+prototype opt-in; the recorded measurements still refer to those worktrees.
 
 With CUDA hidden, the runtime contract roster passed **1,693 tests**, with 44
 skipped. The matched-dispatch controls passed 5 tests. The prototype's full

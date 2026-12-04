@@ -42,7 +42,7 @@ class _PrivateHead(torch.nn.Module):
         return self.head(hidden)
 
 
-def private_forward(model, checkpoint):
+def private_forward(model, checkpoint, *, group=GROUP):
     """Borrow weights; isolate the layer callbacks and last-position head hook."""
     def replace(parent, **children):
         new = copy.copy(parent)
@@ -50,7 +50,7 @@ def private_forward(model, checkpoint):
         return new
     layers = model.model.layers
     groups = torch.nn.ModuleList(
-        _AfterGroup(layer, i, checkpoint) if i % GROUP == 0 and i < len(layers) else layer
+        _AfterGroup(layer, i, checkpoint) if i % group == 0 and i < len(layers) else layer
         for i, layer in enumerate(layers, 1))
     return replace(model, model=replace(model.model, layers=groups), lm_head=_PrivateHead(model.lm_head))
 
@@ -81,25 +81,29 @@ def is_reader():
 
 
 class Window:
-    def __init__(self, session, model, device, path, *, owner_baseline=None):
+    def __init__(self, session, model, device, path, *, owner_baseline=None, owner_deadline=None):
         self.session, self.model, self.device, self.path = session, model, device, path
         self.loop = asyncio.get_running_loop()
         self.owner = asyncio.current_task()
         self.pending = None
         self.owner_baseline = owner_baseline
+        self.owner_deadline = owner_deadline
         self.peak_before_loan = None
         self.reset_after_loan = False
         self.owner_peak_bytes = None
         self.requested = threading.Event()
         self.finished_loan = threading.Event()
         self.used = False
-        self.record = dict(owner=session, start=time.monotonic(), group_layers=GROUP, attempts=[])
+        group = int(os.environ.get('DJINN_PREFILL_HANDOFF_GROUP', str(GROUP)))
+        if group not in (1, 2, 4):
+            raise ValueError('handoff interval must be one, two or four layers')
+        self.record = dict(owner=session, start=time.monotonic(), group_layers=group, attempts=[])
         # The overlay borrows the owning window; a bound method would create
         # a cycle retaining all model weights until a cyclic collection.
         owner = weakref.proxy(self)
         def checkpoint(index):
             owner.checkpoint(index)
-        self.forward = private_forward(model, checkpoint)
+        self.forward = private_forward(model, checkpoint, group=group)
 
     @contextmanager
     def open(self):
@@ -154,6 +158,7 @@ class Window:
             resume.set()
             return
         attempt, ready, fits, deadline, _ = pending
+        attempt['candidate_layer'] = index
         try:
             allowed = not ready.done() and time.monotonic() < deadline and fits(attempt)
         except Exception:
@@ -244,3 +249,17 @@ def read_workspace(pairs, donor_bytes):
     # Both backends require scratch for host H2D + combined K/V, the complete
     # donor row, and a fixed conservative allowance for short-suffix temporaries.
     return (256 << 20) + 2 * sum(t.nbytes for t in pairs[0]) + donor_bytes
+
+
+def owner_can_yield(window, deadline, attempt, reader_budget_seconds):
+    """Conservative remaining-work screen; the opener keeps its reservation."""
+    if not deadline:
+        return False
+    now = time.monotonic()
+    completed = attempt['candidate_layer']
+    layers = len(window.model.model.layers)
+    elapsed = now - window.record['start']
+    remaining = 2 * elapsed * max(0, layers - completed) / completed
+    attempt.update(owner_remaining_estimate_ms=1000 * remaining,
+                   owner_slack_ms=1000 * (deadline - now))
+    return now + remaining + reader_budget_seconds < deadline

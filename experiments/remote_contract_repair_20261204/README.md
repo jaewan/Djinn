@@ -59,10 +59,10 @@ ledger but is not used as the guard. An initial candidate transfer replay also
 missed its traffic gate; its trace motivated deferring group parking while the
 GPU guard is busy. Both attempts and their time remain in the evidence.
 
-The optional layer-handoff implementation and its native comparison live in
-the sibling worktree `runtime_exact_handoff_20261204`, on branch
-`work/exact-prefill-handoff-20261204`. They are isolated from the qualified
-runtime branch and are enabled only by the study launcher's prototype flags.
+The optional layer-handoff implementation and its native comparison are
+included here and enabled only by the study launcher's prototype flags. The
+separate `work/exact-prefill-handoff-20261204` branch preserves the original
+prototype source used for the recorded measurements.
 The interval is selected from measured shortest and longest suffixes and the
 longest resident prefix, not tuned on the replay outcomes. Tight-memory,
 cancellation, and failed-completion boundary controls are CPU simulations;

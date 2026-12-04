@@ -74,6 +74,52 @@ async def test_window_dispatches_an_already_offered_answer_first(dispatch_class)
         await dispatch.shutdown()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('enabled', [False, True])
+async def test_offer_deadlines_are_attached_only_for_handoff_replays(monkeypatch, dispatch_class, enabled):
+    import time
+    import dispatch_experiment as study
+
+    monkeypatch.setattr(study, 'USE_OFFER_DEADLINES', enabled)
+    class Reader:
+        opened = False
+        doc = 'resident'
+        deadline_at = time.monotonic() + 1
+        deadline_ms = None
+        async def request(self, _op):
+            return {}
+
+    reader = Reader()
+    dispatch = dispatch_class(True)
+    try:
+        await dispatch.submit(reader, 'answer')
+        if enabled:
+            assert 0 < reader.deadline_ms <= 1000
+        else:
+            assert reader.deadline_ms is None
+    finally:
+        await dispatch.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('deadline', [None, 179])
+async def test_native_wire_omits_an_unspecified_deadline(monkeypatch, dispatch_class, deadline):
+    import dispatch_experiment as study
+
+    packets = []
+    monkeypatch.setattr(study, 'NATIVE_EPOCH', 'epoch')
+    def call(packet):
+        packets.append(packet)
+        return {'version': 1, 'model_step_receipt': 'version_only', 'worker_epoch': 'epoch'}
+    monkeypatch.setattr(study, 'call', call)
+    reader = study.Reader('hf', 'reader', next(iter(study.DOC)), 0)
+    reader.deadline_ms = deadline
+    await reader.request('open')
+    assert ('deadline_ms' in packets[0]) == (deadline is not None)
+    if deadline is not None:
+        assert packets[0]['deadline_ms'] == deadline
+
+
 def test_native_open_replay_returns_same_receipt_without_reexecuting(monkeypatch):
     import torch
 
