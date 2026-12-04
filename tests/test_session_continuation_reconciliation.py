@@ -764,7 +764,7 @@ def test_the_recovery_path_marks_what_it_recorded_as_trusted():
         "a recovered history would be recorded as if it had been verified")
 
     import inspect
-    source = inspect.getsource(server_module.DjinnServer._execute_model_impl)
+    source = inspect.getsource(server_module.DjinnServer._execute_model_steps_inner)
     assert "history_trusted=bool(" in source, (
         "the trust flag no longer reaches update_kv")
 
@@ -785,7 +785,7 @@ def test_a_swapped_session_schedules_its_restore_for_any_continuation():
     """
     import inspect
 
-    source = inspect.getsource(server_module.DjinnServer._execute_model_impl)
+    source = inspect.getsource(server_module.DjinnServer._execute_model_steps_inner)
     branch = source[source.index("scheduling async restore") - 900:
                     source.index("scheduling async restore")]
     assert "decode_phases.union(prefill_phases)" in branch, (
