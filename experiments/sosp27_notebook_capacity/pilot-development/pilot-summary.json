@@ -1,0 +1,590 @@
+{
+  "status": "qualified",
+  "plan_sha256": "94a7f3b4428d93f739ea005879cf8b4eab26bb7b7e2062c6ca470763276efd87",
+  "chat_oracle_sha256": "565d3811ea6b98488d8014a550def79c5668bc310d38c32761873da3e5b974e3",
+  "required_runs": 12,
+  "completed_runs": 12,
+  "missing_runs": [],
+  "confirmation_released": false,
+  "blocks": [
+    {
+      "block": 1,
+      "seconds_by_arm": {
+        "retained": 226.19052816927433,
+        "release": 231.01584338396788,
+        "native": 172.14462104439735
+      }
+    },
+    {
+      "block": 2,
+      "seconds_by_arm": {
+        "retained": 227.63306199759245,
+        "release": 225.43384137004614,
+        "native": 167.7253504768014
+      }
+    },
+    {
+      "block": 3,
+      "seconds_by_arm": {
+        "retained": 231.4297935217619,
+        "release": 232.08104841411114,
+        "native": 167.96543481945992
+      }
+    },
+    {
+      "block": 4,
+      "seconds_by_arm": {
+        "retained": 227.9799785912037,
+        "release": 223.35517705231905,
+        "native": 168.0003052279353
+      }
+    }
+  ],
+  "arms": {
+    "1/retained": {
+      "run": "20261205T000136264516-trial-retained",
+      "seconds": 226.19052816927433,
+      "peak_gpu_allocated": 2215760896,
+      "peak_gpu_reserved": 2252341248,
+      "peak_worker_rss": 2514399232,
+      "peak_client_rss_sum": 28089434112,
+      "to_worker": 2225756,
+      "from_worker": 952866405,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.060621538,
+      "loads": {
+        "0.5": {
+          "offered": 31,
+          "completed": 31,
+          "peer_p95_seconds": 0.126393831,
+          "offered_per_gpu_hour": 1480.168080908523,
+          "completed_per_gpu_hour": 1480.168080908523
+        },
+        "1.0": {
+          "offered": 59,
+          "completed": 52,
+          "peer_p95_seconds": 0.117532648,
+          "offered_per_gpu_hour": 2817.0940894710598,
+          "completed_per_gpu_hour": 2482.862587330426
+        },
+        "1.25": {
+          "offered": 55,
+          "completed": 55,
+          "peer_p95_seconds": 0.10133333,
+          "offered_per_gpu_hour": 2626.1046596764118,
+          "completed_per_gpu_hour": 2626.1046596764118
+        }
+      }
+    },
+    "1/release": {
+      "run": "20261205T000522660775-trial-release",
+      "seconds": 231.01584338396788,
+      "peak_gpu_allocated": 2215191552,
+      "peak_gpu_reserved": 2248146944,
+      "peak_worker_rss": 2519179264,
+      "peak_client_rss_sum": 28086370304,
+      "to_worker": 2224293,
+      "from_worker": 966947297,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.060714799,
+      "loads": {
+        "0.5": {
+          "offered": 31,
+          "completed": 31,
+          "peer_p95_seconds": 0.12976189,
+          "offered_per_gpu_hour": 1449.2512508916286,
+          "completed_per_gpu_hour": 1449.2512508916286
+        },
+        "1.0": {
+          "offered": 59,
+          "completed": 59,
+          "peer_p95_seconds": 0.099805781,
+          "offered_per_gpu_hour": 2758.2523807292287,
+          "completed_per_gpu_hour": 2758.2523807292287
+        },
+        "1.25": {
+          "offered": 55,
+          "completed": 55,
+          "peer_p95_seconds": 0.107485887,
+          "offered_per_gpu_hour": 2571.252219323857,
+          "completed_per_gpu_hour": 2571.252219323857
+        }
+      }
+    },
+    "1/native": {
+      "run": "20261205T000913834941-trial-native",
+      "seconds": 172.14462104439735,
+      "peak_gpu_allocated": 2011726848,
+      "peak_gpu_reserved": 2065694720,
+      "peak_worker_rss": 1486299136,
+      "peak_client_rss_sum": 23336939520,
+      "to_worker": 201822,
+      "from_worker": 889860247,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": null,
+      "loads": {
+        "0.5": {
+          "offered": 31,
+          "completed": 31,
+          "peer_p95_seconds": 0.061301631,
+          "offered_per_gpu_hour": 1944.8763369356318,
+          "completed_per_gpu_hour": 1944.8763369356318
+        },
+        "1.0": {
+          "offered": 59,
+          "completed": 59,
+          "peer_p95_seconds": 0.052840447,
+          "offered_per_gpu_hour": 3701.538834812977,
+          "completed_per_gpu_hour": 3701.538834812977
+        },
+        "1.25": {
+          "offered": 55,
+          "completed": 55,
+          "peer_p95_seconds": 0.047515546,
+          "offered_per_gpu_hour": 3450.5870494019273,
+          "completed_per_gpu_hour": 3450.5870494019273
+        }
+      }
+    },
+    "2/retained": {
+      "run": "20261205T001206190415-trial-retained",
+      "seconds": 227.63306199759245,
+      "peak_gpu_allocated": 2215532032,
+      "peak_gpu_reserved": 2250244096,
+      "peak_worker_rss": 2520236032,
+      "peak_client_rss_sum": 27955023872,
+      "to_worker": 2161939,
+      "from_worker": 921466149,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.060970657,
+      "loads": {
+        "0.5": {
+          "offered": 34,
+          "completed": 33,
+          "peer_p95_seconds": 0.129418154,
+          "offered_per_gpu_hour": 1613.1224382681444,
+          "completed_per_gpu_hour": 1565.6776606720225
+        },
+        "1.0": {
+          "offered": 52,
+          "completed": 52,
+          "peer_p95_seconds": 0.083954092,
+          "offered_per_gpu_hour": 2467.1284349983384,
+          "completed_per_gpu_hour": 2467.1284349983384
+        },
+        "1.25": {
+          "offered": 51,
+          "completed": 51,
+          "peer_p95_seconds": 0.122875575,
+          "offered_per_gpu_hour": 2419.6836574022163,
+          "completed_per_gpu_hour": 2419.6836574022163
+        }
+      }
+    },
+    "2/release": {
+      "run": "20261205T001841916654-trial-release",
+      "seconds": 225.43384137004614,
+      "peak_gpu_allocated": 2215308800,
+      "peak_gpu_reserved": 2250244096,
+      "peak_worker_rss": 2511253504,
+      "peak_client_rss_sum": 27972255744,
+      "to_worker": 2148660,
+      "from_worker": 921466650,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.0599296,
+      "loads": {
+        "0.5": {
+          "offered": 34,
+          "completed": 33,
+          "peer_p95_seconds": 0.126016179,
+          "offered_per_gpu_hour": 1628.8592598537455,
+          "completed_per_gpu_hour": 1580.9516345639292
+        },
+        "1.0": {
+          "offered": 52,
+          "completed": 52,
+          "peer_p95_seconds": 0.095547598,
+          "offered_per_gpu_hour": 2491.196515070434,
+          "completed_per_gpu_hour": 2491.196515070434
+        },
+        "1.25": {
+          "offered": 51,
+          "completed": 48,
+          "peer_p95_seconds": 0.116560347,
+          "offered_per_gpu_hour": 2443.288889780618,
+          "completed_per_gpu_hour": 2299.56601391117
+        }
+      }
+    },
+    "2/native": {
+      "run": "20261205T001554008756-trial-native",
+      "seconds": 167.7253504768014,
+      "peak_gpu_allocated": 2011227136,
+      "peak_gpu_reserved": 2065694720,
+      "peak_worker_rss": 1498083328,
+      "peak_client_rss_sum": 23369613312,
+      "to_worker": 191192,
+      "from_worker": 844421924,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": null,
+      "loads": {
+        "0.5": {
+          "offered": 34,
+          "completed": 34,
+          "peer_p95_seconds": 0.070328272,
+          "offered_per_gpu_hour": 2189.29338323719,
+          "completed_per_gpu_hour": 2189.29338323719
+        },
+        "1.0": {
+          "offered": 52,
+          "completed": 52,
+          "peer_p95_seconds": 0.040763101,
+          "offered_per_gpu_hour": 3348.3310567157027,
+          "completed_per_gpu_hour": 3348.3310567157027
+        },
+        "1.25": {
+          "offered": 51,
+          "completed": 51,
+          "peer_p95_seconds": 0.046363984,
+          "offered_per_gpu_hour": 3283.9400748557855,
+          "completed_per_gpu_hour": 3283.9400748557855
+        }
+      }
+    },
+    "3/retained": {
+      "run": "20261205T002515678457-trial-retained",
+      "seconds": 231.4297935217619,
+      "peak_gpu_allocated": 2219711488,
+      "peak_gpu_reserved": 2258632704,
+      "peak_worker_rss": 2518745088,
+      "peak_client_rss_sum": 28100083712,
+      "to_worker": 2529603,
+      "from_worker": 998486643,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.058572954,
+      "loads": {
+        "0.5": {
+          "offered": 34,
+          "completed": 34,
+          "peer_p95_seconds": 0.129629602,
+          "offered_per_gpu_hour": 1586.6582880802307,
+          "completed_per_gpu_hour": 1586.6582880802307
+        },
+        "1.0": {
+          "offered": 66,
+          "completed": 63,
+          "peer_p95_seconds": 0.112063125,
+          "offered_per_gpu_hour": 3079.983735685154,
+          "completed_per_gpu_hour": 2939.9844749721924
+        },
+        "1.25": {
+          "offered": 83,
+          "completed": 38,
+          "peer_p95_seconds": 0.150651124,
+          "offered_per_gpu_hour": 3873.3128797252693,
+          "completed_per_gpu_hour": 1773.323969030846
+        }
+      }
+    },
+    "3/release": {
+      "run": "20261205T002907303311-trial-release",
+      "seconds": 232.08104841411114,
+      "peak_gpu_allocated": 2214499328,
+      "peak_gpu_reserved": 2256535552,
+      "peak_worker_rss": 2514604032,
+      "peak_client_rss_sum": 28111036416,
+      "to_worker": 2516248,
+      "from_worker": 1001301626,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.064021493,
+      "loads": {
+        "0.5": {
+          "offered": 34,
+          "completed": 34,
+          "peer_p95_seconds": 0.134405799,
+          "offered_per_gpu_hour": 1582.2058824242768,
+          "completed_per_gpu_hour": 1582.2058824242768
+        },
+        "1.0": {
+          "offered": 66,
+          "completed": 62,
+          "peer_p95_seconds": 0.104536351,
+          "offered_per_gpu_hour": 3071.3408305883017,
+          "completed_per_gpu_hour": 2885.1989620677987
+        },
+        "1.25": {
+          "offered": 83,
+          "completed": 38,
+          "peer_p95_seconds": 0.171465871,
+          "offered_per_gpu_hour": 3862.44377180044,
+          "completed_per_gpu_hour": 1768.3477509447798
+        }
+      }
+    },
+    "3/native": {
+      "run": "20261205T002227535699-trial-native",
+      "seconds": 167.96543481945992,
+      "peak_gpu_allocated": 2012304384,
+      "peak_gpu_reserved": 2065694720,
+      "peak_worker_rss": 1671061504,
+      "peak_client_rss_sum": 23526572032,
+      "to_worker": 251854,
+      "from_worker": 1121873824,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": null,
+      "loads": {
+        "0.5": {
+          "offered": 34,
+          "completed": 34,
+          "peer_p95_seconds": 0.067060587,
+          "offered_per_gpu_hour": 2186.1640783098633,
+          "completed_per_gpu_hour": 2186.1640783098633
+        },
+        "1.0": {
+          "offered": 66,
+          "completed": 66,
+          "peer_p95_seconds": 0.052418075,
+          "offered_per_gpu_hour": 4243.730269660323,
+          "completed_per_gpu_hour": 4243.730269660323
+        },
+        "1.25": {
+          "offered": 83,
+          "completed": 83,
+          "peer_p95_seconds": 0.060143108,
+          "offered_per_gpu_hour": 5336.812308815254,
+          "completed_per_gpu_hour": 5336.812308815254
+        }
+      }
+    },
+    "4/retained": {
+      "run": "20261205T003931228163-trial-retained",
+      "seconds": 227.9799785912037,
+      "peak_gpu_allocated": 2213190144,
+      "peak_gpu_reserved": 2254438400,
+      "peak_worker_rss": 2514870272,
+      "peak_client_rss_sum": 27985408000,
+      "to_worker": 2141043,
+      "from_worker": 912007669,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.064045585,
+      "loads": {
+        "0.5": {
+          "offered": 25,
+          "completed": 25,
+          "peer_p95_seconds": 0.122289635,
+          "offered_per_gpu_hour": 1184.3145247598404,
+          "completed_per_gpu_hour": 1184.3145247598404
+        },
+        "1.0": {
+          "offered": 46,
+          "completed": 46,
+          "peer_p95_seconds": 0.10471821,
+          "offered_per_gpu_hour": 2179.1387255581067,
+          "completed_per_gpu_hour": 2179.1387255581067
+        },
+        "1.25": {
+          "offered": 65,
+          "completed": 58,
+          "peer_p95_seconds": 0.122982617,
+          "offered_per_gpu_hour": 3079.2177643755854,
+          "completed_per_gpu_hour": 2747.6096974428297
+        }
+      }
+    },
+    "4/release": {
+      "run": "20261205T003547716891-trial-release",
+      "seconds": 223.35517705231905,
+      "peak_gpu_allocated": 2212657664,
+      "peak_gpu_reserved": 2250244096,
+      "peak_worker_rss": 2518908928,
+      "peak_client_rss_sum": 27971289088,
+      "to_worker": 2128265,
+      "from_worker": 914823402,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": 0.061625093,
+      "loads": {
+        "0.5": {
+          "offered": 25,
+          "completed": 25,
+          "peer_p95_seconds": 0.121470119,
+          "offered_per_gpu_hour": 1208.8369903185849,
+          "completed_per_gpu_hour": 1208.8369903185849
+        },
+        "1.0": {
+          "offered": 46,
+          "completed": 46,
+          "peer_p95_seconds": 0.104662331,
+          "offered_per_gpu_hour": 2224.260062186196,
+          "completed_per_gpu_hour": 2224.260062186196
+        },
+        "1.25": {
+          "offered": 65,
+          "completed": 65,
+          "peer_p95_seconds": 0.114144559,
+          "offered_per_gpu_hour": 3142.9761748283204,
+          "completed_per_gpu_hour": 3142.9761748283204
+        }
+      }
+    },
+    "4/native": {
+      "run": "20261205T003259535177-trial-native",
+      "seconds": 168.0003052279353,
+      "peak_gpu_allocated": 2011551744,
+      "peak_gpu_reserved": 2065694720,
+      "peak_worker_rss": 1523712000,
+      "peak_client_rss_sum": 23378849792,
+      "to_worker": 188478,
+      "from_worker": 837786645,
+      "incorrect_outputs": 0,
+      "frontend_unavailable": 0,
+      "resident_chat_p95_seconds": null,
+      "loads": {
+        "0.5": {
+          "offered": 25,
+          "completed": 25,
+          "peer_p95_seconds": 0.057740675,
+          "offered_per_gpu_hour": 1607.1399372380668,
+          "completed_per_gpu_hour": 1607.1399372380668
+        },
+        "1.0": {
+          "offered": 46,
+          "completed": 46,
+          "peer_p95_seconds": 0.052443586,
+          "offered_per_gpu_hour": 2957.1374845180426,
+          "completed_per_gpu_hour": 2957.1374845180426
+        },
+        "1.25": {
+          "offered": 65,
+          "completed": 65,
+          "peer_p95_seconds": 0.044409379,
+          "offered_per_gpu_hour": 4178.563836818973,
+          "completed_per_gpu_hour": 4178.563836818973
+        }
+      }
+    }
+  },
+  "qualification": {
+    "exact": true,
+    "closed": true,
+    "mechanism_and_frontend": true,
+    "memory": true,
+    "wire": true
+  },
+  "development_cost": {
+    "total_seconds": 3454.402726896107,
+    "paired_worker_seconds": 2500.9549840688705,
+    "shared_seconds": 953.4477428272367,
+    "budget_seconds": 7200,
+    "allocation": "one third of shared development cost per arm; one third of each arm total per load"
+  },
+  "fully_charged_load_rates": {
+    "retained": {
+      "0.5": {
+        "offered": 124,
+        "completed": 123,
+        "offered_per_gpu_hour": 1087.8524730927286,
+        "completed_per_gpu_hour": 1079.0794692774648
+      },
+      "1.0": {
+        "offered": 223,
+        "completed": 213,
+        "offered_per_gpu_hour": 1956.3798508038587,
+        "completed_per_gpu_hour": 1868.6498126512195
+      },
+      "1.25": {
+        "offered": 254,
+        "completed": 202,
+        "offered_per_gpu_hour": 2228.342969077041,
+        "completed_per_gpu_hour": 1772.1467706833162
+      }
+    },
+    "release": {
+      "0.5": {
+        "offered": 124,
+        "completed": 123,
+        "offered_per_gpu_hour": 1089.0444930003025,
+        "completed_per_gpu_hour": 1080.2618761212677
+      },
+      "1.0": {
+        "offered": 223,
+        "completed": 219,
+        "offered_per_gpu_hour": 1958.5235640247374,
+        "completed_per_gpu_hour": 1923.3930965085988
+      },
+      "1.25": {
+        "offered": 254,
+        "completed": 206,
+        "offered_per_gpu_hour": 2230.784687274813,
+        "completed_per_gpu_hour": 1809.2190770811476
+      }
+    },
+    "native": {
+      "0.5": {
+        "offered": 124,
+        "completed": 124,
+        "offered_per_gpu_hour": 1347.756059737774,
+        "completed_per_gpu_hour": 1347.756059737774
+      },
+      "1.0": {
+        "offered": 223,
+        "completed": 223,
+        "offered_per_gpu_hour": 2423.7871074316417,
+        "completed_per_gpu_hour": 2423.7871074316417
+      },
+      "1.25": {
+        "offered": 254,
+        "completed": 254,
+        "offered_per_gpu_hour": 2760.7261223660853,
+        "completed_per_gpu_hour": 2760.7261223660853
+      }
+    }
+  },
+  "confirmation_cost_projection": {
+    "fixed_seconds": 1200,
+    "seconds_per_block": 789.3453459441662,
+    "feasible_blocks": 25,
+    "estimated_seconds": 20933.633648604155
+  },
+  "confirmation_gate": {
+    "confirmation_released": false,
+    "checks": {
+      "exact_outputs": true,
+      "close_receipts": true,
+      "mechanism_traces": true,
+      "memory_samples": true,
+      "wire_bytes": true,
+      "resident_chat": true,
+      "paired_blocks": true,
+      "joint_power": false,
+      "budget": true
+    }
+  },
+  "pilot_estimates": {
+    "status": "estimated",
+    "blocks": 4,
+    "release_difference": -0.025873138161273762,
+    "native_difference": -0.0410246533127889,
+    "release_lower": -0.08519517205957886,
+    "native_lower": -0.08898305084745764,
+    "peer_p95_ratio": 1.026634626553198,
+    "peer_p95_ratio_upper": 1.1250291102877097,
+    "chat_p95_ratio": 0.9984639494565403,
+    "chat_p95_ratio_upper": 1.0392777013740166
+  },
+  "projection": {
+    "status": "stop",
+    "reason": "pilot retained-state difference is not above five points; power was not simulated",
+    "projected_joint_power": null
+  }
+}

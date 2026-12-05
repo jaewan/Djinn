@@ -45,12 +45,16 @@ deadline-meeting work can independent remote notebooks complete while retaining
 state across cells, and what does \sys cost relative to a hand-tuned remote
 service?  The published Patchscopes grids supply the scientific operations;
 the arrival schedule and 2\,s notebook-cell and 250\,ms peer deadlines are
-experimental choices, not measurements of human demand.  The planned main
+experimental choices, not measurements of human demand.  Our development
 comparison includes \sys with and without retained recipient intermediates
 and an optimized native service.  A same-build release control isolates the
 recipient-state mechanism, while native may choose its own equivalent reuse.
 Each offered workflow, including late or refused work, belongs in the
-denominator.  This comparison and its uncertainty are not yet measured.
+denominator.  In four matched worker blocks at the primary offered load, the
+retained, release, and native arms completed 213/223, 219/223, and 223/223
+offers.  The paired-block retained-minus-release estimate was $-2.59$
+percentage points.  It fell short of the prespecified development gate, and
+the separate confirmation study was not released.
 
 Our existing evidence motivates the question while constraining the claims.
 The original Llama tests used scripted clients, synthetic token identifiers,
@@ -75,7 +79,7 @@ completed 9/24; the proposed deadline-improvement claim did not pass.
 \item Implementations for different state and execution paths, including KV
   model steps and declared activation-patching grids (\S\ref{sec:design}).
 \item Same-host exactness and fault measurements, together with cross-host
-  notebook and document development evidence against capable native controls.
-  The primary open-loop capacity comparison remains future work
-  (\S\ref{sec:eval}).
+  notebook and document development evidence against capable native controls,
+  including the open-loop capacity pilot and its unsuccessful gate.  The old
+  evaluation sections still require revision (\S\ref{sec:eval}).
 \end{packeditemize}

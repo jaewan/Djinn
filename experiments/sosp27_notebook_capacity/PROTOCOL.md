@@ -1,6 +1,6 @@
 # Fixed-budget notebook capacity: development protocol
 
-Status: **development bring-up; the notebook pilot has not run.** The approved plan
+Status: **development pilot complete; confirmation remains closed.** The approved plan
 calls for development on December 12–18 and permits at most 7,200 A40 seconds,
 including the native solo-rate measurement, correctness controls, failed
 attempts, startup, drain and teardown. Confirmation has a separate 21,600-second
@@ -129,8 +129,8 @@ isolation); fewer than 80% projected power, an unmeasured guard, a degenerate
 zero-variation estimate, or a mechanism effect too small to establish a
 useful completed-work difference leaves confirmation closed. For the selected
 framework claim, a pilot point difference of at most five percentage points
-against release is insufficient to project meeting its strictly greater than
-five-point lower-bound criterion. Include
+against release triggers a stop without a power simulation; it does not by
+itself establish that power is zero. Include
 independent worker startup, qualification, controls, failures, and teardown in
 the cost model. Freeze commits, oracle hashes, scorer, fresh independently
 generated schedule seeds, unused peer inputs, exclusions, loads and block count

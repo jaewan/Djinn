@@ -226,9 +226,10 @@ def project_joint_power(blocks, future_blocks, claim, *, outer=500, inner=1000, 
     initial = paired_estimates(blocks, resamples=inner, seed=seed)
     if initial['status'] != 'estimated':
         return dict(status='indeterminate', reason=initial['reason'], projected_joint_power=None)
-    if initial['release_difference'] <= .05:
-        return dict(status='stop', reason='pilot retained-state difference is not above five points',
-                    projected_joint_power=0.0)
+    if claim == 'framework' and initial['release_difference'] <= .05:
+        return dict(status='stop',
+                    reason='pilot retained-state difference is not above five points; power was not simulated',
+                    projected_joint_power=None)
     rng = np.random.default_rng(seed + 1)
     passed = 0
     for trial in range(outer):

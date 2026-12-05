@@ -1,9 +1,9 @@
 # Author claim-to-evidence ledger
 
 This is a working draft, not a submission-ready paper. The manuscript's older
-sections still describe the same-host synthetic study and need a full rewrite
-after the prospective notebook study. The new capacity figure, confirmation
-intervals, artifact review, and submission decision do not yet exist.
+sections still describe the same-host synthetic study and need a full rewrite.
+The notebook pilot stopped at the development gate; a confirmation figure,
+confirmation intervals, artifact review, and final author decision do not exist.
 
 | Claim | Source | Comparator | Workload and hardware | Uncertainty and limit |
 | --- | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ intervals, artifact review, and submission decision do not yet exist.
 | In an independent-arrival development replay, all three document arms achieved only 1/12; projected useful-gain power was 0%. | [Remote-path report](../../workload_validation_20261203/remote_path_a40/REPORT.md) | Djinn controls and informed native. | Three development articles, 12 schedules, a401/a402 A40, 24 GiB. | Not the later handoff replay. Confirmation was not run; resident-chat p95 guard remained unresolved. |
 | The held-out close-flush document result was a null for the proposed deadline gain. | [Held-out report](../../restore_close_a40_20261202/report.md) | Djinn off/on and strong native. | 24 matched held-out pressure blocks, 19.5 GiB A40. | Djinn off/on 8/24 each, native 9/24; planned improvement and native-lead criteria failed. This is not the later notebook study. |
 | Group placement did not recover a joint deadline on tested document/video inputs; native met all 18 document schedules. | [Shared-state gate](../../workload_validation_20261203/shared_state_gate_a40/REPORT.md) | Djinn group/single placement and informed native. | Three development documents and six videos on A40. | Development screen; 12 document and 24 video holdouts remained sealed. Do not relabel the development null as a held-out result. |
-| A fixed-budget open-loop notebook capacity or noninferiority claim. | **Not yet measured.** | Must include same-build release and optimized native. | Published grids, fresh demand schedules and independent paired worker blocks, 4 GiB allocator cap. | Confirmation is gated on exactness, close and trace checks plus at least 80% projected power including the resident-chat peer guard and full time cost. An inconclusive interval stays inconclusive. |
+| In the primary-load open-loop notebook pilot, retained Djinn, the same-build release control, and native completed 213/223, 219/223, and 223/223 offers. | [Pilot report](../experiments/sosp27_notebook_capacity/REPORT.md); [analysis](../experiments/sosp27_notebook_capacity/pilot-development/pilot-summary.json); [receipt audit](../experiments/sosp27_notebook_capacity/pilot-development/independent-audit.json) | Same-build release and optimized remote PyTorch native. | Three published grids, four independently generated paired worker/schedule blocks, CPU-only a401 frontends and one a402 A40, 4 GiB allocator cap. | Retained minus release was −2.59 percentage points by equal block weighting; exploratory one-sided 95% lower bound −8.52 points. The pilot missed the mechanism gate; numerical power was not simulated, and confirmation remained closed. This is not a held-out capacity or noninferiority claim. |
 
 The repair branch is based on `02485ef6e87235ff29114d823935a4d76dbf421d`.
 Archives, prior sealed document/video sets, old manuscript, and original worktree

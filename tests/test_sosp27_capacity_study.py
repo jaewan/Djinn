@@ -106,3 +106,19 @@ def test_confirmation_fails_closed_when_chat_or_other_guards_are_missing():
     assert score.confirmation_gate(**args)['confirmation_released']
     args['projected_joint_power'] = math.nan
     assert not score.confirmation_gate(**args)['confirmation_released']
+
+
+def test_low_mechanism_effect_stops_framework_without_inventing_zero_power(monkeypatch):
+    estimate = dict(status='estimated', release_difference=0., native_lower=.1,
+                    release_lower=0., peer_p95_ratio_upper=1., chat_p95_ratio_upper=1.)
+    monkeypatch.setattr(score, 'paired_estimates', lambda *args, **kwargs: estimate)
+    blocks = [{'block': i} for i in range(4)]
+    stopped = score.project_joint_power(blocks, 4, 'framework', outer=100, inner=100)
+    assert stopped['status'] == 'stop'
+    assert stopped['projected_joint_power'] is None
+    assert 'not simulated' in stopped['reason']
+    # A separately preregistered performance-lead claim does not require
+    # attribution to retention and must not be stopped by the framework rule.
+    lead = score.project_joint_power(blocks, 4, 'performance_lead', outer=100, inner=100)
+    assert lead['status'] == 'estimated'
+    assert lead['projected_joint_power'] == 1.

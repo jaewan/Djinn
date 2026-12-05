@@ -75,6 +75,7 @@ def summarize(plan_path, results, chat_path):
                 raise ValueError(f'worker teardown or oracle identity failed: {folder}')
             audited = score.audit_arm(plan, obs, grid, peer, arm, require_rpc_counts=True)
             block['arms'][arm] = audited
+            guard_p95 = None
             exact_ok &= audited['incorrect_outputs'] == 0
             trace_ok &= audited['frontend_unavailable'] == 0
             close_ok &= all(row['close_ok'] or any(
@@ -85,6 +86,7 @@ def summarize(plan_path, results, chat_path):
                 guard = score.audit_resident_chat(obs, chat, grid)
                 block['resident_chat'][arm] = guard['latencies']
                 trace_ok &= guard['invalid'] == 0
+                guard_p95 = score._p95(guard['latencies'])
             samples, host_samples = metadata.get('samples'), obs.get('host_samples')
             resources_ok &= bool(samples and host_samples and metadata.get('release', {}).get('cuda_peak_allocated')
                                  and metadata['release']['cuda_peak_allocated'] <= 4 << 30)
@@ -103,7 +105,9 @@ def summarize(plan_path, results, chat_path):
                 to_worker=lines[-1]['to_worker'], from_worker=lines[-1]['from_worker'],
                 incorrect_outputs=audited['incorrect_outputs'],
                 frontend_unavailable=audited['frontend_unavailable'],
+                resident_chat_p95_seconds=guard_p95,
                 loads={str(load): dict(offered=len(rows), completed=sum(row['success'] for row in rows),
+                                      peer_p95_seconds=score._p95([row['peer_seconds'] for row in rows]),
                                       # Equal-duration load phases receive an equal share of the
                                       # worker's entire reservation, including guard and drain.
                                       offered_per_gpu_hour=len(rows) * 10800 / metadata['elapsed_s'],
@@ -114,6 +118,40 @@ def summarize(plan_path, results, chat_path):
         report['blocks'].append(dict(block=plan['block'], seconds_by_arm=costs))
     report['qualification'] = dict(exact=exact_ok, closed=close_ok, mechanism_and_frontend=trace_ok,
                                    memory=resources_ok, wire=wire_ok)
+    # Attribute every charged development acquisition, including witness,
+    # oracle, bring-up and failed starts, once across the nine arm/load cells.
+    # This equal split of shared costs is a retrospective pilot convention;
+    # the individual worker rates above include only that worker's reservation.
+    ledger_paths = (HERE / 'qualification-witness/gpu-time.jsonl', results / 'gpu-time.jsonl')
+    ledger = [json.loads(line) for path in ledger_paths for line in path.read_text().splitlines()]
+    starts = [row['run'] for row in ledger if row['event'] == 'start']
+    ends = [row for row in ledger if row['event'] == 'end']
+    if (len(starts) != len(set(starts)) or len(ends) != len(starts)
+            or set(starts) != {row['run'] for row in ends}
+            or any(row.get('owners') or not 0 < row['seconds'] <= 7200 for row in ends)):
+        raise ValueError('development ledger is incomplete, duplicated, or has a live GPU owner')
+    total_seconds = sum(row['seconds'] for row in ends)
+    worker_seconds = sum(all_costs)
+    shared_seconds = total_seconds - worker_seconds
+    if shared_seconds < -1e-6 or total_seconds > 7200:
+        raise ValueError('pilot costs exceed the charged development ledger or its budget')
+    report['development_cost'] = dict(total_seconds=total_seconds, paired_worker_seconds=worker_seconds,
+                                      shared_seconds=shared_seconds, budget_seconds=7200,
+                                      allocation='one third of shared development cost per arm; '
+                                                 'one third of each arm total per load')
+    report['fully_charged_load_rates'] = {}
+    for arm in score.ARMS:
+        arm_runs = [value for key, value in report['arms'].items() if key.endswith('/' + arm)]
+        arm_seconds = sum(value['seconds'] for value in arm_runs) + shared_seconds / len(score.ARMS)
+        report['fully_charged_load_rates'][arm] = {
+            str(load): dict(
+                offered=sum(value['loads'][str(load)]['offered'] for value in arm_runs),
+                completed=sum(value['loads'][str(load)]['completed'] for value in arm_runs),
+                offered_per_gpu_hour=sum(value['loads'][str(load)]['offered'] for value in arm_runs)
+                                     * 10800 / arm_seconds,
+                completed_per_gpu_hour=sum(value['loads'][str(load)]['completed'] for value in arm_runs)
+                                       * 10800 / arm_seconds)
+            for load in plans[0]['loads']}
     # Reserve 20 minutes for confirmation qualification and controls, then
     # budget a 25% premium on the slowest observed paired block for variation,
     # startup, failures, drain, and teardown.
@@ -130,6 +168,8 @@ def summarize(plan_path, results, chat_path):
         resident_chat=trace_ok, paired_blocks=len(blocks), projected_joint_power=None,
         estimated_confirmation_seconds=estimated_seconds if future >= 4 else None)
     if report['status'] == 'qualified' and len(blocks) >= 4 and future >= 4:
+        # These are exploratory development intervals, not confirmation results.
+        report['pilot_estimates'] = score.paired_estimates(blocks)
         # Choose the framework claim in advance; the performance-lead claim is
         # separately available if it is preregistered in a later protocol.
         projection = score.project_joint_power(blocks, future, 'framework')
