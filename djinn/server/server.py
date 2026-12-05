@@ -4391,6 +4391,14 @@ class DjinnServer:
 
     async def _handle_execute_state_program(self, request: Dict) -> Dict:
         """Execute a bounded declarative DAG and atomically publish its outputs."""
+        # An experimental worker may explicitly install a registered-transition
+        # dispatcher.  The ordinary worker has no such route; never interpret a
+        # remote request as permission to install one.  This opt-in hook keeps the
+        # framed worker dispatch and its admission path available to experiments
+        # without changing the existing state-program implementation or profile.
+        dispatcher = getattr(self, "_experimental_registered_dispatch", None)
+        if dispatcher is not None and request.get("_experimental_registered_transition") is True:
+            return await dispatcher(request)
         if request_lifetime_v1_enabled():
             # Refused before any epoch or state mutation. This handler can
             # reach _accept_request_epoch, which creates, advances and

@@ -1,0 +1,211 @@
+{
+  "protocol_version": 1,
+  "name": "sam2_edit_recovery",
+  "baseline": {
+    "base_commit": "fd4c054e04027d09ed796660d0a6993263299002",
+    "probe": "workload_validation_20261203/sam2_edit_retry/cpu_probe.py",
+    "probe_byte_compare": "OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python -B cpu_probe.py | cmp - cpu_results.json",
+    "probe_byte_compare_exit_code": 0,
+    "frozen_pixel_differences": {
+      "omit": {
+        "preview": 9239,
+        "frame_1": 9010
+      },
+      "duplicate": {
+        "preview": 345,
+        "frame_1": 120
+      },
+      "saved_reply": {
+        "preview": 0,
+        "frame_1": 0
+      }
+    }
+  },
+  "assets": {
+    "sam2_revision": "2b90b9f5ceec907a1c18123530e92e794ad901a4",
+    "checkpoint_sha256": "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69",
+    "sav_mp4_sha256": "1f2083abd4f7af38e85de2a91b7859f0cf8695e21128a08f9af5abbdf43e5bd0",
+    "sav_manual_sha256": "c6b58b42e41b3c346bf1e6ea2b4ec03650e814ae447a8881e73b021e204c485e",
+    "manual_masklet_id": 1,
+    "manual_masklet_frame": 0,
+    "bob_point_xy": [
+      176,
+      504
+    ],
+    "point_in_manual_masklet": true,
+    "bob_decoder": {
+      "opencv": "4.12.0",
+      "backend": "FFMPEG"
+    },
+    "alice_frames": [
+      {
+        "width": 960,
+        "height": 540,
+        "rgb_sha256": "ae16ee1ebffeede6b9293a542f34cd747bb736845f7b957abd132a2623f03785",
+        "file_sha256": "376b034cca151817aeee7b27b581baa4aec9c9aef3807223d2deeb8dcc8d3032",
+        "format": "JPEG"
+      },
+      {
+        "width": 960,
+        "height": 540,
+        "rgb_sha256": "5d087f87dae6107d2f6b2a86b316bc3acfd1350d8505f1d32cfcbeeb3d13a234",
+        "file_sha256": "71d4ecceceeb0e53cb9d1c0332c89123946cf71cbd807e4fc6afacc244055b47",
+        "format": "JPEG"
+      }
+    ],
+    "bob_frames": [
+      {
+        "width": 480,
+        "height": 848,
+        "rgb_sha256": "707b97efe7411392c03fa52f7aa980aa72b1e5a72f26da68577e1a30d509a9fb",
+        "file_sha256": "0aa193992dacf3fd3e19511f117179fc12bdb65f65cd52f0602a424b4ad3b99f",
+        "format": "PNG"
+      },
+      {
+        "width": 480,
+        "height": 848,
+        "rgb_sha256": "b75bdc030e33ea996c123db0ada2364db991afecae8f5eb26f94096aa9340a24",
+        "file_sha256": "847cb49b23d026b2668aef80adec607d843c7a1237047faee0dc08ffbe7c94d9",
+        "format": "PNG"
+      }
+    ],
+    "bob_source_frames_rgb_sha256": [
+      "707b97efe7411392c03fa52f7aa980aa72b1e5a72f26da68577e1a30d509a9fb",
+      "b75bdc030e33ea996c123db0ada2364db991afecae8f5eb26f94096aa9340a24"
+    ]
+  },
+  "config": "configs/sam2.1/sam2.1_hiera_t.yaml",
+  "model": "SAM 2.1 Hiera Tiny",
+  "backend": {
+    "cpu": {
+      "device": "cpu",
+      "dtype": "float32",
+      "autocast": false,
+      "torch_threads": 2,
+      "torch_interop_threads": 1,
+      "seed": 0
+    },
+    "gpu_smoke": "use device-specific isolated oracle; record GPU placement, Bob execution and allocation"
+  },
+  "users": {
+    "alice": {
+      "frames": "alice/00000.jpg, alice/00001.jpg from original bedroom frames",
+      "initial": {
+        "frame": 0,
+        "object_id": 2,
+        "points": [
+          [
+            200,
+            300
+          ]
+        ],
+        "labels": [
+          1
+        ],
+        "clear_old_points": true
+      },
+      "correction": {
+        "frame": 0,
+        "object_id": 2,
+        "points": [
+          [
+            200,
+            300
+          ],
+          [
+            275,
+            175
+          ]
+        ],
+        "labels": [
+          1,
+          0
+        ],
+        "clear_old_points": true
+      },
+      "source": "Meta notebook/probe example: negative click correcting child to shirt"
+    },
+    "bob": {
+      "frames": "bob/00000.jpg, bob/00001.jpg lossless PNG bytes (PIL sniffs content) from SAV MP4 RGB frames 0,1",
+      "initial": {
+        "frame": 0,
+        "object_id": 1,
+        "points": [
+          [
+            176,
+            504
+          ]
+        ],
+        "labels": [
+          1
+        ],
+        "clear_old_points": true
+      },
+      "source": "constructed point lies in public SAV manual masklet 1"
+    }
+  },
+  "shared_contract": {
+    "transport": "actual uint8 mask bytes over localhost loopback, object and frame identity, committed revision; no logits transported",
+    "operations": [
+      "open",
+      "edit",
+      "track",
+      "observe",
+      "close"
+    ],
+    "mutable_request_binding": [
+      "worker_incarnation",
+      "session_epoch",
+      "attempt",
+      "base_revision",
+      "payload_sha256"
+    ],
+    "canonical_payload": "UTF-8 JSON with sorted keys, no insignificant whitespace, no non-finite floats",
+    "payload_digest": "SHA-256 of canonical payload bytes",
+    "edit_payload_fields": [
+      "frame",
+      "object_id",
+      "points",
+      "labels",
+      "clear_old_points"
+    ],
+    "track_payload": {
+      "start_frame": 0
+    },
+    "revisions": "each successful state-mutating edit or tracking commit increments revision once",
+    "attempt_replay": "same attempt and payload recovers original mask and revision without decoder invocation",
+    "payload_conflict": "same attempt and different payload yields typed conflict",
+    "new_intent": "identical edit payload under fresh attempt at current revision is a new deliberate edit",
+    "observability": "compare displayed uint8(logit > 0) masks and independent full-resolution logit hashes for preview and each tracked frame",
+    "reference": "separate direct pinned upstream model per user episode; never delivered to worker",
+    "fault_injection": "event barriers immediately after prompt dictionary mutation, after candidate logits exist before publication, after commit before delivery, and stale owner revocation",
+    "reply_budget": {
+      "default_bytes_per_session": 33554432,
+      "open_override_field": "reply_budget",
+      "edit_reservation_bytes": "4*ceil(H*W/3)+4096",
+      "track_reservation_bytes": "frame_count*4*ceil(H*W/3)+4096",
+      "lifetime": "retained through close; replay costs zero; refuse prior to predictor execution if insufficient",
+      "test": "Alice override 1000000 bytes; initial accepted, correction refused"
+    },
+    "repeats": "two fresh worker processes per arm",
+    "baseline_placement": "same predictor, placement policy and budget for native and Djinn",
+    "owner_revocation": "out-of-band harness control while staged; epoch advances 1 to 2; new epoch observes unchanged state and can submit a fresh attempt",
+    "open_and_close": "public open and close also receive incarnation, epoch, attempt, base revision, payload, payload digest; observe/revoke are harness read-only/control operations",
+    "worker_incarnation": "one UUID per fresh worker process"
+  },
+  "frozen_cases": [
+    "lost reply after publication, Bob edit and track, fresh Alice replay, Alice track",
+    "abort after prompt mutation; old revision and observable masks; fresh attempt accepted once",
+    "abort after candidate logits before publication; old revision and observable masks; fresh attempt accepted once",
+    "simultaneous duplicate attempt: one decoder and one commit; altered payload same attempt conflicts",
+    "identical edit payload with fresh identity at latest revision is deliberate second edit",
+    "revoke stale owner before publication and inspect new owner state",
+    "reply budget exhaustion: record started/committed/delivered; committed answer unrecoverable earns zero credit"
+  ],
+  "oracle_episodes": {
+    "alice_initial_only": "open, initial edit, capture preview and track frames 0 and 1",
+    "alice_single": "open, initial edit, correction once, capture preview and track frames 0 and 1",
+    "alice_double": "open, initial edit, correction twice, capture preview and track frames 0 and 1",
+    "bob_single": "open, positive edit, capture preview and track frames 0 and 1"
+  }
+}

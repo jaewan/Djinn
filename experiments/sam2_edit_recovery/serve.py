@@ -1,0 +1,143 @@
+"""Run one comparison arm in a fresh worker process on localhost.
+
+The tiny JSON-over-TCP adapter is identical for both arms. It is a test
+transport, not a claim about Djinn's deployed wire protocol.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import socketserver
+import sys
+import traceback
+import uuid
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+WORKSPACE = REPO.parent
+ASSETS = WORKSPACE / "Djinn_v4_integrated_data_plane/artifacts/asplos/sam2_assets"
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(HERE))
+
+from harness_support import Hooks  # noqa: E402
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            line = self.rfile.readline(8 * 1024 * 1024)
+            if not line or not line.endswith(b"\n"):
+                raise ValueError("request exceeds frame limit or is incomplete")
+            request = json.loads(line)
+            hooks = self.server.hooks
+            if request.get("op") == "__hook__":
+                action = request["action"]
+                key = (request["session_id"], request["attempt"], request["stage"])
+                if action == "arm":
+                    hooks.arm(*key, request["fault_action"])
+                    response = {"status": "ok"}
+                elif action == "wait":
+                    response = {"status": "ok", "reached": hooks.wait_reached(*key, request.get("timeout", 30))}
+                elif action == "release":
+                    hooks.release(*key)
+                    response = {"status": "ok"}
+                else:
+                    raise ValueError("unknown hook action")
+            else:
+                hooks.event("rpc_received", {"session_id": request.get("session_id"),
+                                              "attempt": request.get("attempt"),
+                                              "op": request.get("op"),
+                                              "offer_id": request.get("offer_id")})
+                gpu_measure = (self.server.device.startswith("cuda") and
+                               request.get("session_id") == "lost-bob" and
+                               request.get("op") in {"open", "edit", "track"})
+                if gpu_measure:
+                    import torch
+                    torch.cuda.synchronize(self.server.device)
+                    before = torch.cuda.memory_allocated(self.server.device)
+                    torch.cuda.reset_peak_memory_stats(self.server.device)
+                try:
+                    response = self.server.worker.handle(request)
+                finally:
+                    if gpu_measure:
+                        torch.cuda.synchronize(self.server.device)
+                        hooks.event("bob_gpu_allocation", {
+                            "session_id": request.get("session_id"), "attempt": request.get("attempt"),
+                            "op": request.get("op"), "allocated_before_bytes": before,
+                            "allocated_after_bytes": torch.cuda.memory_allocated(self.server.device),
+                            "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.server.device),
+                            "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.server.device)})
+                if request.get("drop_reply") and response.get("status") == "ok":
+                    hooks.event("transport_drop_after_commit", {
+                        "session_id": request.get("session_id"), "attempt": request.get("attempt"),
+                        "op": request.get("op"), "revision": response.get("revision")})
+                    return
+            self.wfile.write(json.dumps(response, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+        except Exception as exc:
+            self.server.hooks.event("harness_exception", {"error": repr(exc), "traceback": traceback.format_exc()})
+            try:
+                self.wfile.write(json.dumps({"status": "error", "code": "harness_error", "message": str(exc)}).encode() + b"\n")
+            except OSError:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arm", required=True, choices=["native", "djinn"])
+    parser.add_argument("--inputs", required=True, type=Path)
+    parser.add_argument("--events", required=True, type=Path)
+    parser.add_argument("--ready", required=True, type=Path)
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--assets", default=ASSETS, type=Path)
+    parser.add_argument("--offload-video-to-cpu", action="store_true")
+    parser.add_argument("--offload-state-to-cpu", action="store_true")
+    args = parser.parse_args()
+    if args.device == "cpu":
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ.setdefault("DJINN_IMPORT_MODE", "managed")
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    sys.path.insert(0, str(args.assets / "sam2"))
+    import torch
+    from sam2.build_sam import build_sam2_video_predictor
+
+    torch.set_num_threads(2)
+    torch.set_num_interop_threads(1)
+    torch.manual_seed(0)
+    if args.device.startswith("cuda"):
+        torch.cuda.manual_seed_all(0)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    predictor = build_sam2_video_predictor(
+        "configs/sam2.1/sam2.1_hiera_t.yaml",
+        str(args.assets / "checkpoints/sam2.1_hiera_tiny.pt"), device=args.device)
+    hooks = Hooks(args.events)
+    hooks.instrument(predictor)
+    if args.arm == "native":
+        from native_worker import NativeWorker as Worker
+    else:
+        from djinn_worker import DjinnWorker as Worker
+    incarnation = str(uuid.uuid4())
+    worker = Worker(predictor, {u: str(args.inputs / u) for u in ("alice", "bob")},
+                    incarnation=incarnation, reply_budget=32 * 1024 * 1024,
+                    hooks=hooks, device=args.device,
+                    offload_video_to_cpu=args.offload_video_to_cpu,
+                    offload_state_to_cpu=args.offload_state_to_cpu)
+    with Server(("127.0.0.1", 0), Handler) as server:
+        server.hooks, server.worker, server.device = hooks, worker, args.device
+        args.ready.write_text(json.dumps({"port": server.server_address[1],
+                                          "worker_incarnation": incarnation,
+                                          "pid": os.getpid(), "device": args.device,
+                                          "placement": {"offload_video_to_cpu": args.offload_video_to_cpu,
+                                                        "offload_state_to_cpu": args.offload_state_to_cpu}}) + "\n")
+        server.serve_forever(poll_interval=0.2)
+
+
+if __name__ == "__main__":
+    main()

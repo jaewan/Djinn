@@ -1,0 +1,11 @@
+{
+  "device": "cpu",
+  "repeat": 2,
+  "placement_flags": [],
+  "baseline_byte_identical": true,
+  "protocol_sha256": "036e41c5ab0fce883ced616dc1a2bdf09ff5f915a5843dcd29864d6d3cfbcfb7",
+  "oracle_sha256": "a0ecfc860dce17d7dedfd516736537bb4ecf7b94c3a1ac397829cd5356e60edb",
+  "comparison_exit_code": 0,
+  "audit_exit_code": 0,
+  "evidence_directory": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam2_edit_recovery_20261205/experiments/sam2_edit_recovery/results/final_cpu"
+}

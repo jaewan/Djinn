@@ -1,0 +1,256 @@
+{
+  "description": "Direct pinned upstream same-backend oracle, independent of serving arms",
+  "protocol_sha256": "036e41c5ab0fce883ced616dc1a2bdf09ff5f915a5843dcd29864d6d3cfbcfb7",
+  "sam2_revision": "2b90b9f5ceec907a1c18123530e92e794ad901a4",
+  "torch": "2.8.0",
+  "device": "cpu",
+  "autocast": false,
+  "seed": 0,
+  "references": {
+    "alice_initial_only": {
+      "edit_1_preview": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 17435,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "7a0825fdb49d658657fb91b9a19a29699c79a6e230098f9675a0a3f1bb8c02db",
+        "logit_sha256": "8267f5f2f927c16101c01ba9e8e54c0ffca7e08917468b6ce0e0c087bab3e613"
+      },
+      "tracked_frame_0": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 17435,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "7a0825fdb49d658657fb91b9a19a29699c79a6e230098f9675a0a3f1bb8c02db",
+        "logit_sha256": "8267f5f2f927c16101c01ba9e8e54c0ffca7e08917468b6ce0e0c087bab3e613"
+      },
+      "tracked_frame_1": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 17674,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "2e6dcf04c8de8576531283a722dcdff8ea1618a719cde4caec87b4e2169ccc33",
+        "logit_sha256": "85133aba3361305cc72dede22fadc08419243f2f0a77f352d98ece6ce6251143"
+      }
+    },
+    "alice_single": {
+      "edit_1_preview": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 17435,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "7a0825fdb49d658657fb91b9a19a29699c79a6e230098f9675a0a3f1bb8c02db",
+        "logit_sha256": "8267f5f2f927c16101c01ba9e8e54c0ffca7e08917468b6ce0e0c087bab3e613"
+      },
+      "edit_2_preview": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 8222,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+        "logit_sha256": "5a19d377fdae9419dd493341dbe093825146188a213044d504e9745c0fae6377"
+      },
+      "tracked_frame_0": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 8222,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+        "logit_sha256": "5a19d377fdae9419dd493341dbe093825146188a213044d504e9745c0fae6377"
+      },
+      "tracked_frame_1": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 8670,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "fde66f83075b1c3bfd7b8334d0cc5fc35fdd87b0ed9a54ba5aea15b7fb1a1e3a",
+        "logit_sha256": "0608f9e2ab1235b52c69cb1c0568ce4c6bd4e483359903d2b1fd6a86b94d4bdd"
+      }
+    },
+    "alice_double": {
+      "edit_1_preview": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 17435,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "7a0825fdb49d658657fb91b9a19a29699c79a6e230098f9675a0a3f1bb8c02db",
+        "logit_sha256": "8267f5f2f927c16101c01ba9e8e54c0ffca7e08917468b6ce0e0c087bab3e613"
+      },
+      "edit_2_preview": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 8222,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+        "logit_sha256": "5a19d377fdae9419dd493341dbe093825146188a213044d504e9745c0fae6377"
+      },
+      "edit_3_preview": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 8513,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "1555a626349e04683a5c148fa9dfca707d89833f5cd41421fdea5835bfcde15c",
+        "logit_sha256": "b8dd7f3c7e0ab8625481976e04e9839e437790731791bac90d473cb9b33108b1"
+      },
+      "tracked_frame_0": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 8513,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "1555a626349e04683a5c148fa9dfca707d89833f5cd41421fdea5835bfcde15c",
+        "logit_sha256": "b8dd7f3c7e0ab8625481976e04e9839e437790731791bac90d473cb9b33108b1"
+      },
+      "tracked_frame_1": {
+        "shape": [
+          540,
+          960
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 8788,
+        "mask_bytes": 518400,
+        "logit_bytes": 2073600,
+        "mask_sha256": "821fac863aaacf70ac3f7cd3ca6053f1117e280c69975519bd83ad3a00c087f7",
+        "logit_sha256": "2697f1a1cca5902d7a404053a0c3da9fe11269854d8606b108998e67f205eb37"
+      }
+    },
+    "bob_single": {
+      "edit_1_preview": {
+        "shape": [
+          848,
+          480
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 53788,
+        "mask_bytes": 407040,
+        "logit_bytes": 1628160,
+        "mask_sha256": "1c91eb282d9d2ff94bb92d39d13efbf0b11fcf28d6bc50e5c2ae8aaa5742135b",
+        "logit_sha256": "dc35a0312217273a171520a92f896bd171b32ead3ec1acad42439f099370961c"
+      },
+      "tracked_frame_0": {
+        "shape": [
+          848,
+          480
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 53788,
+        "mask_bytes": 407040,
+        "logit_bytes": 1628160,
+        "mask_sha256": "1c91eb282d9d2ff94bb92d39d13efbf0b11fcf28d6bc50e5c2ae8aaa5742135b",
+        "logit_sha256": "dc35a0312217273a171520a92f896bd171b32ead3ec1acad42439f099370961c"
+      },
+      "tracked_frame_1": {
+        "shape": [
+          848,
+          480
+        ],
+        "logit_dtype": "float32",
+        "mask_dtype": "uint8",
+        "foreground_pixels": 50716,
+        "mask_bytes": 407040,
+        "logit_bytes": 1628160,
+        "mask_sha256": "609a08b7c1c31594c8a9a1d091e47feb9b905730e4fbdd3f2727128dffaa77f7",
+        "logit_sha256": "71703a0e85d1a6deb777817a18842b504cdf73dc678a6c15324b2145a21eca53"
+      }
+    }
+  },
+  "negative_controls": {
+    "omit": {
+      "preview": {
+        "different_mask_pixels": 9239,
+        "different_logit_values": 518400,
+        "scorer_accepts_mask": false,
+        "logit_hash_matches": false
+      },
+      "tracked_frame_0": {
+        "different_mask_pixels": 9239,
+        "different_logit_values": 518400,
+        "scorer_accepts_mask": false,
+        "logit_hash_matches": false
+      },
+      "tracked_frame_1": {
+        "different_mask_pixels": 9010,
+        "different_logit_values": 518400,
+        "scorer_accepts_mask": false,
+        "logit_hash_matches": false
+      }
+    },
+    "duplicate": {
+      "preview": {
+        "different_mask_pixels": 345,
+        "different_logit_values": 518399,
+        "scorer_accepts_mask": false,
+        "logit_hash_matches": false
+      },
+      "tracked_frame_0": {
+        "different_mask_pixels": 345,
+        "different_logit_values": 518399,
+        "scorer_accepts_mask": false,
+        "logit_hash_matches": false
+      },
+      "tracked_frame_1": {
+        "different_mask_pixels": 120,
+        "different_logit_values": 518400,
+        "scorer_accepts_mask": false,
+        "logit_hash_matches": false
+      }
+    }
+  }
+}

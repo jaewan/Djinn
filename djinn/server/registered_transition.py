@@ -299,6 +299,8 @@ def execute_registered_transition(
     registry: TransitionRegistry,
     request: Mapping[str, Any],
     publication_guard: Optional[Callable[[], ContextManager[Any]]] = None,
+    restore_recorded_devices: bool = False,
+    copy_observer: Optional[Callable[[str, int, str, str], None]] = None,
 ) -> dict[str, Any]:
     """Admit, execute once from a consistent snapshot, and publish atomically."""
     session_id = request.get("session_id")
@@ -362,6 +364,14 @@ def execute_registered_transition(
     ) as borrowed:
         manifest = _state_tensor_to_bytes(borrowed[state_ids[MANIFEST_STATE_KEY]])
         payload = _state_tensor_to_bytes(borrowed[state_ids[PAYLOAD_STATE_KEY]])
+        if copy_observer is not None:
+            for key, value in ((MANIFEST_STATE_KEY, manifest), (PAYLOAD_STATE_KEY, payload)):
+                source = borrowed[state_ids[key]].device.type
+                # `_state_tensor_to_bytes` always builds immutable host bytes;
+                # CUDA storage additionally requires the device-to-host copy.
+                copy_observer("state_bytes", len(value), "cpu", "cpu")
+                if source != "cpu":
+                    copy_observer("state_to_host", len(value), source, "cpu")
         bundle = join_continuation(manifest, payload)
         # The bundle carries its own declared identity; nothing previously
         # compared it to the request, so a continuation belonging to another
@@ -396,7 +406,21 @@ def execute_registered_transition(
                     f"{bundle.produced_by[:16]}... but the request requires "
                     f"{str(expected_producer)[:16]}...")
 
-        tensors, metadata = materialize_continuation(bundle, device=store.device)
+        tensors, metadata = materialize_continuation(
+            bundle, device=None if restore_recorded_devices else store.device)
+        if copy_observer is not None:
+            payload_bytes = len(bundle.payload)
+            # _rebuild constructs a host bytearray and fills independent tensor
+            # storages. On CUDA it also stages the entire payload to the device.
+            copy_observer("restore_host_bytearray", payload_bytes, "cpu", "cpu")
+            storage_destinations = [
+                (entry["device_class"] if restore_recorded_devices else store.device.type,
+                 int(entry["nbytes"])) for entry in bundle.storages
+            ]
+            if any(device != "cpu" and size for device, size in storage_destinations):
+                copy_observer("restore_device_staging", payload_bytes, "cpu", "cuda")
+            for device in {device for device, _ in storage_destinations}:
+                copy_observer("restore_storage_fill", sum(size for dest, size in storage_destinations if dest == device), device, device)
         borrowed_bytes = sum(
             int(t.numel()) * int(t.element_size()) for t in borrowed.values()
         )
@@ -424,9 +448,26 @@ def execute_registered_transition(
         version=bundle.version + 1,
         produced_by=spec.digest,
     )
+    if copy_observer is not None:
+        # _stage_and_digest_storages copies every unique storage to the host
+        # staging buffer, then bytes(buffer) makes the immutable payload.
+        for device in {entry["device_class"] for entry in next_bundle.storages}:
+            copy_observer("build_staging", sum(int(entry["nbytes"]) for entry in next_bundle.storages if entry["device_class"] == device), device, "cpu")
+        device_entries = [entry for entry in next_bundle.storages
+                          if entry["device_class"] == "cuda" and entry["nbytes"]]
+        if (len(device_entries) > 1 and all(
+                device_entries[i]["offset"] + device_entries[i]["nbytes"] == device_entries[i + 1]["offset"]
+                for i in range(len(device_entries) - 1))):
+            copy_observer("build_device_concat", sum(int(entry["nbytes"]) for entry in device_entries), "cuda", "cuda")
+        copy_observer("build_immutable_payload", len(next_bundle.payload), "cpu", "cpu")
     next_values = continuation_state_values(
         next_bundle, device=store.device, manifest=next_manifest
     )
+    if copy_observer is not None:
+        value_bytes = len(next_manifest) + len(next_bundle.payload)
+        copy_observer("state_bytearray", value_bytes, "cpu", "cpu")
+        if store.device.type != "cpu":
+            copy_observer("state_to_store_device", value_bytes, "cpu", store.device.type)
     updates = {
         state_ids[key]: (int(expected_versions[state_ids[key]]), value)
         for key, value in next_values.items()
