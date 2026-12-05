@@ -6,6 +6,9 @@ from threading import Condition, Thread
 from time import monotonic
 
 
+DEADLINE_SECONDS = 1.5
+
+
 def error(code, message):
     return {"status": "error", "code": code, "message": message}
 
@@ -76,7 +79,8 @@ class WorkflowService:
     def prepare(self, factory):
         """Trusted admin call. Only prewarm a spare generation during a genuine idle window."""
         with self.cv:
-            if self.stopping or self.busy or self.pending or self.reload or not self.allow_overlap:
+            if (self.stopping or self.busy or self.pending or self.unwritten_tracks
+                    or self.reload or not self.allow_overlap):
                 return None
             self.busy = True
         try:
@@ -102,10 +106,12 @@ class WorkflowService:
     def _take(self):
         if self.busy:
             return None
+        now = monotonic()
         pinned = set()
         if self.reload:
             pinned = set(self.worker.generation_status()["session_generations"])
-            if self.allow_overlap or not pinned:
+            may_collect = not self.unwritten_tracks or now - self.reload[3] >= DEADLINE_SECONDS
+            if may_collect and (self.allow_overlap or not pinned):
                 # A cold load serves new arrivals. Finish an older ready
                 # workflow first when it already owns a generation lease.
                 earlier = [f for f in self.pending if f.sid in pinned and f.release < self.reload[3]]
@@ -121,14 +127,13 @@ class WorkflowService:
         if self.deadline_order and self.unwritten_tracks:
             # Retirement collects Python cycles and can stall the socket writer
             # after the GPU has finished. Useful requests remain dispatchable.
-            ready = [f for f in ready if f.op != "close"]
+            ready = [f for f in ready if f.op != "close" or now-f.ready >= DEADLINE_SECONDS]
         if not ready:
             return None
         if self.deadline_order:
-            now = monotonic()
             # A close may yield to useful work for one study deadline. It must
             # eventually release its lease even under a stream of new sessions.
-            return min(ready, key=lambda f: (f.op == "close" and now-f.ready < 1.5, f.release))
+            return min(ready, key=lambda f: (f.op == "close" and now-f.ready < DEADLINE_SECONDS, f.release))
         return min(ready, key=lambda f: f.ready)
 
     def _run(self):
@@ -154,7 +159,7 @@ class WorkflowService:
                 with self.cv:
                     if (self.defer_cleanup_until_written and self.deadline_order and task.stream_open
                             and task.op == "track" and reply["status"] == "ok"):
-                        self.unwritten_tracks[task, task.index] = monotonic() + 1.5
+                        self.unwritten_tracks[task, task.index] = monotonic() + DEADLINE_SECONDS
                     task.index += 1
                     last = task.index == len(task.steps) or reply["status"] != "ok"
                     if last:
@@ -164,6 +169,7 @@ class WorkflowService:
                     task.replies.put((reply, last))
                     self.busy = False
                     self.cv.notify_all()
+                del reply
             else:
                 factory, prepared, future, _ = task
                 try:
