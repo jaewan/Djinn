@@ -35,6 +35,7 @@ class PredictorGenerations:
         self.current = _Generation.create(predictor, positions)
         self.device = torch.device(device)
         self._pins = {}
+        self._prepared = None
         self._lock = threading.RLock()
         self._reload = threading.Lock()
 
@@ -79,29 +80,51 @@ class PredictorGenerations:
                 raise GenerationError("model_generation_required",
                                       "SAM continuation requires the source predictor generation")
 
-    def reload(self, load_generation):
+    def _load(self, load_generation, *, publish):
         if not self._reload.acquire(blocking=False):
             raise GenerationError("reload_busy", "another predictor load is in progress")
         try:
             with self._lock:
-                if any(g is not self.current for g in self._pins.values()):
-                    raise GenerationError("generation_capacity", "a previous predictor generation is pinned")
-            # The pinned predictor and tracing wrappers may contain Python cycles.
-            # Collect unowned predecessors before allocating another model.
+                if self._prepared is not None or any(g is not self.current for g in self._pins.values()):
+                    raise GenerationError("generation_capacity", "a second predictor generation is already live")
             gc.collect()
             candidate = _Generation.create(*load_generation())
             with self._lock:
                 if candidate.predictor is self.current.predictor or candidate.scope == self.current.scope:
                     raise ValueError("reload requires a fresh predictor and position bank")
-                # Publish all model initialization work, including nondefault streams.
                 self._fence()
-                retire = self.current not in self._pins.values()
-                self.current = candidate
-                if retire:
-                    gc.collect()
+                if publish:
+                    self._publish(candidate)
+                else:
+                    self._prepared = candidate
                 return candidate.scope
         finally:
             self._reload.release()
+
+    def _publish(self, candidate):
+        retire = self.current not in self._pins.values()
+        self.current = candidate
+        if retire:
+            gc.collect()
+
+    def reload(self, load_generation):
+        return self._load(load_generation, publish=True)
+
+    def prepare(self, load_generation):
+        """Materialize an authorized replacement without changing any open's binding."""
+        return self._load(load_generation, publish=False)
+
+    def finish_preparation(self, scope, *, publish):
+        with self._lock:
+            if self._prepared is None or self._prepared.scope != scope:
+                raise GenerationError("generation_unavailable", "prepared generation ticket is stale")
+            candidate, self._prepared = self._prepared, None
+            if publish:
+                self._publish(candidate)
+            else:
+                del candidate
+                gc.collect()
+            return scope
 
     def status(self):
         with self._lock:

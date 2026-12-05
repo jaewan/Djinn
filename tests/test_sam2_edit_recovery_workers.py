@@ -536,3 +536,93 @@ def test_cuda_park_refuses_external_alias_before_publication(worker_factory):
     assert restored.is_cuda and restored.untyped_storage()._cdata == view.untyped_storage()._cdata
     assert view[0].item() == 111 and view.storage_offset() == 3
     assert worker.handle(request("close","close",{},1))["status"] == "ok"
+
+
+def test_prepared_generation_stays_private_and_can_be_discarded(worker_factory):
+    from predictor_generations import GenerationError
+    worker = worker_factory("djinn")
+    g = worker.generations
+    old = g.current.scope
+    candidate = g.prepare(lambda: (Predictor(), None))
+    assert g.pin_open("before").scope == old
+    with pytest.raises(GenerationError, match="already live"):
+        g.reload(lambda: pytest.fail("would allocate a third predictor"))
+    with pytest.raises(GenerationError, match="stale"):
+        g.finish_preparation(old, publish=True)
+    g.finish_preparation(candidate, publish=True)
+    assert g.get("before", old).scope == old and g.pin_open("after").scope == candidate
+    g.release("before")
+    g.release("after")
+    discard = g.prepare(lambda: (Predictor(), None))
+    g.finish_preparation(discard, publish=False)
+    assert g.current.scope == candidate
+    with pytest.raises(GenerationError):
+        g.finish_preparation(discard, publish=True)
+    with pytest.raises(ValueError):
+        g.prepare(lambda: (g.current.predictor, None))
+    assert g.reload(lambda: (Predictor(), None)) != candidate
+
+
+def test_workflow_drains_and_streams_while_open_waits(worker_factory):
+    from workflow_service import WorkflowService
+    worker = worker_factory("djinn")
+    service = WorkflowService(worker, allow_overlap=False)
+    try:
+        old = worker.generation_status()["current"]
+        assert worker.handle(request("open","a-open",{"video":"alice"}))["status"]=="ok"
+        assert service.prepare(lambda: pytest.fail("tight cap should defer preparation")) is None
+        barrier = service.request_reload(factory=lambda:(Predictor(), None))
+        bob = service.submit([dict(request("open","b-open",{"video":"alice"}),session_id="bob")])
+        assert not barrier.done()
+        alice = service.submit([request("edit","edit",EDIT),request("close","close",{},1)])
+        reply, end = alice.replies.get(timeout=5)
+        assert reply["revision"] == 1 and not end
+        reply, end = alice.replies.get(timeout=5)
+        assert reply["status"]=="ok" and end
+        assert barrier.result(timeout=5) != old
+        assert bob.replies.get(timeout=5)[0]["status"] == "ok"
+        assert worker.generation_status()["session_generations"] == {"bob":barrier.result()}
+    finally:
+        service.close()
+
+
+def test_workflow_stops_after_rejection_and_checks_session(worker_factory):
+    from workflow_service import WorkflowService
+    worker = worker_factory("djinn")
+    service = WorkflowService(worker, allow_overlap=True)
+    try:
+        opening=request("open","open",{"video":"alice"})
+        with pytest.raises(ValueError):
+            service.submit([opening, dict(opening,session_id="bob")])
+        flow = service.submit([dict(opening,worker_incarnation="wrong"),opening])
+        reply,last = flow.replies.get(timeout=5)
+        assert last and reply["code"]=="stale_worker"
+        assert not worker.generation_status()["session_generations"]
+    finally:
+        service.close()
+
+
+def test_reload_failure_wakes_waiting_work_without_rebinding(worker_factory):
+    from threading import Event
+    from workflow_service import WorkflowService
+    worker = worker_factory("djinn")
+    service = WorkflowService(worker, allow_overlap=True)
+    entered, release = Event(), Event()
+    def failed_factory():
+        entered.set()
+        assert release.wait(5)
+        raise ValueError("bad checkpoint")
+    try:
+        old = worker.generation_status()["current"]
+        future = service.request_reload(factory=failed_factory)
+        assert entered.wait(5)
+        flow = service.submit([request("open","open",{"video":"alice"})])
+        release.set()
+        with pytest.raises(ValueError,match="bad checkpoint"):
+            future.result(timeout=5)
+        reply,last = flow.replies.get(timeout=5)
+        assert last and reply["code"]=="reload_failed"
+        assert worker.generation_status()=={"current":old,"session_generations":{}}
+    finally:
+        release.set()
+        service.close()

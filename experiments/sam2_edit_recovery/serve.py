@@ -45,6 +45,52 @@ class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def execute_request(self, request):
+        gpu_measure = (self.device.startswith("cuda") and
+                       (self.benchmark or (request.get("session_id") == "lost-bob" and
+                        request.get("op") in {"open", "edit", "track"})))
+        if gpu_measure:
+            import torch
+            torch.cuda.synchronize(self.device)
+            # Retiring the prior RPC thread may free tensors between these
+            # calls. Read the starting value inside the peak window.
+            torch.cuda.reset_peak_memory_stats(self.device)
+            start_stats = torch.cuda.memory_stats(self.device)
+            before = start_stats["allocated_bytes.all.current"]
+        try:
+            return self.worker.handle(request)
+        finally:
+            if gpu_measure:
+                torch.cuda.synchronize(self.device)
+                stats = torch.cuda.memory_stats(self.device)
+                self.hooks.event("benchmark_gpu_allocation" if self.benchmark else "bob_gpu_allocation", {
+                    "offer_id": request.get("offer_id"), "device": self.device,
+                    "session_id": request.get("session_id"), "attempt": request.get("attempt"),
+                    "op": request.get("op"), "allocated_before_bytes": before,
+                    "allocator_ooms": stats["num_ooms"] - start_stats["num_ooms"],
+                    "allocated_after_bytes": stats["allocated_bytes.all.current"],
+                    "peak_allocated_bytes": stats["allocated_bytes.all.peak"],
+                    "peak_reserved_bytes": stats["reserved_bytes.all.peak"]})
+
+    def enable_workflows(self, cap_mib, *, deadline_order=True, resident=True):
+        import torch
+        from workflow_service import WorkflowService
+        expandable = False
+        if self.device.startswith("cuda"):
+            device = torch.device(self.device).index
+            if device is None:
+                device = torch.cuda.current_device()
+            expandable = any(s["is_expandable"] and s["device"] == device for s in torch.cuda.memory_snapshot())
+        self.workflows = WorkflowService(self.worker, allow_overlap=bool(
+            resident and expandable and cap_mib is not None and cap_mib >= 1000),
+            deadline_order=deadline_order, execute=self.execute_request)
+        return self.workflows
+
+    def server_close(self):
+        if getattr(self, "workflows", None) is not None:
+            self.workflows.close()
+        super().server_close()
+
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
@@ -54,7 +100,29 @@ class Handler(socketserver.StreamRequestHandler):
                 raise ValueError("request exceeds frame limit or is incomplete")
             request = json.loads(line)
             hooks = self.server.hooks
-            if request.get("op") == "__hook__":
+            scheduler = getattr(self.server, "workflows", None)
+            if request.get("op") != "__hook__":
+                offers = request.get("steps") if scheduler and request.get("op") == "workflow" else [request]
+                if isinstance(offers, list) and len(offers) <= 8:
+                    for offer in offers:
+                        if isinstance(offer, dict):
+                            hooks.event("rpc_received", {k: offer.get(k) for k in
+                                        ("session_id", "attempt", "op", "offer_id")})
+            if scheduler is not None and request.get("op") not in ("__hook__", "revoke"):
+                batch = request.get("op") == "workflow"
+                try:
+                    flow = scheduler.submit(request.get("steps") if batch else [request])
+                except (ValueError, RuntimeError) as exc:
+                    response = {"status": "error", "code": "workflow_refused", "message": str(exc)}
+                else:
+                    while True:
+                        response, last = flow.replies.get()
+                        if not batch:
+                            break
+                        self.wfile.write(json.dumps(response, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+                        if last:
+                            return
+            elif request.get("op") == "__hook__":
                 action = request["action"]
                 key = (request["session_id"], request["attempt"], request["stage"])
                 if action == "arm":
@@ -68,41 +136,13 @@ class Handler(socketserver.StreamRequestHandler):
                 else:
                     raise ValueError("unknown hook action")
             else:
-                hooks.event("rpc_received", {"session_id": request.get("session_id"),
-                                              "attempt": request.get("attempt"),
-                                              "op": request.get("op"),
-                                              "offer_id": request.get("offer_id")})
-                gpu_measure = (self.server.device.startswith("cuda") and
-                               (self.server.benchmark or (request.get("session_id") == "lost-bob" and
-                                request.get("op") in {"open", "edit", "track"})))
-                if gpu_measure:
-                    import torch
-                    torch.cuda.synchronize(self.server.device)
-                    # Retiring the prior RPC thread may free tensors between these
-                    # calls. Read the starting value inside the peak window.
-                    torch.cuda.reset_peak_memory_stats(self.server.device)
-                    start_stats = torch.cuda.memory_stats(self.server.device)
-                    before = start_stats["allocated_bytes.all.current"]
-                try:
-                    response = self.server.worker.handle(request)
-                finally:
-                    if gpu_measure:
-                        torch.cuda.synchronize(self.server.device)
-                        stats = torch.cuda.memory_stats(self.server.device)
-                        hooks.event("benchmark_gpu_allocation" if self.server.benchmark else "bob_gpu_allocation", {
-                            "offer_id": request["offer_id"], "device": self.server.device,
-                            "session_id": request.get("session_id"), "attempt": request.get("attempt"),
-                            "op": request.get("op"), "allocated_before_bytes": before,
-                            "allocator_ooms": stats["num_ooms"] - start_stats["num_ooms"],
-                            "allocated_after_bytes": stats["allocated_bytes.all.current"],
-                            "peak_allocated_bytes": stats["allocated_bytes.all.peak"],
-                            "peak_reserved_bytes": stats["reserved_bytes.all.peak"]})
-                if request.get("drop_reply") and response.get("status") == "ok":
-                    hooks.event("transport_drop_after_commit", {
-                        "offer_id": request["offer_id"],
-                        "session_id": request.get("session_id"), "attempt": request.get("attempt"),
-                        "op": request.get("op"), "revision": response.get("revision")})
-                    return
+                response = self.server.execute_request(request)
+            if request.get("op") != "__hook__" and request.get("drop_reply") and response.get("status") == "ok":
+                hooks.event("transport_drop_after_commit", {
+                    "offer_id": request["offer_id"],
+                    "session_id": request.get("session_id"), "attempt": request.get("attempt"),
+                    "op": request.get("op"), "revision": response.get("revision")})
+                return
             self.wfile.write(json.dumps(response, separators=(",", ":"), allow_nan=False).encode() + b"\n")
         except Exception as exc:
             self.server.hooks.event("harness_exception", {"error": repr(exc), "traceback": traceback.format_exc()})
@@ -161,6 +201,8 @@ def main():
     parser.add_argument("--offload-video-to-cpu", action="store_true")
     parser.add_argument("--offload-state-to-cpu", action="store_true")
     parser.add_argument("--model-positions", action="store_true")
+    parser.add_argument("--scheduled-workflows", action="store_true",
+                        help="enable the Djinn SAM workflow queue and stream ordered steps over one RPC")
     parser.add_argument("--host-continuations", action="store_true",
                         help="store Djinn's committed manifest and payload in CPU memory")
     parser.add_argument("--inline-model-positions", action="store_true",
@@ -170,6 +212,10 @@ def main():
     parser.add_argument("--allocator-mib", type=int)
     parser.add_argument("--benchmark", action="store_true", help="disable correctness tracing and measure serial GPU offers")
     args = parser.parse_args()
+    if args.scheduled_workflows:
+        if args.arm != "djinn" or args.inline_model_positions:
+            parser.error("--scheduled-workflows requires the Djinn worker with qualified model positions")
+        args.host_continuations = args.omit_model_positions = True
     if args.host_continuations and args.arm != "djinn":
         parser.error("--host-continuations requires --arm djinn")
     if args.omit_model_positions:
@@ -205,6 +251,9 @@ def main():
     with Server(("127.0.0.1", 0), Handler) as server:
         server.hooks, server.worker, server.device = hooks, worker, args.device
         server.benchmark = args.benchmark
+        if args.scheduled_workflows:
+            server.enable_workflows(args.allocator_mib,
+                                    resident=not (args.offload_video_to_cpu or args.offload_state_to_cpu))
         startup_gpu = None
         if args.benchmark and args.device.startswith("cuda"):
             torch.cuda.synchronize(args.device)
@@ -216,7 +265,7 @@ def main():
                                           "benchmark": args.benchmark, "model_positions": args.model_positions,
                                           "inline_model_positions": args.inline_model_positions,
                                           "omit_model_positions": args.omit_model_positions, "startup_gpu": startup_gpu,
-                                          "host_continuations": args.host_continuations,
+                                          "host_continuations": args.host_continuations, "scheduled_workflows": args.scheduled_workflows,
                                           "allocator_mib": args.allocator_mib,
                                           "worker_incarnation": incarnation,
                                           "pid": os.getpid(), "device": args.device,
