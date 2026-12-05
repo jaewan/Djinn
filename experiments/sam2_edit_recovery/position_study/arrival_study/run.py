@@ -33,9 +33,12 @@ STEPS = {
 ARRIVALS = {"early": {"alice":1000, "bob":0}, "late":{"alice":1000, "bob":1500}}
 
 
-def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=None):
+def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=None,
+             cap_mib=1000, releases=None, decide=None):
     if not __debug__:
         raise RuntimeError("benchmark verification requires Python assertions")
+    releases = dict(ARRIVALS[arrival] if releases is None else releases)
+    decision = None
     source = source_identity()
     runner_digest = sha256(Path(__file__).read_bytes()).hexdigest()
     sys.path.insert(0, str(DEFAULT_ASSETS / "sam2"))
@@ -46,7 +49,7 @@ def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=No
     torch.manual_seed(0)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    torch.cuda.set_per_process_memory_fraction(1000 * 2**20 / torch.cuda.get_device_properties(0).total_memory)
+    torch.cuda.set_per_process_memory_fraction(cap_mib * 2**20 / torch.cuda.get_device_properties(0).total_memory)
     qual = EXP / "results" / ("qualified_" + placement)
     oracle_bytes = (qual / "oracle.json").read_bytes()
     oracle = json.loads(oracle_bytes)["references"]
@@ -119,7 +122,7 @@ def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=No
 
     # Ready times are absolute releases relative to Alice's first verified edit.
     # Following steps arrive as soon as the client's preceding response is checked.
-    ready = dict(ARRIVALS[arrival])
+    ready = dict(releases)
     index = {"alice":0, "bob":0}
     revisions = {"alice":1, "bob":0}
     opened = {"alice"}
@@ -138,6 +141,19 @@ def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=No
         due = ready[user]
         if now() < due:
             sleep(max(0, (due-now())/1000))
+        if decide is not None and user == "bob" and decision is None:
+            # The driver owns future releases. The admission rule receives only
+            # the budget, session liveness and whether Alice can be served now.
+            dispatch_ms = now()
+            live = "alice" in opened
+            available = live and "alice" not in waiting and ready["alice"] <= dispatch_ms
+            policy = decide(cap_mib, live, available)
+            if policy not in ("hold", "drain"):
+                raise ValueError(f"invalid online decision {policy}")
+            decision = dict(at_ms=dispatch_ms, after_offers=len(rows), cap_mib=cap_mib,
+                            alice_live=live, alice_ready=available, action=policy)
+            if policy == "drain" and live:
+                continue
         label, op, base, payload, refs = STEPS[user][index[user]]
         key = (user, label)
         failure = None
@@ -216,16 +232,20 @@ def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=No
     segments = torch.cuda.memory_snapshot()
     expandable = sum(segment["is_expandable"] for segment in segments)
     assert segments and bool(expandable) == (allocator == "expandable")
-    return dict(schema_version=2, checkpoint=checkpoint, source_sha256=source["source_sha256"], runner_sha256=runner_digest,
+    receipt = dict(schema_version=2, checkpoint=checkpoint, source_sha256=source["source_sha256"], runner_sha256=runner_digest,
                 allocator=allocator, total_segments=len(segments), expandable_segments=expandable,
-                arm=arm, placement=placement, policy=policy, arrival=arrival, block=block, cap_mib=1000,
+                arm=arm, placement=placement, policy=policy, arrival=arrival, block=block, cap_mib=cap_mib,
                 gpu=torch.cuda.get_device_name(0), torch=str(torch.__version__), oracle_sha256=sha256(oracle_bytes).hexdigest(),
-                generation_ids=[first_scope,next_scope], releases_ms=ARRIVALS[arrival],
-                bob_preview_ms=(ok["bob","initial"]-ARRIVALS[arrival]["bob"]) if ("bob","initial") in ok else None,
-                alice_correction_ms=(ok["alice","correct"]-ARRIVALS[arrival]["alice"]) if ("alice","correct") in ok else None,
+                generation_ids=[first_scope,next_scope], releases_ms=releases,
+                bob_preview_ms=(ok["bob","initial"]-releases["bob"]) if ("bob","initial") in ok else None,
+                alice_correction_ms=(ok["alice","correct"]-releases["alice"]) if ("alice","correct") in ok else None,
                 joint_finish_ms=max(ok[u,"track"] for u in STEPS) if both else None,
-                drain_wait_ms=max(0, ok.get(("alice","close"),0)-ARRIVALS[arrival]["bob"]) if deferred else 0,
+                drain_wait_ms=max(0, ok.get(("alice","close"),0)-releases["bob"]) if deferred else 0,
                 cleanup_sessions=sorted(opened), offers=rows)
+    if decide is not None:
+        assert decision is not None
+        receipt["decision"] = decision
+    return receipt
 
 
 def schedule():

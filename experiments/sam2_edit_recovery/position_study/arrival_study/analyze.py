@@ -13,13 +13,13 @@ ALLOCATOR_REVIEW_RUNNER = "09176a5a2778e1cacb10feb31c329b179ba60092e568a2a235bb2
 LEGACY_RUNNER = "2e2f84e027d50b46383fadcb895f322407789f5f7d091fe4f9b80acc2c0d868f"
 
 
-def check_history(data, oracle, manifest):
+def check_history(data, oracle, manifest, *, expected_releases=None):
     """Replay user-visible dependencies and verify timing and mask evidence."""
     if not __debug__:
         raise RuntimeError("receipt verification requires Python assertions")
     version = manifest.get("schema_version", 1)
     assert data.get("schema_version", 1) == version
-    assert data["releases_ms"] == ARRIVALS[data["arrival"]]
+    assert data["releases_ms"] == (ARRIVALS[data["arrival"]] if expected_releases is None else expected_releases)
     if version == 2:
         assert data["runner_sha256"] == manifest["runner_sha256"]
         assert data["source_sha256"] == manifest["source"]["source_sha256"]
