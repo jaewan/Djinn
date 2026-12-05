@@ -11,13 +11,15 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import sys
 import threading
 
 import torch
+
+from predictor_generations import PredictorGenerations
 
 
 def _digest(payload):
@@ -30,7 +32,7 @@ def _error(code, message, **extra):
     return {"status": "error", "code": code, "message": message, **extra}
 
 
-def _copy_containers(root):
+def _copy_containers(root, tensor_map=None):
     """Copy mutable structure, preserve aliases and share pre-existing tensors.
 
     Count allocated shallow Python container bytes with sys.getsizeof; tensor
@@ -42,10 +44,13 @@ def _copy_containers(root):
 
     def clone(value):
         nonlocal total
-        if torch.is_tensor(value):
+        if torch.is_tensor(value) and tensor_map is None:
             return value
         ident = id(value)
         if ident in seen:
+            return seen[ident]
+        if torch.is_tensor(value):
+            seen[ident] = tensor_map(value)
             return seen[ident]
         if isinstance(value, dict):
             result = OrderedDict() if isinstance(value, OrderedDict) else {}
@@ -73,6 +78,33 @@ def _copy_containers(root):
         # A recursive closure otherwise owns its memo, and thus prior tensors,
         # until cyclic GC, even after the caller discards its staged snapshot.
         del clone
+
+
+def _move_backings(state, destination, origins=None):
+    """Copy selected dense storages once, preserving tensor identity and view layout."""
+    copies = {}
+    moved = 0
+
+    def move(tensor):
+        nonlocal moved
+        device = destination(tensor)
+        if device is None:
+            return tensor
+        storage = tensor.untyped_storage()
+        copied = copies.get(storage._cdata)
+        if copied is None:
+            raw = torch.empty(0, device=tensor.device, dtype=torch.uint8).set_(
+                storage, 0, (storage.nbytes(),), (1,))
+            copied = raw.to(device, copy=True).untyped_storage()
+            copies[storage._cdata] = copied
+            if origins is not None:
+                origins[copied._cdata] = tensor.device
+            moved += storage.nbytes()
+        return torch.empty(0, device=device, dtype=tensor.dtype).set_(
+            copied, tensor.storage_offset(), tensor.size(), tensor.stride())
+
+    projected, _ = _copy_containers(state, move)
+    return projected, moved
 
 
 @dataclass(frozen=True)
@@ -108,6 +140,7 @@ class Session:
         # aborted and budget-refused attempts.  This table is protected by the
         # execution lock and separately bounded so failures cannot leak memory.
         self.intents = {}
+        self.parked_devices = None
 
 
 class NativeWorker:
@@ -116,8 +149,8 @@ class NativeWorker:
     MAX_INTENTS = 1024
 
     def __init__(self, predictor, videos, *, incarnation, reply_budget, hooks,
-                 device, offload_video_to_cpu, offload_state_to_cpu):
-        self.predictor = predictor
+                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None):
+        self.generations = PredictorGenerations(predictor, positions, device)
         self.videos = dict(videos)
         self.incarnation = incarnation
         self.reply_budget = reply_budget
@@ -127,6 +160,55 @@ class NativeWorker:
         self.offload_state_to_cpu = offload_state_to_cpu
         self.sessions = {}
         self.sessions_lock = threading.Lock()
+
+    @property
+    def predictor(self):
+        return self.generations.current.predictor
+
+    def generation_status(self):
+        return self.generations.status()
+
+    def reload_predictor(self, factory):
+        return self.generations.reload(factory)
+
+    def park_session(self, sid, epoch, revision, *, discard_features=False):
+        """Park private GPU backings, optionally discarding reconstructible features."""
+        with self.sessions_lock:
+            session = self.sessions[sid]
+        with session.execution_lock, session.authority_lock, torch.inference_mode():
+            snap = session.snapshot
+            if session.epoch != epoch or snap.revision != revision or snap.closed:
+                raise ValueError("park grant is stale")
+            if session.parked_devices is not None:
+                return 0
+            state = dict(snap.state, cached_features={}) if discard_features else snap.state
+            generation = self.generations.get(sid, session.scope)
+            # SAM's prior execution can have used another CUDA stream.
+            if torch.device(self.device).type == "cuda":
+                torch.cuda.synchronize(self.device)
+            host_devices = {}
+            def destination(t):
+                if t.device.type != "cuda":
+                    return None
+                if generation.positions is not None:
+                    if id(t) in generation.positions.names:
+                        return None
+                    if generation.positions.aliases_grid(t):
+                        raise ValueError("unexpected private alias of a model grid")
+                return torch.device("cpu")
+            parked, moved = _move_backings(state, destination, host_devices)
+            session.snapshot = replace(snap, state=parked)
+            session.parked_devices = host_devices
+            return moved
+
+    def _restore(self, session):
+        if session.parked_devices is not None:
+            devices = session.parked_devices
+            state, _ = _move_backings(session.snapshot.state,
+                lambda t: devices.get(t.untyped_storage()._cdata))
+            session.snapshot = replace(session.snapshot, state=state)
+            session.parked_devices = None
+        return session.snapshot
 
     def handle(self, request):
         if not isinstance(request, dict):
@@ -181,12 +263,12 @@ class NativeWorker:
             if snapshot.closed:
                 return _error("session_closed", "session is closed", revision=snapshot.revision)
             if op == "observe":
-                return self._observe(session, snapshot, request)
+                return self._observe(session, self._restore(session), request)
             if request["base_revision"] != snapshot.revision:
                 return _error("stale_revision", "base revision does not match", revision=snapshot.revision)
             if op == "close":
                 return self._close(session, snapshot, request)
-            return self._mutate(session, snapshot, request)
+            return self._mutate(session, self._restore(session), request)
 
     @staticmethod
     def _validate_envelope(request):
@@ -273,18 +355,24 @@ class NativeWorker:
                 if type(budget) is not int or budget < 0 or request["base_revision"] != 0:
                     return _error("invalid_request", "invalid initial revision or reply budget")
                 self.hooks.event("execution_start", {"operation": "open"})
-                state = self.predictor.init_state(
-                    self.videos[payload["video"]],
-                    offload_video_to_cpu=self.offload_video_to_cpu,
-                    offload_state_to_cpu=self.offload_state_to_cpu)
-                session = Session(epoch, state, budget)
-                problem = self._bind_intent(session, request)
-                if problem is not None:
-                    return problem
-                response = {"status": "ok", "revision": 0, "session_epoch": epoch}
-                receipt = self._receipt(request, response)
-                session.snapshot = Snapshot(state, 0, {(epoch, request["attempt"]): receipt}, 0)
-                self.sessions[sid] = session
+                generation = self.generations.pin_open(sid)
+                try:
+                    state = generation.predictor.init_state(
+                        self.videos[payload["video"]],
+                        offload_video_to_cpu=self.offload_video_to_cpu,
+                        offload_state_to_cpu=self.offload_state_to_cpu)
+                    session = Session(epoch, state, budget)
+                    session.scope = generation.scope
+                    problem = self._bind_intent(session, request)
+                    if problem is not None:
+                        return problem
+                    response = {"status": "ok", "revision": 0, "session_epoch": epoch}
+                    receipt = self._receipt(request, response)
+                    session.snapshot = Snapshot(state, 0, {(epoch, request["attempt"]): receipt}, 0)
+                    self.sessions[sid] = session
+                finally:
+                    if sid not in self.sessions:
+                        self.generations.release(sid)
                 self.hooks.event("commit", {"revision": 0, "operation": "open"})
                 return response
         with existing.execution_lock:
@@ -327,6 +415,8 @@ class NativeWorker:
             # Keep only the close identity in the closed-session tombstone.
             session.intents = {close_key: (request["op"], request["base_revision"],
                                            request["payload_digest"])}
+        session.parked_devices = None
+        self.generations.release(request["session_id"])
         self.hooks.event("commit", {"revision": snapshot.revision, "operation": "close"})
         return response
 
@@ -359,16 +449,16 @@ class NativeWorker:
         state = self._stage(snapshot.state)
         if not state["obj_ids"]:
             return _error("invalid_request", "no object has been edited", revision=snapshot.revision)
-        frames = self._track_outputs(state, phase="tracked")
+        frames = self._track_outputs(self.generations.get(request["session_id"], session.scope).predictor, state, phase="tracked")
         # The snapshot remains unchanged, even though SAM tracking mutates state.
         with session.authority_lock:
             if request["session_epoch"] != session.epoch:
                 return _error("stale_owner", "session epoch has been revoked", session_epoch=session.epoch)
         return {"status": "ok", "revision": snapshot.revision, "frames": frames}
 
-    def _track_outputs(self, state, phase):
+    def _track_outputs(self, predictor, state, phase):
         frames = []
-        for frame, ids, values in self.predictor.propagate_in_video(state, start_frame_idx=0):
+        for frame, ids, values in predictor.propagate_in_video(state, start_frame_idx=0):
             if len(ids) != 1:
                 raise ValueError("this bounded study permits exactly one object per session")
             obj = int(ids[0])
@@ -416,8 +506,9 @@ class NativeWorker:
         staged = self._stage(snapshot.state)
         self.hooks.event("execution_start", {"operation": op, "base_revision": snapshot.revision})
         revision = snapshot.revision + 1
+        predictor = self.generations.get(request["session_id"], session.scope).predictor
         if op == "edit":
-            frame, ids, values = self.predictor.add_new_points_or_box(
+            frame, ids, values = predictor.add_new_points_or_box(
                 staged, payload["frame"], payload["object_id"], points=payload["points"],
                 labels=payload["labels"], clear_old_points=True)
             if list(ids) != [payload["object_id"]]:
@@ -430,7 +521,7 @@ class NativeWorker:
             self.hooks.point("candidate")
         else:
             response = {"status": "ok", "revision": revision,
-                        "frames": self._track_outputs(staged, phase="tracked")}
+                        "frames": self._track_outputs(predictor, staged, phase="tracked")}
         receipt = self._receipt(request, response, charge)
         if len(receipt.response_json) > charge:
             raise ValueError("serialized reply exceeded reserved budget")

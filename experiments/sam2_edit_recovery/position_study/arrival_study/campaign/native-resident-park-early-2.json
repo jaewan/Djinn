@@ -1,0 +1,127 @@
+{
+  "arm": "native",
+  "placement": "resident",
+  "policy": "park",
+  "arrival": "early",
+  "block": 2,
+  "cap_mib": 1000,
+  "gpu": "NVIDIA A40",
+  "torch": "2.8.0",
+  "oracle_sha256": "313f5947ce27b8ea7bc705cb38305d64fd1ea3e3e0f4e5d789bd9669e723d904",
+  "generation_ids": [
+    "73d5ea1efad443bb9166a799e2e58884",
+    "43f1c3bdde164b1c9d9b4f387ba52546"
+  ],
+  "releases_ms": {
+    "alice": 1000,
+    "bob": 0
+  },
+  "bob_preview_ms": 591.3831666111946,
+  "alice_correction_ms": 47.948628664016724,
+  "joint_finish_ms": null,
+  "drain_wait_ms": 0,
+  "cleanup_sessions": [
+    "alice",
+    "bob"
+  ],
+  "offers": [
+    {
+      "user": "bob",
+      "operation": "park_alice",
+      "due_ms": 0,
+      "start_ms": 0.023096799850463867,
+      "finish_ms": 9.45303589105606,
+      "peak_bytes": 353464320,
+      "reserved_bytes": 893386752,
+      "status": "ok",
+      "moved_bytes": 42206224
+    },
+    {
+      "user": "bob",
+      "operation": "reload",
+      "due_ms": 0,
+      "start_ms": 9.703189134597778,
+      "finish_ms": 436.5898594260216,
+      "peak_bytes": 681626624,
+      "reserved_bytes": 929038336,
+      "status": "ok"
+    },
+    {
+      "user": "bob",
+      "operation": "open",
+      "due_ms": 0,
+      "start_ms": 436.80766224861145,
+      "finish_ms": 568.7572509050369,
+      "peak_bytes": 941673472,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 0,
+      "verified_masks": 0,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "initial",
+      "due_ms": 568.7572509050369,
+      "start_ms": 568.9865201711655,
+      "finish_ms": 591.3831666111946,
+      "peak_bytes": 694292480,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 1,
+      "verified_masks": 1,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "track",
+      "due_ms": 591.3831666111946,
+      "start_ms": 591.5815904736519,
+      "finish_ms": 614.2211630940437,
+      "peak_bytes": 837342720,
+      "reserved_bytes": 1033895936,
+      "status": "error",
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 96.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.17 GiB is free. Including non-PyTorch memory, this process has 1.27 GiB memory in use. 1000.00 MiB allowed; Of the allocated memory 797.55 MiB is allocated by PyTorch, and 184.45 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+      "exception": "OutOfMemoryError",
+      "retry": false
+    },
+    {
+      "user": "alice",
+      "operation": "correct",
+      "due_ms": 1000,
+      "start_ms": 1000.131294131279,
+      "finish_ms": 1047.9486286640167,
+      "peak_bytes": 741227520,
+      "reserved_bytes": 1031798784,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 1,
+      "retry": false
+    },
+    {
+      "user": "alice",
+      "operation": "track",
+      "due_ms": 1047.9486286640167,
+      "start_ms": 1048.218995332718,
+      "finish_ms": 1071.4470446109772,
+      "peak_bytes": 879812608,
+      "reserved_bytes": 1033895936,
+      "status": "error",
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 96.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.17 GiB is free. Including non-PyTorch memory, this process has 1.27 GiB memory in use. 1000.00 MiB allowed; Of the allocated memory 838.05 MiB is allocated by PyTorch, and 143.95 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+      "exception": "OutOfMemoryError",
+      "retry": false
+    },
+    {
+      "user": "alice",
+      "operation": "close",
+      "status": "missing_predecessor"
+    },
+    {
+      "user": "bob",
+      "operation": "close",
+      "status": "missing_predecessor"
+    }
+  ]
+}

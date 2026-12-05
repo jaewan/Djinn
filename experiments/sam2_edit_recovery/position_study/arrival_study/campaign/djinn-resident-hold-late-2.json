@@ -1,0 +1,140 @@
+{
+  "arm": "djinn",
+  "placement": "resident",
+  "policy": "hold",
+  "arrival": "late",
+  "block": 2,
+  "cap_mib": 1000,
+  "gpu": "NVIDIA A40",
+  "torch": "2.8.0",
+  "oracle_sha256": "313f5947ce27b8ea7bc705cb38305d64fd1ea3e3e0f4e5d789bd9669e723d904",
+  "generation_ids": [
+    "60e99f72f34f40978f0aad8ee551e55c",
+    "4e361fb48da44ecd983d3f9067f3f236"
+  ],
+  "releases_ms": {
+    "alice": 1000,
+    "bob": 1500
+  },
+  "bob_preview_ms": 1323.740653693676,
+  "alice_correction_ms": 308.2015886902809,
+  "joint_finish_ms": 3086.042545735836,
+  "drain_wait_ms": 0,
+  "cleanup_sessions": [],
+  "offers": [
+    {
+      "user": "alice",
+      "operation": "correct",
+      "due_ms": 1000,
+      "start_ms": 1000.1198425889015,
+      "finish_ms": 1308.201588690281,
+      "peak_bytes": 480373760,
+      "reserved_bytes": 895483904,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 1,
+      "retry": false
+    },
+    {
+      "user": "alice",
+      "operation": "track",
+      "due_ms": 1308.201588690281,
+      "start_ms": 1308.531977236271,
+      "finish_ms": 1691.6260793805122,
+      "peak_bytes": 701315584,
+      "reserved_bytes": 899678208,
+      "status": "ok",
+      "revision": 3,
+      "verified_masks": 2,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "reload",
+      "due_ms": 1500,
+      "start_ms": 1691.8835565447807,
+      "finish_ms": 2236.8191182613373,
+      "peak_bytes": 727513600,
+      "reserved_bytes": 929038336,
+      "status": "ok"
+    },
+    {
+      "user": "bob",
+      "operation": "open",
+      "due_ms": 1500,
+      "start_ms": 2237.086273729801,
+      "finish_ms": 2342.2067388892174,
+      "peak_bytes": 862779904,
+      "reserved_bytes": 1029701632,
+      "status": "error",
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 96.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.17 GiB is free. Including non-PyTorch memory, this process has 1.27 GiB memory in use. 1000.00 MiB allowed; Of the allocated memory 821.81 MiB is allocated by PyTorch, and 160.19 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+      "retry": false
+    },
+    {
+      "user": "alice",
+      "operation": "close",
+      "due_ms": 1691.6260793805122,
+      "start_ms": 2342.480815947056,
+      "finish_ms": 2408.5202142596245,
+      "peak_bytes": 660404736,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 3,
+      "verified_masks": 0,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "open",
+      "due_ms": 1500,
+      "start_ms": 2409.4053208827972,
+      "finish_ms": 2621.9276189804077,
+      "peak_bytes": 640244736,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 0,
+      "verified_masks": 0,
+      "retry": true
+    },
+    {
+      "user": "bob",
+      "operation": "initial",
+      "due_ms": 2621.9276189804077,
+      "start_ms": 2622.5837618112564,
+      "finish_ms": 2823.740653693676,
+      "peak_bytes": 482198528,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 1,
+      "verified_masks": 1,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "track",
+      "due_ms": 2823.740653693676,
+      "start_ms": 2824.0050077438354,
+      "finish_ms": 3086.042545735836,
+      "peak_bytes": 703226880,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 2,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "close",
+      "due_ms": 3086.042545735836,
+      "start_ms": 3086.3155648112297,
+      "finish_ms": 3088.0671069025993,
+      "peak_bytes": 357667840,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 0,
+      "retry": false
+    }
+  ]
+}

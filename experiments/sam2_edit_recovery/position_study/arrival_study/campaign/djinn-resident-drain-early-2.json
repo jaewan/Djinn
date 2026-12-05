@@ -1,0 +1,127 @@
+{
+  "arm": "djinn",
+  "placement": "resident",
+  "policy": "drain",
+  "arrival": "early",
+  "block": 2,
+  "cap_mib": 1000,
+  "gpu": "NVIDIA A40",
+  "torch": "2.8.0",
+  "oracle_sha256": "313f5947ce27b8ea7bc705cb38305d64fd1ea3e3e0f4e5d789bd9669e723d904",
+  "generation_ids": [
+    "bbdd68680ebb4df485ba515c3e077283",
+    "d91fe776630e4884ba4805470ecd4040"
+  ],
+  "releases_ms": {
+    "alice": 1000,
+    "bob": 0
+  },
+  "bob_preview_ms": 2615.6476959586143,
+  "alice_correction_ms": 320.62940299510956,
+  "joint_finish_ms": 2878.272846341133,
+  "drain_wait_ms": 1682.3619157075882,
+  "cleanup_sessions": [],
+  "offers": [
+    {
+      "user": "alice",
+      "operation": "correct",
+      "due_ms": 1000,
+      "start_ms": 1000.1315325498581,
+      "finish_ms": 1320.6294029951096,
+      "peak_bytes": 480373760,
+      "reserved_bytes": 895483904,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 1,
+      "retry": false
+    },
+    {
+      "user": "alice",
+      "operation": "track",
+      "due_ms": 1320.6294029951096,
+      "start_ms": 1320.9181353449821,
+      "finish_ms": 1679.7962710261345,
+      "peak_bytes": 701315584,
+      "reserved_bytes": 899678208,
+      "status": "ok",
+      "revision": 3,
+      "verified_masks": 2,
+      "retry": false
+    },
+    {
+      "user": "alice",
+      "operation": "close",
+      "due_ms": 1679.7962710261345,
+      "start_ms": 1680.0262480974197,
+      "finish_ms": 1682.3619157075882,
+      "peak_bytes": 355835392,
+      "reserved_bytes": 899678208,
+      "status": "ok",
+      "revision": 3,
+      "verified_masks": 0,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "reload",
+      "due_ms": 0,
+      "start_ms": 1682.5909242033958,
+      "finish_ms": 2187.2980296611786,
+      "peak_bytes": 681626624,
+      "reserved_bytes": 929038336,
+      "status": "ok"
+    },
+    {
+      "user": "bob",
+      "operation": "open",
+      "due_ms": 0,
+      "start_ms": 2188.360460102558,
+      "finish_ms": 2414.6120101213455,
+      "peak_bytes": 638936576,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 0,
+      "verified_masks": 0,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "initial",
+      "due_ms": 2414.6120101213455,
+      "start_ms": 2415.4594019055367,
+      "finish_ms": 2615.6476959586143,
+      "peak_bytes": 480890368,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 1,
+      "verified_masks": 1,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "track",
+      "due_ms": 2615.6476959586143,
+      "start_ms": 2615.89814722538,
+      "finish_ms": 2878.272846341133,
+      "peak_bytes": 702125568,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 2,
+      "retry": false
+    },
+    {
+      "user": "bob",
+      "operation": "close",
+      "due_ms": 2878.272846341133,
+      "start_ms": 2878.5340487957,
+      "finish_ms": 2880.7899430394173,
+      "peak_bytes": 356359680,
+      "reserved_bytes": 1029701632,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 0,
+      "retry": false
+    }
+  ]
+}

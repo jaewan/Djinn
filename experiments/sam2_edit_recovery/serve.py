@@ -138,7 +138,7 @@ def build_worker(args, hooks, incarnation):
         from benchmark import DirectWorker as Worker
     else:
         from djinn_worker import DjinnWorker as Worker
-    options = {"positions": positions} if args.arm == "djinn" and not args.inline_model_positions else {}
+    options = {"positions": positions} if args.arm in ("native", "djinn") and not args.inline_model_positions else {}
     return Worker(predictor, {u: str(args.inputs / u) for u in ("alice", "bob")},
                     incarnation=incarnation, reply_budget=32 * 1024 * 1024,
                     hooks=hooks, device=args.device,

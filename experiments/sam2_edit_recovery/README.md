@@ -1,5 +1,7 @@
 # SAM 2 edit recovery on a shared worker
 
+The [matched native and Djinn reload comparison](position_study/arrival_study/REPORT.md) measures when Alice and Bob receive correct masks under a shared A40 memory limit.
+
 The [A40 snapshot and predictor reload study](position_study/SCHEMA_AND_RELOAD.md) compares schema omission, scoped grid references and native recovery, including what happens to two live clients at a model change.
 
 The original CPU study below describes commit `b4340f5`. The [A40 benchmark and recovery follow-up](A40_BENCHMARK.md) covers the subsequent fixes, qualification, and matched GPU measurements.

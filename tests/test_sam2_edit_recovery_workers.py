@@ -36,7 +36,7 @@ def worker_factory(monkeypatch, tmp_path):
 
     def create(arm, predictor=None, positions=None):
         cls = DjinnWorker if arm == "djinn" else NativeWorker
-        options = {"positions": positions} if arm == "djinn" else {}
+        options = {"positions": positions}
         worker = cls(predictor or Predictor(), {"alice": "alice"}, incarnation="worker",
                      reply_budget=1_000_000, hooks=Hooks(tmp_path / "events.jsonl"),
                      device="cpu", offload_video_to_cpu=False, offload_state_to_cpu=False, **options)
@@ -412,3 +412,63 @@ def test_generation_retirement_collects_predictor_cycles_before_return(has_old_s
         assert ref() is not None
         generations.release("alice")
     assert ref() is None
+
+def test_native_park_reload_and_private_storage_views(worker_factory):
+    import base64
+    from native_worker import _move_backings
+
+    original = torch.arange(24).reshape(4, 6)
+    view = original[1:, ::2]
+    values, size = _move_backings([original, view, view], lambda t: t.device)
+    assert size == original.untyped_storage().nbytes()
+    assert values[1] is values[2] and values[1].stride() == view.stride()
+    assert values[1].storage_offset() == view.storage_offset()
+    values[1].fill_(77)
+    assert values[0][1, 0] == 77 and original[1, 0] != 77
+
+    first, second = ScopedPredictor(-1), ScopedPredictor(1)
+    worker = worker_factory("native", first, first.table)
+    def offer(user, op, attempt, payload, rev=0):
+        return worker.handle(dict(request(op, attempt, payload, rev), session_id=user))
+    assert offer("alice", "open", "open", {"video":"alice"})["status"] == "ok"
+    with pytest.raises(ValueError, match="stale"):
+        worker.park_session("alice", 1, 1)
+    worker.park_session("alice", 1, 0)
+    worker.reload_predictor(lambda: (second, second.table))
+    assert offer("bob", "open", "open", {"video":"alice"})["status"] == "ok"
+    a = offer("alice", "edit", "edit", EDIT)
+    b = offer("bob", "edit", "edit", EDIT)
+    assert base64.b64decode(a["mask_b64"]) == bytes(4)
+    assert base64.b64decode(b["mask_b64"]) == bytes([1]) * 4
+    assert offer("alice", "close", "close", {}, 1)["status"] == "ok"
+    assert worker.generation_status()["session_generations"] == {"bob": second.table.scope}
+
+
+def test_native_parked_retry_and_failed_open_keep_authority(worker_factory, monkeypatch):
+    import native_worker
+
+    predictor = ScopedPredictor(-1)
+    worker = worker_factory("native", predictor, predictor.table)
+    opening = request("open", "open", {"video": "alice"})
+    with monkeypatch.context() as m:
+        def fail_open(*args, **kwargs):
+            raise MemoryError("injected initialization failure")
+        m.setattr(predictor, "init_state", fail_open)
+        assert worker.handle(opening)["code"] == "execution_aborted"
+    assert worker.generation_status()["session_generations"] == {}
+    assert worker.handle(opening)["status"] == "ok"
+    initial = request("edit", "edit", EDIT)
+    reply = worker.handle(initial)
+    worker.park_session("alice", 1, 1, discard_features=True)
+    snapshot = worker.sessions["alice"].snapshot
+    with monkeypatch.context() as m:
+        def fail_restore(*args, **kwargs):
+            raise MemoryError("injected restore failure")
+        m.setattr(native_worker, "_move_backings", fail_restore)
+        assert worker.handle(initial) == reply
+        track = request("track", "track", {"start_frame": 0}, 1)
+        assert worker.handle(track)["code"] == "execution_aborted"
+        assert worker.sessions["alice"].snapshot is snapshot
+    assert worker.handle(track)["revision"] == 2
+    assert worker.handle(request("close", "close", {}, 2))["status"] == "ok"
+    assert worker.generation_status()["session_generations"] == {}
