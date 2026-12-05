@@ -19,7 +19,7 @@ import threading
 
 import torch
 
-from predictor_generations import PredictorGenerations
+from predictor_generations import GenerationError, PredictorGenerations
 
 
 def _digest(payload):
@@ -210,7 +210,7 @@ class NativeWorker:
             if session.parked_devices is not None:
                 return 0
             state = dict(snap.state, cached_features={}) if discard_features else snap.state
-            generation = self.generations.get(sid, session.scope)
+            generation = self.generations.get(sid, session.scope, activate=False)
             # SAM's prior execution can have used another CUDA stream.
             if torch.device(self.device).type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -246,7 +246,12 @@ class NativeWorker:
         attempt = request.get("attempt", "observe")
         with self.hooks.scope(sid, attempt, op, request.get("offer_id")):
             try:
-                return self._handle(request)
+                if op == "revoke":
+                    return self._handle(request)
+                with self.generations.execution():
+                    return self._handle(request)
+            except GenerationError as exc:
+                return _error(exc.code, str(exc))
             except Exception as exc:
                 # In particular this catches the test-only injected faults.  No
                 # staged state or reply is published on this path.
@@ -374,6 +379,9 @@ class NativeWorker:
     def _open(self, request):
         payload = request["payload"]
         sid, epoch = request["session_id"], request["session_epoch"]
+        required_scope = request.get("_required_generation")
+        if "activation_ticket" in request and not required_scope:
+            return _error("generation_unavailable", "activation ticket was not resolved")
         with self.sessions_lock:
             existing = self.sessions.get(sid)
             if existing is None:
@@ -383,7 +391,8 @@ class NativeWorker:
                 if type(budget) is not int or budget < 0 or request["base_revision"] != 0:
                     return _error("invalid_request", "invalid initial revision or reply budget")
                 self.hooks.event("execution_start", {"operation": "open"})
-                generation = self.generations.pin_open(sid)
+                generation = (self.generations.pin_open(sid, required_scope=required_scope)
+                              if required_scope is not None else self.generations.pin_open(sid))
                 try:
                     state = generation.predictor.init_state(
                         self.videos[payload["video"]],
@@ -404,6 +413,8 @@ class NativeWorker:
                 self.hooks.event("commit", {"revision": 0, "operation": "open"})
                 return response
         with existing.execution_lock:
+            if required_scope is not None and existing.scope != required_scope:
+                return _error("generation_unavailable", "session belongs to a different generation")
             with existing.authority_lock:
                 if epoch != existing.epoch:
                     return _error("stale_owner", "session epoch has been revoked", session_epoch=existing.epoch)

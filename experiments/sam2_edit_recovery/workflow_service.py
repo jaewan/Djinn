@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from queue import SimpleQueue
 from threading import Condition, Thread
 from time import monotonic
+from uuid import uuid4
 
 
 DEADLINE_SECONDS = 1.5
@@ -11,6 +12,27 @@ DEADLINE_SECONDS = 1.5
 
 def error(code, message):
     return {"status": "error", "code": code, "message": message}
+
+
+class Activation(Future):
+    """Trusted rollout request and the opaque ticket required by dependent opens."""
+
+    def __init__(self):
+        super().__init__()
+        self._ticket = uuid4().hex
+        self.set_running_or_notify_cancel()
+
+    @property
+    def ticket(self):
+        return self._ticket
+
+
+@dataclass(frozen=True)
+class Reload:
+    factory: object
+    prepared: str | None
+    activation: Activation
+    release: float
 
 
 @dataclass(eq=False)
@@ -41,6 +63,8 @@ class WorkflowService:
         self.pending = []
         self.unwritten_tracks = {}
         self.reload = None
+        self.published_activations = {}
+        self.failed_activation = None
         self.busy = False
         self.stopping = False
         self.thread = Thread(target=self._run, name="sam-workflows", daemon=True)
@@ -55,6 +79,13 @@ class WorkflowService:
         sid = steps[0]["session_id"]
         if any(s["session_id"] != sid for s in steps):
             raise ValueError("each workflow belongs to one session")
+        for step in steps:
+            if "_required_generation" in step:
+                raise ValueError("generation scope is set by the service")
+            if "activation_ticket" in step:
+                ticket = step["activation_ticket"]
+                if step["op"] != "open" or type(ticket) is not str or len(ticket) != 32:
+                    raise ValueError("expected a trusted activation ticket on the open request")
         with self.cv:
             if self.stopping or len(self.pending) >= 64:
                 raise RuntimeError("workflow queue unavailable")
@@ -97,11 +128,18 @@ class WorkflowService:
         with self.cv:
             if self.stopping or self.reload is not None:
                 raise RuntimeError("reload unavailable")
-            future = Future()
-            future.set_running_or_notify_cancel()
-            self.reload = (factory, prepared, future, monotonic())
+            activation = Activation()
+            self.reload = Reload(factory, prepared, activation, monotonic())
             self.cv.notify_all()
-            return future
+            return activation
+
+    def _eligible(self, flow, pinned):
+        if self.reload is None or flow.op != "open" or flow.sid in pinned:
+            return True
+        ticket = flow.steps[flow.index].get("activation_ticket")
+        # Unknown tickets can fail immediately. Unbound opens and known
+        # activations must pass the in-flight reload barrier before opening.
+        return ticket is not None and ticket != self.reload.activation.ticket and ticket not in self.published_activations
 
     def _take(self):
         if self.busy:
@@ -110,12 +148,13 @@ class WorkflowService:
         pinned = set()
         if self.reload:
             pinned = set(self.worker.generation_status()["session_generations"])
-            may_collect = not self.unwritten_tracks or now - self.reload[3] >= DEADLINE_SECONDS
+            may_collect = not self.unwritten_tracks or now - self.reload.release >= DEADLINE_SECONDS
             if may_collect and (self.allow_overlap or not pinned):
                 # A cold load serves new arrivals. Finish an older ready
                 # workflow first when it already owns a generation lease.
-                earlier = [f for f in self.pending if f.sid in pinned and f.release < self.reload[3]]
-                if self.deadline_order and earlier and self.reload[1] is None:
+                earlier = [f for f in self.pending if f.sid in pinned and f.release < self.reload.release
+                           and self._eligible(f, pinned)]
+                if self.deadline_order and earlier and self.reload.prepared is None:
                     first = min(earlier, key=lambda f: f.release)
                     if first.op != "close":
                         return first
@@ -123,7 +162,7 @@ class WorkflowService:
         heads = {}
         for flow in self.pending:
             heads.setdefault(flow.sid, flow)
-        ready = [f for f in heads.values() if not (self.reload and f.op == "open" and f.sid not in pinned)]
+        ready = [f for f in heads.values() if self._eligible(f, pinned)]
         if self.deadline_order and self.unwritten_tracks:
             # Retirement collects Python cycles and can stall the socket writer
             # after the GPU has finished. Useful requests remain dispatchable.
@@ -135,6 +174,17 @@ class WorkflowService:
             # eventually release its lease even under a stream of new sessions.
             return min(ready, key=lambda f: (f.op == "close" and now-f.ready < DEADLINE_SECONDS, f.release))
         return min(ready, key=lambda f: f.ready)
+
+    def _execute_step(self, request):
+        ticket = request.get("activation_ticket")
+        if ticket is None:
+            return self.execute(request)
+        if self.failed_activation is not None and ticket == self.failed_activation[0]:
+            return error("reload_failed", self.failed_activation[1])
+        scope = self.published_activations.get(ticket)
+        if scope is None:
+            return error("activation_unavailable", "activation ticket is unknown or retired")
+        return self.execute(dict(request, _required_generation=scope))
 
     def _run(self):
         while True:
@@ -153,7 +203,7 @@ class WorkflowService:
                 self.busy = True
             if isinstance(task, Workflow):
                 try:
-                    reply = self.execute(task.steps[task.index])
+                    reply = self._execute_step(task.steps[task.index])
                 except Exception as exc:
                     reply = error("outcome_unknown", str(exc))
                 with self.cv:
@@ -171,15 +221,16 @@ class WorkflowService:
                     self.cv.notify_all()
                 del reply
             else:
-                factory, prepared, future, _ = task
+                future = task.activation
                 try:
-                    scope = (self.worker.generations.finish_preparation(prepared, publish=True)
-                             if prepared is not None else self.worker.reload_predictor(factory))
+                    scope = (self.worker.generations.finish_preparation(task.prepared, publish=True)
+                             if task.prepared is not None else self.worker.reload_predictor(task.factory))
                 except Exception as exc:
                     with self.cv:
+                        self.failed_activation = (future.ticket, str(exc))
                         pins = self.worker.generation_status()["session_generations"]
                         for f in self.pending[:]:
-                            if f.op == "open" and f.sid not in pins:
+                            if f.op == "open" and f.sid not in pins and "activation_ticket" not in f.steps[f.index]:
                                 f.replies.put((error("reload_failed", str(exc)), True))
                                 self.pending.remove(f)
                         self.reload = None
@@ -188,11 +239,15 @@ class WorkflowService:
                     future.set_exception(exc)
                 else:
                     with self.cv:
+                        live = {scope, *self.worker.generation_status()["session_generations"].values()}
+                        self.published_activations = {ticket: candidate for ticket, candidate
+                                                      in self.published_activations.items() if candidate in live}
+                        self.published_activations[future.ticket] = scope
                         self.reload = None
                         self.busy = False
                         self.cv.notify_all()
                     future.set_result(scope)
-                del factory, future
+                del future
             del task
 
     def close(self):
@@ -206,5 +261,5 @@ class WorkflowService:
             self.unwritten_tracks.clear()
             pending, self.reload = self.reload, None
         if pending:
-            pending[2].set_exception(RuntimeError("workflow service stopped"))
+            pending.activation.set_exception(RuntimeError("workflow service stopped"))
         self.thread.join()

@@ -81,8 +81,10 @@ class Server(socketserver.ThreadingTCPServer):
             if device is None:
                 device = torch.cuda.current_device()
             expandable = any(s["is_expandable"] and s["device"] == device for s in torch.cuda.memory_snapshot())
+        single_slot = getattr(getattr(self.worker, "generations", None), "single_slot", False)
+        overlap_minimum = 860 if single_slot else 1000
         self.workflows = WorkflowService(self.worker, allow_overlap=bool(
-            resident and expandable and cap_mib is not None and cap_mib >= 1000),
+            resident and expandable and cap_mib is not None and cap_mib >= overlap_minimum),
             deadline_order=deadline_order, execute=self.execute_request)
         return self.workflows
 
@@ -108,7 +110,10 @@ class Handler(socketserver.StreamRequestHandler):
                         if isinstance(offer, dict):
                             hooks.event("rpc_received", {k: offer.get(k) for k in
                                         ("session_id", "attempt", "op", "offer_id")})
-            if scheduler is not None and request.get("op") not in ("__hook__", "revoke"):
+            if "_required_generation" in request or ("activation_ticket" in request and scheduler is None):
+                response = {"status": "error", "code": "activation_unavailable",
+                            "message": "generation selection requires a workflow ticket"}
+            elif scheduler is not None and request.get("op") not in ("__hook__", "revoke"):
                 batch = request.get("op") == "workflow"
                 try:
                     flow = scheduler.submit(request.get("steps") if batch else [request], streaming=True)
@@ -166,7 +171,7 @@ def build_predictor_generation(args, hooks):
 
     predictor = build_sam2_video_predictor(
         "configs/sam2.1/sam2.1_hiera_t.yaml",
-        str(args.assets / "checkpoints/sam2.1_hiera_tiny.pt"), device=args.device)
+        str(getattr(args, "checkpoint", None) or args.assets / "checkpoints/sam2.1_hiera_tiny.pt"), device=args.device)
     if args.device.startswith("cuda") and args.offload_state_to_cpu:
         synchronize_offloaded_outputs(predictor, args.device)
     positions = None
@@ -210,6 +215,8 @@ def main():
     parser.add_argument("--offload-video-to-cpu", action="store_true")
     parser.add_argument("--offload-state-to-cpu", action="store_true")
     parser.add_argument("--model-positions", action="store_true")
+    parser.add_argument("--single-predictor-slot", action="store_true",
+                        help="materialize exact SAM weight generations in one CUDA predictor")
     parser.add_argument("--scheduled-workflows", action="store_true",
                         help="enable the Djinn SAM workflow queue and stream ordered steps over one RPC")
     parser.add_argument("--host-continuations", action="store_true",
@@ -221,6 +228,10 @@ def main():
     parser.add_argument("--allocator-mib", type=int)
     parser.add_argument("--benchmark", action="store_true", help="disable correctness tracing and measure serial GPU offers")
     args = parser.parse_args()
+    if args.single_predictor_slot and (
+            not args.scheduled_workflows or args.allocator_mib is None or args.allocator_mib < 860
+            or args.offload_video_to_cpu or args.offload_state_to_cpu):
+        parser.error("--single-predictor-slot requires scheduled resident workflows and a CUDA cap of at least 860 MiB")
     if args.scheduled_workflows:
         if args.arm != "djinn" or args.inline_model_positions:
             parser.error("--scheduled-workflows requires the Djinn worker with qualified model positions")
@@ -257,12 +268,17 @@ def main():
     hooks = Hooks(args.events, enabled=not args.benchmark)
     incarnation = str(uuid.uuid4())
     worker = build_worker(args, hooks, incarnation)
+    if args.single_predictor_slot:
+        checkpoint = args.assets / "checkpoints/sam2.1_hiera_tiny.pt"
+        worker.generations.enable_single_slot(torch.load(checkpoint, map_location="cpu", weights_only=True)["model"])
     with Server(("127.0.0.1", 0), Handler) as server:
         server.hooks, server.worker, server.device = hooks, worker, args.device
         server.benchmark = args.benchmark
         if args.scheduled_workflows:
-            server.enable_workflows(args.allocator_mib,
-                                    resident=not (args.offload_video_to_cpu or args.offload_state_to_cpu))
+            scheduling = server.enable_workflows(args.allocator_mib,
+                                      resident=not (args.offload_video_to_cpu or args.offload_state_to_cpu))
+            if args.single_predictor_slot and not scheduling.allow_overlap:
+                parser.error("--single-predictor-slot requires expandable CUDA allocator segments")
         startup_gpu = None
         if args.benchmark and args.device.startswith("cuda"):
             torch.cuda.synchronize(args.device)
@@ -275,6 +291,7 @@ def main():
                                           "inline_model_positions": args.inline_model_positions,
                                           "omit_model_positions": args.omit_model_positions, "startup_gpu": startup_gpu,
                                           "host_continuations": args.host_continuations, "scheduled_workflows": args.scheduled_workflows,
+                                          "single_predictor_slot": args.single_predictor_slot,
                                           "allocator_mib": args.allocator_mib,
                                           "worker_incarnation": incarnation,
                                           "pid": os.getpid(), "device": args.device,

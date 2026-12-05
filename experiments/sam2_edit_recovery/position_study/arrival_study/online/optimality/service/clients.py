@@ -14,12 +14,15 @@ def offer(sid, config):
     def now():
         return (monotonic()-config["start"])*1000
     steps = config["steps"][sid]
-    encoded = json.dumps(dict(op="workflow", steps=[s["request"] for s in steps]), separators=(",",":")).encode()+b"\n"
+    requests = [dict(step["request"]) for step in steps]
     sleep(max(0,(config["release"][sid]-now())/1000))
     offered = now()
     if sid == "bob":
         print("reload",flush=True)
-        assert sys.stdin.readline().strip() == "armed"
+        arm, ticket = sys.stdin.readline().strip().split()
+        assert arm == "armed" and requests[0]["op"] == "open"
+        requests[0]["activation_ticket"] = ticket
+    encoded = json.dumps(dict(op="workflow", steps=requests), separators=(",",":")).encode()+b"\n"
     replies = []
     with socket.create_connection(("127.0.0.1",config["port"]),timeout=30) as sock:
         sock.sendall(encoded)

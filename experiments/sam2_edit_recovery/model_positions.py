@@ -56,6 +56,13 @@ class ModelPositions:
 
         module.forward = forward
 
+    def for_weight_generation(self):
+        """Use this slot's immutable sine grids under a fresh logical scope."""
+        import copy
+        result = copy.copy(self)
+        result.scope = uuid.uuid4().hex
+        return result
+
     def resolve(self, scope, name):
         if scope != self.scope or name not in self.by_name:
             raise PositionSchemaError("unknown model position reference")

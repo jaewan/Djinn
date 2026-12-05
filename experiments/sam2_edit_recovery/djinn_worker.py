@@ -40,6 +40,7 @@ from djinn.wire.transport.protocol import MessageType
 from harness_support import InjectedFault
 from predictor_generations import GenerationError, PredictorGenerations
 from model_positions import PositionSchemaError, project_cached_positions
+from terminal_replay import TerminalReplay
 
 
 _CURRENT = ContextVar("sam2_djinn_transition_worker")
@@ -160,7 +161,7 @@ def _mask(hooks, frame, object_id, logits, phase):
 
 def sam_transition(*, tensors, metadata, inputs):
     """Registered implementation: runs against a private restored snapshot."""
-    worker, generation = _CURRENT.get()
+    worker, generation, reply_limit = _CURRENT.get()
     state = _unpack(metadata, generation.positions)
     payload = json.loads(inputs["payload_json"])
     revision = int(inputs["base_revision"]) + 1
@@ -196,6 +197,8 @@ def sam_transition(*, tensors, metadata, inputs):
         torch.cuda.current_stream(worker.device).synchronize()
     next_tensors, next_metadata = _pack(state, generation.positions)
     response = canonical(reply)
+    if len(response) > reply_limit:
+        raise RuntimeError("serialized reply exceeded reserved budget")
     worker.hooks.event("copy", {"stage": "receipt_json", "bytes": len(response),
                                 "source": "cpu", "destination": "cpu"})
     return {"tensors": next_tensors, "metadata": next_metadata,
@@ -281,6 +284,12 @@ class _MeasuredStore(PersistentStateStore):
         self.generations.release(session_id)
         return released
 
+    def committed_reply(self, session_id, transition_id):
+        # Called after the successful CAS while its authority guard is still
+        # held. Read the immutable bytes without logging a replay.
+        with self._lock:
+            return self._transition_receipts[session_id, transition_id]["outputs"]["reply_json"]
+
     def _copy_to_device(self, tensor):
         result = super()._copy_to_device(tensor)
         self.hooks.event("copy", {"stage": "store_device_copy",
@@ -291,13 +300,17 @@ class _MeasuredStore(PersistentStateStore):
 
 class DjinnWorker:
     def __init__(self, predictor, videos, *, incarnation, reply_budget, hooks,
-                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None, host_continuations=False):
+                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None, host_continuations=False,
+                 terminal_reply_bytes=256 * 1024 * 1024, terminal_reply_entries=4096,
+                 terminal_reply_window=60.0):
         self.generations = PredictorGenerations(predictor, positions, device)
         self.videos = dict(videos)
         self.incarnation, self.reply_budget = incarnation, int(reply_budget)
         self.hooks, self.device = hooks, torch.device(device)
         self.offload_video = offload_video_to_cpu
         self.offload_state = offload_state_to_cpu
+        self.terminal_replay = TerminalReplay(terminal_reply_bytes, terminal_reply_entries,
+                                              terminal_reply_window)
         self.manager = SessionManager(vmu=None, heartbeat_timeout_secs=None,
                                       monitor_interval_secs=3600)
         self.store = _MeasuredStore(device="cpu" if host_continuations else self.device, hooks=hooks, generations=self.generations,
@@ -419,7 +432,8 @@ class DjinnWorker:
 
     def _handle_sync(self, request):
         op, sid, attempt = request.get("op"), request.get("session_id"), request.get("attempt")
-        with self.hooks.scope(sid, attempt, op, request.get("offer_id")), torch.inference_mode():
+        with (self.hooks.scope(sid, attempt, op, request.get("offer_id")),
+              self.generations.execution(), torch.inference_mode()):
             try:
                 sid, epoch = self._validate(request, mutable=op in {"open", "edit", "track", "close"})
                 if op not in {"open", "edit", "track", "observe", "close"}:
@@ -436,7 +450,7 @@ class DjinnWorker:
                     if op == "close":
                         return self._close(request, sid, epoch, session)
                     if session["closed"]:
-                        raise Refusal("session_closed", "session is closed")
+                        return self._replay_after_close(request, sid, epoch)
                     if op == "observe":
                         return self._observe(sid, epoch, session)
                     return self._mutate(request, sid, epoch, session)
@@ -490,12 +504,17 @@ class DjinnWorker:
 
     def _open(self, request, sid, epoch):
         payload = request["payload"]
+        required_scope = request.get("_required_generation")
+        if "activation_ticket" in request and not required_scope:
+            raise Refusal("activation_unavailable", "activation ticket must be resolved by the workflow service")
         with self.lock:
             prior = self.sessions.get(sid)
         identity = (epoch, request["attempt"], request["base_revision"], request["payload_digest"])
         if prior is not None:
             if epoch != prior["epoch"]:
                 raise Refusal("stale_owner", "session epoch is stale", session_epoch=prior["epoch"])
+            if required_scope is not None and prior["generation"] != required_scope:
+                raise Refusal("activation_unavailable", "session is pinned to a different generation")
             self._bind_attempt(request, epoch, prior)
             if prior["open_identity"] == identity and not prior["closed"]:
                 hold = self._hold(sid, epoch, request["attempt"])
@@ -519,7 +538,13 @@ class DjinnWorker:
         self._discard_unpublished_open(sid)
         hold = None
         published = False
-        generation = self.generations.pin_open(sid)
+        try:
+            generation = (self.generations.pin_open(sid, required_scope=required_scope)
+                          if required_scope is not None else self.generations.pin_open(sid))
+        except GenerationError as exc:
+            if required_scope is not None and exc.code == "generation_unavailable":
+                raise Refusal("activation_unavailable", str(exc)) from exc
+            raise
         try:
             hold = self._hold(sid, epoch, request["attempt"])
             with self.store.request_scope(hold):
@@ -626,6 +651,27 @@ class DjinnWorker:
                                   execution_started=False, committed=False)
                 session["attempts"][key] = binding
 
+    def _replay_after_close(self, request, sid, epoch):
+        if request["op"] in {"edit", "track"}:
+            receipt = self.terminal_replay.lookup((sid, epoch, request["attempt"]))
+            if receipt is not None:
+                binding, response = receipt
+                if binding != (request["op"], request["base_revision"], request["payload_digest"]):
+                    raise Refusal("attempt_conflict", "attempt identity was reused with different input")
+                reply = json.loads(response)
+                self.hooks.event("replay", {"revision": reply["revision"], "terminal": True})
+                return reply
+        raise Refusal("session_closed", "session is closed")
+
+    @contextmanager
+    def _mutation_publication(self, hold, terminal, sid, transition_id):
+        with self.manager.request_publication_guard(hold):
+            yield
+            # A successful CAS has installed its immutable store receipt.
+            # Keep the terminal handle before close or revoke can run.
+            reply = self.store.committed_reply(sid, transition_id)
+            self.terminal_replay.commit(terminal, reply)
+
     def _mutate(self, request, sid, epoch, session):
         payload, op, attempt = request["payload"], request["op"], request["attempt"]
         self._bind_attempt(request, epoch, session)
@@ -652,6 +698,7 @@ class DjinnWorker:
         digest = self._receipt_digest(trans)
         committed = False
         reserved = False
+        terminal = None
         hold = self._hold(sid, epoch, attempt)
         try:
             with self.store.request_scope(hold):
@@ -672,12 +719,17 @@ class DjinnWorker:
                         "budget": session["budget"], "execution_started": False, "state_committed": False})
                     raise Refusal("reply_budget_exhausted", "the immutable reply does not fit",
                         revision=request["base_revision"], execution_started=False, committed=False)
+                terminal = self.terminal_replay.reserve(
+                    (sid, epoch, attempt), (op, request["base_revision"], request["payload_digest"]), charge)
+                if terminal is None:
+                    raise Refusal("terminal_reply_budget_exhausted", "the replay window has no reply capacity",
+                                  revision=request["base_revision"], execution_started=False, committed=False)
                 session["spent"] += charge
                 reserved = True
                 self.hooks.event("budget_reserved", {"bytes": charge, "spent": session["spent"]})
                 self.hooks.event("reservation", {"bytes": charge, "spent": session["spent"]})
                 generation = self.generations.get(sid, session["generation"])
-                token = _CURRENT.set((self, generation))
+                token = _CURRENT.set((self, generation, charge))
                 try:
                     def record_copy(stage, size, source, destination):
                         self.hooks.event("copy", {"stage": stage, "bytes": int(size),
@@ -685,7 +737,8 @@ class DjinnWorker:
                     self.hooks.event("execution_start", {"base_revision": request["base_revision"]})
                     result = execute_registered_transition(
                         store=self.store, registry=self.registry, request=trans,
-                        publication_guard=lambda: self.manager.request_publication_guard(hold),
+                        publication_guard=lambda: self._mutation_publication(
+                            hold, terminal, sid, trans["transition_id"]),
                         restore_recorded_devices=True,
                         copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
                 finally:
@@ -696,6 +749,8 @@ class DjinnWorker:
                                            "resource_receipt": result["server_resource_receipt"]})
             return json.loads(result["outputs"]["reply_json"])
         finally:
+            if terminal is not None:
+                self.terminal_replay.abort(terminal)
             self._release(sid, attempt, hold)
             if reserved and not committed:
                 # A callback failure after CAS must not refund a committed reply.
