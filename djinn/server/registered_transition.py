@@ -46,6 +46,7 @@ from typing import Any, Callable, ContextManager, Mapping, Optional
 import torch
 
 from djinn.core.continuation_bundle import (
+    charge_continuation_staging,
     ContinuationBundle,
     InvalidContinuationBundle,
     _canonical_header,
@@ -206,9 +207,11 @@ def _bytes_to_state_tensor(blob: bytes, device: torch.device) -> torch.Tensor:
     if not blob:
         return torch.empty(0, dtype=torch.uint8, device=device)
     if device.type == "cpu":
+        charge_continuation_staging(len(blob))
         return torch.frombuffer(bytearray(blob), dtype=torch.uint8)
     staging = _pinned_staging(len(blob))
     if not staging.is_pinned():
+        charge_continuation_staging(len(blob))
         return torch.frombuffer(bytearray(blob), dtype=torch.uint8).to(device)
     # A direct memcpy into the pinned buffer. Deliberately not
     # `torch.frombuffer(blob, ...)`: that wraps immutable bytes in a tensor
@@ -222,6 +225,7 @@ def _bytes_to_state_tensor(blob: bytes, device: torch.device) -> torch.Tensor:
 def _state_tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     if tensor.numel() == 0:
         return b""
+    charge_continuation_staging(tensor.numel() * (1 + int(tensor.device.type != "cpu")))
     return memoryview(tensor.detach().to("cpu").contiguous().numpy()).tobytes()
 
 

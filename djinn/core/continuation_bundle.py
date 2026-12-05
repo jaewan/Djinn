@@ -73,6 +73,8 @@ import json
 import math
 import os
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -98,6 +100,23 @@ _hash_pool: Optional["ThreadPoolExecutor"] = None
 # allocating a fresh buffer every time. Reuse is per thread; the race is not
 # possible by construction rather than by lock discipline.
 _pinned_local = threading.local()
+_host_staging = ContextVar("continuation_host_staging", default=None)
+
+
+@contextmanager
+def continuation_host_staging(reserve):
+    """Use caller-funded pageable staging within an owned continuation action."""
+    token = _host_staging.set(reserve)
+    try:
+        yield
+    finally:
+        _host_staging.reset(token)
+
+
+def charge_continuation_staging(nbytes):
+    reserve = _host_staging.get()
+    if reserve is not None and nbytes:
+        reserve(nbytes)
 
 # Thread-locality buys safety and costs a bound: the footprint now scales with
 # thread count, and pinned memory is a GLOBAL, unswappable,
@@ -170,6 +189,9 @@ def _pinned_staging(nbytes: int) -> torch.Tensor:
     never returns pinned memory to the OS, which is why this cache is bounded
     and why we do not simply pin every buffer we ever see.
     """
+    if _host_staging.get() is not None:
+        charge_continuation_staging(nbytes)
+        return torch.empty(nbytes, dtype=torch.uint8, device="cpu")
     if not torch.cuda.is_available() or nbytes == 0:
         return torch.empty(nbytes, dtype=torch.uint8)
     # Bucket the request. Keying on the exact size looks right and is badly
@@ -727,6 +749,7 @@ def _build_with_header(
     # payload and the staging buffer is reused on the next boundary. What is
     # NOT required is the second copy `.tobytes()` used to make -- it produced
     # an intermediate that was immediately copied again downstream.
+    charge_continuation_staging(payload_size)
     payload = bytes(buffer)
 
     encoded_metadata = _encode_metadata(metadata, frozenset(tensors), "$")
@@ -1046,6 +1069,9 @@ def _rebuild(
     # allocation -- merging them would change the storage topology the
     # continuation identity binds -- but it is filled device-to-device from the
     # staged buffer rather than by its own transfer across the bus.
+    charge_continuation_staging(len(bundle.payload) + sum(
+        int(entry["nbytes"]) for entry in bundle.storages
+        if placement[entry["storage_id"]].type == "cpu"))
     host = torch.frombuffer(bytearray(bundle.payload), dtype=torch.uint8) \
         if bundle.payload else torch.empty(0, dtype=torch.uint8)
     staged: dict[torch.device, torch.Tensor] = {}

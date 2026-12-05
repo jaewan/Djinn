@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
 import json
@@ -19,10 +19,15 @@ import math
 import threading
 import time
 import uuid
+import weakref
 
 import torch
 
-from djinn.core.continuation_bundle import TensorRef, build_continuation, materialize_continuation
+from djinn.backend.runtime.host_memory import HostMemoryRejected
+
+from djinn.core.continuation_bundle import (
+    TensorRef, build_continuation, continuation_host_staging, materialize_continuation,
+)
 from djinn.core.secure_serializer import SecureSerializer
 from djinn.core.transition_registry import TransitionRegistry, canonical_request_digest
 from djinn.server.flow_control import FlowController
@@ -253,11 +258,13 @@ class _MemoryWriter:
 class _MeasuredStore(PersistentStateStore):
     """Observe the actual store copies, including copies made by failed CASes."""
 
-    def __init__(self, *args, hooks, generations, session_lock, **kwargs):
+    def __init__(self, *args, hooks, generations, session_lock, charge_cpu=False, **kwargs):
         self.session_lock = session_lock
         self.generations = generations
         self.hooks = hooks
         super().__init__(*args, **kwargs)
+        self._resident_cpu_quota = (self._host_budget.quota_account(
+            "sam-continuations", "sam_cpu_continuations") if charge_cpu else None)
 
     @contextmanager
     def _portable_source(self, session_id):
@@ -291,7 +298,19 @@ class _MeasuredStore(PersistentStateStore):
             return self._transition_receipts[session_id, transition_id]["outputs"]["reply_json"]
 
     def _copy_to_device(self, tensor):
-        result = super()._copy_to_device(tensor)
+        if self._resident_cpu_quota is None:
+            result = super()._copy_to_device(tensor)
+        else:
+            size = tensor.numel() * tensor.element_size()
+            self._resident_cpu_quota.reserve(size)
+            try:
+                result = super()._copy_to_device(tensor)
+                # The storage wrapper lives as long as any tensor alias. A
+                # CAS can replace the entry while a borrower still has it.
+                weakref.finalize(result.untyped_storage(), self._resident_cpu_quota.release, size)
+            except BaseException:
+                self._resident_cpu_quota.release(size)
+                raise
         self.hooks.event("copy", {"stage": "store_device_copy",
                          "bytes": int(result.numel()) * int(result.element_size()),
                          "source": tensor.device.type, "destination": result.device.type})
@@ -302,7 +321,10 @@ class DjinnWorker:
     def __init__(self, predictor, videos, *, incarnation, reply_budget, hooks,
                  device, offload_video_to_cpu, offload_state_to_cpu, positions=None, host_continuations=False,
                  terminal_reply_bytes=256 * 1024 * 1024, terminal_reply_entries=4096,
-                 terminal_reply_window=60.0):
+                 terminal_reply_window=60.0, host_budget=None, session_limit=None,
+                 clock=time.monotonic):
+        if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
+            raise ValueError("session limit must be a positive integer")
         self.generations = PredictorGenerations(predictor, positions, device)
         self.videos = dict(videos)
         self.incarnation, self.reply_budget = incarnation, int(reply_budget)
@@ -310,11 +332,18 @@ class DjinnWorker:
         self.offload_video = offload_video_to_cpu
         self.offload_state = offload_state_to_cpu
         self.terminal_replay = TerminalReplay(terminal_reply_bytes, terminal_reply_entries,
-                                              terminal_reply_window)
+                                              terminal_reply_window, host_budget=host_budget, clock=clock)
+        self.host_budget = host_budget
+        self.session_limit = session_limit
+        self._clock = clock
+        self._close_window = terminal_reply_window
+        self._next_session = 0
+        self._issued = {}
         self.manager = SessionManager(vmu=None, heartbeat_timeout_secs=None,
                                       monitor_interval_secs=3600)
         self.store = _MeasuredStore(device="cpu" if host_continuations else self.device, hooks=hooks, generations=self.generations,
                                     session_lock=self._lock_for, session_manager=self.manager,
+                                    host_budget=host_budget, charge_cpu=host_continuations and host_budget is not None,
                                     max_receipt_bytes=256 * 1024 * 1024)
         self.registry = TransitionRegistry()
         self.spec = self.registry.register(
@@ -352,9 +381,47 @@ class DjinnWorker:
     def generation_status(self):
         return self.generations.status()
 
+    def _expire_sessions_locked(self, now):
+        if self.session_limit is None:
+            return
+        for sid, expiry in tuple(self._issued.items()):
+            if expiry <= now and sid not in self.locks:
+                del self._issued[sid]
+        for sid, session in tuple(self.sessions.items()):
+            if session.get("close_expiry", float("inf")) <= now and sid not in self.locks:
+                del self.sessions[sid]
+
+    def issue_session_id(self):
+        """Reserve the lifecycle row, including space for an eventual close receipt."""
+        if self.session_limit is None:
+            raise ValueError("worker-issued IDs require a session limit")
+        self.terminal_replay.expire()
+        with self.lock:
+            now = self._clock()
+            self._expire_sessions_locked(now)
+            if len(self._issued) + len(self.sessions) >= self.session_limit:
+                raise Refusal("session_capacity", "session and close replay slots are full")
+            self._next_session += 1
+            sid = str(self._next_session)
+            self._issued[sid] = now + self._close_window
+            return sid
+
+    @contextmanager
     def _lock_for(self, sid):
         with self.lock:
-            return self.locks.setdefault(sid, threading.Lock())
+            self._expire_sessions_locked(self._clock())
+            if self.session_limit is not None and sid not in self.sessions and sid not in self._issued:
+                raise Refusal("unknown_session", "session ID was never issued or expired")
+            slot = self.locks.setdefault(sid, [threading.Lock(), 0])
+            slot[1] += 1
+        try:
+            with slot[0]:
+                yield
+        finally:
+            with self.lock:
+                slot[1] -= 1
+                if not slot[1]:
+                    del self.locks[sid]
 
     def handle(self, request):
         # Revocation must reach the manager while another thread is in a barrier.
@@ -431,6 +498,14 @@ class DjinnWorker:
         return sid, epoch
 
     def _handle_sync(self, request):
+        staging = []
+        def reserve(size):
+            staging.append(self.host_budget.reserve("sam-staging", "sam_continuation_staging", size))
+
+        with continuation_host_staging(reserve) if self.host_budget is not None else nullcontext():
+            return self._handle_scoped(request)
+
+    def _handle_scoped(self, request):
         op, sid, attempt = request.get("op"), request.get("session_id"), request.get("attempt")
         with (self.hooks.scope(sid, attempt, op, request.get("offer_id")),
               self.generations.execution(), torch.inference_mode()):
@@ -445,6 +520,8 @@ class DjinnWorker:
                         session = self.sessions.get(sid)
                     if session is None:
                         raise Refusal("unknown_session", "session not found")
+                    if session.get("close_expiry", float("inf")) <= self._clock():
+                        raise Refusal("unknown_session", "session close record expired")
                     if epoch != session["epoch"]:
                         raise Refusal("stale_owner", "session epoch is stale")
                     if op == "close":
@@ -467,6 +544,9 @@ class DjinnWorker:
             except StateVersionConflict as exc:
                 self.hooks.event("refusal", {"code": "stale_revision", "message": str(exc)})
                 return {"status": "error", "code": "stale_revision", "message": str(exc)}
+            except HostMemoryRejected as exc:
+                self.hooks.event("refusal", {"code": exc.code, "message": str(exc)})
+                return {"status": "error", "code": exc.code, "message": str(exc)}
             except InjectedFault as exc:
                 self.hooks.event("abort", {"message": str(exc)})
                 return {"status": "error", "code": "execution_aborted", "message": str(exc)}
@@ -511,8 +591,12 @@ class DjinnWorker:
             prior = self.sessions.get(sid)
         identity = (epoch, request["attempt"], request["base_revision"], request["payload_digest"])
         if prior is not None:
+            if prior.get("close_expiry", float("inf")) <= self._clock():
+                raise Refusal("unknown_session", "session close record expired")
             if epoch != prior["epoch"]:
                 raise Refusal("stale_owner", "session epoch is stale", session_epoch=prior["epoch"])
+            if prior["closed"] and self.session_limit is not None:
+                raise Refusal("session_closed", "session is closed")
             if required_scope is not None and prior["generation"] != required_scope:
                 raise Refusal("activation_unavailable", "session is pinned to a different generation")
             self._bind_attempt(request, epoch, prior)
@@ -571,6 +655,8 @@ class DjinnWorker:
                                "closed": False}
                     with self.lock:
                         self.sessions[sid] = session
+                        if self.session_limit is not None:
+                            del self._issued[sid]
                         published = True
             self.hooks.event("opened", {"revision": 0, "height": height, "width": width})
             self.hooks.event("commit", {"revision": 0})
@@ -590,12 +676,15 @@ class DjinnWorker:
             self.generations.release(sid)
             return
         self.manager.kill_session(sid, expected_epoch=lease.epoch)
+        self._forget_cleaned_lease(sid, lease)
+        self.generations.release(sid)
+
+    def _forget_cleaned_lease(self, sid, lease):
         with self.manager.lock:
             if self.manager.sessions.get(sid) is not lease or lease.state != SessionState.CLEANED:
-                raise RuntimeError("unpublished session cleanup did not finish")
+                raise RuntimeError("session cleanup did not finish")
             self.manager._close_coordinators.pop(id(lease), None)
             del self.manager.sessions[sid]
-        self.generations.release(sid)
 
     def _transition_request(self, request, sid, epoch, session):
         base = request["base_revision"]
@@ -655,10 +744,9 @@ class DjinnWorker:
         if request["op"] in {"edit", "track"}:
             receipt = self.terminal_replay.lookup((sid, epoch, request["attempt"]))
             if receipt is not None:
-                binding, response = receipt
-                if binding != (request["op"], request["base_revision"], request["payload_digest"]):
+                if receipt.binding != (request["op"], request["base_revision"], request["payload_digest"]):
                     raise Refusal("attempt_conflict", "attempt identity was reused with different input")
-                reply = json.loads(response)
+                reply = json.loads(receipt.reply)
                 self.hooks.event("replay", {"revision": reply["revision"], "terminal": True})
                 return reply
         raise Refusal("session_closed", "session is closed")
@@ -793,20 +881,29 @@ class DjinnWorker:
 
     def _close(self, request, sid, epoch, session):
         identity = (epoch, request["attempt"], request["base_revision"], request["payload_digest"])
-        self._bind_attempt(request, epoch, session)
         if session["closed"]:
             if identity == session["close_identity"]:
                 self.hooks.event("replay", {"revision": session["close_reply"]["revision"]})
                 return dict(session["close_reply"])
+            if request["attempt"] == session["close_identity"][1]:
+                raise Refusal("attempt_conflict", "attempt identity was reused with different input")
             raise Refusal("session_closed", "session is closed")
+        self._bind_attempt(request, epoch, session)
         if request["payload"] != {}:
             raise Refusal("invalid_request", "close payload must be empty")
         revision = self._current_revision(sid, session)
         if request["base_revision"] != revision:
             raise Refusal("stale_revision", "base revision is not current")
+        with self.manager.lock:
+            lease = self.manager.sessions.get(sid)
         self.manager.kill_session(sid, expected_epoch=epoch)
+        if self.session_limit is not None and lease is not None:
+            self._forget_cleaned_lease(sid, lease)
         reply = {"status": "ok", "revision": revision}
         with self.lock:
+            if self.session_limit is not None:
+                session.clear()
+                session.update(epoch=epoch, close_expiry=self._clock() + self._close_window)
             session.update(closed=True, close_identity=identity, close_reply=reply,
                 attempts={(epoch, request["attempt"]):
                           ("close", request["base_revision"], request["payload_digest"])})

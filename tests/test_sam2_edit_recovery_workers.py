@@ -34,12 +34,13 @@ def worker_factory(monkeypatch, tmp_path):
 
     workers = []
 
-    def create(arm, predictor=None, positions=None, *, device="cpu"):
+    def create(arm, predictor=None, positions=None, *, device="cpu", **kwargs):
         cls = DjinnWorker if arm == "djinn" else NativeWorker
         options = {"positions": positions}
         worker = cls(predictor or Predictor(), {"alice": "alice"}, incarnation="worker",
                      reply_budget=1_000_000, hooks=Hooks(tmp_path / "events.jsonl"),
-                     device=device, offload_video_to_cpu=False, offload_state_to_cpu=False, **options)
+                     device=device, offload_video_to_cpu=False, offload_state_to_cpu=False,
+                     **options, **kwargs)
         if arm == "djinn":
             workers.append(worker)
         return worker
@@ -63,6 +64,96 @@ def request(op, attempt, payload, revision=0, epoch=1):
 
 EDIT = {"frame": 0, "object_id": 2, "points": [[1, 1]], "labels": [1],
         "clear_old_points": True}
+
+
+def test_mixed_sam_bounded_session_slots_and_close_replay(worker_factory):
+    from djinn_worker import Refusal
+
+    now = 0
+    worker = worker_factory("djinn", session_limit=64, clock=lambda: now)
+    first = worker.issue_session_id()
+    other_ids = [worker.issue_session_id() for _ in range(63)]
+    opening = dict(request("open", "open", {"video": "alice"}), session_id=first)
+    assert worker.handle(opening)["status"] == "ok"
+    edit = dict(request("edit", "edit", EDIT), session_id=first)
+    reply = worker.handle(edit)
+    assert reply["revision"] == 1
+    close = dict(request("close", "close", {}, 1), session_id=first)
+    closed = worker.handle(close)
+    assert closed["status"] == "ok"
+    with pytest.raises(Refusal, match="slots are full"):
+        worker.issue_session_id()
+    now = 59.9
+    assert worker.handle(close) == closed
+    assert worker.handle(edit) == reply
+    assert worker.handle(opening)["code"] == "session_closed"
+    now = 60
+    assert worker.handle(close)["code"] == "unknown_session"
+    assert worker.handle(opening)["code"] == "unknown_session"
+    for sid in other_ids:
+        assert worker.handle(dict(opening, session_id=sid))["code"] == "unknown_session"
+
+    high_water = 0
+    for cycle in range(1000):
+        now += 1
+        sid = worker.issue_session_id()
+        assert int(sid) == cycle + 65
+        assert worker.handle(dict(opening, session_id=sid))["status"] == "ok"
+        assert worker.handle(dict(request("close", "close", {}), session_id=sid))["status"] == "ok"
+        assert not worker.manager.sessions and not worker.locks and not worker.active
+        high_water = max(high_water, len(worker.sessions) + len(worker._issued))
+    assert high_water == 60
+    assert worker.handle(opening)["code"] == "unknown_session"
+
+
+def test_mixed_sam_quota_failure_preserves_version_and_charges_alias(worker_factory, monkeypatch):
+    from djinn.backend.runtime.host_memory import HostMemoryBudget, HostMemoryRejected
+    from djinn.server.registered_transition import PAYLOAD_STATE_KEY
+
+    budget = HostMemoryBudget(0)
+    worker = worker_factory("djinn", host_continuations=True, host_budget=budget, session_limit=64)
+    sid = worker.issue_session_id()
+    opening = dict(request("open", "open", {"video": "alice"}), session_id=sid)
+    assert worker.handle(opening)["code"] == "HOST_PAYLOAD_LIMIT"
+    assert not worker.store.has_session_entries(sid)
+    assert sid not in worker.manager.sessions
+    assert budget.snapshot()["reserved_bytes"] == 0
+
+    budget.limit_bytes = 1 << 20
+    original_copy = worker.store._copy_to_device
+    calls = 0
+
+    def fail_second_copy(tensor):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise HostMemoryRejected("injected payload admission failure")
+        return original_copy(tensor)
+
+    monkeypatch.setattr(worker.store, "_copy_to_device", fail_second_copy)
+    assert worker.handle(opening)["code"] == "HOST_PAYLOAD_LIMIT"
+    assert not worker.store.has_session_entries(sid) and not worker.manager.sessions
+    assert budget.snapshot()["reserved_bytes"] == 0
+    assert worker.handle(opening)["status"] == "ok"
+    edit = dict(request("edit", "edit", EDIT), session_id=sid)
+    reply = worker.handle(edit)
+    assert reply["revision"] == 1
+    prior_charge = budget.snapshot()["reserved_bytes"]
+    calls = 0
+    second = dict(request("edit", "next", EDIT, 1), session_id=sid)
+    assert worker.handle(second)["code"] == "HOST_PAYLOAD_LIMIT"
+    assert worker.handle(edit) == reply
+    assert budget.snapshot()["reserved_bytes"] == prior_charge
+
+    state_id = worker.sessions[sid]["state_ids"][PAYLOAD_STATE_KEY]
+    with worker.store.borrow_many_for_execution(session_id=sid, expected_versions={state_id: 1}) as borrowed:
+        alias = borrowed[state_id].detach()
+        assert worker.handle(second)["revision"] == 2
+        assert budget.snapshot()["categories"]["sam_cpu_continuations"]["quota_reserved_bytes"] > alias.numel()
+    owned = budget.snapshot()["categories"]["sam_cpu_continuations"]["quota_reserved_bytes"]
+    size = alias.numel()
+    del alias, borrowed
+    assert budget.snapshot()["categories"]["sam_cpu_continuations"]["quota_reserved_bytes"] == owned - size
 
 
 def test_djinn_partial_seed_can_retry_and_close(worker_factory, monkeypatch):
