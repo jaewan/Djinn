@@ -54,7 +54,7 @@ def canonical(value):
                       allow_nan=False).encode("utf-8")
 
 
-def _pack(root):
+def _pack(root, positions=None):
     """Project the observed, closed SAM state tree to metadata and tensor refs.
 
     Ordered mappings, integer keys, tuples, devices, tensor views and shared
@@ -65,6 +65,10 @@ def _pack(root):
 
     def visit(value):
         if torch.is_tensor(value):
+            if positions is not None:
+                key = positions.names.get(id(value))
+                if key is not None:
+                    return {"kind": "model_position", "scope": positions.scope, "name": key}
             name = f"tensor_{len(tensors):06d}"
             tensors[name] = value
             return TensorRef(name)
@@ -91,13 +95,17 @@ def _pack(root):
         del visit
 
 
-def _unpack(metadata):
+def _unpack(metadata, positions=None):
     def visit(value):
         if torch.is_tensor(value) or value is None or type(value) in (bool, int, float, str, bytes):
             return value
         if not isinstance(value, dict):
             raise TypeError("invalid saved SAM state node")
         kind = value.get("kind")
+        if kind == "model_position":
+            if positions is None:
+                raise ValueError("model position table unavailable")
+            return positions.resolve(value["scope"], value["name"])
         if kind == "device":
             return torch.device(value["value"])
         if kind in ("dict", "ordered"):
@@ -136,7 +144,7 @@ def _mask(hooks, frame, object_id, logits, phase):
 def sam_transition(*, tensors, metadata, inputs):
     """Registered implementation: runs against a private restored snapshot."""
     worker = _CURRENT.get()
-    state = _unpack(metadata)
+    state = _unpack(metadata, worker.positions)
     payload = json.loads(inputs["payload_json"])
     revision = int(inputs["base_revision"]) + 1
     operation = inputs["operation"]
@@ -165,7 +173,7 @@ def sam_transition(*, tensors, metadata, inputs):
         reply = {"status": "ok", "revision": revision, "frames": frames}
     else:
         raise ValueError("unknown registered transition")
-    next_tensors, next_metadata = _pack(state)
+    next_tensors, next_metadata = _pack(state, worker.positions)
     response = canonical(reply)
     worker.hooks.event("copy", {"stage": "receipt_json", "bytes": len(response),
                                 "source": "cpu", "destination": "cpu"})
@@ -235,7 +243,8 @@ class _MeasuredStore(PersistentStateStore):
 
 class DjinnWorker:
     def __init__(self, predictor, videos, *, incarnation, reply_budget, hooks,
-                 device, offload_video_to_cpu, offload_state_to_cpu):
+                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None):
+        self.positions = positions
         self.predictor, self.videos = predictor, dict(videos)
         self.incarnation, self.reply_budget = incarnation, int(reply_budget)
         self.hooks, self.device = hooks, torch.device(device)
@@ -452,7 +461,7 @@ class DjinnWorker:
                 if state["num_frames"] != 2:
                     raise ValueError("the frozen protocol requires exactly two frames")
                 height, width = int(state["video_height"]), int(state["video_width"])
-                tensors, metadata = _pack(state)
+                tensors, metadata = _pack(state, self.positions)
                 bundle = build_continuation(session_id=sid, continuation_id="sam2-state",
                                             tensors=tensors, metadata=metadata)
                 self.hooks.event("copy", {"stage": "open_build_payload", "bytes": len(bundle.payload),
@@ -640,7 +649,7 @@ class DjinnWorker:
                     payload = _state_tensor_to_bytes(borrowed[state_ids[PAYLOAD_STATE_KEY]])
                     bundle = join_continuation(manifest, payload)
                     _, metadata = materialize_continuation(bundle, device=None)
-                state = _unpack(metadata)
+                state = _unpack(metadata, self.positions)
                 self.hooks.event("copy", {"stage": "observe_snapshot", "bytes": len(payload),
                                           "source": self.store.device.type, "destination": "cpu"})
                 if not state["obj_ids"]:

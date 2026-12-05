@@ -1,0 +1,1 @@
+{"port": 41645, "arm": "native", "benchmark": false, "model_positions": false, "inline_model_positions": false, "allocator_mib": null, "worker_incarnation": "dd0d1513-5249-4b02-bb6a-ac4735635de2", "pid": 1693764, "device": "cuda:0", "placement": {"offload_video_to_cpu": false, "offload_state_to_cpu": false}}

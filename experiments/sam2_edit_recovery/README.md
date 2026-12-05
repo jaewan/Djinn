@@ -2,6 +2,8 @@
 
 The original CPU study below describes commit `b4340f5`. The [A40 benchmark and recovery follow-up](A40_BENCHMARK.md) covers the subsequent fixes, qualification, and matched GPU measurements.
 
+The [model-owned position grid study](position_study/REPORT.md) measures an opt-in change to the full Djinn recovery path against matched native workers, including admission under enforced A40 allocator limits.
+
 This is a bounded, two-frame study of the pinned SAM 2.1 Tiny video predictor.
 It tests a real shirt correction, injected delivery and execution failures, and
 an informed native PyTorch worker against a Djinn-backed port. It does not

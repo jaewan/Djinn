@@ -81,7 +81,8 @@ class Handler(socketserver.StreamRequestHandler):
                     # Retiring the prior RPC thread may free tensors between these
                     # calls. Read the starting value inside the peak window.
                     torch.cuda.reset_peak_memory_stats(self.server.device)
-                    before = torch.cuda.memory_allocated(self.server.device)
+                    start_stats = torch.cuda.memory_stats(self.server.device)
+                    before = start_stats["allocated_bytes.all.current"]
                 try:
                     response = self.server.worker.handle(request)
                 finally:
@@ -92,6 +93,7 @@ class Handler(socketserver.StreamRequestHandler):
                             "offer_id": request["offer_id"], "device": self.server.device,
                             "session_id": request.get("session_id"), "attempt": request.get("attempt"),
                             "op": request.get("op"), "allocated_before_bytes": before,
+                            "allocator_ooms": stats["num_ooms"] - start_stats["num_ooms"],
                             "allocated_after_bytes": stats["allocated_bytes.all.current"],
                             "peak_allocated_bytes": stats["allocated_bytes.all.peak"],
                             "peak_reserved_bytes": stats["reserved_bytes.all.peak"]})
@@ -120,8 +122,16 @@ def main():
     parser.add_argument("--assets", default=ASSETS, type=Path)
     parser.add_argument("--offload-video-to-cpu", action="store_true")
     parser.add_argument("--offload-state-to-cpu", action="store_true")
+    parser.add_argument("--model-positions", action="store_true")
+    parser.add_argument("--inline-model-positions", action="store_true",
+                        help="share position grids during inference but serialize them in Djinn continuations")
+    parser.add_argument("--allocator-mib", type=int)
     parser.add_argument("--benchmark", action="store_true", help="disable correctness tracing and measure serial GPU offers")
     args = parser.parse_args()
+    if args.inline_model_positions and (not args.model_positions or args.arm != "djinn"):
+        parser.error("inline control requires --arm djinn --model-positions")
+    if args.allocator_mib is not None and (args.allocator_mib <= 0 or not args.device.startswith("cuda")):
+        parser.error("allocator cap requires a positive MiB value and a CUDA device")
     if args.arm == "direct" and not args.benchmark:
         parser.error("direct SAM is a benchmark baseline only")
     if args.device == "cpu":
@@ -136,6 +146,9 @@ def main():
     torch.set_num_interop_threads(1)
     torch.manual_seed(0)
     if args.device.startswith("cuda"):
+        if args.allocator_mib is not None:
+            total = torch.cuda.get_device_properties(args.device).total_memory
+            torch.cuda.set_per_process_memory_fraction(args.allocator_mib * 2**20 / total, args.device)
         torch.cuda.manual_seed_all(0)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
@@ -144,6 +157,12 @@ def main():
         str(args.assets / "checkpoints/sam2.1_hiera_tiny.pt"), device=args.device)
     if args.device.startswith("cuda") and args.offload_state_to_cpu:
         synchronize_offloaded_outputs(predictor, args.device)
+    worker_options = {}
+    if args.model_positions:
+        from model_positions import ModelPositions
+        positions = ModelPositions(predictor.image_encoder.neck.position_encoding)
+        if args.arm == "djinn" and not args.inline_model_positions:
+            worker_options["positions"] = positions
     hooks = Hooks(args.events, enabled=not args.benchmark)
     if not args.benchmark:
         hooks.instrument(predictor)
@@ -158,12 +177,14 @@ def main():
                     incarnation=incarnation, reply_budget=32 * 1024 * 1024,
                     hooks=hooks, device=args.device,
                     offload_video_to_cpu=args.offload_video_to_cpu,
-                    offload_state_to_cpu=args.offload_state_to_cpu)
+                    offload_state_to_cpu=args.offload_state_to_cpu, **worker_options)
     with Server(("127.0.0.1", 0), Handler) as server:
         server.hooks, server.worker, server.device = hooks, worker, args.device
         server.benchmark = args.benchmark
         args.ready.write_text(json.dumps({"port": server.server_address[1], "arm": args.arm,
-                                          "benchmark": args.benchmark,
+                                          "benchmark": args.benchmark, "model_positions": args.model_positions,
+                                          "inline_model_positions": args.inline_model_positions,
+                                          "allocator_mib": args.allocator_mib,
                                           "worker_incarnation": incarnation,
                                           "pid": os.getpid(), "device": args.device,
                                           "placement": {"offload_video_to_cpu": args.offload_video_to_cpu,

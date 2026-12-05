@@ -61,6 +61,12 @@ class Trial:
                    "--inputs", str(self.args.inputs), "--events", str(self.events),
                    "--ready", str(self.ready), "--device", self.args.device,
                    "--assets", str(self.args.assets)]
+        if getattr(self.args, "model_positions", False):
+            command.append("--model-positions")
+        if getattr(self.args, "inline_model_positions", False):
+            command.append("--inline-model-positions")
+        if getattr(self.args, "allocator_mib", None) is not None:
+            command.extend(["--allocator-mib", str(self.args.allocator_mib)])
         if getattr(self.args, "benchmark", False):
             command.append("--benchmark")
         if self.args.offload_video_to_cpu:
@@ -337,6 +343,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--model-positions", action="store_true")
     parser.add_argument("--assets", type=Path, default=REPO.parent / "Djinn_v4_integrated_data_plane/artifacts/asplos/sam2_assets")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--arms", nargs="+", choices=["native", "djinn"], default=["native", "djinn"])
