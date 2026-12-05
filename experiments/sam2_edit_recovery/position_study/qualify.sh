@@ -6,6 +6,7 @@ mode=${2:-shared}
 case "$mode" in
   shared) grid=(--model-positions) ;;
   baseline) grid=() ;;
+  omission) grid=(--omit-model-positions) ;;
   *) exit 2 ;;
 esac
 mkdir -p "$(dirname "$out")"
@@ -15,6 +16,7 @@ flock -x 8
 exec 9>/tmp/djinn-resource-locks/gpu0.lock
 flock -x 9
 export CUDA_VISIBLE_DEVICES=0
+python -B -c 'import json; from reproduce import source_identity; print(json.dumps(source_identity(), indent=2))' > "$out/source.json"
 for placement in resident offloaded; do
   qual="results/qualified_$placement"
   flags=()

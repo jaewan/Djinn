@@ -63,6 +63,8 @@ class Trial:
                    "--assets", str(self.args.assets)]
         if getattr(self.args, "model_positions", False):
             command.append("--model-positions")
+        if self.arm == "djinn" and getattr(self.args, "omit_model_positions", False):
+            command.append("--omit-model-positions")
         if getattr(self.args, "inline_model_positions", False):
             command.append("--inline-model-positions")
         if getattr(self.args, "allocator_mib", None) is not None:
@@ -344,6 +346,8 @@ def main():
     parser.add_argument("--inputs", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--model-positions", action="store_true")
+    parser.add_argument("--omit-model-positions", action="store_true",
+                        help="enable model-owned grids on both arms and Djinn schema omission")
     parser.add_argument("--assets", type=Path, default=REPO.parent / "Djinn_v4_integrated_data_plane/artifacts/asplos/sam2_assets")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--arms", nargs="+", choices=["native", "djinn"], default=["native", "djinn"])
@@ -351,6 +355,7 @@ def main():
     parser.add_argument("--offload-video-to-cpu", action="store_true")
     parser.add_argument("--offload-state-to-cpu", action="store_true")
     args = parser.parse_args()
+    args.model_positions = args.model_positions or args.omit_model_positions
     args.inputs, args.out, args.assets = args.inputs.resolve(), args.out.resolve(), args.assets.resolve()
     if args.repeat < 1:
         parser.error("--repeat must be positive")

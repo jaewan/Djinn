@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
 import json
@@ -37,6 +38,8 @@ from djinn.server.server import DjinnServer
 from djinn.server.session_manager import SessionManager, SessionState
 from djinn.wire.transport.protocol import MessageType
 from harness_support import InjectedFault
+from predictor_generations import GenerationError, PredictorGenerations
+from model_positions import PositionSchemaError, project_cached_positions
 
 
 _CURRENT = ContextVar("sam2_djinn_transition_worker")
@@ -62,13 +65,20 @@ def _pack(root, positions=None):
     state is retained in the adapter after this projection.
     """
     tensors = {}
+    omit = positions is not None and positions.omit_cached_positions
+    if omit:
+        root = project_cached_positions(root, positions, restore=False)
 
     def visit(value):
         if torch.is_tensor(value):
             if positions is not None:
                 key = positions.names.get(id(value))
                 if key is not None:
+                    if omit:
+                        raise PositionSchemaError("unexpected model position outside the SAM cache field")
                     return {"kind": "model_position", "scope": positions.scope, "name": key}
+                if positions.aliases_grid(value):
+                    raise PositionSchemaError("private tensor aliases model position storage")
             name = f"tensor_{len(tensors):06d}"
             tensors[name] = value
             return TensorRef(name)
@@ -89,7 +99,10 @@ def _pack(root, positions=None):
         raise TypeError(f"SAM state has unsupported value {type(value).__name__}")
 
     try:
-        return tensors, {"sam_state": visit(root)}
+        metadata = {"sam_state": visit(root)}
+        if omit:
+            metadata["sam_cached_positions_v1"] = positions.scope
+        return tensors, metadata
     finally:
         # Break the recursive closure's reference to the full tensor table.
         del visit
@@ -117,6 +130,10 @@ def _unpack(metadata, positions=None):
             values = [visit(v) for v in value["values"]]
             return tuple(values) if kind == "tuple" else values
         raise TypeError(f"unsupported SAM state node {kind!r}")
+    if "sam_cached_positions_v1" in metadata:
+        if positions is None or metadata["sam_cached_positions_v1"] != positions.scope:
+            raise PositionSchemaError("SAM position generation unavailable")
+        return project_cached_positions(visit(metadata["sam_state"]), positions, restore=True)
     return visit(metadata["sam_state"])
 
 
@@ -143,15 +160,15 @@ def _mask(hooks, frame, object_id, logits, phase):
 
 def sam_transition(*, tensors, metadata, inputs):
     """Registered implementation: runs against a private restored snapshot."""
-    worker = _CURRENT.get()
-    state = _unpack(metadata, worker.positions)
+    worker, generation = _CURRENT.get()
+    state = _unpack(metadata, generation.positions)
     payload = json.loads(inputs["payload_json"])
     revision = int(inputs["base_revision"]) + 1
     operation = inputs["operation"]
     if operation == "edit":
         if state["obj_ids"] and state["obj_ids"] != [payload["object_id"]]:
             raise Refusal("invalid_request", "the bounded study permits one object per session")
-        frame, ids, logits = worker.predictor.add_new_points_or_box(
+        frame, ids, logits = generation.predictor.add_new_points_or_box(
             state, payload["frame"], payload["object_id"],
             points=payload["points"], labels=payload["labels"],
             clear_old_points=payload["clear_old_points"])
@@ -165,7 +182,7 @@ def sam_transition(*, tensors, metadata, inputs):
         if len(state["obj_ids"]) != 1:
             raise Refusal("invalid_request", "tracking requires one edited object")
         frames = []
-        for frame, ids, logits in worker.predictor.propagate_in_video(
+        for frame, ids, logits in generation.predictor.propagate_in_video(
                 state, start_frame_idx=payload["start_frame"]):
             if len(ids) != 1:
                 raise ValueError("SAM returned an unexpected object set")
@@ -173,7 +190,7 @@ def sam_transition(*, tensors, metadata, inputs):
         reply = {"status": "ok", "revision": revision, "frames": frames}
     else:
         raise ValueError("unknown registered transition")
-    next_tensors, next_metadata = _pack(state, worker.positions)
+    next_tensors, next_metadata = _pack(state, generation.positions)
     response = canonical(reply)
     worker.hooks.event("copy", {"stage": "receipt_json", "bytes": len(response),
                                 "source": "cpu", "destination": "cpu"})
@@ -229,9 +246,36 @@ class _MemoryWriter:
 class _MeasuredStore(PersistentStateStore):
     """Observe the actual store copies, including copies made by failed CASes."""
 
-    def __init__(self, *args, hooks, **kwargs):
+    def __init__(self, *args, hooks, generations, session_lock, **kwargs):
+        self.session_lock = session_lock
+        self.generations = generations
         self.hooks = hooks
         super().__init__(*args, **kwargs)
+
+    @contextmanager
+    def _portable_source(self, session_id):
+        # Refuse immediately even while a position-bound edit is paused.
+        self.generations.require_portable(session_id)
+        with self.session_lock(session_id):
+            # Open may have installed a lease while we waited for the lock.
+            self.generations.require_portable(session_id)
+            yield
+
+    def export_session(self, session_id, epoch):
+        with self._portable_source(session_id):
+            return super().export_session(session_id, epoch)
+
+    def commit_export(self, session_id, epoch, digest):
+        with self._portable_source(session_id):
+            receipt = super().commit_export(session_id, epoch, digest)
+            if not receipt["replayed"]:
+                self.generations.release(session_id)
+            return receipt
+
+    def release_session(self, session_id):
+        released = super().release_session(session_id)
+        self.generations.release(session_id)
+        return released
 
     def _copy_to_device(self, tensor):
         result = super()._copy_to_device(tensor)
@@ -244,17 +288,17 @@ class _MeasuredStore(PersistentStateStore):
 class DjinnWorker:
     def __init__(self, predictor, videos, *, incarnation, reply_budget, hooks,
                  device, offload_video_to_cpu, offload_state_to_cpu, positions=None):
-        self.positions = positions
-        self.predictor, self.videos = predictor, dict(videos)
+        self.generations = PredictorGenerations(predictor, positions, device)
+        self.videos = dict(videos)
         self.incarnation, self.reply_budget = incarnation, int(reply_budget)
         self.hooks, self.device = hooks, torch.device(device)
         self.offload_video = offload_video_to_cpu
         self.offload_state = offload_state_to_cpu
         self.manager = SessionManager(vmu=None, heartbeat_timeout_secs=None,
                                       monitor_interval_secs=3600)
-        self.store = _MeasuredStore(device=self.device, hooks=hooks,
-                                          session_manager=self.manager,
-                                          max_receipt_bytes=256 * 1024 * 1024)
+        self.store = _MeasuredStore(device=self.device, hooks=hooks, generations=self.generations,
+                                    session_lock=self._lock_for, session_manager=self.manager,
+                                    max_receipt_bytes=256 * 1024 * 1024)
         self.registry = TransitionRegistry()
         self.spec = self.registry.register(
             name="sam2.two_frame.edit_or_track", implementation=sam_transition,
@@ -275,6 +319,21 @@ class DjinnWorker:
         self.server.node_id = incarnation
         self.server.flow_controller = FlowController()
         self.server._experimental_registered_dispatch = self._dispatch_registered
+
+    @property
+    def predictor(self):
+        return self.generations.current.predictor
+
+    @property
+    def positions(self):
+        return self.generations.current.positions
+
+    def reload_predictor(self, load_generation):
+        """Install the predictor and optional position bank returned by a trusted factory."""
+        return self.generations.reload(load_generation)
+
+    def generation_status(self):
+        return self.generations.status()
 
     def _lock_for(self, sid):
         with self.lock:
@@ -380,6 +439,10 @@ class DjinnWorker:
             except Refusal as exc:
                 self.hooks.event("refusal", {"code": exc.code, "message": str(exc), **exc.details})
                 return {"status": "error", "code": exc.code, "message": str(exc), **exc.details}
+            except (PositionSchemaError, GenerationError) as exc:
+                code = "model_position_schema" if isinstance(exc, PositionSchemaError) else exc.code
+                self.hooks.event("refusal", {"code": code, "message": str(exc)})
+                return {"status": "error", "code": code, "message": str(exc)}
             except StateTransitionCollision as exc:
                 self.hooks.event("refusal", {"code": "attempt_conflict", "message": str(exc)})
                 return {"status": "error", "code": "attempt_conflict", "message": str(exc)}
@@ -452,16 +515,17 @@ class DjinnWorker:
         self._discard_unpublished_open(sid)
         hold = None
         published = False
+        generation = self.generations.pin_open(sid)
         try:
             hold = self._hold(sid, epoch, request["attempt"])
             with self.store.request_scope(hold):
-                state = self.predictor.init_state(self.videos[video],
+                state = generation.predictor.init_state(self.videos[video],
                     offload_video_to_cpu=self.offload_video,
                     offload_state_to_cpu=self.offload_state)
                 if state["num_frames"] != 2:
                     raise ValueError("the frozen protocol requires exactly two frames")
                 height, width = int(state["video_height"]), int(state["video_width"])
-                tensors, metadata = _pack(state, self.positions)
+                tensors, metadata = _pack(state, generation.positions)
                 bundle = build_continuation(session_id=sid, continuation_id="sam2-state",
                                             tensors=tensors, metadata=metadata)
                 self.hooks.event("copy", {"stage": "open_build_payload", "bytes": len(bundle.payload),
@@ -470,7 +534,7 @@ class DjinnWorker:
                                                   bundle=bundle, prefix=f"sam2:{sid}")
                 with self.manager.request_publication_guard(hold):
                     reply = {"status": "ok", "revision": 0, "session_epoch": epoch}
-                    session = {"epoch": epoch, "state_ids": state_ids, "budget": budget,
+                    session = {"epoch": epoch, "generation": generation.scope, "state_ids": state_ids, "budget": budget,
                                "spent": 0, "height": height, "width": width,
                                "open_identity": identity, "open_reply": reply,
                                "attempts": {(epoch, request["attempt"]):
@@ -494,6 +558,7 @@ class DjinnWorker:
         with self.manager.lock:
             lease = self.manager.sessions.get(sid)
         if lease is None:
+            self.generations.release(sid)
             return
         self.manager.kill_session(sid, expected_epoch=lease.epoch)
         with self.manager.lock:
@@ -501,6 +566,7 @@ class DjinnWorker:
                 raise RuntimeError("unpublished session cleanup did not finish")
             self.manager._close_coordinators.pop(id(lease), None)
             del self.manager.sessions[sid]
+        self.generations.release(sid)
 
     def _transition_request(self, request, sid, epoch, session):
         base = request["base_revision"]
@@ -606,7 +672,8 @@ class DjinnWorker:
                 reserved = True
                 self.hooks.event("budget_reserved", {"bytes": charge, "spent": session["spent"]})
                 self.hooks.event("reservation", {"bytes": charge, "spent": session["spent"]})
-                token = _CURRENT.set(self)
+                generation = self.generations.get(sid, session["generation"])
+                token = _CURRENT.set((self, generation))
                 try:
                     def record_copy(stage, size, source, destination):
                         self.hooks.event("copy", {"stage": stage, "bytes": int(size),
@@ -649,13 +716,14 @@ class DjinnWorker:
                     payload = _state_tensor_to_bytes(borrowed[state_ids[PAYLOAD_STATE_KEY]])
                     bundle = join_continuation(manifest, payload)
                     _, metadata = materialize_continuation(bundle, device=None)
-                state = _unpack(metadata, self.positions)
+                generation = self.generations.get(sid, session["generation"])
+                state = _unpack(metadata, generation.positions)
                 self.hooks.event("copy", {"stage": "observe_snapshot", "bytes": len(payload),
                                           "source": self.store.device.type, "destination": "cpu"})
                 if not state["obj_ids"]:
                     raise Refusal("invalid_request", "no object has been edited", revision=revision)
                 frames = []
-                for frame, ids, logits in self.predictor.propagate_in_video(state, start_frame_idx=0):
+                for frame, ids, logits in generation.predictor.propagate_in_video(state, start_frame_idx=0):
                     if len(ids) != 1:
                         raise ValueError("SAM returned an unexpected object set")
                     frames.append(_mask(self.hooks, frame, ids[0], logits[0, 0], "tracked"))

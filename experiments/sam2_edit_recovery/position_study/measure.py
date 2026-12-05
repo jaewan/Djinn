@@ -71,15 +71,20 @@ def measure(out, placement, block, name, cap):
     qual = EXP/"results"/("qualified_"+placement)
     args = SimpleNamespace(out=out, inputs=qual/"inputs", device="cuda:0", assets=DEFAULT_ASSETS,
                            benchmark=True, model_positions=policy!="baseline", inline_model_positions=policy=="inline",
-                           allocator_mib=cap, offload_video_to_cpu=placement=="offloaded",
+                           omit_model_positions=policy=="omission", allocator_mib=cap, offload_video_to_cpu=placement=="offloaded",
                            offload_state_to_cpu=placement=="offloaded")
     oracle = json.loads((qual/"oracle.json").read_text())
     trial = Trial(arm,block,args)
     try:
+        start = monotonic_ns()
         trial.start()
+        startup_ms = (monotonic_ns() - start) / 1e6
         ready = json.loads(trial.ready.read_text())
         assert ready["allocator_mib"]==cap and ready["model_positions"]==args.model_positions
         assert ready["inline_model_positions"]==args.inline_model_positions
+        assert ready["omit_model_positions"] == args.omit_model_positions
+        if cap:
+            assert ready["startup_gpu"]["reserved_bytes.all.peak"] <= cap * 2**20
         episodes = [episode(trial, i, oracle["references"]) for i in range(3 if cap is None else 1)]
     finally:
         trial.stop()
@@ -101,6 +106,7 @@ def measure(out, placement, block, name, cap):
             assert ep["joint"]
     assert not gpu
     return dict(placement=placement, policy=name, cap_mib=cap, block=block,
+                startup_ms=startup_ms, startup_gpu=ready["startup_gpu"],
                 warmups=int(cap is None), oracle_sha256=sha(qual/"oracle.json"), episodes=episodes)
 
 

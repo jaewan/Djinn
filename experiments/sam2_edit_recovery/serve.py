@@ -112,6 +112,40 @@ class Handler(socketserver.StreamRequestHandler):
                 pass
 
 
+def build_predictor_generation(args, hooks):
+    from sam2.build_sam import build_sam2_video_predictor
+
+    predictor = build_sam2_video_predictor(
+        "configs/sam2.1/sam2.1_hiera_t.yaml",
+        str(args.assets / "checkpoints/sam2.1_hiera_tiny.pt"), device=args.device)
+    if args.device.startswith("cuda") and args.offload_state_to_cpu:
+        synchronize_offloaded_outputs(predictor, args.device)
+    positions = None
+    if args.model_positions:
+        from model_positions import ModelPositions
+        positions = ModelPositions(predictor.image_encoder.neck.position_encoding)
+        positions.omit_cached_positions = args.omit_model_positions
+    if not args.benchmark:
+        hooks.instrument(predictor)
+    return predictor, positions
+
+
+def build_worker(args, hooks, incarnation):
+    predictor, positions = build_predictor_generation(args, hooks)
+    if args.arm == "native":
+        from native_worker import NativeWorker as Worker
+    elif args.arm == "direct":
+        from benchmark import DirectWorker as Worker
+    else:
+        from djinn_worker import DjinnWorker as Worker
+    options = {"positions": positions} if args.arm == "djinn" and not args.inline_model_positions else {}
+    return Worker(predictor, {u: str(args.inputs / u) for u in ("alice", "bob")},
+                    incarnation=incarnation, reply_budget=32 * 1024 * 1024,
+                    hooks=hooks, device=args.device,
+                    offload_video_to_cpu=args.offload_video_to_cpu,
+                    offload_state_to_cpu=args.offload_state_to_cpu, **options)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arm", required=True, choices=["native", "djinn", "direct"])
@@ -125,9 +159,15 @@ def main():
     parser.add_argument("--model-positions", action="store_true")
     parser.add_argument("--inline-model-positions", action="store_true",
                         help="share position grids during inference but serialize them in Djinn continuations")
+    parser.add_argument("--omit-model-positions", action="store_true",
+                        help="omit qualified image-cache position lists from Djinn snapshots")
     parser.add_argument("--allocator-mib", type=int)
     parser.add_argument("--benchmark", action="store_true", help="disable correctness tracing and measure serial GPU offers")
     args = parser.parse_args()
+    if args.omit_model_positions:
+        if args.arm != "djinn" or args.inline_model_positions:
+            parser.error("omission requires the Djinn worker and excludes the inline control")
+        args.model_positions = True
     if args.inline_model_positions and (not args.model_positions or args.arm != "djinn"):
         parser.error("inline control requires --arm djinn --model-positions")
     if args.allocator_mib is not None and (args.allocator_mib <= 0 or not args.device.startswith("cuda")):
@@ -140,7 +180,6 @@ def main():
     os.environ.setdefault("TQDM_DISABLE", "1")
     sys.path.insert(0, str(args.assets / "sam2"))
     import torch
-    from sam2.build_sam import build_sam2_video_predictor
 
     torch.set_num_threads(2)
     torch.set_num_interop_threads(1)
@@ -152,43 +191,29 @@ def main():
         torch.cuda.manual_seed_all(0)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-    predictor = build_sam2_video_predictor(
-        "configs/sam2.1/sam2.1_hiera_t.yaml",
-        str(args.assets / "checkpoints/sam2.1_hiera_tiny.pt"), device=args.device)
-    if args.device.startswith("cuda") and args.offload_state_to_cpu:
-        synchronize_offloaded_outputs(predictor, args.device)
-    worker_options = {}
-    if args.model_positions:
-        from model_positions import ModelPositions
-        positions = ModelPositions(predictor.image_encoder.neck.position_encoding)
-        if args.arm == "djinn" and not args.inline_model_positions:
-            worker_options["positions"] = positions
     hooks = Hooks(args.events, enabled=not args.benchmark)
-    if not args.benchmark:
-        hooks.instrument(predictor)
-    if args.arm == "native":
-        from native_worker import NativeWorker as Worker
-    elif args.arm == "direct":
-        from benchmark import DirectWorker as Worker
-    else:
-        from djinn_worker import DjinnWorker as Worker
     incarnation = str(uuid.uuid4())
-    worker = Worker(predictor, {u: str(args.inputs / u) for u in ("alice", "bob")},
-                    incarnation=incarnation, reply_budget=32 * 1024 * 1024,
-                    hooks=hooks, device=args.device,
-                    offload_video_to_cpu=args.offload_video_to_cpu,
-                    offload_state_to_cpu=args.offload_state_to_cpu, **worker_options)
+    worker = build_worker(args, hooks, incarnation)
     with Server(("127.0.0.1", 0), Handler) as server:
         server.hooks, server.worker, server.device = hooks, worker, args.device
         server.benchmark = args.benchmark
-        args.ready.write_text(json.dumps({"port": server.server_address[1], "arm": args.arm,
+        startup_gpu = None
+        if args.benchmark and args.device.startswith("cuda"):
+            torch.cuda.synchronize(args.device)
+            stats = torch.cuda.memory_stats(args.device)
+            startup_gpu = {key: stats[key] for key in ("allocated_bytes.all.peak", "reserved_bytes.all.peak",
+                                                       "allocated_bytes.all.current", "reserved_bytes.all.current")}
+        ready_tmp = args.ready.with_suffix(".tmp")
+        ready_tmp.write_text(json.dumps({"port": server.server_address[1], "arm": args.arm,
                                           "benchmark": args.benchmark, "model_positions": args.model_positions,
                                           "inline_model_positions": args.inline_model_positions,
+                                          "omit_model_positions": args.omit_model_positions, "startup_gpu": startup_gpu,
                                           "allocator_mib": args.allocator_mib,
                                           "worker_incarnation": incarnation,
                                           "pid": os.getpid(), "device": args.device,
                                           "placement": {"offload_video_to_cpu": args.offload_video_to_cpu,
                                                         "offload_state_to_cpu": args.offload_state_to_cpu}}) + "\n")
+        ready_tmp.replace(args.ready)
         server.serve_forever(poll_interval=0.2)
 
 
