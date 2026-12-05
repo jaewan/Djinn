@@ -16,6 +16,7 @@ class Workflow:
     steps: tuple
     release: float
     ready: float
+    stream_open: bool = False
     index: int = 0
     replies: SimpleQueue = field(default_factory=SimpleQueue)
 
@@ -32,15 +33,17 @@ class WorkflowService:
         self.execute = worker.handle if execute is None else execute
         self.allow_overlap = allow_overlap
         self.deadline_order = deadline_order
+        self.defer_cleanup_until_written = True
         self.cv = Condition()
         self.pending = []
+        self.unwritten_tracks = {}
         self.reload = None
         self.busy = False
         self.stopping = False
         self.thread = Thread(target=self._run, name="sam-workflows", daemon=True)
         self.thread.start()
 
-    def submit(self, steps):
+    def submit(self, steps, *, streaming=False):
         if not isinstance(steps, (list, tuple)) or not 1 <= len(steps) <= 8:
             raise ValueError("expected one to eight ordered requests")
         if not all(isinstance(s, dict) and isinstance(s.get("session_id"), str)
@@ -53,10 +56,22 @@ class WorkflowService:
             if self.stopping or len(self.pending) >= 64:
                 raise RuntimeError("workflow queue unavailable")
             now = monotonic()
-            flow = Workflow(sid, tuple(steps), now, now)
+            flow = Workflow(sid, tuple(steps), now, now, stream_open=streaming)
             self.pending.append(flow)
             self.cv.notify_all()
         return flow
+
+    def written(self, flow, index):
+        with self.cv:
+            if self.unwritten_tracks.pop((flow, index), None) is not None:
+                self.cv.notify_all()
+
+    def detach(self, flow):
+        with self.cv:
+            flow.stream_open = False
+            for key in [k for k in self.unwritten_tracks if k[0] is flow]:
+                del self.unwritten_tracks[key]
+            self.cv.notify_all()
 
     def prepare(self, factory):
         """Trusted admin call. Only prewarm a spare generation during a genuine idle window."""
@@ -103,6 +118,10 @@ class WorkflowService:
         for flow in self.pending:
             heads.setdefault(flow.sid, flow)
         ready = [f for f in heads.values() if not (self.reload and f.op == "open" and f.sid not in pinned)]
+        if self.deadline_order and self.unwritten_tracks:
+            # Retirement collects Python cycles and can stall the socket writer
+            # after the GPU has finished. Useful requests remain dispatchable.
+            ready = [f for f in ready if f.op != "close"]
         if not ready:
             return None
         if self.deadline_order:
@@ -115,9 +134,17 @@ class WorkflowService:
     def _run(self):
         while True:
             with self.cv:
-                task = self.cv.wait_for(lambda: self.stopping or self._take())
-                if self.stopping:
-                    return
+                while True:
+                    if self.stopping:
+                        return
+                    now = monotonic()
+                    for key in [k for k, expiry in self.unwritten_tracks.items() if expiry <= now]:
+                        del self.unwritten_tracks[key]
+                    task = self._take()
+                    if task is not None:
+                        break
+                    expiry = min(self.unwritten_tracks.values(), default=None)
+                    self.cv.wait(None if expiry is None else max(0, expiry-now))
                 self.busy = True
             if isinstance(task, Workflow):
                 try:
@@ -125,6 +152,9 @@ class WorkflowService:
                 except Exception as exc:
                     reply = error("outcome_unknown", str(exc))
                 with self.cv:
+                    if (self.defer_cleanup_until_written and self.deadline_order and task.stream_open
+                            and task.op == "track" and reply["status"] == "ok"):
+                        self.unwritten_tracks[task, task.index] = monotonic() + 1.5
                     task.index += 1
                     last = task.index == len(task.steps) or reply["status"] != "ok"
                     if last:
@@ -156,6 +186,8 @@ class WorkflowService:
                         self.busy = False
                         self.cv.notify_all()
                     future.set_result(scope)
+                del factory, future
+            del task
 
     def close(self):
         with self.cv:
@@ -165,6 +197,7 @@ class WorkflowService:
             for f in self.pending:
                 f.replies.put((error("worker_stopped", "workflow service stopped"), True))
             self.pending.clear()
+            self.unwritten_tracks.clear()
             pending, self.reload = self.reload, None
         if pending:
             pending[2].set_exception(RuntimeError("workflow service stopped"))

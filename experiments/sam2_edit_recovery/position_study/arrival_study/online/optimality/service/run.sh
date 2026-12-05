@@ -12,7 +12,11 @@ for block in 1 2; do
   if [[ $block == 2 ]]; then caps=(860 1050); patterns=(long_idle resuming short_idle); modes=(edf_prepared edf_cold fifo_cold); fi
   for cap in "${caps[@]}"; do
     for pattern in "${patterns[@]}"; do
-      for mode in "${modes[@]}"; do
+      trial_modes=("${modes[@]}")
+      if [[ $cap == 1050 && $pattern == resuming ]]; then
+        if [[ $block == 1 ]]; then trial_modes+=(edf_unflushed); else trial_modes=(edf_unflushed "${modes[@]}"); fi
+      fi
+      for mode in "${trial_modes[@]}"; do
         name=$pattern-$cap-$block-$mode
         echo "$name"
         flock /tmp/djinn-resource-locks/host-performance.lock flock /tmp/djinn-resource-locks/gpu0.lock \

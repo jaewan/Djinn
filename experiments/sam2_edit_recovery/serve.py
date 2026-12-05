@@ -111,17 +111,26 @@ class Handler(socketserver.StreamRequestHandler):
             if scheduler is not None and request.get("op") not in ("__hook__", "revoke"):
                 batch = request.get("op") == "workflow"
                 try:
-                    flow = scheduler.submit(request.get("steps") if batch else [request])
+                    flow = scheduler.submit(request.get("steps") if batch else [request], streaming=True)
                 except (ValueError, RuntimeError) as exc:
                     response = {"status": "error", "code": "workflow_refused", "message": str(exc)}
                 else:
-                    while True:
-                        response, last = flow.replies.get()
-                        if not batch:
-                            break
-                        self.wfile.write(json.dumps(response, separators=(",", ":"), allow_nan=False).encode() + b"\n")
-                        if last:
-                            return
+                    try:
+                        for index, step in enumerate(flow.steps):
+                            response, last = flow.replies.get()
+                            if step.get("drop_reply") and response.get("status") == "ok":
+                                hooks.event("transport_drop_after_commit", {
+                                    "offer_id": step.get("offer_id"), "session_id": flow.sid,
+                                    "attempt": step.get("attempt"), "op": step["op"],
+                                    "revision": response.get("revision")})
+                                return
+                            self.wfile.write(json.dumps(response, separators=(",", ":"), allow_nan=False).encode() + b"\n")
+                            if step["op"] == "track":
+                                scheduler.written(flow, index)
+                            if last:
+                                return
+                    finally:
+                        scheduler.detach(flow)
             elif request.get("op") == "__hook__":
                 action = request["action"]
                 key = (request["session_id"], request["attempt"], request["stage"])

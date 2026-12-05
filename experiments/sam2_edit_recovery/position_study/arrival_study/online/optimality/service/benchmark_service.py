@@ -1,13 +1,13 @@
 """Two independent TCP clients submit known SAM workflows and validate streamed replies."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+import os
+import subprocess
 from hashlib import sha256
 import json
 from pathlib import Path
-import socket
 import sys
 from threading import Thread
-from time import monotonic, sleep
+from time import monotonic
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
@@ -37,6 +37,7 @@ def run(pattern, cap, block, mode):
     with Server(("127.0.0.1",0), Handler) as server:
         server.worker, server.hooks, server.device, server.benchmark = worker, hooks, "cuda:0", False
         service = server.enable_workflows(cap, deadline_order=mode != "fifo_cold")
+        service.defer_cleanup_until_written = mode != "edf_unflushed"
         assert service.allow_overlap == (cap >= 1000)
         listener = Thread(target=server.serve_forever, daemon=True)
         listener.start()
@@ -58,12 +59,14 @@ def run(pattern, cap, block, mode):
         bindings["alice"] = worker.generation_status()["session_generations"]["alice"]
         factory = lambda: build_predictor_generation(args,hooks)
         prep_start = monotonic()
-        ticket = service.prepare(factory) if mode=="edf_prepared" else None
+        ticket = service.prepare(factory) if mode in ("edf_prepared","edf_unflushed") else None
         prep_ms = (monotonic()-prep_start)*1000
-        assert bool(ticket) == (mode=="edf_prepared" and cap >= 1000)
+        assert bool(ticket) == (mode in ("edf_prepared","edf_unflushed") and cap >= 1000)
         assert worker.generation_status()["current"] == old_scope
         torch.cuda.synchronize()
-        start = monotonic()+0.05
+        steps = {sid:[dict(request=Trial.envelope(client,op,sid,label,base,payload),
+                           refs=[refs[sid+"_single"][n] for n in names])
+                      for label, op, base, payload, names in chain] for sid,chain in STEPS.items()}
         dispatches = []
         execute = service.execute
         def record(req):
@@ -73,37 +76,27 @@ def run(pattern, cap, block, mode):
             dispatches.append(row)
             return answer
         service.execute = record
-        reload = []
         def ms():
             return (monotonic()-start)*1000
-        def user(sid):
-            steps = STEPS[sid]
-            requests = [Trial.envelope(client,op,sid,label,base,payload) for label,op,base,payload,_ in steps]
-            encoded = json.dumps(dict(op="workflow",steps=requests),separators=(",",":")).encode()+b"\n"
-            sleep(max(0,(release[sid]-ms())/1000))
-            offered = ms()
-            if sid=="bob":
-                reload.append(service.request_reload(prepared=ticket) if ticket else service.request_reload(factory=factory))
-            out = []
-            with socket.create_connection(("127.0.0.1",client.port),timeout=30) as sock:
-                sock.sendall(encoded)
-                with sock.makefile("rb") as stream:
-                    for label,op,base,_,names in steps:
-                        answer = json.loads(stream.readline(16*1024*1024))
-                        assert answer["status"]=="ok",answer
-                        assert answer["revision"] == base+int(op in ("edit","track"))
-                        outputs = answer["frames"] if op=="track" else [answer] if names else []
-                        assert len(outputs)==len(names)
-                        digests = [check_mask(x,refs[sid+"_single"][n],i,2 if sid=="alice" else 1)
-                                   for i,(x,n) in enumerate(zip(outputs,names))]
-                        out.append(dict(op=label, finish_ms=ms(), revision=answer["revision"], masks=digests))
-                    assert not stream.read(1)
-            return dict(offered_ms=offered, replies=out)
         try:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                futures = {sid:pool.submit(user,sid) for sid in STEPS}
-                receipts = {sid:f.result() for sid,f in futures.items()}
-            new = reload[0].result(timeout=2)
+            with subprocess.Popen([sys.executable,"-B",str(HERE/"clients.py")],
+                                  stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,
+                                  env=dict(os.environ,CUDA_VISIBLE_DEVICES="")) as clients:
+                try:
+                    assert clients.stdout.readline().strip() == "ready"
+                    start = monotonic()+0.05
+                    clients.stdin.write(json.dumps(dict(start=start,port=client.port,steps=steps,release=release))+"\n")
+                    clients.stdin.flush()
+                    assert clients.stdout.readline().strip() == "reload"
+                    future = service.request_reload(prepared=ticket) if ticket else service.request_reload(factory=factory)
+                    clients.stdin.write("armed\n")
+                    clients.stdin.flush()
+                    receipts = json.loads(clients.stdout.readline())
+                    assert clients.wait(timeout=10) == 0
+                    new = future.result(timeout=2)
+                finally:
+                    if clients.poll() is None:
+                        clients.kill()
             assert old_scope != new and bindings=={"alice":old_scope,"bob":new}
             assert not worker.generation_status()["session_generations"]
             torch.cuda.synchronize()
@@ -112,7 +105,7 @@ def run(pattern, cap, block, mode):
             return dict(pattern=pattern, mode=mode, cap_mib=cap, block=block, releases_ms=release, users=receipts,
                         prepared=bool(ticket), preparation_ms=prep_ms, gpu=torch.cuda.get_device_name(),
                         peak_reserved_mib=stats["reserved_bytes.all.peak"]/2**20, ooms=stats["num_ooms"],
-                        dispatches=dispatches, old_generation=old_scope, new_generation=new, open_bindings=bindings,
+                        separate_client_process=True, dispatches=dispatches, old_generation=old_scope, new_generation=new, open_bindings=bindings,
                         oracle_sha256=sha256(oracle_bytes).hexdigest(), source=source_identity()["source_sha256"])
         finally:
             server.shutdown()
@@ -125,7 +118,7 @@ if __name__ == "__main__":
     ap.add_argument("pattern",choices=("resuming","short_idle","long_idle"))
     ap.add_argument("cap",type=int)
     ap.add_argument("block",type=int)
-    ap.add_argument("mode",choices=("fifo_cold","edf_cold","edf_prepared"))
+    ap.add_argument("mode",choices=("fifo_cold","edf_cold","edf_prepared","edf_unflushed"))
     a=ap.parse_args()
     result=run(a.pattern,a.cap,a.block,a.mode)
     with a.out.open("x") as f:
