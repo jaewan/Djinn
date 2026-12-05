@@ -1,0 +1,180 @@
+{
+  "arm": "djinn",
+  "pattern": "resuming",
+  "mode": "single_slot_cold",
+  "cap_mib": 860,
+  "block": 2,
+  "releases_ms": {
+    "alice": 0,
+    "bob": 14
+  },
+  "users": {
+    "alice": {
+      "offered_ms": 0.10270625352859497,
+      "replies": [
+        {
+          "op": "correct",
+          "finish_ms": 374.76927787065506,
+          "revision": 2,
+          "masks": [
+            "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8"
+          ]
+        },
+        {
+          "op": "track",
+          "finish_ms": 677.0998761057854,
+          "revision": 3,
+          "masks": [
+            "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+            "fde66f83075b1c3bfd7b8334d0cc5fc35fdd87b0ed9a54ba5aea15b7fb1a1e3a"
+          ]
+        },
+        {
+          "op": "close",
+          "finish_ms": 1391.5490359067917,
+          "revision": 3,
+          "masks": []
+        }
+      ]
+    },
+    "bob": {
+      "offered_ms": 14.086790382862091,
+      "replies": [
+        {
+          "op": "open",
+          "finish_ms": 928.0334189534187,
+          "revision": 0,
+          "masks": []
+        },
+        {
+          "op": "initial",
+          "finish_ms": 1142.4413919448853,
+          "revision": 1,
+          "masks": [
+            "0f0f4138452d4bd1a37c2b3834084655deedd93209673ec853d78d4e17739d2f"
+          ]
+        },
+        {
+          "op": "track",
+          "finish_ms": 1400.5194157361984,
+          "revision": 2,
+          "masks": [
+            "0f0f4138452d4bd1a37c2b3834084655deedd93209673ec853d78d4e17739d2f",
+            "4205cd57ab0631ef6654c3e692e8b27346898154a09a6406e936acc185d04328"
+          ]
+        },
+        {
+          "op": "close",
+          "finish_ms": 1400.6812870502472,
+          "revision": 2,
+          "masks": []
+        }
+      ]
+    }
+  },
+  "switch_ms": [
+    [
+      "595846e77fcd4c2d9bb87181890fb033",
+      8.467063307762146
+    ]
+  ],
+  "pinned_weight_mib": 297.26222229003906,
+  "rss_peak_mib": 2410.03515625,
+  "peak_allocated_mib": 626.7548828125,
+  "cold_staging_ms": 361.40357702970505,
+  "distinct_weights": true,
+  "prepared": true,
+  "preparation_ms": 0.000782310962677002,
+  "gpu": "NVIDIA A40",
+  "peak_reserved_mib": 662.0,
+  "ooms": 0,
+  "separate_client_process": true,
+  "dispatches": [
+    {
+      "user": "alice",
+      "op": "edit",
+      "attempt": "correct",
+      "start_ms": 5.040548741817474,
+      "finish_ms": 244.54227089881897,
+      "scope": "b66cdf73185a4bc19f0a6de25bab7edb"
+    },
+    {
+      "user": "alice",
+      "op": "track",
+      "attempt": "track",
+      "start_ms": 356.8158969283104,
+      "finish_ms": 649.0873843431473,
+      "scope": "b66cdf73185a4bc19f0a6de25bab7edb"
+    },
+    {
+      "user": "bob",
+      "op": "open",
+      "attempt": "open",
+      "start_ms": 659.6345007419586,
+      "activation_ticket": "70605ebb336c4e8b8dad0291149b5a69",
+      "required_scope": "595846e77fcd4c2d9bb87181890fb033",
+      "finish_ms": 927.5366812944412,
+      "scope": "595846e77fcd4c2d9bb87181890fb033"
+    },
+    {
+      "user": "bob",
+      "op": "edit",
+      "attempt": "initial",
+      "start_ms": 927.6297017931938,
+      "finish_ms": 1124.6597617864609,
+      "scope": "595846e77fcd4c2d9bb87181890fb033"
+    },
+    {
+      "user": "bob",
+      "op": "track",
+      "attempt": "track",
+      "start_ms": 1124.7494667768478,
+      "finish_ms": 1378.8878172636032,
+      "scope": "595846e77fcd4c2d9bb87181890fb033"
+    },
+    {
+      "user": "alice",
+      "op": "close",
+      "attempt": "close",
+      "start_ms": 1388.5128051042557,
+      "finish_ms": 1391.1829441785812,
+      "scope": null
+    },
+    {
+      "user": "bob",
+      "op": "close",
+      "attempt": "close",
+      "start_ms": 1391.2540078163147,
+      "finish_ms": 1393.6381861567497,
+      "scope": null
+    }
+  ],
+  "old_generation": "b66cdf73185a4bc19f0a6de25bab7edb",
+  "new_generation": "595846e77fcd4c2d9bb87181890fb033",
+  "open_bindings": {
+    "alice": "b66cdf73185a4bc19f0a6de25bab7edb",
+    "bob": "595846e77fcd4c2d9bb87181890fb033"
+  },
+  "activation_ticket": "70605ebb336c4e8b8dad0291149b5a69",
+  "oracle_sha256": "bb6ece43f64365e6d181cd02b5bf05c9c4779564e34dee19e71262ee829fef11",
+  "source": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "9e3fa4196cce56da1bf2aa4791e6154c68ba02843704d1647d81e69a708593cd",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "acc9d58ef4c1d9d6c3de50d482e61da9aa865e17aa2c5993b950049be33977b3",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "8943ff97a698aafba4630e0d537bf90a13a46877e65872ff6bd9ba4f2de5ea76",
+    "experiments/sam2_edit_recovery/native_worker.py": "811ff3c0dc7cd9ccf91839065f592f0a56fa738065375733fdcb4c9d152d78ee",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "f091907be61b98c9126e53a517b0b933d7e729826aeaac90a621b4183e56274c",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "4ad665f4772ea2195f509482c2e01eaccd3f9f1e8f58a9eb2b95b0fc2444d062",
+    "experiments/sam2_edit_recovery/serve.py": "6ae97bda6e56a3a4cc12e550c1a15f45e9cafe2193c8e1b7d241ef78e73cc57d",
+    "experiments/sam2_edit_recovery/terminal_replay.py": "53c9824aea5a84f786ebd398c33985ed6c19ef35b356f9c22eda729f9761db78",
+    "experiments/sam2_edit_recovery/workflow_service.py": "c9d990872b2de3940180bb6947823b2e050900bd2bf5f37ea07a49f73955e196"
+  }
+}

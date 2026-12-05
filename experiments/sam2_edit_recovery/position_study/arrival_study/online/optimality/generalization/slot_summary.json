@@ -1,0 +1,1429 @@
+{
+  "deadline_ms": 1500,
+  "total_workers": 52,
+  "oracle_sha256": "bb6ece43f64365e6d181cd02b5bf05c9c4779564e34dee19e71262ee829fef11",
+  "checkpoints": [
+    "7402e0d864fa82708a20fbd15bc84245c2f26dff0eb43a4b5b93452deb34be69",
+    "f9a9beeb3d21809cabe464070efa7adaca1e25344f7622d0e0cbdf969ba4d0f2"
+  ],
+  "source": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "9e3fa4196cce56da1bf2aa4791e6154c68ba02843704d1647d81e69a708593cd",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "acc9d58ef4c1d9d6c3de50d482e61da9aa865e17aa2c5993b950049be33977b3",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "8943ff97a698aafba4630e0d537bf90a13a46877e65872ff6bd9ba4f2de5ea76",
+    "experiments/sam2_edit_recovery/native_worker.py": "811ff3c0dc7cd9ccf91839065f592f0a56fa738065375733fdcb4c9d152d78ee",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "f091907be61b98c9126e53a517b0b933d7e729826aeaac90a621b4183e56274c",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "4ad665f4772ea2195f509482c2e01eaccd3f9f1e8f58a9eb2b95b0fc2444d062",
+    "experiments/sam2_edit_recovery/serve.py": "6ae97bda6e56a3a4cc12e550c1a15f45e9cafe2193c8e1b7d241ef78e73cc57d",
+    "experiments/sam2_edit_recovery/terminal_replay.py": "53c9824aea5a84f786ebd398c33985ed6c19ef35b356f9c22eda729f9761db78",
+    "experiments/sam2_edit_recovery/workflow_service.py": "c9d990872b2de3940180bb6947823b2e050900bd2bf5f37ea07a49f73955e196"
+  },
+  "results": [
+    {
+      "arm": "djinn",
+      "cap_mib": 860,
+      "mode": "edf_cold",
+      "workers": 6,
+      "both_on_time": 0,
+      "median_worst_ms": 2259.8839178681374,
+      "overlap": 0,
+      "max_reserved_mib": 750.0,
+      "max_pinned_weight_mib": 0,
+      "median_rss_peak_mib": 2156.990234375,
+      "median_preparation_ms": 0.00130385160446167,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 0,
+      "median_switch_ms": null,
+      "max_switch_ms": null
+    },
+    {
+      "arm": "djinn",
+      "cap_mib": 860,
+      "mode": "single_slot",
+      "workers": 6,
+      "both_on_time": 6,
+      "median_worst_ms": 1037.715501487255,
+      "overlap": 6,
+      "max_reserved_mib": 662.0,
+      "max_pinned_weight_mib": 297.26222229003906,
+      "median_rss_peak_mib": 2409.33203125,
+      "median_preparation_ms": 191.20576605200768,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 10,
+      "median_switch_ms": 8.575890213251114,
+      "max_switch_ms": 15.627436339855194
+    },
+    {
+      "arm": "djinn",
+      "cap_mib": 860,
+      "mode": "single_slot_cold",
+      "workers": 2,
+      "both_on_time": 1,
+      "median_worst_ms": 1519.2251208126545,
+      "overlap": 2,
+      "max_reserved_mib": 662.0,
+      "max_pinned_weight_mib": 297.26222229003906,
+      "median_rss_peak_mib": 2423.939453125,
+      "median_preparation_ms": 0.0011846423149108887,
+      "median_cold_staging_ms": 365.93614891171455,
+      "switch_events": 2,
+      "median_switch_ms": 11.796481907367706,
+      "max_switch_ms": 15.125900506973267
+    },
+    {
+      "arm": "djinn",
+      "cap_mib": 1050,
+      "mode": "edf_prepared",
+      "workers": 6,
+      "both_on_time": 6,
+      "median_worst_ms": 1162.738907635212,
+      "overlap": 6,
+      "max_reserved_mib": 956.0,
+      "max_pinned_weight_mib": 0,
+      "median_rss_peak_mib": 1900.697265625,
+      "median_preparation_ms": 471.5743362903595,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 0,
+      "median_switch_ms": null,
+      "max_switch_ms": null
+    },
+    {
+      "arm": "djinn",
+      "cap_mib": 1050,
+      "mode": "single_slot",
+      "workers": 6,
+      "both_on_time": 6,
+      "median_worst_ms": 1076.0287636518478,
+      "overlap": 6,
+      "max_reserved_mib": 662.0,
+      "max_pinned_weight_mib": 297.26222229003906,
+      "median_rss_peak_mib": 2411.595703125,
+      "median_preparation_ms": 189.41418081521988,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 10,
+      "median_switch_ms": 8.552651852369308,
+      "max_switch_ms": 15.415042638778687
+    },
+    {
+      "arm": "native",
+      "cap_mib": 860,
+      "mode": "edf_cold",
+      "workers": 6,
+      "both_on_time": 3,
+      "median_worst_ms": 1411.6790257394314,
+      "overlap": 0,
+      "max_reserved_mib": 750.0,
+      "max_pinned_weight_mib": 0,
+      "median_rss_peak_mib": 1641.84375,
+      "median_preparation_ms": 0.0014491379261016846,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 0,
+      "median_switch_ms": null,
+      "max_switch_ms": null
+    },
+    {
+      "arm": "native",
+      "cap_mib": 860,
+      "mode": "single_slot",
+      "workers": 6,
+      "both_on_time": 6,
+      "median_worst_ms": 252.61327996850014,
+      "overlap": 6,
+      "max_reserved_mib": 704.0,
+      "max_pinned_weight_mib": 297.26222229003906,
+      "median_rss_peak_mib": 1884.2109375,
+      "median_preparation_ms": 198.7677812576294,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 10,
+      "median_switch_ms": 11.494562029838562,
+      "max_switch_ms": 26.348114013671875
+    },
+    {
+      "arm": "native",
+      "cap_mib": 860,
+      "mode": "single_slot_cold",
+      "workers": 2,
+      "both_on_time": 2,
+      "median_worst_ms": 495.7740384042263,
+      "overlap": 0,
+      "max_reserved_mib": 662.0,
+      "max_pinned_weight_mib": 297.26222229003906,
+      "median_rss_peak_mib": 1905.708984375,
+      "median_preparation_ms": 0.001341104507446289,
+      "median_cold_staging_ms": 258.98120552301407,
+      "switch_events": 2,
+      "median_switch_ms": 8.407123386859894,
+      "max_switch_ms": 8.421748876571655
+    },
+    {
+      "arm": "native",
+      "cap_mib": 1050,
+      "mode": "edf_prepared",
+      "workers": 6,
+      "both_on_time": 6,
+      "median_worst_ms": 255.28227537870407,
+      "overlap": 6,
+      "max_reserved_mib": 1018.0,
+      "max_pinned_weight_mib": 0,
+      "median_rss_peak_mib": 1454.60546875,
+      "median_preparation_ms": 422.1876598894596,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 0,
+      "median_switch_ms": null,
+      "max_switch_ms": null
+    },
+    {
+      "arm": "native",
+      "cap_mib": 1050,
+      "mode": "single_slot",
+      "workers": 6,
+      "both_on_time": 6,
+      "median_worst_ms": 258.5681304335594,
+      "overlap": 6,
+      "max_reserved_mib": 704.0,
+      "max_pinned_weight_mib": 297.26222229003906,
+      "median_rss_peak_mib": 1880.73046875,
+      "median_preparation_ms": 187.99017369747162,
+      "median_cold_staging_ms": 0.0,
+      "switch_events": 10,
+      "median_switch_ms": 9.864561259746552,
+      "max_switch_ms": 19.90038901567459
+    }
+  ],
+  "paired_against_baseline": [
+    {
+      "arm": "djinn",
+      "cap_mib": 860,
+      "baseline": "edf_cold",
+      "candidate": "single_slot",
+      "pairs": 6,
+      "deadline_gains": 6,
+      "deadline_losses": 0,
+      "median_worst_change_ms": -1222.1684163808823
+    },
+    {
+      "arm": "djinn",
+      "cap_mib": 860,
+      "baseline": "edf_cold",
+      "candidate": "single_slot_cold",
+      "pairs": 2,
+      "deadline_gains": 1,
+      "deadline_losses": 0,
+      "median_worst_change_ms": -471.39348462224007
+    },
+    {
+      "arm": "djinn",
+      "cap_mib": 1050,
+      "baseline": "edf_prepared",
+      "candidate": "single_slot",
+      "pairs": 6,
+      "deadline_gains": 0,
+      "deadline_losses": 0,
+      "median_worst_change_ms": 16.917038708925247
+    },
+    {
+      "arm": "native",
+      "cap_mib": 860,
+      "baseline": "edf_cold",
+      "candidate": "single_slot",
+      "pairs": 6,
+      "deadline_gains": 3,
+      "deadline_losses": 0,
+      "median_worst_change_ms": -1160.8640439808369
+    },
+    {
+      "arm": "native",
+      "cap_mib": 860,
+      "baseline": "edf_cold",
+      "candidate": "single_slot_cold",
+      "pairs": 2,
+      "deadline_gains": 0,
+      "deadline_losses": 0,
+      "median_worst_change_ms": -400.93521401286125
+    },
+    {
+      "arm": "native",
+      "cap_mib": 1050,
+      "baseline": "edf_prepared",
+      "candidate": "single_slot",
+      "pairs": 6,
+      "deadline_gains": 0,
+      "deadline_losses": 0,
+      "median_worst_change_ms": 1.0866597294807434
+    }
+  ],
+  "cells": [
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 741.8377846479416,
+        "bob": 2064.0636776685715
+      },
+      "worst_ms": 2064.0636776685715,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.00130385160446167,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 2154.16015625
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 686.5429431200027,
+        "bob": 1407.858954846859
+      },
+      "worst_ms": 1407.858954846859,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 269.0132036805153,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.164286613464355
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2411.0703125
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot_cold",
+      "track_ms": {
+        "alice": 750.0186488032341,
+        "bob": 1651.9308258891106
+      },
+      "worst_ms": 1651.9308258891106,
+      "both_on_time": false,
+      "overlapped_leases": true,
+      "preparation_ms": 0.0015869736671447754,
+      "cold_staging_ms": 370.46872079372406,
+      "switch_ms": [
+        15.125900506973267
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2437.84375
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 534.1361910104752,
+        "bob": 1917.1735332012177
+      },
+      "worst_ms": 1917.1735332012177,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.00130385160446167,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 2128.82421875
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 521.3647708296776,
+        "bob": 1231.6199303269386
+      },
+      "worst_ms": 1231.6199303269386,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 173.59569668769836,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.52619856595993
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2433.5546875
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot_cold",
+      "track_ms": {
+        "alice": 677.0998761057854,
+        "bob": 1386.5194157361984
+      },
+      "worst_ms": 1386.5194157361984,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 0.000782310962677002,
+      "cold_staging_ms": 361.40357702970505,
+      "switch_ms": [
+        8.467063307762146
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2410.03515625
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 577.5074735283852,
+        "bob": 1298.8506053686142
+      },
+      "worst_ms": 1298.8506053686142,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 461.16936206817627,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 913.65478515625,
+      "peak_reserved_mib": 956.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1924.9765625
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 612.116277217865,
+        "bob": 1372.0653747320175
+      },
+      "worst_ms": 1372.0653747320175,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 184.5037043094635,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        11.823475360870361
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2435.19921875
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 578.9254307746887,
+        "bob": 1265.6000018715858
+      },
+      "worst_ms": 1265.6000018715858,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 471.3270738720894,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 913.65478515625,
+      "peak_reserved_mib": 956.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1927.7578125
+    },
+    {
+      "arm": "djinn",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 538.5541021823883,
+        "bob": 1202.9901132583618
+      },
+      "worst_ms": 1202.9901132583618,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 174.55892264842987,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.419692516326904
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2469.265625
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 612.3888847827911,
+        "bob": 2216.615654528141
+      },
+      "worst_ms": 2216.615654528141,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.001430511474609375,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 2159.8203125
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 967.7482006549835,
+        "bob": 805.4279163479805
+      },
+      "worst_ms": 967.7482006549835,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 193.99034976959229,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.603088557720184,
+        9.060651063919067
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2413.61328125
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 601.2264569997787,
+        "bob": 2303.1521812081337
+      },
+      "worst_ms": 2303.1521812081337,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0013560056686401367,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 2190.34375
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 1107.6828023195267,
+        "bob": 858.4486395120621
+      },
+      "worst_ms": 1107.6828023195267,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 185.46272069215775,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.536107838153839,
+        8.959375321865082
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2407.59375
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 1355.4974553585052,
+        "bob": 1020.3634425997734
+      },
+      "worst_ms": 1355.4974553585052,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 480.78757524490356,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 913.65478515625,
+      "peak_reserved_mib": 956.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1897.27734375
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 1042.7370948195457,
+        "bob": 876.7799437046051
+      },
+      "worst_ms": 1042.7370948195457,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 186.46890670061111,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.255749940872192,
+        10.627217590808868
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2412.30078125
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 1059.877813398838,
+        "bob": 840.3678834438324
+      },
+      "worst_ms": 1059.877813398838,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 739.4313514232635,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 913.65478515625,
+      "peak_reserved_mib": 956.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1904.1171875
+    },
+    {
+      "arm": "djinn",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 1109.32043248415,
+        "bob": 839.2589315772057
+      },
+      "worst_ms": 1109.32043248415,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 207.7363356947899,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.546963334083557,
+        8.211635053157806
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2410.890625
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 629.8924674391747,
+        "bob": 3631.624512374401
+      },
+      "worst_ms": 3631.624512374401,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0010356307029724121,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 2190.1171875
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 549.4754304289818,
+        "bob": 822.7736055850983
+      },
+      "worst_ms": 822.7736055850983,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 188.42118233442307,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.257314562797546,
+        8.548691868782043
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2395.3125
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 604.8128301501274,
+        "bob": 3591.497451066971
+      },
+      "worst_ms": 3591.497451066971,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0011175870895385742,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 2128.890625
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 559.0046936869621,
+        "bob": 783.4725677967072
+      },
+      "worst_ms": 783.4725677967072,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 197.69444316625595,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.685506880283356,
+        15.627436339855194
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2398.171875
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 538.6074696779251,
+        "bob": 784.0353101491928
+      },
+      "worst_ms": 784.0353101491928,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 471.8215987086296,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 913.65478515625,
+      "peak_reserved_mib": 956.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1886.375
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 519.7482471466064,
+        "bob": 884.3538612127304
+      },
+      "worst_ms": 884.3538612127304,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 194.89454478025436,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.55834037065506,
+        12.904725968837738
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2393.31640625
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 559.2118049263954,
+        "bob": 795.7605421543121
+      },
+      "worst_ms": 795.7605421543121,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 459.7931355237961,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 913.65478515625,
+      "peak_reserved_mib": 956.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1888.08984375
+    },
+    {
+      "arm": "djinn",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 488.1448665857315,
+        "bob": 780.1520004868507
+      },
+      "worst_ms": 780.1520004868507,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 192.35945492982864,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.079074323177338,
+        15.415042638778687
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 2391.98828125
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 155.5822640657425,
+        "bob": 1002.4572556018829
+      },
+      "worst_ms": 1002.4572556018829,
+      "both_on_time": true,
+      "overlapped_leases": false,
+      "preparation_ms": 0.001430511474609375,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1642.1484375
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 163.82333636283875,
+        "bob": 380.44934916496277
+      },
+      "worst_ms": 380.44934916496277,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 250.56395679712296,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        24.40229058265686
+      ],
+      "peak_allocated_mib": 668.833984375,
+      "peak_reserved_mib": 704.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1908.3203125
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot_cold",
+      "track_ms": {
+        "alice": 242.8196519613266,
+        "bob": 496.3335414528847
+      },
+      "worst_ms": 496.3335414528847,
+      "both_on_time": true,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0014975666999816895,
+      "cold_staging_ms": 262.2421458363533,
+      "switch_ms": [
+        8.392497897148132
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1906.15625
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 147.36032485961914,
+        "bob": 790.9612492322922
+      },
+      "worst_ms": 790.9612492322922,
+      "both_on_time": true,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0007525086402893066,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1642.38671875
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 162.05167770385742,
+        "bob": 399.64408284425735
+      },
+      "worst_ms": 399.64408284425735,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 224.5960682630539,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        26.348114013671875
+      ],
+      "peak_allocated_mib": 668.833984375,
+      "peak_reserved_mib": 704.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1906.51171875
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot_cold",
+      "track_ms": {
+        "alice": 245.70443481206894,
+        "bob": 495.21453535556793
+      },
+      "worst_ms": 495.21453535556793,
+      "both_on_time": true,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0011846423149108887,
+      "cold_staging_ms": 255.72026520967484,
+      "switch_ms": [
+        8.421748876571655
+      ],
+      "peak_allocated_mib": 626.7548828125,
+      "peak_reserved_mib": 662.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1905.26171875
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 144.98185366392136,
+        "bob": 369.36640936136246
+      },
+      "worst_ms": 369.36640936136246,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 416.7727828025818,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 955.73388671875,
+      "peak_reserved_mib": 1018.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1455.7734375
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 153.29559892416,
+        "bob": 357.5386201143265
+      },
+      "worst_ms": 357.5386201143265,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 183.287151157856,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        19.32445913553238
+      ],
+      "peak_allocated_mib": 668.833984375,
+      "peak_reserved_mib": 704.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1908.54296875
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 149.61380511522293,
+        "bob": 356.6117868423462
+      },
+      "worst_ms": 356.6117868423462,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 424.7650131583214,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 955.73388671875,
+      "peak_reserved_mib": 1018.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1455.01171875
+    },
+    {
+      "arm": "native",
+      "pattern": "resuming",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 152.37102657556534,
+        "bob": 358.868612408638
+      },
+      "worst_ms": 358.868612408638,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 185.04076451063156,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        19.90038901567459
+      ],
+      "peak_allocated_mib": 668.833984375,
+      "peak_reserved_mib": 704.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1908.03125
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 171.5124232172966,
+        "bob": 1509.4167962670326
+      },
+      "worst_ms": 1509.4167962670326,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0019744038581848145,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1641.31640625
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 135.4103518128395,
+        "bob": 256.02537393569946
+      },
+      "worst_ms": 256.02537393569946,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 194.53907757997513,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.609436452388763,
+        15.548020601272583
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1883.62890625
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 157.869831264019,
+        "bob": 1313.9412552118301
+      },
+      "worst_ms": 1313.9412552118301,
+      "both_on_time": true,
+      "overlapped_leases": false,
+      "preparation_ms": 0.001259148120880127,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1641.5390625
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 128.45727109909058,
+        "bob": 245.60458958148956
+      },
+      "worst_ms": 245.60458958148956,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 188.31920623779297,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.733592927455902,
+        9.128645062446594
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1880.5703125
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 118.08842992782593,
+        "bob": 253.12132388353348
+      },
+      "worst_ms": 253.12132388353348,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 434.45825576782227,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 953.482421875,
+      "peak_reserved_mib": 996.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1454.3203125
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 132.392762362957,
+        "bob": 250.11366605758667
+      },
+      "worst_ms": 250.11366605758667,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 190.93958288431168,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.572302758693695,
+        14.911726117134094
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1882.23828125
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 128.91320192813873,
+        "bob": 251.73096358776093
+      },
+      "worst_ms": 251.73096358776093,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 416.91068559885025,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 953.482421875,
+      "peak_reserved_mib": 996.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1454.890625
+    },
+    {
+      "arm": "native",
+      "pattern": "short_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 128.65573221445084,
+        "bob": 253.41500341892242
+      },
+      "worst_ms": 253.41500341892242,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 194.00009512901306,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        9.038746356964111,
+        10.690376162528992
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1879.22265625
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 153.82454442977905,
+        "bob": 2610.2437674999237
+      },
+      "worst_ms": 2610.2437674999237,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0014677643775939941,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1642.66015625
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 132.90210711956024,
+        "bob": 246.88412249088287
+      },
+      "worst_ms": 246.88412249088287,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 202.99648493528366,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.717328310012817,
+        13.86047899723053
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1884.79296875
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "edf_cold",
+      "track_ms": {
+        "alice": 158.9759880900383,
+        "bob": 2477.262131869793
+      },
+      "worst_ms": 2477.262131869793,
+      "both_on_time": false,
+      "overlapped_leases": false,
+      "preparation_ms": 0.0014975666999816895,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 645.9248046875,
+      "peak_reserved_mib": 750.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1640.18359375
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 860,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 141.26963859796524,
+        "bob": 249.2011860013008
+      },
+      "worst_ms": 249.2011860013008,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 182.61908739805222,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.616261184215546,
+        15.51646739244461
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1879.48828125
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 128.3117224574089,
+        "bob": 255.9778019785881
+      },
+      "worst_ms": 255.9778019785881,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 440.04571437835693,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 953.482421875,
+      "peak_reserved_mib": 996.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1454.0390625
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 1,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 119.21057748794556,
+        "bob": 262.0602324604988
+      },
+      "worst_ms": 262.0602324604988,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 194.8435679078102,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        8.63020122051239,
+        8.588828146457672
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1877.47265625
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "edf_prepared",
+      "track_ms": {
+        "alice": 129.91945391893387,
+        "bob": 254.58674877882004
+      },
+      "worst_ms": 254.58674877882004,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 419.61030662059784,
+      "cold_staging_ms": 0,
+      "switch_ms": [],
+      "peak_allocated_mib": 953.482421875,
+      "peak_reserved_mib": 996.0,
+      "pinned_weight_mib": 0,
+      "rss_peak_mib": 1453.875
+    },
+    {
+      "arm": "native",
+      "pattern": "long_idle",
+      "cap_mib": 1050,
+      "block": 2,
+      "mode": "single_slot",
+      "track_ms": {
+        "alice": 135.55198854207993,
+        "bob": 255.07602840662003
+      },
+      "worst_ms": 255.07602840662003,
+      "both_on_time": true,
+      "overlapped_leases": true,
+      "preparation_ms": 184.58542227745056,
+      "cold_staging_ms": 0,
+      "switch_ms": [
+        9.016722440719604,
+        15.525445342063904
+      ],
+      "peak_allocated_mib": 666.58251953125,
+      "peak_reserved_mib": 702.0,
+      "pinned_weight_mib": 297.26222229003906,
+      "rss_peak_mib": 1877.13671875
+    }
+  ]
+}

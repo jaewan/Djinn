@@ -1,0 +1,506 @@
+{
+  "arm": "djinn",
+  "cap_mib": 860,
+  "correction_mask_sha256": "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+  "gpu": "NVIDIA A40",
+  "pairs": 5,
+  "samples": [
+    {
+      "instrumented": false,
+      "rpc_ms": 213.458806
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 203.343646,
+      "phases_ms": {
+        "read_state_bytes": 20.669421999999997,
+        "manifest_and_payload_validation": 31.125647,
+        "restore_private_tensors": 29.836002,
+        "unpack_state_tree": 0.088712,
+        "predictor_cpu_call": 4.982746,
+        "wait_copy_and_encode_mask": 0.934404,
+        "pack_state_tree": 0.125796,
+        "build_continuation": 53.95239,
+        "build_store_values": 21.095299,
+        "stage_and_commit": 8.866668,
+        "worker": 192.951207,
+        "ingress_to_worker": 1.134789,
+        "worker_to_client_json_decoded": 9.25765,
+        "client_oracle_verification": 2.14157,
+        "model_stream_elapsed": 4.976640224456787
+      },
+      "spans": [
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 2452973,
+          "finish_ns": 2486952,
+          "bytes": 8096
+        },
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 2491161,
+          "finish_ns": 23126604,
+          "bytes": 42206224
+        },
+        {
+          "stage": "manifest_and_payload_validation",
+          "start_ns": 23133374,
+          "finish_ns": 54259021
+        },
+        {
+          "stage": "restore_private_tensors",
+          "start_ns": 54264220,
+          "finish_ns": 84100222
+        },
+        {
+          "stage": "unpack_state_tree",
+          "start_ns": 84115875,
+          "finish_ns": 84204587
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 84228154,
+          "finish_ns": 89210900
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 89222911,
+          "finish_ns": 90157315
+        },
+        {
+          "stage": "pack_state_tree",
+          "start_ns": 90196661,
+          "finish_ns": 90322457
+        },
+        {
+          "stage": "build_continuation",
+          "start_ns": 91890099,
+          "finish_ns": 145842489,
+          "payload_bytes": 42206236,
+          "manifest_bytes": 8097
+        },
+        {
+          "stage": "build_store_values",
+          "start_ns": 145849604,
+          "finish_ns": 166944903
+        },
+        {
+          "stage": "stage_and_commit",
+          "start_ns": 166969464,
+          "finish_ns": 175836132
+        },
+        {
+          "stage": "worker",
+          "start_ns": 1134789,
+          "finish_ns": 194085996
+        }
+      ]
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 197.742651,
+      "phases_ms": {
+        "read_state_bytes": 21.225051,
+        "manifest_and_payload_validation": 27.939107,
+        "restore_private_tensors": 29.857658,
+        "unpack_state_tree": 0.088048,
+        "predictor_cpu_call": 5.004055,
+        "wait_copy_and_encode_mask": 0.918744,
+        "pack_state_tree": 0.123748,
+        "build_continuation": 52.429371,
+        "build_store_values": 21.083549,
+        "stage_and_commit": 8.892174,
+        "worker": 187.568651,
+        "ingress_to_worker": 0.905092,
+        "worker_to_client_json_decoded": 9.268908,
+        "client_oracle_verification": 2.141462,
+        "model_stream_elapsed": 4.999040126800537
+      },
+      "spans": [
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1798029,
+          "finish_ns": 1835027,
+          "bytes": 8096
+        },
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1838377,
+          "finish_ns": 23026430,
+          "bytes": 42206224
+        },
+        {
+          "stage": "manifest_and_payload_validation",
+          "start_ns": 23031559,
+          "finish_ns": 50970666
+        },
+        {
+          "stage": "restore_private_tensors",
+          "start_ns": 50975621,
+          "finish_ns": 80833279
+        },
+        {
+          "stage": "unpack_state_tree",
+          "start_ns": 80850101,
+          "finish_ns": 80938149
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 80961440,
+          "finish_ns": 85965495
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 85977183,
+          "finish_ns": 86895927
+        },
+        {
+          "stage": "pack_state_tree",
+          "start_ns": 86934361,
+          "finish_ns": 87058109
+        },
+        {
+          "stage": "build_continuation",
+          "start_ns": 88690356,
+          "finish_ns": 141119727,
+          "payload_bytes": 42206236,
+          "manifest_bytes": 8097
+        },
+        {
+          "stage": "build_store_values",
+          "start_ns": 141127155,
+          "finish_ns": 162210704
+        },
+        {
+          "stage": "stage_and_commit",
+          "start_ns": 162234742,
+          "finish_ns": 171126916
+        },
+        {
+          "stage": "worker",
+          "start_ns": 905092,
+          "finish_ns": 188473743
+        }
+      ]
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 207.55416
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 213.537703
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 206.549471,
+      "phases_ms": {
+        "read_state_bytes": 20.695081,
+        "manifest_and_payload_validation": 34.558678,
+        "restore_private_tensors": 29.770101,
+        "unpack_state_tree": 0.08965,
+        "predictor_cpu_call": 4.922852,
+        "wait_copy_and_encode_mask": 0.99975,
+        "pack_state_tree": 0.125543,
+        "build_continuation": 53.901688,
+        "build_store_values": 21.035219,
+        "stage_and_commit": 8.873373,
+        "worker": 196.461836,
+        "ingress_to_worker": 0.981787,
+        "worker_to_client_json_decoded": 9.105848,
+        "client_oracle_verification": 1.787845,
+        "model_stream_elapsed": 4.960127830505371
+      },
+      "spans": [
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1898575,
+          "finish_ns": 1930971,
+          "bytes": 8096
+        },
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1934071,
+          "finish_ns": 22596756,
+          "bytes": 42206224
+        },
+        {
+          "stage": "manifest_and_payload_validation",
+          "start_ns": 22600869,
+          "finish_ns": 57159547
+        },
+        {
+          "stage": "restore_private_tensors",
+          "start_ns": 57165081,
+          "finish_ns": 86935182
+        },
+        {
+          "stage": "unpack_state_tree",
+          "start_ns": 86950303,
+          "finish_ns": 87039953
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 87062475,
+          "finish_ns": 91985327
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 91996948,
+          "finish_ns": 92996698
+        },
+        {
+          "stage": "pack_state_tree",
+          "start_ns": 93035472,
+          "finish_ns": 93161015
+        },
+        {
+          "stage": "build_continuation",
+          "start_ns": 94770856,
+          "finish_ns": 148672544,
+          "payload_bytes": 42206236,
+          "manifest_bytes": 8097
+        },
+        {
+          "stage": "build_store_values",
+          "start_ns": 148678199,
+          "finish_ns": 169713418
+        },
+        {
+          "stage": "stage_and_commit",
+          "start_ns": 169738408,
+          "finish_ns": 178611781
+        },
+        {
+          "stage": "worker",
+          "start_ns": 981787,
+          "finish_ns": 197443623
+        }
+      ]
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 211.119421,
+      "phases_ms": {
+        "read_state_bytes": 20.753251,
+        "manifest_and_payload_validation": 36.516574,
+        "restore_private_tensors": 30.042872,
+        "unpack_state_tree": 0.099731,
+        "predictor_cpu_call": 5.206142,
+        "wait_copy_and_encode_mask": 0.957368,
+        "pack_state_tree": 0.128843,
+        "build_continuation": 53.718961,
+        "build_store_values": 21.350662,
+        "stage_and_commit": 8.916617,
+        "worker": 198.676615,
+        "ingress_to_worker": 0.873762,
+        "worker_to_client_json_decoded": 11.569044,
+        "client_oracle_verification": 5.762444,
+        "model_stream_elapsed": 5.112959861755371
+      },
+      "spans": [
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1692764,
+          "finish_ns": 1725027,
+          "bytes": 8096
+        },
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1728285,
+          "finish_ns": 22449273,
+          "bytes": 42206224
+        },
+        {
+          "stage": "manifest_and_payload_validation",
+          "start_ns": 22453546,
+          "finish_ns": 58970120
+        },
+        {
+          "stage": "restore_private_tensors",
+          "start_ns": 58975708,
+          "finish_ns": 89018580
+        },
+        {
+          "stage": "unpack_state_tree",
+          "start_ns": 89038686,
+          "finish_ns": 89138417
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 89184729,
+          "finish_ns": 94390871
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 94402385,
+          "finish_ns": 95359753
+        },
+        {
+          "stage": "pack_state_tree",
+          "start_ns": 95403908,
+          "finish_ns": 95532751
+        },
+        {
+          "stage": "build_continuation",
+          "start_ns": 97170436,
+          "finish_ns": 150889397,
+          "payload_bytes": 42206236,
+          "manifest_bytes": 8097
+        },
+        {
+          "stage": "build_store_values",
+          "start_ns": 150898667,
+          "finish_ns": 172249329
+        },
+        {
+          "stage": "stage_and_commit",
+          "start_ns": 172273559,
+          "finish_ns": 181190176
+        },
+        {
+          "stage": "worker",
+          "start_ns": 873762,
+          "finish_ns": 199550377
+        }
+      ]
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 198.373287
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 195.874742
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 210.549326,
+      "phases_ms": {
+        "read_state_bytes": 20.717682,
+        "manifest_and_payload_validation": 35.829698,
+        "restore_private_tensors": 29.933484,
+        "unpack_state_tree": 0.091611,
+        "predictor_cpu_call": 4.923366,
+        "wait_copy_and_encode_mask": 0.992123,
+        "pack_state_tree": 0.12048,
+        "build_continuation": 53.934803,
+        "build_store_values": 21.178556,
+        "stage_and_commit": 8.889858,
+        "worker": 197.933603,
+        "ingress_to_worker": 0.727355,
+        "worker_to_client_json_decoded": 11.888368,
+        "client_oracle_verification": 5.748379,
+        "model_stream_elapsed": 4.961215972900391
+      },
+      "spans": [
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1773767,
+          "finish_ns": 1807345,
+          "bytes": 8097
+        },
+        {
+          "stage": "read_state_bytes",
+          "start_ns": 1815846,
+          "finish_ns": 22499950,
+          "bytes": 42206224
+        },
+        {
+          "stage": "manifest_and_payload_validation",
+          "start_ns": 22504544,
+          "finish_ns": 58334242
+        },
+        {
+          "stage": "restore_private_tensors",
+          "start_ns": 58339556,
+          "finish_ns": 88273040
+        },
+        {
+          "stage": "unpack_state_tree",
+          "start_ns": 88288808,
+          "finish_ns": 88380419
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 88403819,
+          "finish_ns": 93327185
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 93339049,
+          "finish_ns": 94331172
+        },
+        {
+          "stage": "pack_state_tree",
+          "start_ns": 94367738,
+          "finish_ns": 94488218
+        },
+        {
+          "stage": "build_continuation",
+          "start_ns": 96102547,
+          "finish_ns": 150037350,
+          "payload_bytes": 42206236,
+          "manifest_bytes": 8098
+        },
+        {
+          "stage": "build_store_values",
+          "start_ns": 150043062,
+          "finish_ns": 171221618
+        },
+        {
+          "stage": "stage_and_commit",
+          "start_ns": 171245898,
+          "finish_ns": 180135756
+        },
+        {
+          "stage": "worker",
+          "start_ns": 727355,
+          "finish_ns": 198660958
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "instrumented_rpc_median_ms": 206.549471,
+    "uninstrumented_rpc_median_ms": 207.55416,
+    "instrumented_phase_median_ms": {
+      "read_state_bytes": 20.717682,
+      "manifest_and_payload_validation": 34.558678,
+      "restore_private_tensors": 29.857658,
+      "unpack_state_tree": 0.08965,
+      "predictor_cpu_call": 4.982746,
+      "wait_copy_and_encode_mask": 0.957368,
+      "pack_state_tree": 0.125543,
+      "build_continuation": 53.901688,
+      "build_store_values": 21.095299,
+      "stage_and_commit": 8.889858,
+      "worker": 196.461836,
+      "ingress_to_worker": 0.905092,
+      "worker_to_client_json_decoded": 9.268908,
+      "client_oracle_verification": 2.14157,
+      "model_stream_elapsed": 4.976640224456787
+    }
+  },
+  "peak_reserved_mib": 638.0,
+  "source": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "9e3fa4196cce56da1bf2aa4791e6154c68ba02843704d1647d81e69a708593cd",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "acc9d58ef4c1d9d6c3de50d482e61da9aa865e17aa2c5993b950049be33977b3",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "8943ff97a698aafba4630e0d537bf90a13a46877e65872ff6bd9ba4f2de5ea76",
+    "experiments/sam2_edit_recovery/native_worker.py": "811ff3c0dc7cd9ccf91839065f592f0a56fa738065375733fdcb4c9d152d78ee",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "f091907be61b98c9126e53a517b0b933d7e729826aeaac90a621b4183e56274c",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "4ad665f4772ea2195f509482c2e01eaccd3f9f1e8f58a9eb2b95b0fc2444d062",
+    "experiments/sam2_edit_recovery/serve.py": "6ae97bda6e56a3a4cc12e550c1a15f45e9cafe2193c8e1b7d241ef78e73cc57d",
+    "experiments/sam2_edit_recovery/terminal_replay.py": "53c9824aea5a84f786ebd398c33985ed6c19ef35b356f9c22eda729f9761db78",
+    "experiments/sam2_edit_recovery/workflow_service.py": "c9d990872b2de3940180bb6947823b2e050900bd2bf5f37ea07a49f73955e196"
+  }
+}

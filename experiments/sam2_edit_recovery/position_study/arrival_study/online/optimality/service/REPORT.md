@@ -45,10 +45,12 @@ if ticket is None:
     published = server.workflows.request_reload(factory=load_generation)
 else:
     published = server.workflows.request_reload(prepared=ticket)
+# Hand this ticket to the incoming workflow before it submits its open.
+open_request["activation_ticket"] = published.ticket
 # The control plane can use published.result() to observe publication or failure.
 ```
 
-Preparation is synchronous and returns a ticket after the new predictor's device work has fenced. It leaves the current generation visible to opens. A live session retains its original predictor after publication. Discard an unused prepared ticket with `worker.generations.finish_preparation(ticket, publish=False)`. A stale ticket or a third live generation is refused. A failed factory leaves the current predictor intact and wakes the new opens waiting on that reload with an error.
+Preparation is synchronous and returns a scope after the new predictor's device work has fenced. It leaves the current generation visible to opens. A live session retains its original predictor after publication. Discard an unused prepared scope with `worker.generations.finish_preparation(ticket, publish=False)`. A stale scope or a third live generation is refused. Every open that requires a rollout carries its activation ticket as a top-level envelope field. A failed factory leaves the current predictor intact, and the required open fails even if it arrives after the failed reload. An older ticket can replay its original open while that session retains the exact scope. A fresh open with a superseded ticket is refused.
 
 The service permits preparation only when the queue and worker are idle, resident SAM state is configured, expandable segments are present, and the configured cap is at least the previously qualified 1,000 MiB. Below that envelope it returns `None` without invoking the factory and waits for the old sessions to release their leases before the requested reload. A user arriving while an already started preparation is running can still wait for it. Advance preparation requires an actual model-change notice and sufficient idle time. The thresholds are specific to the qualified SAM configuration.
 
@@ -82,3 +84,69 @@ flock /tmp/djinn-resource-locks/host-performance.lock flock /tmp/djinn-resource-
 The scheduled CLI received a deliberately lost correction reply. Replaying the same attempt yielded the original verified mask, and the service trace recorded exactly one correction commit. A subsequent streamed track matched both reference frames. The 176 targeted regression tests cover deadline ordering, delivery timeouts and disconnects, reload failure, private preparation and cancellation, and the existing transition, storage and receipt paths. The existing resident and offloaded A40 qualification also passed 2,388 native and 2,394 Djinn checks per placement after the server integration. [Scheduled CLI qualification](delivery_qualification.json) · [Compatibility qualification](legacy_qualification.json) · [Tests](../../../../../../../tests/test_sam2_edit_recovery_workers.py)
 
 The earlier 36 processes used commit `91d5a95`. The final experiment used `2147356`. The source hashes recorded by the workers match those commits. The earlier allocator, checkpoint and analytical scheduling summaries were regraded without changing their results.
+
+## Switching two live sessions through one predictor slot
+
+Add `--single-predictor-slot` to the scheduled Djinn service with resident SAM state, expandable CUDA allocator segments, and a cap of at least 860 MiB. This mode reserves one eager CUDA predictor. Up to two logical weight generations have private, immutable copies in pinned host memory. Each session binds its exact generation. The scheduler holds the physical execution guard from before activation through the checked transition. The old session remains open while another generation uses the physical predictor.
+
+Use the trusted administrator API to stage a same-architecture CPU state dict and publish it. Use the ticket returned by publication to bind the new client's open. Preparing a weight image leaves the published generation unchanged. The administrator keeps the input weights stable for the duration of staging.
+
+```python
+weights = torch.load(checkpoint_path, map_location="cpu", weights_only=True)["model"]
+scope = worker.generations.stage_slot_weights(weights)
+activation = server.workflows.request_reload(prepared=scope)
+# Put activation.ticket in the dependent open's top-level activation_ticket field.
+```
+
+Layout and model checks require the qualified eager SAM 2.1 Tiny predictor, the exact parameter and buffer schema, and independent generation identities for the checkpointed position references. The single module retains its deterministic position grids across weight changes. The switch crosses a device fence before overwriting weights and fences the complete upload before serving inference. A known partial upload requires rewriting every parameter before another use. Unknown completion quarantines the slot and retains any pinned in-flight source. This path uses a single process and a per-process PyTorch allocator cap. [Generation implementation](../../../../../predictor_generations.py) · [Slot fault regressions](../../../../../../../tests/test_sam_generation_slot_fences.py)
+
+Edits and tracks reserve capacity in a separate terminal reply ledger before committing. At close, GPU state and the generation lease can be released independently of replay. The same authorized attempt can retrieve its exact reply for 60 seconds from commit. The replay uses the original worker incarnation and session epoch. The default process budget is 4,096 entries and 256 MiB of conservatively charged reply bytes. A full reply ledger can refuse a new mutation while close remains available. [Receipt implementation](../../../../../terminal_replay.py) · [Lost track reply after terminal close](../generalization/qualification/terminal.json)
+
+### Real A40 qualification
+
+The original published checkpoint and a separate deterministically changed-weight checkpoint serve as the two generations. The second image changes the SAM mask-head biases. It is a mechanism fixture. Every scored mask distinguishes the two weight images. Independently loaded upstream predictors supply the full-resolution references. The A→B→A experiment keeps Alice and Bob live under the 860 MiB cap. Djinn, matched native, and the injected partial-upload case each matched seven full-resolution logit hashes and all masks. In the injected case the CUDA copy was issued before the injected failure. The offer did not commit. Reissuing it after a complete restore committed exactly once.
+
+| Mechanism check at 860 MiB | Peak allocated | Peak reserved | Allocator OOMs |
+|---|---:|---:|---:|
+| Djinn A→B→A | 626.8 MiB | 662 MiB | 0 |
+| Native A→B→A | 669.3 MiB | 704 MiB | 0 |
+| Djinn with interrupted upload and recovery | 626.8 MiB | 662 MiB | 0 |
+
+The second application check used Llama-3-8B at 19.5 and 24 GiB. Its existing production KV lease, pool, and reservation path passed actual held, departed, exclusive, and last-owner-close-during-borrow cases. All six verified next-token turns reproduced the full-logit reference. The witness tests shared physical ownership and capacity accounting. Its generated pressure cases do not measure joint deadline performance. [SAM raw qualification](../generalization/qualification) · [Llama qualification](../../../../../../llama_phase_placement/README.md)
+
+### Matched deadline comparison
+
+A separate-process TCP client verified each track under a 1,500 ms deadline from its own release. The 52 fresh workers used the distinct weight images and the same arrival patterns. The independent grader checked all offers, both model bindings, switches, revisions, masks, and the allocator budget. All workers completed every required offer without allocator OOMs.
+
+| Cap | Worker | Mode | Both on time | Median slower-user latency | Peak reserved GPU memory |
+|---|---|---|---:|---:|---:|
+| 860 MiB | Djinn | Drain, cold load | 0/6 | 2,260 ms | 750 MiB |
+| 860 MiB | Djinn | Prepared single slot | 6/6 | 1,038 ms | 662 MiB |
+| 860 MiB | Native | Drain, cold load | 3/6 | 1,412 ms | 750 MiB |
+| 860 MiB | Native | Prepared single slot | 6/6 | 253 ms | 704 MiB |
+| 1,050 MiB | Djinn | Prepared, two resident predictors | 6/6 | 1,163 ms | 956 MiB |
+| 1,050 MiB | Djinn | Prepared single slot | 6/6 | 1,076 ms | 662 MiB |
+| 1,050 MiB | Native | Prepared, two resident predictors | 6/6 | 255 ms | 1,018 MiB |
+| 1,050 MiB | Native | Prepared single slot | 6/6 | 259 ms | 704 MiB |
+
+At 860 MiB, slot preparation used **297.3 MiB of pinned host weights** across the two generations. Djinn staged the new weights in a median 191 ms before the timed requests. Its ten timed GPU switches took a median **8.6 ms**, with a maximum of **15.6 ms**. Median worker peak RSS was 2,409 MiB with preparation and 2,157 MiB with the drain control. Under zero notice in the near-simultaneous case, Djinn met both deadlines in **1/2** and native **2/2**. Djinn spent a median **366 ms** on the cold staging interval, which includes loading and time spent waiting for exclusive access. That interval was far larger than the GPU switch. The two-sample cold control measures those specific arrivals. A production tail claim would require a larger independent sample. [All 52 receipts](../generalization/campaign) · [Independent score](../generalization/slot_summary.json)
+
+### Correction latency after residency switching
+
+The separate warmed correction profile used one resident generation and ten fresh sessions per arm in one process, with five traced and five untraced requests. Both arms returned the same independently verified mask at 860 MiB. Median untraced RPC time was **207.6 ms for Djinn and 28.7 ms for native**. Djinn spent a median **168.8 ms** reading, validating, restoring, rebuilding, staging, and committing its continuation. The predictor’s device-stream interval in the same Djinn profile was about **5 ms**. The profile separates copies and validation by code span. It leaves disk load, physical generation switches, and impacts of concurrent clients outside the timed correction. [Profile runner](../generalization/profile_correction.py) · [Djinn samples](../generalization/profile_djinn.json) · [Native samples](../generalization/profile_native.json)
+
+### Reproduce the distinct-generation experiments
+
+Run from the worktree. The model fixture is generated into a private directory from the pinned upstream checkpoint. The original and variant are independently executed on the same A40. The optional SAM CUDA postprocessing extension was unavailable for both workers and references.
+
+```bash
+e=experiments/sam2_edit_recovery/position_study/arrival_study/online/optimality/generalization
+out=$(mktemp -d)
+export PYTHONPATH="$PWD" DJINN_IMPORT_MODE=managed TQDM_DISABLE=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 CUDA_VISIBLE_DEVICES=0
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+flock /tmp/djinn-resource-locks/host-performance.lock flock /tmp/djinn-resource-locks/gpu0.lock \
+    python -B "$e/slot_oracles.py" "$out/images"
+bash "$e/run_slot.sh" "$out/images" "$out/campaign"
+python -B "$e/grade_slots.py" "$out/campaign" "$out/images/oracle.json" > "$out/summary.json"
+```

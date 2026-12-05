@@ -6,7 +6,8 @@ from threading import Event, Thread
 
 import pytest
 
-from tests.test_sam2_edit_recovery_workers import Predictor, request, worker_factory
+from tests.test_sam2_edit_recovery_workers import Predictor, request
+from tests.test_sam2_edit_recovery_workers import worker_factory as worker_factory
 
 
 def new_predictor():

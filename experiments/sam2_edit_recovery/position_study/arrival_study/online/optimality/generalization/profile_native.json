@@ -1,0 +1,275 @@
+{
+  "arm": "native",
+  "cap_mib": 860,
+  "correction_mask_sha256": "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+  "gpu": "NVIDIA A40",
+  "pairs": 5,
+  "samples": [
+    {
+      "instrumented": false,
+      "rpc_ms": 31.301836
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 34.334809,
+      "phases_ms": {
+        "stage_state_containers": 0.121833,
+        "predictor_cpu_call": 15.248622,
+        "wait_copy_and_encode_mask": 1.025965,
+        "serialize_reply_receipt": 1.542711,
+        "worker": 19.188966,
+        "ingress_to_worker": 1.024694,
+        "worker_to_client_json_decoded": 14.121149,
+        "client_oracle_verification": 3.4322,
+        "model_stream_elapsed": 15.127936363220215
+      },
+      "spans": [
+        {
+          "stage": "stage_state_containers",
+          "start_ns": 1152875,
+          "finish_ns": 1274708
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 1315316,
+          "finish_ns": 16563938
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 16583809,
+          "finish_ns": 17609774
+        },
+        {
+          "stage": "serialize_reply_receipt",
+          "start_ns": 17622450,
+          "finish_ns": 19165161
+        },
+        {
+          "stage": "worker",
+          "start_ns": 1024694,
+          "finish_ns": 20213660
+        }
+      ]
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 31.222563,
+      "phases_ms": {
+        "stage_state_containers": 0.147525,
+        "predictor_cpu_call": 12.290433,
+        "wait_copy_and_encode_mask": 1.096246,
+        "serialize_reply_receipt": 1.507398,
+        "worker": 16.289257,
+        "ingress_to_worker": 1.31784,
+        "worker_to_client_json_decoded": 13.615466,
+        "client_oracle_verification": 5.382202,
+        "model_stream_elapsed": 12.170271873474121
+      },
+      "spans": [
+        {
+          "stage": "stage_state_containers",
+          "start_ns": 1467653,
+          "finish_ns": 1615178
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 1658854,
+          "finish_ns": 13949287
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 13967517,
+          "finish_ns": 15063763
+        },
+        {
+          "stage": "serialize_reply_receipt",
+          "start_ns": 15075986,
+          "finish_ns": 16583384
+        },
+        {
+          "stage": "worker",
+          "start_ns": 1317840,
+          "finish_ns": 17607097
+        }
+      ]
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 29.327645
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 28.703134
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 22.774727,
+      "phases_ms": {
+        "stage_state_containers": 0.079941,
+        "predictor_cpu_call": 6.180378,
+        "wait_copy_and_encode_mask": 1.302824,
+        "serialize_reply_receipt": 2.402644,
+        "worker": 11.73887,
+        "ingress_to_worker": 0.729602,
+        "worker_to_client_json_decoded": 10.306255,
+        "client_oracle_verification": 3.341008,
+        "model_stream_elapsed": 6.074175834655762
+      },
+      "spans": [
+        {
+          "stage": "stage_state_containers",
+          "start_ns": 809993,
+          "finish_ns": 889934
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 913869,
+          "finish_ns": 7094247
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 7114797,
+          "finish_ns": 8417621
+        },
+        {
+          "stage": "serialize_reply_receipt",
+          "start_ns": 8429359,
+          "finish_ns": 10832003
+        },
+        {
+          "stage": "worker",
+          "start_ns": 729602,
+          "finish_ns": 12468472
+        }
+      ]
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 24.842662,
+      "phases_ms": {
+        "stage_state_containers": 0.078879,
+        "predictor_cpu_call": 6.372738,
+        "wait_copy_and_encode_mask": 1.380378,
+        "serialize_reply_receipt": 2.960417,
+        "worker": 12.665048,
+        "ingress_to_worker": 0.999163,
+        "worker_to_client_json_decoded": 11.178451,
+        "client_oracle_verification": 5.760048,
+        "model_stream_elapsed": 6.307712078094482
+      },
+      "spans": [
+        {
+          "stage": "stage_state_containers",
+          "start_ns": 1076522,
+          "finish_ns": 1155401
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 1177415,
+          "finish_ns": 7550153
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 7571548,
+          "finish_ns": 8951926
+        },
+        {
+          "stage": "serialize_reply_receipt",
+          "start_ns": 8963978,
+          "finish_ns": 11924395
+        },
+        {
+          "stage": "worker",
+          "start_ns": 999163,
+          "finish_ns": 13664211
+        }
+      ]
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 19.805507
+    },
+    {
+      "instrumented": false,
+      "rpc_ms": 25.678173
+    },
+    {
+      "instrumented": true,
+      "rpc_ms": 24.78208,
+      "phases_ms": {
+        "stage_state_containers": 0.082263,
+        "predictor_cpu_call": 6.17078,
+        "wait_copy_and_encode_mask": 1.240448,
+        "serialize_reply_receipt": 2.278853,
+        "worker": 11.461321,
+        "ingress_to_worker": 0.686678,
+        "worker_to_client_json_decoded": 12.634081,
+        "client_oracle_verification": 2.458038,
+        "model_stream_elapsed": 6.095712184906006
+      },
+      "spans": [
+        {
+          "stage": "stage_state_containers",
+          "start_ns": 770430,
+          "finish_ns": 852693
+        },
+        {
+          "stage": "predictor_cpu_call",
+          "start_ns": 876915,
+          "finish_ns": 7047695
+        },
+        {
+          "stage": "wait_copy_and_encode_mask",
+          "start_ns": 7067520,
+          "finish_ns": 8307968
+        },
+        {
+          "stage": "serialize_reply_receipt",
+          "start_ns": 8319154,
+          "finish_ns": 10598007
+        },
+        {
+          "stage": "worker",
+          "start_ns": 686678,
+          "finish_ns": 12147999
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "instrumented_rpc_median_ms": 24.842662,
+    "uninstrumented_rpc_median_ms": 28.703134,
+    "instrumented_phase_median_ms": {
+      "stage_state_containers": 0.082263,
+      "predictor_cpu_call": 6.372738,
+      "wait_copy_and_encode_mask": 1.240448,
+      "serialize_reply_receipt": 2.278853,
+      "worker": 12.665048,
+      "ingress_to_worker": 0.999163,
+      "worker_to_client_json_decoded": 12.634081,
+      "client_oracle_verification": 3.4322,
+      "model_stream_elapsed": 6.307712078094482
+    }
+  },
+  "peak_reserved_mib": 638.0,
+  "source": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "9e3fa4196cce56da1bf2aa4791e6154c68ba02843704d1647d81e69a708593cd",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "acc9d58ef4c1d9d6c3de50d482e61da9aa865e17aa2c5993b950049be33977b3",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "8943ff97a698aafba4630e0d537bf90a13a46877e65872ff6bd9ba4f2de5ea76",
+    "experiments/sam2_edit_recovery/native_worker.py": "811ff3c0dc7cd9ccf91839065f592f0a56fa738065375733fdcb4c9d152d78ee",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "f091907be61b98c9126e53a517b0b933d7e729826aeaac90a621b4183e56274c",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "4ad665f4772ea2195f509482c2e01eaccd3f9f1e8f58a9eb2b95b0fc2444d062",
+    "experiments/sam2_edit_recovery/serve.py": "6ae97bda6e56a3a4cc12e550c1a15f45e9cafe2193c8e1b7d241ef78e73cc57d",
+    "experiments/sam2_edit_recovery/terminal_replay.py": "53c9824aea5a84f786ebd398c33985ed6c19ef35b356f9c22eda729f9761db78",
+    "experiments/sam2_edit_recovery/workflow_service.py": "c9d990872b2de3940180bb6947823b2e050900bd2bf5f37ea07a49f73955e196"
+  }
+}
