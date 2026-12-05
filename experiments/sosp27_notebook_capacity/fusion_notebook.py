@@ -235,6 +235,7 @@ def run(args):
         sampler.start()
         stack.callback(lambda: (sampling_done.set(), sampler.join(timeout=2)))
         contexts, contexts_lock = [], threading.Lock()
+        kernel_bind_lock = threading.Lock()
 
         def close_contexts():
             errors = []
@@ -250,7 +251,11 @@ def run(args):
 
         def start_kernel(role):
             context = cpu_kernel()
-            kernel = context.__enter__()
+            # Jupyter chooses ephemeral ports by probing and then closing a
+            # socket before the kernel binds. Concurrent probes can select
+            # the same port; wait until each kernel has bound all channels.
+            with kernel_bind_lock:
+                kernel = context.__enter__()
             # Register ownership before initialization, including failures.
             with contexts_lock:
                 contexts.append(context)

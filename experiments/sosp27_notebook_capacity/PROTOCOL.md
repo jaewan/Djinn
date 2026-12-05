@@ -86,8 +86,11 @@ The first enlarged-pool attempt hit the CPU controller's 1,024-descriptor
 soft limit before registering any offer. It is retained as a failed, charged
 attempt. The controller now raises its own soft limit within the host's hard
 limit before starting any kernels and fails if that limit cannot be obtained.
-After one client has registered each model, up to eight CPU kernels start in
-parallel; all startup remains charged and the same rule applies to every arm.
+After one client has registered each model, kernel port selection and binding
+are serialized, while up to eight frontend initializations may overlap. All
+startup remains charged and the same rule applies to every arm. An earlier
+parallel-bind attempt collided on an ephemeral port before any pilot offer;
+its failed acquisition and teardown are included in the development ledger.
 
 Report offered and completed exact workflows per GPU-hour, peer p95 including
 refusals as infinite latency, GPU and host memory, wire bytes, plus admission
