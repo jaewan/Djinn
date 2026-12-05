@@ -155,3 +155,27 @@ def test_delayed_revoke_cannot_fence_another_attempt_or_close(worker_factory, ar
     assert answer["status"] == "ok"
     assert worker.handle(dict(late_control, offer_id=str(uuid4())))["code"] == "invalid_request"
     assert worker.handle(dict(close, offer_id=str(uuid4()))) == answer
+
+
+@pytest.mark.parametrize("arm", ["native", "djinn"])
+def test_discarded_staging_releases_tensor_without_cyclic_collection(monkeypatch, arm):
+    import gc
+    import weakref
+
+    exp = Path(__file__).resolve().parents[1] / "experiments" / "sam2_edit_recovery"
+    monkeypatch.syspath_prepend(str(exp))
+    from djinn_worker import _pack
+    from native_worker import _copy_containers
+
+    stage = _pack if arm == "djinn" else _copy_containers
+    tensor = torch.ones(1)
+    handle = weakref.ref(tensor)
+    was_enabled = gc.isenabled()
+    try:
+        gc.disable()
+        snapshot = stage({"tensor": tensor})
+        del snapshot, tensor
+        assert handle() is None
+    finally:
+        if was_enabled:
+            gc.enable()

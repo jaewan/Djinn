@@ -84,7 +84,11 @@ def _pack(root):
             return value
         raise TypeError(f"SAM state has unsupported value {type(value).__name__}")
 
-    return tensors, {"sam_state": visit(root)}
+    try:
+        return tensors, {"sam_state": visit(root)}
+    finally:
+        # Break the recursive closure's reference to the full tensor table.
+        del visit
 
 
 def _unpack(metadata):

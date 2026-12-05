@@ -67,7 +67,12 @@ def _copy_containers(root):
             return result
         return value
 
-    return clone(root), total
+    try:
+        return clone(root), total
+    finally:
+        # A recursive closure otherwise owns its memo, and thus prior tensors,
+        # until cyclic GC, even after the caller discards its staged snapshot.
+        del clone
 
 
 @dataclass(frozen=True)
