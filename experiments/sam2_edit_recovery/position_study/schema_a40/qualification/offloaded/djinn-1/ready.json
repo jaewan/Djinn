@@ -1,0 +1,1 @@
+{"port": 40877, "arm": "djinn", "benchmark": false, "model_positions": true, "inline_model_positions": false, "omit_model_positions": true, "startup_gpu": null, "allocator_mib": null, "worker_incarnation": "7a5e9751-2621-42f6-9c4b-904095a97924", "pid": 1699933, "device": "cuda:0", "placement": {"offload_video_to_cpu": true, "offload_state_to_cpu": true}}

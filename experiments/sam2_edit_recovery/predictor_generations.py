@@ -61,10 +61,16 @@ class PredictorGenerations:
             generation = self._pins.get(sid)
             if generation is None:
                 return
-            if generation is not self.current and sum(g is generation for g in self._pins.values()) == 1:
+            retire = generation is not self.current and sum(g is generation for g in self._pins.values()) == 1
+            if retire:
                 # A retired grid may still be read on an execution stream.
                 self._fence()
             del self._pins[sid]
+            if retire:
+                # SAM and its instrumentation can form cycles. The next open
+                # needs those GPU allocations as soon as close returns.
+                del generation
+                gc.collect()
 
     def require_portable(self, sid):
         with self._lock:
@@ -89,7 +95,10 @@ class PredictorGenerations:
                     raise ValueError("reload requires a fresh predictor and position bank")
                 # Publish all model initialization work, including nondefault streams.
                 self._fence()
+                retire = self.current not in self._pins.values()
                 self.current = candidate
+                if retire:
+                    gc.collect()
                 return candidate.scope
         finally:
             self._reload.release()

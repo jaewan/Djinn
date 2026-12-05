@@ -1,0 +1,170 @@
+{
+  "cap_mib": 900,
+  "placement": "resident",
+  "parked": true,
+  "close_elapsed_ms": 171.19736969470978,
+  "gpu": "NVIDIA A40",
+  "alloc_bytes_at_close": 311257088,
+  "alloc_bytes_after_gc": 311257088,
+  "old_predictor_collected": true,
+  "assignments": {
+    "current": "17d480af657c42ccaa43593f12c65a5b",
+    "session_generations": {
+      "alice": "42161b34c90b453c911ba7f48bdb3eda"
+    }
+  },
+  "read_pending_before_close": true,
+  "read_done_at_close": true,
+  "old_bank_collected": true,
+  "samples": [
+    {
+      "operation": "startup",
+      "before_bytes": 0,
+      "status": "ok",
+      "elapsed_ms": 1565.412886440754,
+      "peak_bytes": 369845760,
+      "reserved_peak_bytes": 390070272,
+      "after_bytes": 302736896
+    },
+    {
+      "operation": "alice_open",
+      "before_bytes": 302736896,
+      "status": "ok",
+      "elapsed_ms": 527.6339277625084,
+      "peak_bytes": 638412288,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 353204224,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "alice_initial",
+      "before_bytes": 353204224,
+      "status": "ok",
+      "elapsed_ms": 399.9193012714386,
+      "peak_bytes": 479841792,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 353471488,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "park_alice",
+      "before_bytes": 353471488,
+      "status": "ok",
+      "elapsed_ms": 33.188596367836,
+      "peak_bytes": 353471488,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 311256576,
+      "moved_bytes": 42214316
+    },
+    {
+      "operation": "reload_with_alice_idle",
+      "before_bytes": 311256576,
+      "status": "ok",
+      "elapsed_ms": 628.2645538449287,
+      "peak_bytes": 681102336,
+      "reserved_peak_bytes": 929038336,
+      "after_bytes": 613993472
+    },
+    {
+      "operation": "export_old_session",
+      "before_bytes": 613993472,
+      "status": "error",
+      "code": "model_generation_required",
+      "message": "SAM continuation requires the source predictor generation",
+      "elapsed_ms": 0.12906640768051147,
+      "peak_bytes": 613993472,
+      "reserved_peak_bytes": 763363328,
+      "after_bytes": 613993472
+    },
+    {
+      "operation": "alice_replay",
+      "before_bytes": 613993472,
+      "status": "ok",
+      "elapsed_ms": 10.8986496925354,
+      "peak_bytes": 613993472,
+      "reserved_peak_bytes": 763363328,
+      "after_bytes": 613993472,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "third_generation_while_pinned",
+      "before_bytes": 613993472,
+      "status": "error",
+      "code": "generation_capacity",
+      "message": "a previous predictor generation is pinned",
+      "elapsed_ms": 0.2539604902267456,
+      "peak_bytes": 613993472,
+      "reserved_peak_bytes": 763363328,
+      "after_bytes": 613993472
+    },
+    {
+      "operation": "bob_open",
+      "before_bytes": 613993472,
+      "status": "error",
+      "elapsed_ms": 117.39206314086914,
+      "peak_bytes": 816368640,
+      "reserved_peak_bytes": 914358272,
+      "after_bytes": 613993472,
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 96.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.28 GiB is free. Including non-PyTorch memory, this process has 1.17 GiB memory in use. 900.00 MiB allowed; Of the allocated memory 777.55 MiB is allocated by PyTorch, and 78.45 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+    },
+    {
+      "operation": "restore_alice",
+      "before_bytes": 613993472,
+      "status": "ok",
+      "elapsed_ms": 5.987368524074554,
+      "peak_bytes": 656208384,
+      "reserved_peak_bytes": 897581056,
+      "after_bytes": 656208384,
+      "moved_bytes": 42214316,
+      "failed_states": 0
+    },
+    {
+      "operation": "alice_correct",
+      "before_bytes": 656208384,
+      "status": "ok",
+      "elapsed_ms": 283.96105021238327,
+      "peak_bytes": 783110656,
+      "reserved_peak_bytes": 899678208,
+      "after_bytes": 656208384,
+      "revision": 2,
+      "verified_masks": 1
+    },
+    {
+      "operation": "bob_retry_after_alice_close",
+      "before_bytes": 311257088,
+      "status": "ok",
+      "elapsed_ms": 251.81300193071365,
+      "peak_bytes": 638412800,
+      "reserved_peak_bytes": 899678208,
+      "after_bytes": 353204736,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "bob_initial",
+      "before_bytes": 353204736,
+      "status": "ok",
+      "elapsed_ms": 207.33093470335007,
+      "peak_bytes": 479842304,
+      "reserved_peak_bytes": 876609536,
+      "after_bytes": 353472000,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "bob_close",
+      "before_bytes": 353472000,
+      "status": "ok",
+      "elapsed_ms": 1.8251463770866394,
+      "peak_bytes": 353472000,
+      "reserved_peak_bytes": 876609536,
+      "after_bytes": 311257088,
+      "revision": 1,
+      "verified_masks": 0
+    }
+  ]
+}

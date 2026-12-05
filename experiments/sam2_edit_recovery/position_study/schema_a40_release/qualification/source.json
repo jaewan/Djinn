@@ -1,0 +1,21 @@
+{
+  "git_commit": "6bbd8726356727f87fb0cd77ea29d025b94114cb",
+  "source_sha256": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "6c0de5b8412607fe3793ff837ee8bcef514edf744e0196f6c2da708306b799f6",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "0f2b3084d889c3bd2688f6ddbb7a823d844db28dc5ed2bb3fadb9d0f913d02a0",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "733cb4c1172de67e1cfd0dae06040adf585b2caf4990933d4ce420cd342a3b68",
+    "experiments/sam2_edit_recovery/native_worker.py": "4960a961d4a29ef3fdc4dc8bb2891d8c815e2adbc17cede2eed94e15ff099e06",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "052c152f0272095817deaca824e870fcd9c3ad259304d7976a191364af302201",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "10dfa00eddac0308a754bcf0620d7eff943fd21fce2ae36ad83aa64b398de761",
+    "experiments/sam2_edit_recovery/serve.py": "7a80a7566c0560860ae3791ff93e38b9669ab1e09fafceed1ae29e59bdc0646c"
+  }
+}

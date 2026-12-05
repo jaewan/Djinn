@@ -34,11 +34,12 @@ def worker_factory(monkeypatch, tmp_path):
 
     workers = []
 
-    def create(arm):
+    def create(arm, predictor=None, positions=None):
         cls = DjinnWorker if arm == "djinn" else NativeWorker
-        worker = cls(Predictor(), {"alice": "alice"}, incarnation="worker",
+        options = {"positions": positions} if arm == "djinn" else {}
+        worker = cls(predictor or Predictor(), {"alice": "alice"}, incarnation="worker",
                      reply_budget=1_000_000, hooks=Hooks(tmp_path / "events.jsonl"),
-                     device="cpu", offload_video_to_cpu=False, offload_state_to_cpu=False)
+                     device="cpu", offload_video_to_cpu=False, offload_state_to_cpu=False, **options)
         if arm == "djinn":
             workers.append(worker)
         return worker
@@ -231,3 +232,183 @@ def test_reclaim_racing_edit_and_revocation(worker_factory):
     assert release_cached_features(worker, grant) == "stale_owner"
     assert session.snapshot.state["cached_features"]
     assert release_cached_features(worker, CacheGrant("worker", "alice", 2, 0)) == "released"
+
+
+class ScopedPredictor(Predictor):
+    """Uses a generation-specific positive or negative signal for actual masks."""
+
+    def __init__(self, value):
+        import weakref
+        from types import SimpleNamespace
+        from model_positions import ModelPositions, storage_span
+
+        super().__init__()
+        module = torch.nn.Module()
+        self.image_encoder = SimpleNamespace(neck=SimpleNamespace(position_encoding=module))
+        self.grid = torch.full((1, 1, 2, 2), float(value))
+        self.table = object.__new__(ModelPositions)
+        self.table.scope = uuid4().hex
+        self.table.module_ref = weakref.ref(module)
+        self.table.omit_cached_positions = False
+        self.table.by_name = {"2x2": self.grid}
+        self.table.names = {id(self.grid): "2x2"}
+        self.table.storage_spans = (storage_span(self.grid),)
+
+    def init_state(self, video, **placement):
+        state = super().init_state(video, **placement)
+        state["grid"] = self.grid
+        return state
+
+    def add_new_points_or_box(self, state, frame, obj, **points):
+        assert state["grid"] is self.grid
+        self.edits += 1
+        state["obj_ids"] = [obj]
+        return frame, [obj], self.grid
+
+    def propagate_in_video(self, state, start_frame_idx):
+        assert state["grid"] is self.grid
+        for frame in range(2):
+            yield frame, state["obj_ids"], self.grid
+
+
+def test_generation_pins_survive_reload_abort_park_and_replay(worker_factory):
+    import base64
+    from predictor_generations import GenerationError
+
+    first, second = ScopedPredictor(-1), ScopedPredictor(1)
+    worker = worker_factory("djinn", first, first.table)
+    opening = request("open", "open", {"video": "alice"})
+    assert worker.handle(opening)["status"] == "ok"
+    assert worker.handle(opening)["status"] == "ok"
+    edit = request("edit", "edit", EDIT)
+    worker.hooks.arm("alice", "edit", "candidate", "pause")
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(worker.handle, edit)
+        try:
+            assert worker.hooks.wait_reached("alice", "edit", "candidate", 10)
+            assert worker.reload_predictor(lambda: (second, second.table)) == second.table.scope
+            with pytest.raises(GenerationError) as exc:
+                worker.reload_predictor(lambda: pytest.fail("third predictor would exceed capacity"))
+            assert exc.value.code == "generation_capacity"
+            for action in (lambda: worker.store.export_session("alice", 1),
+                           lambda: worker.store.commit_export("alice", 1, "stale-digest")):
+                with pytest.raises(GenerationError) as exc:
+                    action()
+                assert exc.value.code == "model_generation_required"
+        finally:
+            worker.hooks.release("alice", "edit", "candidate")
+        committed = future.result(timeout=10)
+    assert base64.b64decode(committed["mask_b64"]) == bytes(4)
+    assert worker.handle(edit) == committed and first.edits == 1
+    assert worker.handle(dict(opening, session_id="bob"))["status"] == "ok"
+    assert worker.generation_status()["session_generations"] == {
+        "alice": first.table.scope, "bob": second.table.scope}
+    bob = worker.handle(dict(edit, session_id="bob"))
+    assert base64.b64decode(bob["mask_b64"]) == bytes([1] * 4)
+    assert second.edits == 1
+    worker.store.park_session("alice")
+    worker.store.restore_session("alice")
+    observed = worker.handle(request("observe", "observe", {}))
+    assert observed["revision"] == 1
+    assert all(frame["mask_b64"] == committed["mask_b64"] for frame in observed["frames"])
+    worker.hooks.arm("alice", "aborted", "candidate", "abort")
+    assert worker.handle(request("edit", "aborted", EDIT, 1))["code"] == "execution_aborted"
+    assert worker.handle(request("track", "track", {"start_frame": 0}, 1))["revision"] == 2
+    close = request("close", "close", {}, 2)
+    assert worker.handle(close) == worker.handle(close) == {"status": "ok", "revision": 2}
+    assert not worker.store.has_session_entries("alice")
+    assert worker.generation_status()["session_generations"] == {"bob": second.table.scope}
+    assert worker.reload_predictor(lambda: (Predictor(), None)) != second.table.scope
+    assert worker.handle(dict(request("close", "close", {}, 1), session_id="bob"))["status"] == "ok"
+    assert worker.generation_status()["session_generations"] == {}
+
+
+def test_open_pins_before_seed_and_rolls_back_on_failure(worker_factory, monkeypatch):
+    import threading
+
+    first, second = ScopedPredictor(-1), ScopedPredictor(1)
+    worker = worker_factory("djinn", first, first.table)
+    started, resume = threading.Event(), threading.Event()
+
+    def fail_init(*args, **kwargs):
+        started.set()
+        assert resume.wait(10)
+        raise MemoryError("failed SAM initialization")
+
+    monkeypatch.setattr(first, "init_state", fail_init)
+    opening = request("open", "open", {"video": "alice"})
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(worker.handle, opening)
+        try:
+            assert started.wait(10)
+            worker.reload_predictor(lambda: (second, second.table))
+            assert worker.generation_status()["session_generations"] == {"alice": first.table.scope}
+        finally:
+            resume.set()
+        assert pending.result(timeout=10)["code"] == "execution_aborted"
+    assert worker.generation_status()["session_generations"] == {}
+    assert not worker.store.has_session_entries("alice")
+    assert worker.handle(opening)["status"] == "ok"
+    assert worker.generation_status()["session_generations"] == {"alice": second.table.scope}
+
+
+def test_reload_failure_preserves_generation_and_inline_export(worker_factory):
+    first, other = ScopedPredictor(-1), ScopedPredictor(1)
+    worker = worker_factory("djinn")
+    original = worker.generation_status()
+    opening = request("open", "open", {"video": "alice"})
+    assert worker.handle(opening)["status"] == "ok"
+    with pytest.raises(ValueError, match="another predictor"):
+        worker.reload_predictor(lambda: (first, other.table))
+    assert worker.generation_status()["current"] == original["current"]
+    bundle = worker.store.export_session("alice", 1)
+    assert bundle.manifest
+    assert worker.store.abort_export("alice", 1, bundle.digest)["aborted"]
+    assert worker.handle(request("edit", "edit", EDIT))["revision"] == 1
+    bundle = worker.store.export_session("alice", 1)
+    receipt = worker.store.commit_export("alice", 1, bundle.digest)
+    assert receipt["released_states"] == len(bundle.manifest)
+    assert worker.store.commit_export("alice", 1, bundle.digest)["replayed"]
+    assert worker.generation_status()["session_generations"] == {}
+
+
+def test_model_alias_refusal_keeps_published_masks_and_revision(worker_factory, monkeypatch):
+    predictor = ScopedPredictor(-1)
+    worker = worker_factory("djinn", predictor, predictor.table)
+    assert worker.handle(request("open", "open", {"video": "alice"}))["revision"] == 0
+    committed = worker.handle(request("edit", "first", EDIT))
+    assert committed["revision"] == 1
+    observe = request("observe", "observe", {})
+    before = worker.handle(observe)
+    original_edit = predictor.add_new_points_or_box
+
+    def alias_in_staged_state(state, *args, **kwargs):
+        state["unexpected"] = predictor.grid[..., 1:]
+        return original_edit(state, *args, **kwargs)
+
+    retry = request("edit", "again", EDIT, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(predictor, "add_new_points_or_box", alias_in_staged_state)
+        assert worker.handle(retry)["code"] == "model_position_schema"
+    assert worker.handle(observe) == before
+    assert worker.handle(retry)["revision"] == 2
+
+
+@pytest.mark.parametrize("has_old_session", [False, True])
+def test_generation_retirement_collects_predictor_cycles_before_return(has_old_session):
+    import weakref
+    from experiments.sam2_edit_recovery.predictor_generations import PredictorGenerations
+
+    predictor = torch.nn.Module()
+    # SAM's wrapped bound methods can keep the module and its tensors in a cycle.
+    predictor.self_cycle = [predictor]
+    ref = weakref.ref(predictor)
+    generations = PredictorGenerations(predictor, None, "cpu")
+    del predictor
+    if has_old_session:
+        generations.pin_open("alice")
+    generations.reload(lambda: (torch.nn.Module(), None))
+    if has_old_session:
+        assert ref() is not None
+        generations.release("alice")
+    assert ref() is None

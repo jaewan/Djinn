@@ -1,0 +1,191 @@
+{
+  "cap_mib": 1000,
+  "placement": "offloaded",
+  "parked": true,
+  "close_elapsed_ms": 124.50028955936432,
+  "gpu": "NVIDIA A40",
+  "peer_work": true,
+  "alloc_bytes_at_close": 367164416,
+  "alloc_bytes_after_gc": 367164416,
+  "old_predictor_collected": true,
+  "assignments": {
+    "current": "58b7e82f1c3a4e6e87d76b6185728f95",
+    "session_generations": {
+      "alice": "f95352374e89499fb16376357be14ea2",
+      "bob": "58b7e82f1c3a4e6e87d76b6185728f95"
+    }
+  },
+  "read_pending_before_close": true,
+  "read_done_at_close": true,
+  "old_bank_collected": true,
+  "samples": [
+    {
+      "operation": "startup",
+      "before_bytes": 0,
+      "status": "ok",
+      "elapsed_ms": 1528.8355574011803,
+      "peak_bytes": 369845760,
+      "reserved_peak_bytes": 390070272,
+      "after_bytes": 302736896
+    },
+    {
+      "operation": "alice_open",
+      "before_bytes": 302736896,
+      "status": "ok",
+      "elapsed_ms": 515.8026367425919,
+      "peak_bytes": 625829376,
+      "reserved_peak_bytes": 868220928,
+      "after_bytes": 365787648,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "alice_initial",
+      "before_bytes": 365787648,
+      "status": "ok",
+      "elapsed_ms": 425.71114003658295,
+      "peak_bytes": 504747008,
+      "reserved_peak_bytes": 868220928,
+      "after_bytes": 366054912,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "park_alice",
+      "before_bytes": 366054912,
+      "status": "ok",
+      "elapsed_ms": 27.525976300239563,
+      "peak_bytes": 366054912,
+      "reserved_peak_bytes": 868220928,
+      "after_bytes": 311256576,
+      "moved_bytes": 54797375
+    },
+    {
+      "operation": "reload_with_alice_idle",
+      "before_bytes": 311256576,
+      "status": "ok",
+      "elapsed_ms": 454.74693924188614,
+      "peak_bytes": 682478592,
+      "reserved_peak_bytes": 1004535808,
+      "after_bytes": 615369728
+    },
+    {
+      "operation": "export_old_session",
+      "before_bytes": 615369728,
+      "status": "error",
+      "code": "model_generation_required",
+      "message": "SAM continuation requires the source predictor generation",
+      "elapsed_ms": 0.09647756814956665,
+      "peak_bytes": 615369728,
+      "reserved_peak_bytes": 754974720,
+      "after_bytes": 615369728
+    },
+    {
+      "operation": "alice_replay",
+      "before_bytes": 615369728,
+      "status": "ok",
+      "elapsed_ms": 11.294439435005188,
+      "peak_bytes": 615369728,
+      "reserved_peak_bytes": 754974720,
+      "after_bytes": 615369728,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "third_generation_while_pinned",
+      "before_bytes": 615369728,
+      "status": "error",
+      "code": "generation_capacity",
+      "message": "a previous predictor generation is pinned",
+      "elapsed_ms": 0.263020396232605,
+      "peak_bytes": 615369728,
+      "reserved_peak_bytes": 754974720,
+      "after_bytes": 615369728
+    },
+    {
+      "operation": "bob_open",
+      "before_bytes": 615369728,
+      "status": "ok",
+      "elapsed_ms": 286.66916489601135,
+      "peak_bytes": 929942528,
+      "reserved_peak_bytes": 1019215872,
+      "after_bytes": 669900800,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "bob_live_preview",
+      "before_bytes": 669900800,
+      "status": "error",
+      "elapsed_ms": 249.71559643745422,
+      "peak_bytes": 754070528,
+      "reserved_peak_bytes": 1019215872,
+      "after_bytes": 669900800,
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 54.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.18 GiB is free. Including non-PyTorch memory, this process has 1.26 GiB memory in use. 1000.00 MiB allowed; Of the allocated memory 719.14 MiB is allocated by PyTorch, and 234.86 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+    },
+    {
+      "operation": "bob_live_track",
+      "status": "missing_predecessor"
+    },
+    {
+      "operation": "restore_alice",
+      "before_bytes": 669900800,
+      "status": "ok",
+      "elapsed_ms": 4.436716437339783,
+      "peak_bytes": 724699136,
+      "reserved_peak_bytes": 1000341504,
+      "after_bytes": 724699136,
+      "moved_bytes": 54797375,
+      "failed_states": 0
+    },
+    {
+      "operation": "alice_correct",
+      "before_bytes": 724699136,
+      "status": "error",
+      "elapsed_ms": 232.9982966184616,
+      "peak_bytes": 808871424,
+      "reserved_peak_bytes": 1021313024,
+      "after_bytes": 724699136,
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 54.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.16 GiB is free. Including non-PyTorch memory, this process has 1.28 GiB memory in use. 1000.00 MiB allowed; Of the allocated memory 771.40 MiB is allocated by PyTorch, and 200.60 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+    },
+    {
+      "operation": "alice_live_track",
+      "status": "missing_predecessor"
+    },
+    {
+      "operation": "bob_initial",
+      "before_bytes": 367164416,
+      "status": "ok",
+      "elapsed_ms": 260.89969277381897,
+      "peak_bytes": 506123776,
+      "reserved_peak_bytes": 1019215872,
+      "after_bytes": 367431680,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "bob_track",
+      "before_bytes": 367431680,
+      "status": "ok",
+      "elapsed_ms": 318.3111399412155,
+      "peak_bytes": 714511360,
+      "reserved_peak_bytes": 1019215872,
+      "after_bytes": 369795072,
+      "revision": 2,
+      "verified_masks": 2
+    },
+    {
+      "operation": "bob_close",
+      "before_bytes": 369795072,
+      "status": "ok",
+      "elapsed_ms": 1.637279987335205,
+      "peak_bytes": 369795072,
+      "reserved_peak_bytes": 880803840,
+      "after_bytes": 312633344,
+      "revision": 2,
+      "verified_masks": 0
+    }
+  ]
+}

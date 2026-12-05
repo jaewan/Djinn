@@ -1,0 +1,159 @@
+{
+  "cap_mib": 1536,
+  "placement": "resident",
+  "parked": true,
+  "close_elapsed_ms": 126.16781145334244,
+  "gpu": "NVIDIA A40",
+  "alloc_bytes_at_close": 353204736,
+  "alloc_bytes_after_gc": 353204736,
+  "old_predictor_collected": true,
+  "assignments": {
+    "current": "06ef938ad83c425f86765fb5783fe390",
+    "session_generations": {
+      "alice": "a5bc82162f0e4d42a50d753a5df823a7",
+      "bob": "06ef938ad83c425f86765fb5783fe390"
+    }
+  },
+  "read_pending_before_close": true,
+  "read_done_at_close": true,
+  "old_bank_collected": true,
+  "samples": [
+    {
+      "operation": "startup",
+      "before_bytes": 0,
+      "status": "ok",
+      "elapsed_ms": 1625.416822731495,
+      "peak_bytes": 369845760,
+      "reserved_peak_bytes": 390070272,
+      "after_bytes": 302736896
+    },
+    {
+      "operation": "alice_open",
+      "before_bytes": 302736896,
+      "status": "ok",
+      "elapsed_ms": 573.3695551753044,
+      "peak_bytes": 638412288,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 353204224,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "alice_initial",
+      "before_bytes": 353204224,
+      "status": "ok",
+      "elapsed_ms": 452.9893025755882,
+      "peak_bytes": 479841792,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 353471488,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "park_alice",
+      "before_bytes": 353471488,
+      "status": "ok",
+      "elapsed_ms": 32.68764913082123,
+      "peak_bytes": 353471488,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 311256576,
+      "moved_bytes": 42214316
+    },
+    {
+      "operation": "reload_with_alice_idle",
+      "before_bytes": 311256576,
+      "status": "ok",
+      "elapsed_ms": 635.6954574584961,
+      "peak_bytes": 681102336,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 613993472
+    },
+    {
+      "operation": "export_old_session",
+      "before_bytes": 613993472,
+      "status": "error",
+      "code": "model_generation_required",
+      "message": "SAM continuation requires the source predictor generation",
+      "elapsed_ms": 0.13241171836853027,
+      "peak_bytes": 613993472,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 613993472
+    },
+    {
+      "operation": "alice_replay",
+      "before_bytes": 613993472,
+      "status": "ok",
+      "elapsed_ms": 12.11731880903244,
+      "peak_bytes": 613993472,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 613993472,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "third_generation_while_pinned",
+      "before_bytes": 613993472,
+      "status": "error",
+      "code": "generation_capacity",
+      "message": "a previous predictor generation is pinned",
+      "elapsed_ms": 0.45946985483169556,
+      "peak_bytes": 613993472,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 613993472
+    },
+    {
+      "operation": "bob_open",
+      "before_bytes": 613993472,
+      "status": "ok",
+      "elapsed_ms": 286.2600088119507,
+      "peak_bytes": 941149184,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 655941120,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "restore_alice",
+      "before_bytes": 655941120,
+      "status": "ok",
+      "elapsed_ms": 2.5813207030296326,
+      "peak_bytes": 698156032,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 698156032,
+      "moved_bytes": 42214316
+    },
+    {
+      "operation": "alice_correct",
+      "before_bytes": 698156032,
+      "status": "ok",
+      "elapsed_ms": 205.63499629497528,
+      "peak_bytes": 825058304,
+      "reserved_peak_bytes": 1285554176,
+      "after_bytes": 698156032,
+      "revision": 2,
+      "verified_masks": 1
+    },
+    {
+      "operation": "bob_initial",
+      "before_bytes": 353204736,
+      "status": "ok",
+      "elapsed_ms": 205.92496544122696,
+      "peak_bytes": 479842304,
+      "reserved_peak_bytes": 1285554176,
+      "after_bytes": 353472000,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "bob_close",
+      "before_bytes": 353472000,
+      "status": "ok",
+      "elapsed_ms": 1.095883548259735,
+      "peak_bytes": 353472000,
+      "reserved_peak_bytes": 1285554176,
+      "after_bytes": 311257088,
+      "revision": 1,
+      "verified_masks": 0
+    }
+  ]
+}

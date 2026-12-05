@@ -1,5 +1,7 @@
 # SAM 2 edit recovery on a shared worker
 
+The [A40 snapshot and predictor reload study](position_study/SCHEMA_AND_RELOAD.md) compares schema omission, scoped grid references and native recovery, including what happens to two live clients at a model change.
+
 The original CPU study below describes commit `b4340f5`. The [A40 benchmark and recovery follow-up](A40_BENCHMARK.md) covers the subsequent fixes, qualification, and matched GPU measurements.
 
 The [model-owned position grid study](position_study/REPORT.md) measures an opt-in change to the full Djinn recovery path against matched native workers, including admission under enforced A40 allocator limits.

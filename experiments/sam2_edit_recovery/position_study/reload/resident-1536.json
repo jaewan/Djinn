@@ -1,0 +1,139 @@
+{
+  "cap_mib": 1536,
+  "placement": "resident",
+  "parked": false,
+  "close_elapsed_ms": 130.75357675552368,
+  "gpu": "NVIDIA A40",
+  "alloc_bytes_at_close": 353204736,
+  "alloc_bytes_after_gc": 353204736,
+  "old_predictor_collected": true,
+  "assignments": {
+    "current": "80bb2caab92c4e059859c3ec4e5f23df",
+    "session_generations": {
+      "alice": "eb6de8d41e774883a878a9177e1e64f7",
+      "bob": "80bb2caab92c4e059859c3ec4e5f23df"
+    }
+  },
+  "read_pending_before_close": true,
+  "read_done_at_close": true,
+  "old_bank_collected": true,
+  "samples": [
+    {
+      "operation": "startup",
+      "before_bytes": 0,
+      "status": "ok",
+      "elapsed_ms": 1626.0335445404053,
+      "peak_bytes": 369845760,
+      "reserved_peak_bytes": 390070272,
+      "after_bytes": 302736896
+    },
+    {
+      "operation": "alice_open",
+      "before_bytes": 302736896,
+      "status": "ok",
+      "elapsed_ms": 555.9340342879295,
+      "peak_bytes": 638412288,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 353204224,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "alice_initial",
+      "before_bytes": 353204224,
+      "status": "ok",
+      "elapsed_ms": 451.94726437330246,
+      "peak_bytes": 479841792,
+      "reserved_peak_bytes": 893386752,
+      "after_bytes": 353471488,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "reload_with_alice_idle",
+      "before_bytes": 353471488,
+      "status": "ok",
+      "elapsed_ms": 622.6199343800545,
+      "peak_bytes": 723317248,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 656208384
+    },
+    {
+      "operation": "export_old_session",
+      "before_bytes": 656208384,
+      "status": "error",
+      "code": "model_generation_required",
+      "message": "SAM continuation requires the source predictor generation",
+      "elapsed_ms": 0.13235211372375488,
+      "peak_bytes": 656208384,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 656208384
+    },
+    {
+      "operation": "alice_replay",
+      "before_bytes": 656208384,
+      "status": "ok",
+      "elapsed_ms": 14.34323936700821,
+      "peak_bytes": 656208384,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 656208384,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "third_generation_while_pinned",
+      "before_bytes": 656208384,
+      "status": "error",
+      "code": "generation_capacity",
+      "message": "a previous predictor generation is pinned",
+      "elapsed_ms": 0.39518624544143677,
+      "peak_bytes": 656208384,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 656208384
+    },
+    {
+      "operation": "bob_open",
+      "before_bytes": 656208384,
+      "status": "ok",
+      "elapsed_ms": 242.44379252195358,
+      "peak_bytes": 983364096,
+      "reserved_peak_bytes": 1283457024,
+      "after_bytes": 698156032,
+      "revision": 0,
+      "verified_masks": 0
+    },
+    {
+      "operation": "alice_correct",
+      "before_bytes": 698156032,
+      "status": "ok",
+      "elapsed_ms": 210.22869646549225,
+      "peak_bytes": 825058304,
+      "reserved_peak_bytes": 1285554176,
+      "after_bytes": 698156032,
+      "revision": 2,
+      "verified_masks": 1
+    },
+    {
+      "operation": "bob_initial",
+      "before_bytes": 353204736,
+      "status": "ok",
+      "elapsed_ms": 201.2733519077301,
+      "peak_bytes": 479842304,
+      "reserved_peak_bytes": 1285554176,
+      "after_bytes": 353472000,
+      "revision": 1,
+      "verified_masks": 1
+    },
+    {
+      "operation": "bob_close",
+      "before_bytes": 353472000,
+      "status": "ok",
+      "elapsed_ms": 1.2274757027626038,
+      "peak_bytes": 353472000,
+      "reserved_peak_bytes": 1285554176,
+      "after_bytes": 311257088,
+      "revision": 1,
+      "verified_masks": 0
+    }
+  ]
+}
