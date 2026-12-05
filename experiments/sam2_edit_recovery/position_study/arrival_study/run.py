@@ -34,7 +34,7 @@ ARRIVALS = {"early": {"alice":1000, "bob":0}, "late":{"alice":1000, "bob":1500}}
 
 
 def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=None,
-             cap_mib=1000, releases=None, decide=None):
+             cap_mib=1000, releases=None, decide=None, workflow_priority=False):
     if not __debug__:
         raise RuntimeError("benchmark verification requires Python assertions")
     releases = dict(ARRIVALS[arrival] if releases is None else releases)
@@ -137,7 +137,14 @@ def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=No
             deferred.add("bob")
         if not eligible:
             break
-        user = min(eligible, key=ready.get)
+        selected_at = now()
+        arrived = [u for u in eligible if ready[u] <= selected_at] if workflow_priority else []
+        if arrived:
+            # Equal relative deadlines. The earliest released unfinished workflow
+            # has the earliest absolute deadline. Close is off the scored path.
+            user = min(arrived, key=lambda u: (STEPS[u][index[u]][1] == "close", releases[u]))
+        else:
+            user = min(eligible, key=ready.get)
         due = ready[user]
         if now() < due:
             sleep(max(0, (due-now())/1000))
@@ -195,6 +202,8 @@ def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=No
             result = dict(user=user, operation=label, due_ms=due, status="blocked_by_admin",
                           finish_ms=now(), retry=key in attempted)
             rows.append(result)
+        if workflow_priority:
+            result["selected_ms"] = selected_at
         if result["status"] != "ok":
             # Retry the same identity once, after the peer releases memory at close.
             already_tried = key in attempted

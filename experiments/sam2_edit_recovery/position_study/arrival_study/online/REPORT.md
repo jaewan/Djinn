@@ -25,6 +25,8 @@ At 860 MiB immediate reload lost both tracks in all six trials per worker. Waiti
 
 Across all 48 processes per arm, peak process RSS ranged from 1,450 to 1,484 MiB for native and 1,746 to 1,945 MiB for Djinn. This includes startup and shared mappings. It measures each implementation's whole worker process.
 
+The [optimality analysis and A40 deadline-ordering test](optimality/REPORT.md) examines request ordering after admission and quantifies the memory and transfer constraints.
+
 ## Experiment
 
 Alice already has a live SAM 2 session. Bob's open requires a new predictor generation. A single A40 worker can reload immediately while keeping Alice live, or wait until Alice finishes and closes. The two clients' tracks must each return the correct masks within 1,500 ms of their own release for a trial to pass. The clock includes queueing, reload, any retry and client-side mask verification. A failed or unissued track counts as a deadline miss.
