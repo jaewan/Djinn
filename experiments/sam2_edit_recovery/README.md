@@ -1,5 +1,8 @@
 # SAM 2 edit recovery on a shared worker
 
+The [scheduled Djinn SAM service](position_study/arrival_study/online/optimality/service/REPORT.md) integrates workflow deadlines, capacity-aware reload admission and advance preparation. It includes the service API, A40 measurements and the dropped-reply qualification.
+
+
 The [allocator and checkpoint review](position_study/arrival_study/REVIEW.md) tests the two-client reload decision at 1,000 MiB with both PyTorch allocator configurations and an opt-in host-backed Djinn checkpoint.
 
 The [matched native and Djinn reload comparison](position_study/arrival_study/REPORT.md) measures when Alice and Bob receive correct masks under a shared A40 memory limit.

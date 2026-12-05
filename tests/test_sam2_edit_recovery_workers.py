@@ -659,3 +659,47 @@ def test_workflow_priority_operates_on_ready_steps(worker_factory, deadline_orde
     finally:
         release.set()
         service.close()
+
+
+@pytest.mark.parametrize("handoff", ["written", "disconnect", "timeout"])
+def test_worker_finishes_track_delivery_before_retirement(worker_factory, monkeypatch, handoff):
+    from threading import Event
+    import workflow_service as ws
+    worker = worker_factory("djinn")
+    if handoff == "timeout":
+        monkeypatch.setattr(ws, "DEADLINE_SECONDS", 0.1)
+    retired = Event()
+    def execute(step):
+        if step["op"] == "close":
+            retired.set()
+        return {"status":"ok"}
+    service = ws.WorkflowService(worker, allow_overlap=True, execute=execute)
+    try:
+        flow = service.submit([dict(op="track",session_id="a"),dict(op="close",session_id="a")],streaming=True)
+        assert flow.replies.get(timeout=5)[1] is False
+        useful = service.submit([dict(op="edit",session_id="b")])
+        assert useful.replies.get(timeout=5)[1] is True
+        assert not retired.is_set()
+        if handoff == "written":
+            service.written(flow,0)
+        elif handoff == "disconnect":
+            service.detach(flow)
+        assert flow.replies.get(timeout=3)[1] is True and retired.is_set()
+    finally:
+        service.close()
+
+
+def test_unwritten_track_is_not_an_idle_window(worker_factory):
+    from workflow_service import WorkflowService
+    worker = worker_factory("djinn")
+    service = WorkflowService(worker, allow_overlap=True, execute=lambda req: {"status":"ok"})
+    try:
+        track = service.submit([dict(op="track",session_id="a")],streaming=True)
+        assert track.replies.get(timeout=5)[1]
+        assert service.prepare(lambda: pytest.fail("preparing would stall track delivery")) is None
+        barrier = service.request_reload(factory=lambda: (Predictor(),None))
+        assert not barrier.done()
+        service.written(track,0)
+        assert barrier.result(timeout=5) == worker.generations.current.scope
+    finally:
+        service.close()

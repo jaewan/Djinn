@@ -15,7 +15,7 @@ from run import EXP, STEPS
 MODES = ("fifo_cold","edf_cold","edf_prepared")
 
 
-def grade(folder):
+def grade(folder, *, delivery=False):
     if not __debug__:
         raise RuntimeError("receipt verification requires assertions")
     oracle = (EXP/"results/qualified_resident/oracle.json").read_bytes()
@@ -23,13 +23,16 @@ def grade(folder):
     source = None
     cells = []
     cases = list(product(("resuming","short_idle","long_idle"), (860,1050), (1,2), MODES))
+    if delivery:
+        cases.extend(("resuming",1050,b,"edf_unflushed") for b in (1,2))
     assert {p.stem for p in folder.glob("*.json")} == {"-".join(map(str,c)) for c in cases}
     for pattern, cap, block, mode in cases:
         name = f"{pattern}-{cap}-{block}-{mode}.json"
         d = json.loads((folder/name).read_text())
         assert (d["pattern"],d["cap_mib"],d["block"],d["mode"]) == (pattern,cap,block,mode)
         assert d["oracle_sha256"] == sha256(oracle).hexdigest() and "A40" in d["gpu"]
-        assert d["prepared"] == (cap >= 1000 and mode == "edf_prepared")
+        assert d.get("separate_client_process", False) == delivery
+        assert d["prepared"] == (cap >= 1000 and mode in ("edf_prepared", "edf_unflushed"))
         assert d["ooms"] == 0 and 0 < d["peak_reserved_mib"] <= cap
         if source is None:
             source = d["source"]
@@ -66,7 +69,7 @@ def grade(folder):
                           worst_ms=max(track.values()),preparation_ms=d["preparation_ms"],
                           ooms=d["ooms"],peak_reserved_mib=d["peak_reserved_mib"]))
     result = []
-    for cap,mode in product((860,1050),MODES):
+    for cap,mode in list(product((860,1050),MODES)) + ([(1050,"edf_unflushed")] if delivery else []):
         group = [c for c in cells if (c["cap"],c["mode"])==(cap,mode)]
         result.append(dict(cap=cap,mode=mode,workers=len(group),both_1500=sum(c["worst_ms"]<=1500 for c in group),
                            median_worst_ms=median(c["worst_ms"] for c in group),
@@ -78,4 +81,6 @@ def grade(folder):
 if __name__=="__main__":
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("campaign",type=Path)
-    print(json.dumps(grade(ap.parse_args().campaign),indent=2))
+    ap.add_argument("--delivery", action="store_true", help="verify the separate-process experiment and its controls")
+    args=ap.parse_args()
+    print(json.dumps(grade(args.campaign,delivery=args.delivery),indent=2))

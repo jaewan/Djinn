@@ -2,6 +2,8 @@
 
 **The budget-aware rule matched the best of the two recorded admission actions at a 1,500 ms deadline. There was still room to improve the order of work after admission.** In the short-idle case at 1,050 MiB, serving the earlier workflow deadline first gave Djinn two joint deadline hits in four new A40 processes. Matched request FIFO gave zero. Holding GPU capacity, allocator, model, client releases and checkpoint configuration fixed isolates the scheduling change. Native met both deadlines in all four trials under either ordering. [Validation receipts](checks) · [Original experiment](../REPORT.md)
 
+The [integrated service and fresh A40 comparison](service/REPORT.md) now exercise advance preparation and workflow scheduling through the SAM service.
+
 ## What is being optimized?
 
 Let each user's release be rᵢ and the return of its verified two-frame track be Cᵢ. Define D(π) = maxᵢ(Cᵢ − rᵢ) for schedule π. A missing track has infinite latency. The minimum of D is the tightest common relative deadline both users can meet. This objective ignores the time of a subsequent close except when that close releases resources another operation needs. Giving Alice priority, minimizing the average wait, or meeting a preview deadline gives a different optimization problem.
