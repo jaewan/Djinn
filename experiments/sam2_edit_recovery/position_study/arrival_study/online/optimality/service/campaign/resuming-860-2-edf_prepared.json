@@ -1,0 +1,163 @@
+{
+  "pattern": "resuming",
+  "mode": "edf_prepared",
+  "cap_mib": 860,
+  "block": 2,
+  "releases_ms": {
+    "alice": 0,
+    "bob": 14
+  },
+  "users": {
+    "alice": {
+      "offered_ms": 0.11719763278961182,
+      "replies": [
+        {
+          "op": "correct",
+          "finish_ms": 243.05837601423264,
+          "revision": 2,
+          "masks": [
+            "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8"
+          ]
+        },
+        {
+          "op": "track",
+          "finish_ms": 686.4687949419022,
+          "revision": 3,
+          "masks": [
+            "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+            "fde66f83075b1c3bfd7b8334d0cc5fc35fdd87b0ed9a54ba5aea15b7fb1a1e3a"
+          ]
+        },
+        {
+          "op": "close",
+          "finish_ms": 686.486653983593,
+          "revision": 3,
+          "masks": []
+        }
+      ]
+    },
+    "bob": {
+      "offered_ms": 27.59741246700287,
+      "replies": [
+        {
+          "op": "open",
+          "finish_ms": 1476.301446557045,
+          "revision": 0,
+          "masks": []
+        },
+        {
+          "op": "initial",
+          "finish_ms": 1687.4186918139458,
+          "revision": 1,
+          "masks": [
+            "1c91eb282d9d2ff94bb92d39d13efbf0b11fcf28d6bc50e5c2ae8aaa5742135b"
+          ]
+        },
+        {
+          "op": "track",
+          "finish_ms": 1928.4322187304497,
+          "revision": 2,
+          "masks": [
+            "1c91eb282d9d2ff94bb92d39d13efbf0b11fcf28d6bc50e5c2ae8aaa5742135b",
+            "609a08b7c1c31594c8a9a1d091e47feb9b905730e4fbdd3f2727128dffaa77f7"
+          ]
+        },
+        {
+          "op": "close",
+          "finish_ms": 1928.4567683935165,
+          "revision": 2,
+          "masks": []
+        }
+      ]
+    }
+  },
+  "prepared": false,
+  "preparation_ms": 0.006571412086486816,
+  "gpu": "NVIDIA A40",
+  "peak_reserved_mib": 750.0,
+  "ooms": 0,
+  "dispatches": [
+    {
+      "user": "alice",
+      "op": "edit",
+      "attempt": "correct",
+      "start_ms": 1.459375023841858,
+      "finish_ms": 208.9027240872383,
+      "scope": "eeda34a210924429b352468c3fd1f003"
+    },
+    {
+      "user": "alice",
+      "op": "track",
+      "attempt": "track",
+      "start_ms": 209.0054601430893,
+      "finish_ms": 516.7874470353127,
+      "scope": "eeda34a210924429b352468c3fd1f003"
+    },
+    {
+      "user": "alice",
+      "op": "close",
+      "attempt": "close",
+      "start_ms": 516.8838649988174,
+      "finish_ms": 531.8493992090225,
+      "scope": null
+    },
+    {
+      "user": "bob",
+      "op": "open",
+      "attempt": "open",
+      "start_ms": 1183.4642142057419,
+      "finish_ms": 1454.6747729182243,
+      "scope": "efadf109986d437685dd78077c6baf89"
+    },
+    {
+      "user": "bob",
+      "op": "edit",
+      "attempt": "initial",
+      "start_ms": 1454.7122940421104,
+      "finish_ms": 1652.9010012745857,
+      "scope": "efadf109986d437685dd78077c6baf89"
+    },
+    {
+      "user": "bob",
+      "op": "track",
+      "attempt": "track",
+      "start_ms": 1652.9816165566444,
+      "finish_ms": 1909.9138155579567,
+      "scope": "efadf109986d437685dd78077c6baf89"
+    },
+    {
+      "user": "bob",
+      "op": "close",
+      "attempt": "close",
+      "start_ms": 1909.9957942962646,
+      "finish_ms": 1918.0735796689987,
+      "scope": null
+    }
+  ],
+  "old_generation": "eeda34a210924429b352468c3fd1f003",
+  "new_generation": "efadf109986d437685dd78077c6baf89",
+  "open_bindings": {
+    "alice": "eeda34a210924429b352468c3fd1f003",
+    "bob": "efadf109986d437685dd78077c6baf89"
+  },
+  "oracle_sha256": "313f5947ce27b8ea7bc705cb38305d64fd1ea3e3e0f4e5d789bd9669e723d904",
+  "source": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "9e3fa4196cce56da1bf2aa4791e6154c68ba02843704d1647d81e69a708593cd",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "4efa1d56d80aaa5cdf3d1c3197f2911b427e98c226e9a478788708c28176452c",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "733cb4c1172de67e1cfd0dae06040adf585b2caf4990933d4ce420cd342a3b68",
+    "experiments/sam2_edit_recovery/native_worker.py": "1c25774ef13e013a340babe7bf82e365e5dfcee7fbddd995115025d047be04e9",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "963b0b03c6b21abdda209c8568d6923a4c080a785ba58c5dbc63a4b4de391358",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "4ad665f4772ea2195f509482c2e01eaccd3f9f1e8f58a9eb2b95b0fc2444d062",
+    "experiments/sam2_edit_recovery/serve.py": "bffbd83b984210e6c93164493b0bf3de0d9ba2b29c738ee955f15c1b7fd63d57",
+    "experiments/sam2_edit_recovery/workflow_service.py": "1104cd120f0ac680be3972f76900357dd2de3d58a2629525d3c50cdf9861c9a3"
+  }
+}

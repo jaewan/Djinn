@@ -626,3 +626,36 @@ def test_reload_failure_wakes_waiting_work_without_rebinding(worker_factory):
     finally:
         release.set()
         service.close()
+
+
+@pytest.mark.parametrize("deadline_order,expected", [
+    (True, ["first", "second", "third", "b-close", "a-close"]),
+    (False, ["first", "third", "second", "a-close", "b-close"]),
+])
+def test_workflow_priority_operates_on_ready_steps(worker_factory, deadline_order, expected):
+    from threading import Event
+    from workflow_service import WorkflowService
+    worker = worker_factory("djinn")
+    reached, release = Event(), Event()
+    order = []
+    def execute(req):
+        order.append(req["attempt"])
+        if req["attempt"] == "first":
+            reached.set()
+            assert release.wait(5)
+        return {"status":"ok"}
+    service = WorkflowService(worker, allow_overlap=True, deadline_order=deadline_order, execute=execute)
+    try:
+        def step(sid, op, name):
+            return dict(session_id=sid,op=op,attempt=name)
+        b = service.submit([step("b","open","first"),step("b","track","second"),step("b","close","b-close")])
+        assert reached.wait(5)
+        a = service.submit([step("a","track","third"),step("a","close","a-close")])
+        release.set()
+        for flow in (a,b):
+            while not flow.replies.get(timeout=5)[1]:
+                pass
+        assert order == expected
+    finally:
+        release.set()
+        service.close()

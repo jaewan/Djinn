@@ -1,0 +1,14 @@
+{
+  "correction_commits": 1,
+  "initial": "7a0825fdb49d658657fb91b9a19a29699c79a6e230098f9675a0a3f1bb8c02db",
+  "corrected": "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+  "track": [
+    "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+    "fde66f83075b1c3bfd7b8334d0cc5fc35fdd87b0ed9a54ba5aea15b7fb1a1e3a"
+  ],
+  "close": {
+    "status": "ok",
+    "revision": 3
+  },
+  "scheduled_workflows": true
+}
