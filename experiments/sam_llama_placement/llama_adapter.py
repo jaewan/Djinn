@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from time import monotonic
 
 import torch
+from transformers import DynamicCache
 
 from djinn.server.completion_safe_launch import completion_cleanup_allowed, run_completion_safe
 from djinn.server.multi_tenant.kv_session_manager import KVSessionManager, kv_seq_length
@@ -44,11 +45,20 @@ class LlamaAdapter:
             if identity.version != authority.version:
                 raise RuntimeError("Llama version changed before launch")
 
+            @torch.no_grad()
             def launch():
-                result = step(self.model, tokens, previous)
+                if previous is None:
+                    # Prefill is untimed setup. The decoder body produces the
+                    # same KV without allocating unused 512-token vocabulary logits.
+                    result = self.model.model(input_ids=tokens.cuda(), past_key_values=DynamicCache(),
+                                              use_cache=True, return_dict=True)
+                    digest = None
+                else:
+                    result = step(self.model, tokens, previous)
+                    digest = logits_digest(result.logits[:, -1])
                 event = torch.cuda.Event()
                 event.record()
-                return result.past_key_values, logits_digest(result.logits[:, -1]), event
+                return result.past_key_values, digest, event
 
             cache, digest, event = await run_completion_safe(launch, torch.cuda.synchronize,
                                                               cuda_device="cuda:0")
@@ -62,7 +72,7 @@ class LlamaAdapter:
                 self.leases.release_request_hold(hold)
 
     async def seed(self):
-        self.leases.create_session(session_id=self.sid)
+        self.leases.create_session(session_id=self.sid, uses_vmu_arena=False)
         self.leases.accept_epoch(self.sid, self.epoch)
         guard = self.leases.capture_request_publication_guard(self.sid)
         self.session = await self.manager.get_or_create(self.sid, 0, publication_guard=guard)
@@ -80,7 +90,7 @@ class LlamaAdapter:
             return ActionResult(published_version=1)
 
         return await self.owner.run(Action("prefill", identity, validate, execute, self.placement,
-                                           workspace=768 * MIB, growth=64 * MIB, host=MIB))
+                                           workspace=384 * MIB, growth=64 * MIB))
 
     @property
     def next_bytes(self):

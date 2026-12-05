@@ -47,3 +47,17 @@ The Llama adapter's mixed CUDA launch is part of the next gate.
 
 Recheck this gate with the CPU command above or select
 `-k 'mixed_dispatch or mixed_owner'`. The next gate is the forced A40 handoff.
+
+## Forced A40 handoff
+
+At 16.5 GiB the resident decode refused before launch. Retiring the predictor
+released 300,836,352 allocated bytes and the identical demand then passed.
+The decode published KV version two at 513 tokens. The restored original
+SAM generation matched isolation on its correction and both track frames,
+with exact terminal replay. The interrupted upload, issued-grant protection,
+distinct-generation A→B→A and roomy controls passed. The 16.25 GiB run
+refused the same decode after release by 16.5 MiB. The 16 GiB run refused
+SAM setup. The 16.75, 17 and 19.5 GiB runs admitted the resident decode.
+
+Raw logs and the independently graded qualification are under `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/handoff`.
+The next gate is the bounded chooser and its matched comparison with native.

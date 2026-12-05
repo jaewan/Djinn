@@ -326,10 +326,11 @@ class DjinnWorker:
                  device, offload_video_to_cpu, offload_state_to_cpu, positions=None, host_continuations=False,
                  terminal_reply_bytes=256 * 1024 * 1024, terminal_reply_entries=4096,
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
-                 clock=time.monotonic, caller_owned_dispatch=False):
+                 clock=time.monotonic, caller_owned_dispatch=False,
+                 generation_factory=PredictorGenerations):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
-        self.generations = PredictorGenerations(predictor, positions, device)
+        self.generations = generation_factory(predictor, positions, device)
         self.videos = dict(videos)
         self.incarnation, self.reply_budget = incarnation, int(reply_budget)
         self.hooks, self.device = hooks, torch.device(device)

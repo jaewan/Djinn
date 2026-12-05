@@ -1,0 +1,349 @@
+"""Run the exact forced SAM–Llama handoff in a fresh A40 process."""
+
+import argparse
+import asyncio
+import gc
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import resource
+import sys
+from time import monotonic_ns
+
+import torch
+from transformers import AutoModelForCausalLM
+
+from djinn.backend.runtime.host_memory import HostMemoryBudget, get_host_memory_budget
+from djinn.server.completion_safe_launch import (
+    completion_cleanup_allowed, release_completed_error_frames, run_completion_safe,
+)
+from djinn.server.gpu_reservation import GpuReservationRejected, get_gpu_reservation_controller
+from djinn.server.host_swap_pool_v2 import get_swap_pool
+from experiments.llama_phase_placement.qualify import GIB, MIB, SNAPSHOT
+from experiments.sam_llama_placement.device_owner import Action, ActionResult, Authority, DeviceOwner
+from experiments.sam_llama_placement.llama_adapter import LlamaAdapter
+
+SAM = Path(__file__).resolve().parents[1] / "sam2_edit_recovery"
+sys.path.insert(0, str(SAM))
+from djinn_worker import DjinnWorker, canonical
+from harness_support import Hooks
+from model_positions import ModelPositions
+from prepare_inputs import DEFAULT_ASSETS
+from run_comparison import ALICE_CORRECTION, ALICE_INITIAL, BOB_INITIAL
+from experiments.sam_llama_placement.sam_slot import EvictableSamSlot
+
+INCARNATION = "mixed-a40"
+SAM_WORKSPACE = 480 * MIB
+SAM_RESTORE_GPU = 320 * MIB
+SAM_RESTORE_HOST = 384 * MIB
+CHECKPOINT = DEFAULT_ASSETS / "checkpoints/sam2.1_hiera_tiny.pt"
+
+
+def configure(cap):
+    if not __debug__ or "A40" not in torch.cuda.get_device_name():
+        raise RuntimeError("qualification requires assertions and one A40")
+    sys.path.insert(0, str(DEFAULT_ASSETS / "sam2"))
+    torch.set_num_threads(2)
+    torch.set_num_interop_threads(1)
+    torch.manual_seed(0)
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    total = torch.cuda.get_device_properties(0).total_memory
+    torch.cuda.set_per_process_memory_fraction(cap / total)
+    os.environ.update(DJINN_SERIALIZE_GPU_EXECUTION="1", DJINN_KV_PHYSICAL_PLACEMENT="1",
+                      DJINN_HBM_SAFETY_MARGIN_BYTES=str(total - cap + 64 * MIB),
+                      DJINN_HOST_PAYLOAD_LIMIT_BYTES=str(4 * GIB),
+                      DJINN_KV_HOST_POOL_GB="1", DJINN_KV_HOST_PREPIN="0", DJINN_KV_HOST_PREPIN_GB="0")
+
+
+def load_sam(checkpoint):
+    from sam2.build_sam import build_sam2_video_predictor
+
+    predictor = build_sam2_video_predictor("configs/sam2.1/sam2.1_hiera_t.yaml",
+                                           str(checkpoint) if checkpoint else None, device="cuda:0")
+    positions = ModelPositions(predictor.image_encoder.neck.position_encoding)
+    positions.omit_cached_positions = True
+    return predictor, positions
+
+
+def memory():
+    return dict(allocated=torch.cuda.memory_allocated(), reserved=torch.cuda.memory_reserved(),
+                driver_free=torch.cuda.mem_get_info()[0])
+
+
+class SamAdapter:
+    def __init__(self, owner, host, pinned, inputs, hooks):
+        self.owner = owner
+        self.hooks = hooks
+        predictor, positions = load_sam(CHECKPOINT)
+
+        def generation(predictor, positions, device):
+            return EvictableSamSlot(predictor, positions, device, host=host, pinned=pinned,
+                                    factory=lambda: load_sam(None))
+
+        self.worker = DjinnWorker(
+            predictor, {name: str(inputs / name) for name in ("alice", "bob")},
+            incarnation=INCARNATION, reply_budget=32 * MIB, hooks=hooks, device="cuda:0",
+            offload_video_to_cpu=False, offload_state_to_cpu=False, positions=positions,
+            host_continuations=True, host_budget=host, session_limit=64, caller_owned_dispatch=True,
+            generation_factory=generation,
+        )
+        self.slot = self.worker.generations
+
+    def scope(self, sid):
+        return self.worker.sessions[sid]["generation"]
+
+    def issue_session_id(self):
+        return self.worker.issue_session_id()
+
+    def _is_issued(self, sid):
+        return sid in self.worker._issued
+
+    async def _dispatch(self, envelope):
+        return await self.worker.dispatch(envelope)
+
+    def restore_demand(self):
+        return SAM_RESTORE_GPU
+
+    async def _validate_session(self, sid, revision, scope):
+        with self.worker.lock:
+            session = self.worker.sessions.get(sid)
+            if (session is None or session["closed"] or session["epoch"] != 1
+                    or session["generation"] != scope or self.worker._current_revision(sid, session) != revision):
+                raise RuntimeError("SAM placement authority changed")
+            self.slot.get(sid, scope, activate=False)
+
+    async def call(self, sid, attempt, op, revision, payload, *, replay=False):
+        identity = Authority(INCARNATION, sid, 1, revision, attempt)
+        envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=1, base_revision=revision,
+                        worker_incarnation=INCARNATION, payload=payload, offer_id=attempt,
+                        payload_digest=sha256(canonical(payload)).hexdigest())
+
+        async def validate():
+            if op in ("edit", "track") and not replay:
+                await self._validate_session(sid, revision, self.scope(sid))
+                if not self.slot.placement().startswith("gpu:"):
+                    raise RuntimeError("SAM inference requires a resident predictor")
+            elif op == "open" and not self._is_issued(sid):
+                raise RuntimeError("SAM open requires an issued identity")
+
+        async def execute():
+            reply = await self._dispatch(envelope)
+            return ActionResult(reply, reply["revision"] if reply["status"] == "ok" and not replay else None)
+
+        action = Action(f"sam_{op}", identity, validate, execute, self.slot.placement,
+                        workspace=0 if replay or op == "close" else SAM_WORKSPACE)
+        return (await self.owner.run(action)).reply
+
+    async def move(self, sid, revision, op, *, interrupt=False):
+        scope = self.scope(sid)
+        identity = Authority(INCARNATION, sid, 1, revision, op + ("-interrupt" if interrupt else ""))
+
+        async def validate():
+            await self._validate_session(sid, revision, scope)
+
+        async def execute():
+            if op == "release":
+                released = await run_completion_safe(self.slot.evict, torch.cuda.synchronize, cuda_device="cuda:0")
+                return ActionResult(released_bytes=released)
+            try:
+                await run_completion_safe(lambda: self.slot.restore(sid, scope, interrupt=interrupt),
+                                          torch.cuda.synchronize, cuda_device="cuda:0")
+            except RuntimeError as error:
+                if not interrupt or not completion_cleanup_allowed(error) or str(error) != "injected partial SAM restore":
+                    raise
+                release_completed_error_frames(error)
+                return ActionResult(reply={"status": "interrupted"})
+            return ActionResult()
+
+        return await self.owner.run(Action(f"sam_{op}", identity, validate, execute, self.slot.placement,
+                                           growth=SAM_RESTORE_GPU if op == "restore" else 0,
+                                           host=SAM_RESTORE_HOST if op == "restore" else 0,
+                                           protects_all_grants=True))
+
+
+def check_sam_reply(reply, references):
+    import base64
+    assert reply["status"] == "ok", reply
+    masks = reply.get("frames", [reply])
+    assert len(masks) == len(references)
+    for mask, reference in zip(masks, references, strict=True):
+        pixels = base64.b64decode(mask["mask_b64"], validate=True)
+        assert list(mask["shape"]) == reference["shape"]
+        assert sha256(pixels).hexdigest() == reference["mask_sha256"]
+
+
+async def qualify(args):
+    cap = int(args.cap * GIB)
+    configure(cap)
+    records = []
+    def record(event, **row):
+        row = dict(event=event, ns=monotonic_ns(), **row)
+        records.append(row)
+        with trace.open("a") as output:
+            output.write(json.dumps(row) + "\n")
+
+    def settle():
+        started = monotonic_ns()
+        before = memory()
+        torch.cuda.empty_cache()
+        return dict(**memory(), pre_flush=before, flush_ns=monotonic_ns() - started)
+
+    trace = args.output.with_suffix(".actions.jsonl")
+    host = get_host_memory_budget()
+    pinned = HostMemoryBudget(2 * GIB)
+    # The KV pool can allocate up to this much pinned memory within the shared
+    # managed budget. Its actual allocations are charged by the production pool.
+    with pinned.reserve("llama-kv-pool", "pinned_pool_capacity", GIB):
+        return await run_case(args, cap, record, settle, host, pinned)
+
+
+async def run_case(args, cap, record, settle, host, pinned):
+    hooks = Hooks(args.output.with_suffix(".sam.jsonl"))
+    refs = json.loads((args.images / "oracle.json").read_text())
+    assert sha256(CHECKPOINT.read_bytes()).hexdigest() == refs["checkpoints"][0]
+    llama_oracle = json.loads(args.llama_oracle.read_text())["oracle_sha256"]
+    controller = get_gpu_reservation_controller()
+    owner = DeviceOwner(controller, host, record, memory=settle)
+    pool = get_swap_pool()
+    model = AutoModelForCausalLM.from_pretrained(SNAPSHOT, torch_dtype=torch.float16,
+                      attn_implementation="sdpa", local_files_only=True).cuda().eval()
+    llama = LlamaAdapter(model, owner, INCARNATION)
+    sam = None
+    receipt = dict(cap_bytes=cap, control=args.control)
+    try:
+        await llama.seed()
+        settle()
+        with host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
+            sam = SamAdapter(owner, host, pinned, args.inputs, hooks)
+        sid = sam.worker.issue_session_id()
+        scope_a = sam.slot.current.scope
+        await sam.call(sid, "open", "open", 0, {"video": "alice"})
+        alice = refs["old"]["alice"]
+        check_sam_reply(await sam.call(sid, "initial", "edit", 0, ALICE_INITIAL), [alice["edit_1_preview"]])
+        expected = [alice["edit_1_preview"]]
+        decode = Authority(INCARNATION, "llama", 1, 1, "decode")
+
+        async def attempt_decode():
+            try:
+                result = await llama.decode(decode)
+                assert result.reply["logit_sha256"] == llama_oracle and result.reply["seq_length"] == 513
+                return result.reply
+            except GpuReservationRejected as error:
+                return error.response()
+
+        retained = await attempt_decode()
+        receipt["retained"] = retained
+        if retained["status"] == "ok" and args.control in {"roomy", "bracket"}:
+            result = retained
+        else:
+            if retained.get("code") != "RESOURCE_EXHAUSTED":
+                raise AssertionError(f"retained decode expected a typed refusal: {retained}")
+            assert llama.session.content_version == 1 and sam.scope(sid) == scope_a
+            release = await sam.move(sid, 1, "release")
+            assert release.released_bytes > 0 and sam.slot.placement() == "host"
+            receipt["physical_release_bytes"] = release.released_bytes
+            if args.control == "grant":
+                shape = controller.begin_session_step("llama", "prefill", 512, 512, next_tokens=1,
+                                                      next_kv_bytes=llama.next_bytes,
+                                                      next_growth_bytes=llama.next_bytes)
+                assert controller.commit_session_step(shape)
+                controller.settle_reservations()
+                grant = controller.guaranteed("llama")
+                assert grant is not None
+                try:
+                    await sam.move(sid, 1, "restore")
+                except GpuReservationRejected as error:
+                    receipt["grant_refusal"] = error.response()
+                else:
+                    raise AssertionError("SAM restore was admitted across the issued Llama grant")
+                assert controller.guaranteed("llama") == grant and sam.slot.placement() == "host"
+            result = await attempt_decode()
+            if result["status"] == "ok":
+                if args.control == "interrupted":
+                    action = await sam.move(sid, 1, "restore", interrupt=True)
+                    assert action.reply == {"status": "interrupted"} and sam.slot.placement() == "host"
+                    assert sam.worker._current_revision(sid, sam.worker.sessions[sid]) == 1
+                if args.control == "grant":
+                    controller.session_closed("llama")  # revoke the separate test grant before restore
+                await sam.move(sid, 1, "restore")
+                assert sam.slot.placement() == f"gpu:{scope_a}"
+        receipt["decode"] = result
+
+        if result["status"] == "ok":
+            assert (await llama.decode(decode)).reply == result
+            if args.control == "generations":
+                variant = args.images / "changed.pt"
+                assert sha256(variant.read_bytes()).hexdigest() == refs["checkpoints"][1]
+                with host.reserve("sam-variant", "sam_load_staging", SAM_RESTORE_HOST):
+                    scope_b = sam.slot.stage_slot_weights(torch.load(variant, map_location="cpu", weights_only=True)["model"])
+                sam.slot.finish_preparation(scope_b, publish=True)
+                bob = sam.worker.issue_session_id()
+                await sam.call(bob, "open-bob", "open", 0, {"video": "bob"})
+                assert sam.scope(bob) == scope_b != scope_a
+                bob_ref = refs["new"]["bob"]["edit_1_preview"]
+                check_sam_reply(await sam.call(bob, "initial-bob", "edit", 0, BOB_INITIAL), [bob_ref])
+                expected.append(bob_ref)
+                assert (await sam.move(bob, 1, "release")).released_bytes > 0
+                await sam.move(sid, 1, "restore")
+                assert (await sam.call(bob, "close-bob", "close", 1, {}))["status"] == "ok"
+            corrected = await sam.call(sid, "correction", "edit", 1, ALICE_CORRECTION)
+            assert corrected["revision"] == 2
+            check_sam_reply(corrected, [alice["edit_2_preview"]])
+            track_payload = {"start_frame": 0}
+            tracked = await sam.call(sid, "track", "track", 2, track_payload)
+            assert tracked["revision"] == 3
+            track_refs = [alice[f"tracked_frame_{i}"] for i in range(2)]
+            check_sam_reply(tracked, track_refs)
+            expected.extend([alice["edit_2_preview"], *track_refs])
+            assert llama.session.content_version == 2 and sam.scope(sid) == scope_a
+            assert (await sam.call(sid, "close", "close", 3, {}))["status"] == "ok"
+            assert (await sam.call(sid, "track", "track", 2, track_payload, replay=True)) == tracked
+        else:
+            assert result.get("code") == "RESOURCE_EXHAUSTED" and llama.session.content_version == 1
+            assert (await sam.call(sid, "close", "close", 1, {}))["status"] == "ok"
+
+        events = [json.loads(row) for row in hooks.log_path.read_text().splitlines()]
+        receipt["sam_logits"] = [row["logit_sha256"] for row in events if row["event"] == "logits"]
+        assert receipt["sam_logits"] == [ref["logit_sha256"] for ref in expected]
+        for attempt in ("correction", "track"):
+            assert sum(row["event"] == "commit" and row["attempt"] == attempt for row in events) == int(result["status"] == "ok")
+        assert not sam.worker.manager.sessions and not sam.worker.locks and not sam.slot.status()["session_generations"]
+        receipt["peak_allocated"] = torch.cuda.max_memory_allocated()
+        receipt["peak_reserved"] = torch.cuda.max_memory_reserved()
+        receipt["ooms"] = torch.cuda.memory_stats()["num_ooms"]
+        assert not receipt["ooms"] and receipt["peak_reserved"] <= cap
+        return receipt
+    finally:
+        if completion_cleanup_allowed():
+            await llama.close()
+            assert (await llama.manager.audit_resources())["total_sessions"] == 0
+            assert not llama.manager.stats["kv_bytes_pinned"] and not pool.swapped_sessions
+            if sam is not None:
+                sam.worker.manager.close()
+                assert sam.worker.store.stats()["receipt_entries"] == 0
+                sam.worker.server._experimental_registered_dispatch = None
+                del sam
+            gc.collect()
+            gc_snapshot = host.snapshot()
+            record("teardown", host=gc_snapshot, pinned=pinned.snapshot(),
+                   rss_peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cap", type=float, required=True)
+    parser.add_argument("--control", choices=("bracket", "roomy", "interrupted", "generations", "grant"),
+                        default="bracket")
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--images", type=Path, required=True)
+    parser.add_argument("--llama-oracle", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    if args.output.exists() or args.output.with_suffix(".actions.jsonl").exists():
+        parser.error("use a fresh evidence file")
+    receipt = asyncio.run(qualify(args))
+    with args.output.open("x") as stream:
+        json.dump(receipt, stream, indent=2)
+        stream.write("\n")
