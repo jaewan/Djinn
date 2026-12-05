@@ -1,0 +1,32 @@
+{
+  "git_commit": "4958d41879eff7c1fbcf60694ba49829f7569004",
+  "source_sha256": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "6c0de5b8412607fe3793ff837ee8bcef514edf744e0196f6c2da708306b799f6",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "d6526d2dce92807b6ad30d41b4f53421993d937a913f95c28a7bb5b3d5131a99",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/native_worker.py": "eec5d69e61c410f8b7600a70cb0b201e16e5680e083fdbbbf13aa8c3719e89a0",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "3ca139f18dd757983f03d7a837fe91a909a350c62e0aea89dd5e680e8faf76e6",
+    "experiments/sam2_edit_recovery/serve.py": "b9f044d4f46ac0a7cafbd4dd58443f88402cea5cbeb91574979fffa059576a0a"
+  },
+  "gpu": "uuid, name, driver_version, memory.total [MiB], power.limit [W]\nGPU-889f95d1-3f7d-a668-d9a9-8642015a3d22, NVIDIA A40, 560.35.03, 46068 MiB, 300.00 W",
+  "torch": "2.8.0",
+  "oracle_sha256": "bd88c418fcb2c64a3e785107ebc92f82844b1af3eb8dbdb76ac708a89d458704",
+  "qualification": "/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam2_edit_recovery_20261205/experiments/sam2_edit_recovery/results/a40_offloaded",
+  "placement": {
+    "offload_video_to_cpu": true,
+    "offload_state_to_cpu": true
+  },
+  "warmup": 2,
+  "measured": 4,
+  "process_blocks": 3,
+  "cuda_visible_devices": "0",
+  "cuda_launch_blocking": "0"
+}

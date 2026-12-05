@@ -1,0 +1,224 @@
+{
+  "order": [
+    "direct",
+    "native",
+    "djinn",
+    "native",
+    "djinn",
+    "direct",
+    "djinn",
+    "direct",
+    "native"
+  ],
+  "arms": {
+    "direct": {
+      "alice_open": {
+        "n": 12,
+        "median_ms": 100.7934085,
+        "min_ms": 95.289369,
+        "max_ms": 105.377799,
+        "peak_allocated_bytes": 638412288
+      },
+      "bob_open": {
+        "n": 12,
+        "median_ms": 120.3820255,
+        "min_ms": 113.772309,
+        "max_ms": 123.781129,
+        "peak_allocated_bytes": 768435712
+      },
+      "alice_initial": {
+        "n": 12,
+        "median_ms": 22.639029999999998,
+        "min_ms": 20.231874,
+        "max_ms": 27.737952,
+        "peak_allocated_bytes": 609135104
+      },
+      "alice_correction": {
+        "n": 12,
+        "median_ms": 24.7918555,
+        "min_ms": 19.425809,
+        "max_ms": 26.749442,
+        "peak_allocated_bytes": 613861376
+      },
+      "bob_edit": {
+        "n": 12,
+        "median_ms": 16.393397,
+        "min_ms": 10.121816,
+        "max_ms": 22.700578,
+        "peak_allocated_bytes": 609399808
+      },
+      "bob_track": {
+        "n": 12,
+        "median_ms": 87.658953,
+        "min_ms": 86.130606,
+        "max_ms": 93.544064,
+        "peak_allocated_bytes": 877361664
+      },
+      "alice_track": {
+        "n": 12,
+        "median_ms": 94.08815899999999,
+        "min_ms": 89.164342,
+        "max_ms": 97.416939,
+        "peak_allocated_bytes": 879830016
+      },
+      "alice_close": {
+        "n": 12,
+        "median_ms": 2.2054215,
+        "min_ms": 1.205951,
+        "max_ms": 2.31833,
+        "peak_allocated_bytes": 576554496
+      },
+      "bob_close": {
+        "n": 12,
+        "median_ms": 2.136182,
+        "min_ms": 1.589796,
+        "max_ms": 3.855244,
+        "peak_allocated_bytes": 443905536
+      }
+    },
+    "native": {
+      "alice_open": {
+        "n": 12,
+        "median_ms": 105.548528,
+        "min_ms": 96.545948,
+        "max_ms": 112.637061,
+        "peak_allocated_bytes": 1113690112
+      },
+      "bob_open": {
+        "n": 12,
+        "median_ms": 121.301253,
+        "min_ms": 113.614809,
+        "max_ms": 124.720963,
+        "peak_allocated_bytes": 1243713536
+      },
+      "alice_initial": {
+        "n": 12,
+        "median_ms": 27.5365435,
+        "min_ms": 17.476481,
+        "max_ms": 29.424107,
+        "peak_allocated_bytes": 1084412928
+      },
+      "alice_correction": {
+        "n": 12,
+        "median_ms": 29.093033,
+        "min_ms": 24.948746,
+        "max_ms": 30.868348,
+        "peak_allocated_bytes": 1089140224
+      },
+      "bob_edit": {
+        "n": 12,
+        "median_ms": 19.1142275,
+        "min_ms": 13.889031,
+        "max_ms": 49.0315,
+        "peak_allocated_bytes": 1084677632
+      },
+      "bob_track": {
+        "n": 12,
+        "median_ms": 93.38839200000001,
+        "min_ms": 87.703969,
+        "max_ms": 98.743259,
+        "peak_allocated_bytes": 1352639488
+      },
+      "alice_replay": {
+        "n": 12,
+        "median_ms": 13.886864500000001,
+        "min_ms": 7.485692,
+        "max_ms": 21.027932,
+        "peak_allocated_bytes": 1154329088
+      },
+      "alice_track": {
+        "n": 12,
+        "median_ms": 98.498372,
+        "min_ms": 90.718273,
+        "max_ms": 103.767499,
+        "peak_allocated_bytes": 1459988992
+      },
+      "alice_close": {
+        "n": 12,
+        "median_ms": 2.2935600000000003,
+        "min_ms": 1.636859,
+        "max_ms": 4.504102,
+        "peak_allocated_bytes": 1261547520
+      },
+      "bob_close": {
+        "n": 12,
+        "median_ms": 2.168875,
+        "min_ms": 1.799192,
+        "max_ms": 2.410366,
+        "peak_allocated_bytes": 786534400
+      }
+    },
+    "djinn": {
+      "alice_open": {
+        "n": 12,
+        "median_ms": 474.571392,
+        "min_ms": 417.710037,
+        "max_ms": 486.705004,
+        "peak_allocated_bytes": 833987072
+      },
+      "bob_open": {
+        "n": 12,
+        "median_ms": 493.7888265,
+        "min_ms": 429.80411,
+        "max_ms": 511.604487,
+        "peak_allocated_bytes": 1094039552
+      },
+      "alice_initial": {
+        "n": 12,
+        "median_ms": 683.035699,
+        "min_ms": 574.366667,
+        "max_ms": 745.783039,
+        "peak_allocated_bytes": 1354891264
+      },
+      "alice_correction": {
+        "n": 12,
+        "median_ms": 620.8480360000001,
+        "min_ms": 533.797809,
+        "max_ms": 643.236859,
+        "peak_allocated_bytes": 1485711360
+      },
+      "bob_edit": {
+        "n": 12,
+        "median_ms": 669.6823405,
+        "min_ms": 534.712083,
+        "max_ms": 692.980441,
+        "peak_allocated_bytes": 1615734784
+      },
+      "bob_track": {
+        "n": 12,
+        "median_ms": 834.257819,
+        "min_ms": 716.812943,
+        "max_ms": 876.865554,
+        "peak_allocated_bytes": 1791226368
+      },
+      "alice_replay": {
+        "n": 12,
+        "median_ms": 17.047643,
+        "min_ms": 13.834075,
+        "max_ms": 24.057978,
+        "peak_allocated_bytes": 574213120
+      },
+      "alice_track": {
+        "n": 12,
+        "median_ms": 902.3537665,
+        "min_ms": 717.707312,
+        "max_ms": 937.863753,
+        "peak_allocated_bytes": 1077040128
+      },
+      "alice_close": {
+        "n": 12,
+        "median_ms": 3.4938025,
+        "min_ms": 2.939035,
+        "max_ms": 3.800672,
+        "peak_allocated_bytes": 709225984
+      },
+      "bob_close": {
+        "n": 12,
+        "median_ms": 3.271908,
+        "min_ms": 1.961361,
+        "max_ms": 4.759323,
+        "peak_allocated_bytes": 576565760
+      }
+    }
+  }
+}

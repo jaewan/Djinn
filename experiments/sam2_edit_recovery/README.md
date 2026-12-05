@@ -1,5 +1,7 @@
 # SAM 2 edit recovery on a shared worker
 
+The original CPU study below describes commit `b4340f5`. The [A40 benchmark and recovery follow-up](A40_BENCHMARK.md) covers the subsequent fixes, qualification, and matched GPU measurements.
+
 This is a bounded, two-frame study of the pinned SAM 2.1 Tiny video predictor.
 It tests a real shirt correction, injected delivery and execution failures, and
 an informed native PyTorch worker against a Djinn-backed port. It does not

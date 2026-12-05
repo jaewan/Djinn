@@ -1,0 +1,1 @@
+{"port": 32791, "arm": "djinn", "benchmark": false, "worker_incarnation": "3339d872-d945-47eb-9af0-2fdb79e2b33c", "pid": 1677253, "device": "cuda:0", "placement": {"offload_video_to_cpu": false, "offload_state_to_cpu": false}}
