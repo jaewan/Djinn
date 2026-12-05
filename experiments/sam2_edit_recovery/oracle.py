@@ -96,6 +96,10 @@ def main() -> None:
     # first torch/SAM import; merely passing device='cpu' is insufficient.
     if args.device == "cpu":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    elif args.device.startswith("cuda") and args.offload_state_to_cpu:
+        # The upstream predictor reads nonblocking D2H mask copies on the CPU.
+        # Use synchronous CUDA in the independent reference process only.
+        os.environ["CUDA_LAUNCH_BLOCKING"] = "1"
     global torch
     import torch
     protocol_file = HERE / "protocol.json"
@@ -135,6 +139,11 @@ def main() -> None:
             "alice_double": episode(predictor, args.inputs / "alice", 2, [alice["initial"], alice["correction"], alice["correction"]], **placement),
             "bob_single": episode(predictor, args.inputs / "bob", 1, [bob["initial"]], **placement),
         }
+    for prefix, first, second in (("edit_1_preview", "alice_initial_only", "alice_single"),
+                                  ("edit_1_preview", "alice_single", "alice_double"),
+                                  ("edit_2_preview", "alice_single", "alice_double")):
+        if not torch.equal(outputs[first][prefix], outputs[second][prefix]):
+            raise AssertionError(f"Isolated oracle disagrees on repeated input {prefix}")
     refs = {episode_name: {name: summary(value) for name, value in values.items()}
             for episode_name, values in outputs.items()}
     reference = outputs["alice_single"]
@@ -165,6 +174,7 @@ def main() -> None:
         "negative_controls": controls,
     }
     if args.device.startswith("cuda"):
+        result["oracle_cuda_launch_blocking"] = os.environ.get("CUDA_LAUNCH_BLOCKING", "0")
         result["gpu"] = torch.cuda.get_device_name(torch.device(args.device))
         result["cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(torch.device(args.device))
     if args.offload_video_to_cpu or args.offload_state_to_cpu:

@@ -83,7 +83,7 @@ class SessionLease:
     created_at: float
     last_heartbeat: float
     last_heartbeat_monotonic: float
-    timeout_secs: float = 300.0  # 5 minute default
+    timeout_secs: Optional[float] = 300.0  # None for explicitly closed sessions
     refs: Set[str] = field(default_factory=set)  # Tensor reference IDs
     reference_count: Dict[str, int] = field(default_factory=dict)
     state: SessionState = SessionState.ACTIVE
@@ -123,7 +123,9 @@ class SessionLease:
         # wall timestamp above for diagnostics, but use monotonic time for the
         # liveness decision.
         elapsed = time.monotonic() - self.last_heartbeat_monotonic
-        return self.state == SessionState.ACTIVE and elapsed < self.timeout_secs
+        return self.state == SessionState.ACTIVE and (
+            self.timeout_secs is None or elapsed < self.timeout_secs
+        )
     
     @property
     def is_expired(self) -> bool:
@@ -332,7 +334,7 @@ class SessionManager:
     def __init__(
         self,
         vmu: Union[UnifiedVMU, _AutoDetectVMU, None] = AUTO_VMU,
-        heartbeat_timeout_secs: float = 300.0,
+        heartbeat_timeout_secs: Optional[float] = 300.0,
         monitor_interval_secs: float = 5.0,
     ):
         """
@@ -352,9 +354,11 @@ class SessionManager:
                 identical constructor call mean two different things and left
                 session ids leaking between managers. See
                 OSDI_Evaluation/KNOWN_ISSUE_TEST_ISOLATION_20260905.md.
-            heartbeat_timeout_secs: Session timeout
+            heartbeat_timeout_secs: Session timeout, or None for explicit close only
         """
-        if not math.isfinite(heartbeat_timeout_secs) or heartbeat_timeout_secs <= 0:
+        if heartbeat_timeout_secs is not None and (
+            not math.isfinite(heartbeat_timeout_secs) or heartbeat_timeout_secs <= 0
+        ):
             raise ValueError("heartbeat_timeout_secs must be positive and finite")
         if not math.isfinite(monitor_interval_secs) or monitor_interval_secs <= 0:
             raise ValueError("monitor_interval_secs must be positive and finite")

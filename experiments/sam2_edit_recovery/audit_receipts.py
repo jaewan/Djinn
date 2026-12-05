@@ -9,7 +9,7 @@ and fails the corresponding check; a committed but unrecoverable reply fails.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -41,6 +41,9 @@ class Auditor:
         self.failures, self.passed, self.negative_controls = [], 0, {}
         self.offers = read_jsonl(root / trial / "offers.jsonl")
         self.events = read_jsonl(root / trial / "events.jsonl")
+        self.events_by_offer = defaultdict(list)
+        for event in self.events:
+            self.events_by_offer[event.get("offer_id")].append(event)
 
     def check(self, condition, message):
         if condition:
@@ -116,10 +119,6 @@ class Auditor:
                 self.check(record.get("shape") == expected["shape"], f"{name}: observed logit shape differs")
                 self.check(record.get("logit_sha256") == expected["logit_sha256"], f"{name}: full-resolution logits differ from oracle")
                 self.check(record.get("mask_sha256") == expected["mask_sha256"], f"{name}: model-observed mask differs")
-                if str(self.ready.get("device", "")).startswith("cuda"):
-                    self.check(str(record.get("logit_source_device", "")).startswith("cuda") and
-                               record.get("harness_logit_d2h_bytes") == expected["logit_bytes"],
-                               f"{name}: harness logit device-to-host transfer was not recorded")
 
     def mask_track(self, offer, episode, revision, obj=2, check_event=True):
         response = offer and offer.get("response") or {}
@@ -199,23 +198,30 @@ class Auditor:
         for key in sorted(actual.keys() | expected.keys()):
             self.check(actual[key] == expected[key], f"offer {key}: got {actual[key]}, required {expected[key]}")
         self.check([e.get("sequence") for e in self.events] == list(range(1, len(self.events) + 1)), "event sequence has gaps or reordered records")
+        # The client-supplied operation and scenario labels are evidence to check.
+        # Each row binds the operation, logical attempt, and expected base revision.
         identity = {
-            "open": ("open", 0), "alice_open_replay": ("open", 0),
-            "initial": ("initial", 0), "alice_initial": ("initial", 0), "bob_edit": ("initial", 0),
-            "initial_replay": ("initial", 0), "alice_correction_dropped": ("correction", 1),
-            "alice_replay": ("correction", 1), "bob_track": ("track", 1), "bob_track_replay": ("track", 1),
-            "alice_track": ("track", 2), "aborted_correction": ("abort", 1),
-            "aborted_attempt_conflict": ("abort", 1), "old_state": ("observe_old", 1),
-            "fresh_correction": ("fresh", 1), "fresh_track": ("track", 2),
-            "race_first": ("raced", 1), "race_second": ("raced", 1), "attempt_conflict": ("raced", 1),
-            "deliberate_second_edit": ("new-intent", 2), "double_track": ("track", 3),
-            "aborted": ("retry", 1), "same_attempt_retry": ("retry", 1), "retry_track": ("track", 2),
-            "staged_old_owner": ("staged", 1), "revoke": ("staged", 1),
-            "new_owner_old_state": ("observe_owner", 1), "new_owner_correction": ("owner-fresh", 1),
-            "new_owner_track": ("track", 2), "refused_correction": ("no-capacity", 1),
-            "refused_attempt_conflict": ("no-capacity", 1), "after_refusal": ("observe_refusal", 1),
-            "alice_close_replay": ("close", 3),
+            "open": ("open", "open", 0), "alice_open_replay": ("open", "open", 0),
+            "initial": ("edit", "initial", 0), "alice_initial": ("edit", "initial", 0),
+            "bob_edit": ("edit", "initial", 0), "initial_replay": ("edit", "initial", 0),
+            "alice_correction_dropped": ("edit", "correction", 1), "alice_replay": ("edit", "correction", 1),
+            "bob_track": ("track", "track", 1), "bob_track_replay": ("track", "track", 1),
+            "alice_track": ("track", "track", 2), "aborted_correction": ("edit", "abort", 1),
+            "aborted_attempt_conflict": ("edit", "abort", 1), "old_state": ("observe", "observe_old", 1),
+            "fresh_correction": ("edit", "fresh", 1), "fresh_track": ("track", "track", 2),
+            "race_first": ("edit", "raced", 1), "race_second": ("edit", "raced", 1),
+            "attempt_conflict": ("edit", "raced", 1), "deliberate_second_edit": ("edit", "new-intent", 2),
+            "double_track": ("track", "track", 3), "aborted": ("edit", "retry", 1),
+            "same_attempt_retry": ("edit", "retry", 1), "retry_track": ("track", "track", 2),
+            "staged_old_owner": ("edit", "staged", 1), "revoke": ("revoke", "staged", 1),
+            "new_owner_old_state": ("observe", "observe_owner", 1), "new_owner_correction": ("edit", "owner-fresh", 1),
+            "new_owner_track": ("track", "track", 2), "refused_correction": ("edit", "no-capacity", 1),
+            "refused_attempt_conflict": ("edit", "no-capacity", 1), "after_refusal": ("observe", "observe_refusal", 1),
+            "alice_close_replay": ("close", "close", 3),
         }
+        sessions = {"failure_post_prompt": "failure-post_prompt", "failure_candidate": "failure-candidate",
+                    "race_and_new_intent": "race-alice", "aborted_identical_retry": "retry-alice",
+                    "stale_owner": "stale-alice", "reply_budget": "budget-alice"}
         closing = {"failure_post_prompt":3, "failure_candidate":3, "race_and_new_intent":4,
                    "aborted_identical_retry":3, "stale_owner":3, "reply_budget":1}
         for r in self.offers:
@@ -224,21 +230,32 @@ class Auditor:
                 self.check(False, f"{r.get('scenario')}/{r.get('label')}: missing request")
                 continue
             self.check(req.get("worker_incarnation") == self.ready.get("worker_incarnation"), f"{r.get('scenario')}/{r.get('label')}: wrong worker incarnation")
-            if req.get("op") in {"open", "edit", "track", "close"}:
+            if req.get("op") in {"open", "edit", "track", "close", "observe", "revoke"}:
                 try:
                     self.check(digest(canonical(req["payload"])) == req.get("payload_digest"), f"{r.get('scenario')}/{r.get('label')}: payload digest mismatch")
-                    self.check(isinstance(req.get("attempt"), str) and isinstance(req.get("base_revision"), int) and isinstance(req.get("session_epoch"), int), f"{r.get('scenario')}/{r.get('label')}: incomplete authority identity")
+                    self.check(isinstance(req.get("attempt"), str) and type(req.get("base_revision")) is int and type(req.get("session_epoch")) is int, f"{r.get('scenario')}/{r.get('label')}: incomplete authority identity")
                 except (KeyError, TypeError, ValueError):
                     self.check(False, f"{r.get('scenario')}/{r.get('label')}: malformed mutable request")
             label, op = r.get("label"), req.get("op")
+            scenario, sid = r.get("scenario"), req.get("session_id")
+            if scenario == "lost_reply":
+                if label in {"open", "close"}:
+                    self.check(sid in {"lost-bob", "lost-alice"}, f"{scenario}/{label}: unknown session")
+                else:
+                    expected_sid = "lost-bob" if label.startswith("bob_") else "lost-alice"
+                    self.check(sid == expected_sid, f"{scenario}/{label}: wrong session")
+            else:
+                self.check(sid == sessions.get(scenario), f"{scenario}/{label}: wrong session")
+            self.check(req.get("drop_reply", False) is (label == "alice_correction_dropped"),
+                       f"{scenario}/{label}: wrong drop instruction")
             wanted_identity = identity.get(label)
             if label == "close":
                 close_base = 2 if r.get("scenario") == "lost_reply" and req.get("session_id") == "lost-bob" else (
                     3 if r.get("scenario") == "lost_reply" else closing.get(r.get("scenario")))
-                wanted_identity = ("close", close_base)
+                wanted_identity = ("close", "close", close_base)
             if wanted_identity:
-                self.check((req.get("attempt"), req.get("base_revision")) == wanted_identity,
-                           f"{r.get('scenario')}/{label}: attempt or base revision differs from protocol")
+                self.check((op, req.get("attempt"), req.get("base_revision")) == wanted_identity,
+                           f"{r.get('scenario')}/{label}: operation, attempt or base revision differs from protocol")
             expected_epoch = 2 if r.get("scenario") == "stale_owner" and label in {
                 "new_owner_old_state", "new_owner_correction", "new_owner_track", "close"} else 1
             self.check(req.get("session_epoch") == expected_epoch,
@@ -261,11 +278,90 @@ class Auditor:
                     expected_payload["reply_budget"] = 1_000_000
                 self.check(req.get("payload") == expected_payload and req.get("base_revision") == 0,
                            f"{r.get('scenario')}/{label}: wrong opening video, budget or revision")
-            if op == "close":
-                self.check(req.get("payload") == {}, f"{r.get('scenario')}/{label}: wrong close payload")
-        for scenario in labels:
-            for offer in (r for r in self.offers if r.get("scenario") == scenario and r.get("label") in {"open", "close", "alice_open_replay", "alice_close_replay"}):
-                self.delivered(offer)
+            if op in {"close", "revoke"}:
+                self.check(req.get("payload") == {}, f"{scenario}/{label}: wrong {op} payload")
+            if label in {"open", "close", "alice_open_replay", "alice_close_replay"}:
+                response = self.delivered(r, revision=req.get("base_revision"))
+                if response and op == "open":
+                    self.check(response.get("session_epoch") == 1, f"{scenario}/{label}: wrong opened epoch")
+            if (r.get("response") or {}).get("status") == "error" and "revision" in r["response"]:
+                self.check(r["response"]["revision"] == req.get("base_revision"), f"{scenario}/{label}: wrong refusal revision")
+        for label in ("open", "close"):
+            for sid in ("lost-alice", "lost-bob"):
+                self.offer("lost_reply", label, sid)
+
+    def offer_evidence(self):
+        # These workers and the loopback client share the host monotonic clock.
+        # Count operations per physical delivery, including both sides of a retry.
+        replay_labels = {"bob_track_replay", "alice_replay", "alice_open_replay", "alice_close_replay",
+                         "race_second", "initial_replay"}
+        no_work = {"attempt_conflict", "aborted_attempt_conflict", "refused_correction", "refused_attempt_conflict"}
+        rejected = no_work | {"aborted_correction", "aborted", "staged_old_owner"}
+        ids = [r["request"].get("offer_id") for r in self.offers if isinstance(r.get("request"), dict)]
+        self.check(all(isinstance(i, str) and i for i in ids) and len(set(ids)) == len(self.offers),
+                   "offer IDs must be present and unique")
+        self.check(set(self.events_by_offer) == set(ids), "worker events and client offers reference different offer IDs")
+        for row in self.offers:
+            req = row.get("request")
+            if not isinstance(req, dict):
+                continue
+            label, op = row["label"], req.get("op")
+            name = f"{row['scenario']}/{label}/{req.get('session_id')}"
+            events = self.events_by_offer.get(req.get("offer_id"), [])
+            counts = Counter(e["event"] for e in events)
+            self.check(counts["rpc_received"] == 1 and events[0]["event"] == "rpc_received",
+                       f"{name}: offer must start with exactly one worker arrival")
+            self.check(all(e.get("session_id") == req.get("session_id") and e.get("attempt") == req.get("attempt")
+                           and e.get("op", op) == op for e in events), f"{name}: worker event identity differs from request")
+            self.check(all(e.get("op") == op for e in events if e["event"] == "rpc_received"),
+                       f"{name}: arrival operation differs from request")
+            start, end = row.get("start_monotonic_ns"), row.get("end_monotonic_ns")
+            self.check(type(start) is int and type(end) is int and start < end and
+                       all(type(e.get("monotonic_ns")) is int and start <= e["monotonic_ns"] <= end for e in events),
+                       f"{name}: worker event outside client delivery interval")
+            replay = label in replay_labels
+            commits = op in {"open", "edit", "track", "close"} and not replay and label not in rejected
+            ran = not replay and label not in no_work
+            edit = ran and op == "edit"
+            track = ran and op in {"track", "observe"}
+            before_decoder = label == "aborted" or (label == "aborted_correction" and row["scenario"] == "failure_post_prompt")
+            want = {"commit": int(commits), "replay": int(replay), "upstream_edit": int(edit),
+                    "upstream_track_start": int(track), "upstream_track_end": int(track),
+                    "decoder_call": int((edit and not before_decoder) or track),
+                    "logits": int(edit and not before_decoder) + 2 * int(track),
+                    "transport_drop_after_commit": int(label == "alice_correction_dropped")}
+            for kind, count in want.items():
+                self.check(counts[kind] == count, f"{name}: {kind} count {counts[kind]} != {count}")
+            for event in events:
+                if event["event"] == "logits":
+                    phase = "tracked_frame_0" if track else "edit_1_preview"
+                    episode = "bob_single" if req["session_id"] == "lost-bob" else "alice_single"
+                    reference = self.oracle["references"][episode][phase]
+                    self.check(event.get("dtype") == "torch." + reference["logit_dtype"] and
+                               event.get("shape") == reference["shape"], f"{name}: wrong FP32 logit representation")
+                    self.check(event.get("logit_source_device") == self.ready["device"], f"{name}: wrong logit source device")
+                    nbytes = reference["logit_bytes"] if self.ready["device"].startswith("cuda") else 0
+                    self.check(event.get("harness_logit_d2h_bytes") == nbytes, f"{name}: wrong harness logit transfer size")
+                    if label in {"aborted_correction", "staged_old_owner"}:
+                        expected = self.oracle["references"]["alice_single"]["edit_2_preview"]
+                        self.check(event.get("frame") == 0 and event.get("object_id") == 2 and
+                                   event.get("logit_sha256") == expected["logit_sha256"] and
+                                   event.get("mask_sha256") == expected["mask_sha256"],
+                                   f"{name}: staged candidate differs from isolated correction")
+                if event["event"] in {"commit", "replay", "transport_drop_after_commit"}:
+                    revision = req["base_revision"] + int(op in {"edit", "track"})
+                    self.check(event.get("revision") == revision, f"{name}: wrong {event['event']} revision")
+
+    def ordered(self, scenario, steps):
+        seq = []
+        for label, kind in steps:
+            offer = self.offer(scenario, label)
+            if offer:
+                matched = self.event(kind, offer_id=offer["request"]["offer_id"])
+                if self.check(len(matched) == 1, f"{scenario}/{label}: expected one {kind} for event ordering"):
+                    seq.append(matched[0]["sequence"])
+        self.check(len(seq) == len(steps) and all(a < b for a, b in zip(seq, seq[1:])),
+                   f"{scenario}: incorrect event order {steps}")
 
     def lost_reply(self):
         s = "lost_reply"
@@ -293,18 +389,19 @@ class Auditor:
         self.count("commit", "lost-bob", "track", 1, revision=2)
         self.count("upstream_track_start", "lost-bob", "track", 1)
         self.count("upstream_track_end", "lost-bob", "track", 1)
-        drop = self.count("transport_drop_after_commit", "lost-alice", "correction", 1)
-        bob = self.event("commit", "lost-bob", "track", revision=2)
-        replay = self.event("replay", "lost-alice", "correction")
-        if len(drop) == len(bob) == len(replay) == 1:
-            self.check(drop[0]["sequence"] < bob[0]["sequence"] < replay[0]["sequence"], "Bob did not complete tracking between drop and Alice recovery")
+        self.ordered(s, [("alice_correction_dropped", "rpc_received"), ("alice_correction_dropped", "upstream_edit"),
+                         ("alice_correction_dropped", "decoder_call"), ("alice_correction_dropped", "logits"),
+                         ("alice_correction_dropped", "commit"), ("alice_correction_dropped", "transport_drop_after_commit"),
+                         ("bob_edit", "rpc_received"), ("bob_edit", "commit"), ("bob_track", "rpc_received"),
+                         ("bob_track", "commit"), ("bob_track_replay", "replay"), ("alice_replay", "rpc_received"),
+                         ("alice_replay", "replay")])
 
     def failure(self, stage):
         scenario, session = f"failure_{stage}", f"failure-{stage}"
         get = lambda label: self.offer(scenario, label)
         self.mask(get("initial"), "alice_initial_only", "edit_1_preview", 0, 2, 1)
         aborted, conflict = get("aborted_correction"), get("aborted_attempt_conflict")
-        self.delivered(aborted, status="error")
+        self.delivered(aborted, status="error", code="execution_aborted")
         self.delivered(conflict, status="error", code="attempt_conflict")
         self.conflicting_attempt(aborted, conflict)
         self.mask_track(get("old_state"), "alice_initial_only", 1)
@@ -317,6 +414,11 @@ class Auditor:
         self.count("decoder_call", session, "fresh", 1)
         self.count("upstream_edit", session, "fresh", 1)
         self.count("commit", session, "fresh", 1, revision=2)
+        gate_order = [("aborted_correction", "upstream_edit")]
+        if stage == "candidate":
+            gate_order.extend([("aborted_correction", "decoder_call"), ("aborted_correction", "logits")])
+        self.ordered(scenario, [*gate_order, ("aborted_correction", "fault_reached"), ("aborted_correction", "abort"),
+                                ("old_state", "rpc_received"), ("fresh_correction", "commit")])
         if stage == "candidate":
             logs = self.count("logits", session, "abort", 1, phase="edit_preview", frame=0, object_id=2)
             if len(logs) == 1:
@@ -342,6 +444,8 @@ class Auditor:
         self.count("replay", session, "raced", 1)
         self.count("decoder_call", session, "new-intent", 1)
         self.count("upstream_edit", session, "new-intent", 1)
+        self.ordered(s, [("race_first", "logits"), ("race_first", "fault_reached"), ("race_second", "rpc_received"),
+                         ("race_first", "fault_released"), ("race_first", "commit"), ("race_second", "replay")])
         reached = self.count("fault_reached", session, "raced", 1, stage="candidate", action="pause")
         released = self.count("fault_released", session, "raced", 1, stage="candidate")
         if second:
@@ -365,6 +469,9 @@ class Auditor:
         self.count("commit", session, "staged", 0)
         self.count("decoder_call", session, "owner-fresh", 1)
         self.count("upstream_edit", session, "owner-fresh", 1)
+        self.ordered(s, [("staged_old_owner", "logits"), ("staged_old_owner", "fault_reached"),
+                         ("revoke", "authority_revoked"), ("staged_old_owner", "fault_released"),
+                         ("new_owner_old_state", "rpc_received"), ("new_owner_correction", "commit")])
         reached = self.count("fault_reached", session, "staged", 1, stage="candidate", action="pause")
         revoked = self.count("authority_revoked", session, "staged", 1, session_epoch=2)
         released = self.count("fault_released", session, "staged", 1, stage="candidate")
@@ -380,10 +487,13 @@ class Auditor:
         get = lambda label: self.offer(s, label)
         self.mask(get("initial"), "alice_initial_only", "edit_1_preview", 0, 2, 1)
         aborted, retried = get("aborted"), get("same_attempt_retry")
-        self.delivered(aborted, status="error")
+        self.delivered(aborted, status="error", code="execution_aborted")
         self.same_attempt(aborted, retried)
         self.mask(retried, "alice_single", "edit_2_preview", 0, 2, 2)
         self.mask_track(get("retry_track"), "alice_single", 3)
+        self.ordered(s, [("aborted", "upstream_edit"), ("aborted", "fault_reached"), ("aborted", "abort"),
+                         ("same_attempt_retry", "rpc_received"), ("same_attempt_retry", "decoder_call"),
+                         ("same_attempt_retry", "commit")])
         self.count("fault_reached", session, "retry", 1, stage="post_prompt", action="abort")
         self.count("decoder_call", session, "retry", 1)
         self.count("upstream_edit", session, "retry", 2)
@@ -411,8 +521,41 @@ class Auditor:
         self.count("commit", session, "initial", 1, revision=1)
         self.count("replay", session, "initial", 1)
 
+    def bob_gpu(self):
+        fields = ("allocated_before_bytes", "allocated_after_bytes", "peak_allocated_bytes", "peak_reserved_bytes")
+        offers = [self.offer("lost_reply", "open", "lost-bob"), self.offer("lost_reply", "bob_edit"),
+                  self.offer("lost_reply", "bob_track"), self.offer("lost_reply", "bob_track_replay")]
+        measured = set()
+        for offer in offers:
+            if not offer:
+                continue
+            label = offer["label"]
+            req = offer["request"]
+            events = self.events_by_offer.get(req["offer_id"], [])
+            allocations = [e for e in events if e["event"] == "bob_gpu_allocation"]
+            if label == "bob_track_replay" and not allocations:
+                continue
+            if not self.check(len(allocations) == 1, f"{label}: missing or duplicate offer-scoped Bob GPU allocation"):
+                continue
+            alloc = allocations[0]
+            measured.add(alloc["sequence"])
+            self.check(alloc.get("device") == self.ready["device"], f"{label}: wrong GPU allocation device")
+            if self.check(all(type(alloc.get(k)) is int and alloc[k] >= 0 for k in fields),
+                          f"{label}: invalid GPU allocation fields"):
+                before, after, peak, reserved = (alloc[k] for k in fields)
+                self.check(0 < peak <= reserved and peak >= max(before, after), f"{label}: invalid GPU allocation peak")
+                if label != "bob_track_replay":
+                    self.check(peak > before, f"{label}: no new live GPU allocation during Bob execution")
+            finish = "replay" if label == "bob_track_replay" else "commit"
+            self.check(any(e["event"] == finish and e["sequence"] < alloc["sequence"] for e in events),
+                       f"{label}: allocation sample precedes completion of Bob's operation")
+        self.check(measured == {e["sequence"] for e in self.event("bob_gpu_allocation")},
+                   "GPU allocation samples are not attributable to Bob's measured offers")
+
     def run(self):
+        self.check(self.ready.get("arm") == self.trial.rsplit("-", 1)[0], "ready record identifies the wrong worker arm")
         self.required()
+        self.offer_evidence()
         self.lost_reply()
         self.failure("post_prompt")
         self.failure("candidate")
@@ -422,27 +565,19 @@ class Auditor:
         self.budget()
         self.reject_controls()
         if self.trial.startswith("djinn-"):
-            holds = self.event("request_hold", "lost-alice", "correction")
-            self.check(len(holds) >= 2, "Djinn did not hold both the accepted correction and its replay")
-            dispatch = self.event("copy", "lost-alice", "correction", stage="dispatch_request_frame")
-            self.check(len(dispatch) >= 2, "Djinn did not pass both deliveries through worker dispatch")
+            for label in ("alice_correction_dropped", "alice_replay"):
+                offer = self.offer("lost_reply", label)
+                if offer:
+                    offer_id = offer["request"]["offer_id"]
+                    self.count("request_hold", "lost-alice", "correction", 1, offer_id=offer_id)
+                    self.count("copy", "lost-alice", "correction", 1, offer_id=offer_id, stage="dispatch_request_frame")
             commits = self.event("commit", "lost-alice", "correction", revision=2)
             if len(commits) == 1:
                 accounting = commits[0].get("resource_receipt", {})
                 self.check(accounting.get("complete_tensor_accounting") is True,
                            "Djinn did not publish a fully accounted continuation")
-        if str(self.ready.get("device", "")).startswith("cuda"):
-            for operation in ("open", "edit", "track"):
-                events = self.event("bob_gpu_allocation", "lost-bob", op=operation)
-                self.check(bool(events), f"Bob GPU allocation was not recorded around {operation}")
-                for event in events:
-                    fields = ("allocated_before_bytes", "allocated_after_bytes", "peak_allocated_bytes", "peak_reserved_bytes")
-                    self.check(all(isinstance(event.get(k), int) and event[k] >= 0 for k in fields),
-                               f"Bob {operation} GPU allocation event has invalid numbers")
-                    if all(isinstance(event.get(k), int) for k in fields):
-                        self.check(event["peak_allocated_bytes"] >= max(event["allocated_before_bytes"], event["allocated_after_bytes"])
-                                   and event["peak_reserved_bytes"] >= event["peak_allocated_bytes"],
-                                   f"Bob {operation} GPU allocation peak is inconsistent")
+        if self.ready["device"].startswith("cuda"):
+            self.bob_gpu()
         return {"trial": self.trial, "passed": not self.failures,
                 "passed_checks": self.passed, "failure_count": len(self.failures),
                 "failures": self.failures, "negative_controls": self.negative_controls}

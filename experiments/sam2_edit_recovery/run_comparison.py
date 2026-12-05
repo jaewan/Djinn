@@ -61,6 +61,8 @@ class Trial:
                    "--inputs", str(self.args.inputs), "--events", str(self.events),
                    "--ready", str(self.ready), "--device", self.args.device,
                    "--assets", str(self.args.assets)]
+        if getattr(self.args, "benchmark", False):
+            command.append("--benchmark")
         if self.args.offload_video_to_cpu:
             command.append("--offload-video-to-cpu")
         if self.args.offload_state_to_cpu:
@@ -108,8 +110,10 @@ class Trial:
                 "payload_digest": payload_digest(payload), **extra}
 
     def _save_mask(self, entry):
+        if {"mask_file", "mask_bytes", "mask_sha256"}.intersection(entry):
+            raise ValueError("wire response contains client-only mask receipt fields")
         if "mask_b64" not in entry:
-            return entry
+            raise ValueError("missing mask bytes on wire")
         result = dict(entry)
         data = base64.b64decode(result.pop("mask_b64"), validate=True)
         shape = result.get("shape")
@@ -128,13 +132,18 @@ class Trial:
                        "mask_file": str(destination.relative_to(self.args.out))})
         return result
 
-    def _receipt(self, response):
+    def _receipt(self, response, op):
         if response is None:
             return None
-        result = self._save_mask(response)
-        if isinstance(result.get("frames"), list):
-            result["frames"] = [self._save_mask(frame) for frame in result["frames"]]
-        return result
+        if response.get("status") == "ok":
+            if op == "edit":
+                return self._save_mask(response)
+            if op in {"track", "observe"}:
+                frames = response.get("frames")
+                if not isinstance(frames, list) or len(frames) != 2:
+                    raise ValueError("expected two tracked frames on wire")
+                return dict(response, frames=[self._save_mask(frame) for frame in frames])
+        return response
 
     def record(self, value):
         with self.lock:
@@ -147,7 +156,7 @@ class Trial:
         try:
             response = self.rpc(request)
             delivery = "received" if response is not None else "lost"
-            receipt = self._receipt(response)
+            receipt = self._receipt(response, request["op"])
             error = None
         except Exception as exc:
             response, receipt, delivery = None, None, "transport_error"
@@ -257,7 +266,7 @@ def race_and_new_intent(trial):
                 started = time.monotonic_ns()
                 try:
                     response = trial.rpc(request2)
-                    receipt = trial._receipt(response)
+                    receipt = trial._receipt(response, request2["op"])
                     delivery, error = ("received" if response is not None else "lost"), None
                 except Exception as exc:
                     response, receipt, delivery, error = None, None, "transport_error", repr(exc)

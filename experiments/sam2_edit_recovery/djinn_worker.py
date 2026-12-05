@@ -34,7 +34,7 @@ from djinn.server.registered_transition import (
     execute_registered_transition, join_continuation, seed_continuation,
 )
 from djinn.server.server import DjinnServer
-from djinn.server.session_manager import SessionManager
+from djinn.server.session_manager import SessionManager, SessionState
 from djinn.wire.transport.protocol import MessageType
 from harness_support import InjectedFault
 
@@ -237,7 +237,7 @@ class DjinnWorker:
         self.hooks, self.device = hooks, torch.device(device)
         self.offload_video = offload_video_to_cpu
         self.offload_state = offload_state_to_cpu
-        self.manager = SessionManager(vmu=None, heartbeat_timeout_secs=3600,
+        self.manager = SessionManager(vmu=None, heartbeat_timeout_secs=None,
                                       monitor_interval_secs=3600)
         self.store = _MeasuredStore(device=self.device, hooks=hooks,
                                           session_manager=self.manager,
@@ -275,23 +275,28 @@ class DjinnWorker:
         try:
             return future.result(timeout=300)
         except Exception as exc:
-            self.hooks.event("dispatch_error", {"session_id": request.get("session_id"),
+            self.hooks.event("dispatch_error", {"offer_id": request.get("offer_id"),
+                                                "op": request.get("op"),
+                                                "session_id": request.get("session_id"),
                                                 "attempt": request.get("attempt"),
                                                 "message": str(exc), "type": type(exc).__name__})
-            return {"status": "error", "code": "execution_aborted", "message": str(exc)}
+            # The coroutine may already have committed or may still be running.
+            # The caller can resolve the outcome by retrying the original identity.
+            return {"status": "error", "code": "outcome_unknown",
+                    "message": str(exc) or "dispatch timed out"}
 
     async def _framed_dispatch(self, request):
         framed = dict(request, _experimental_registered_transition=True)
         body = SecureSerializer.serialize_request(framed)
-        sid, attempt = request.get("session_id"), request.get("attempt")
-        self.hooks.event("copy", {"session_id": sid, "attempt": attempt,
+        identity = {key: request.get(key) for key in ("session_id", "attempt", "op", "offer_id")}
+        self.hooks.event("copy", {**identity,
                                   "stage": "dispatch_request_frame", "bytes": len(body) + 8,
                                   "source": "cpu", "destination": "cpu"})
         reader, writer = _MemoryReader(body), _MemoryWriter()
         await self.server._handle_message_type_protocol(
             reader, writer, int(MessageType.EXECUTE_STATE_PROGRAM), ("127.0.0.1", 41000))
         wire = bytes(writer.data)
-        self.hooks.event("copy", {"session_id": sid, "attempt": attempt,
+        self.hooks.event("copy", {**identity,
                                   "stage": "dispatch_response_frame", "bytes": len(wire),
                                   "source": "cpu", "destination": "cpu"})
         if len(wire) < 9 or int.from_bytes(wire[1:9], "big") != len(wire) - 9:
@@ -338,7 +343,7 @@ class DjinnWorker:
 
     def _handle_sync(self, request):
         op, sid, attempt = request.get("op"), request.get("session_id"), request.get("attempt")
-        with self.hooks.scope(sid, attempt, op), torch.inference_mode():
+        with self.hooks.scope(sid, attempt, op, request.get("offer_id")), torch.inference_mode():
             try:
                 sid, epoch = self._validate(request, mutable=op in {"open", "edit", "track", "close"})
                 if op not in {"open", "edit", "track", "observe", "close"}:
@@ -387,11 +392,15 @@ class DjinnWorker:
     def _hold(self, sid, epoch, attempt):
         hold = self.manager.admit_request(sid, epoch, attempt, time.monotonic() + 300,
                                           uses_vmu_arena=False)
-        self.manager.grant_request_started(hold)
-        with self.lock:
-            self.active[(sid, attempt)] = hold
-        self.hooks.event("request_hold", {"epoch": epoch})
-        return hold
+        try:
+            self.manager.grant_request_started(hold)
+            with self.lock:
+                self.active[(sid, attempt)] = hold
+            self.hooks.event("request_hold", {"epoch": epoch})
+            return hold
+        except BaseException:
+            self._release(sid, attempt, hold)
+            raise
 
     def _release(self, sid, attempt, hold):
         with self.lock:
@@ -425,8 +434,13 @@ class DjinnWorker:
         budget = payload.get("reply_budget", self.reply_budget)
         if type(budget) is not int or budget < 0:
             raise Refusal("invalid_request", "reply budget must be non-negative")
-        hold = self._hold(sid, epoch, request["attempt"])
+        # Under the per-session lock, any existing manager lease here belongs
+        # to a first open whose cleanup failed before becoming visible.
+        self._discard_unpublished_open(sid)
+        hold = None
+        published = False
         try:
+            hold = self._hold(sid, epoch, request["attempt"])
             with self.store.request_scope(hold):
                 state = self.predictor.init_state(self.videos[video],
                     offload_video_to_cpu=self.offload_video,
@@ -451,11 +465,29 @@ class DjinnWorker:
                                "closed": False}
                     with self.lock:
                         self.sessions[sid] = session
+                        published = True
             self.hooks.event("opened", {"revision": 0, "height": height, "width": width})
             self.hooks.event("commit", {"revision": 0})
             return dict(reply)
         finally:
-            self._release(sid, request["attempt"], hold)
+            if hold is not None:
+                self._release(sid, request["attempt"], hold)
+            if not published:
+                self._discard_unpublished_open(sid)
+
+    def _discard_unpublished_open(self, sid):
+        # The application lock excludes a second open. No request for this
+        # session has been acknowledged, so a retry may reuse the same epoch.
+        with self.manager.lock:
+            lease = self.manager.sessions.get(sid)
+        if lease is None:
+            return
+        self.manager.kill_session(sid, expected_epoch=lease.epoch)
+        with self.manager.lock:
+            if self.manager.sessions.get(sid) is not lease or lease.state != SessionState.CLEANED:
+                raise RuntimeError("unpublished session cleanup did not finish")
+            self.manager._close_coordinators.pop(id(lease), None)
+            del self.manager.sessions[sid]
 
     def _transition_request(self, request, sid, epoch, session):
         base = request["base_revision"]
@@ -570,7 +602,8 @@ class DjinnWorker:
                     result = execute_registered_transition(
                         store=self.store, registry=self.registry, request=trans,
                         publication_guard=lambda: self.manager.request_publication_guard(hold),
-                        restore_recorded_devices=True, copy_observer=record_copy)
+                        restore_recorded_devices=True,
+                        copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
                 finally:
                     _CURRENT.reset(token)
             committed = True
@@ -662,8 +695,11 @@ class DjinnWorker:
                 session["epoch"] = new_epoch
                 revision = self._current_revision(sid, session)
             self.hooks.event("authority_revoked", {"session_id": sid, "attempt": attempt, "op": "revoke",
+                                                 "offer_id": request.get("offer_id"),
                                                  "old_epoch": epoch, "new_epoch": new_epoch,
                                                  "session_epoch": new_epoch, "revision": revision})
             return {"status": "ok", "session_epoch": new_epoch, "revision": revision}
         except Refusal as exc:
+            identity = {key: request.get(key) for key in ("session_id", "attempt", "op", "offer_id")}
+            self.hooks.event("refusal", {**identity, "code": exc.code, "message": str(exc)})
             return {"status": "error", "code": exc.code, "message": str(exc)}

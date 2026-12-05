@@ -28,6 +28,17 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def source_identity():
+    files = [p for p in HERE.glob("*.py") if not p.name.startswith("test_")] + [
+        REPO / path for path in ("djinn/server/server.py", "djinn/server/session_manager.py",
+                                 "djinn/server/registered_transition.py", "djinn/server/persistent_state_store.py")
+    ]
+    return {
+        "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip(),
+        "source_sha256": {str(p.relative_to(REPO)): sha(p) for p in sorted(files)},
+    }
+
+
 def run(command, env, *, check=True):
     print("+ " + shlex.join(str(part) for part in command), flush=True)
     result = subprocess.run(command, cwd=REPO, env=env, check=False)
@@ -57,6 +68,7 @@ def main():
             parser.error(f"refusing to overwrite nonempty directory {out}")
         out.mkdir(parents=True, exist_ok=True)
     assets = args.assets.resolve()
+    source = source_identity()
     env = os.environ.copy()
     env.update({"OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "1",
                 "PYTHONHASHSEED": "0"})
@@ -118,7 +130,9 @@ def main():
     audit_status = run([sys.executable, "-B", str(HERE / "audit_receipts.py"), "--results", str(results),
                         "--oracle", str(oracle), "--out", str(audit), "--repeat", str(args.repeat)],
                        env, check=False)
-    metadata = {"device": args.device, "repeat": args.repeat, "placement_flags": placement,
+    if source["source_sha256"] != source_identity()["source_sha256"]:
+        raise RuntimeError("experiment source changed during qualification")
+    metadata = {**source, "device": args.device, "repeat": args.repeat, "placement_flags": placement,
                 "baseline_byte_identical": baseline_equal, "protocol_sha256": sha(HERE / "protocol.json"),
                 "oracle_sha256": sha(oracle), "comparison_exit_code": compare_status,
                 "audit_exit_code": audit_status, "evidence_directory": str(out)}

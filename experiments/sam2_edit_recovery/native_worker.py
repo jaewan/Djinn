@@ -97,6 +97,7 @@ class Session:
         # Revocation does not acquire execution_lock: a staged request may be
         # paused while a new owner takes authority.
         self.authority_lock = threading.Lock()
+        self.staged_attempt = None
         self.snapshot = Snapshot(state, 0, {}, 0)
         # Besides reply bytes, bound metadata for *all* valid offers, including
         # aborted and budget-refused attempts.  This table is protected by the
@@ -128,7 +129,7 @@ class NativeWorker:
         op = request.get("op")
         sid = request.get("session_id")
         attempt = request.get("attempt", "observe")
-        with self.hooks.scope(sid, attempt, op):
+        with self.hooks.scope(sid, attempt, op, request.get("offer_id")):
             try:
                 return self._handle(request)
             except Exception as exc:
@@ -159,7 +160,7 @@ class NativeWorker:
         if session is None:
             return _error("unknown_session", "session does not exist")
         if op == "revoke":
-            return self._revoke(session, epoch)
+            return self._revoke(session, epoch, request.get("attempt"))
         with session.execution_lock:
             with session.authority_lock:
                 if epoch != session.epoch:
@@ -293,10 +294,12 @@ class NativeWorker:
                 return result
             return _error("invalid_request", "session id already exists")
 
-    def _revoke(self, session, epoch):
+    def _revoke(self, session, epoch, attempt):
         with session.authority_lock:
             if epoch != session.epoch:
                 return _error("stale_owner", "session epoch has been revoked", session_epoch=session.epoch)
+            if not isinstance(attempt, str) or session.staged_attempt != attempt:
+                return _error("invalid_request", "the named attempt is not staged")
             session.epoch += 1
             revision = session.snapshot.revision
             self.hooks.event("authority_revoked", {"session_epoch": session.epoch, "revision": revision})
@@ -393,7 +396,19 @@ class NativeWorker:
                           revision=snapshot.revision, execution_started=False, committed=False)
         self.hooks.event("reservation", {"charge_bytes": charge, "used_bytes": snapshot.used,
                                          "budget_bytes": session.budget})
-        staged = self._stage(state)
+        with session.authority_lock:
+            if request["session_epoch"] != session.epoch:
+                return _error("stale_owner", "session epoch has been revoked", session_epoch=session.epoch)
+            session.staged_attempt = request["attempt"]
+        try:
+            return self._execute_mutation(session, snapshot, request, charge)
+        finally:
+            with session.authority_lock:
+                session.staged_attempt = None
+
+    def _execute_mutation(self, session, snapshot, request, charge):
+        op, payload = request["op"], request["payload"]
+        staged = self._stage(snapshot.state)
         self.hooks.event("execution_start", {"operation": op, "base_revision": snapshot.revision})
         revision = snapshot.revision + 1
         if op == "edit":
@@ -430,6 +445,7 @@ class NativeWorker:
                 return _error("stale_owner", "session epoch has been revoked", revision=snapshot.revision,
                               session_epoch=session.epoch, execution_started=True, committed=False)
             session.snapshot = new
+            session.staged_attempt = None
         self.hooks.event("commit", {"revision": revision, "operation": op, "charge_bytes": charge,
                                     "used_bytes": new.used, "execution_started": True, "committed": True})
         response = json.loads(receipt.response_json)

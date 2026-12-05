@@ -19,7 +19,8 @@ class InjectedFault(RuntimeError):
 
 
 class Hooks:
-    def __init__(self, log_path: str | Path):
+    def __init__(self, log_path: str | Path, *, enabled=True):
+        self.enabled = enabled
         self.log_path = Path(log_path)
         self.lock = threading.RLock()
         self.local = threading.local()
@@ -27,15 +28,17 @@ class Hooks:
         self.sequence = 0
 
     @contextmanager
-    def scope(self, session_id, attempt, op):
+    def scope(self, session_id, attempt, op, offer_id=None):
         previous = getattr(self.local, "identity", None)
-        self.local.identity = {"session_id": session_id, "attempt": attempt, "op": op}
+        self.local.identity = {"session_id": session_id, "attempt": attempt, "op": op, "offer_id": offer_id}
         try:
             yield
         finally:
             self.local.identity = previous
 
     def event(self, name, data=None):
+        if not self.enabled and name != "benchmark_gpu_allocation":
+            return
         identity = getattr(self.local, "identity", None) or {}
         with self.lock:
             self.sequence += 1
@@ -45,6 +48,8 @@ class Hooks:
                 stream.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
 
     def capture(self, frame, object_id, logits, phase):
+        if not self.enabled:
+            return
         source_device = str(logits.device)
         harness_logit_d2h_bytes = (int(logits.numel()) * int(logits.element_size())
                                    if logits.device.type == "cuda" else 0)

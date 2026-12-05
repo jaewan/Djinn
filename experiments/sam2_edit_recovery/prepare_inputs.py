@@ -89,6 +89,7 @@ def prepare(assets: Path, output: Path, cv_python: Path) -> dict:
     got = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
     if got != REVISION:
         raise ValueError(f"SAM 2 revision {got} != {REVISION}")
+    subprocess.run(["git", "-C", str(checkout), "diff", "--quiet", "HEAD", "--", "sam2"], check=True)
     bedroom = assets / "videos/bedroom"
     video = checkout / "sav_dataset/example/sav_000001.mp4"
     manual = checkout / "sav_dataset/example/sav_000001_manual.json"

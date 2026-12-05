@@ -6,6 +6,7 @@ transport, not a claim about Djinn's deployed wire protocol.
 from __future__ import annotations
 
 import argparse
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,22 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(HERE))
 
 from harness_support import Hooks  # noqa: E402
+
+
+def synchronize_offloaded_outputs(predictor, device):
+    """Join SAM's nonblocking D2H before its caller reads the CPU state."""
+    import torch
+
+    def fence(method):
+        @wraps(method)
+        def synchronized(*args, **kwargs):
+            result = method(*args, **kwargs)
+            torch.cuda.current_stream(device).synchronize()
+            return result
+        return synchronized
+
+    predictor._run_single_frame_inference = fence(predictor._run_single_frame_inference)
+    predictor._run_memory_encoder = fence(predictor._run_memory_encoder)
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -56,8 +73,8 @@ class Handler(socketserver.StreamRequestHandler):
                                               "op": request.get("op"),
                                               "offer_id": request.get("offer_id")})
                 gpu_measure = (self.server.device.startswith("cuda") and
-                               request.get("session_id") == "lost-bob" and
-                               request.get("op") in {"open", "edit", "track"})
+                               (self.server.benchmark or (request.get("session_id") == "lost-bob" and
+                                request.get("op") in {"open", "edit", "track"})))
                 if gpu_measure:
                     import torch
                     torch.cuda.synchronize(self.server.device)
@@ -68,7 +85,8 @@ class Handler(socketserver.StreamRequestHandler):
                 finally:
                     if gpu_measure:
                         torch.cuda.synchronize(self.server.device)
-                        hooks.event("bob_gpu_allocation", {
+                        hooks.event("benchmark_gpu_allocation" if self.server.benchmark else "bob_gpu_allocation", {
+                            "offer_id": request["offer_id"], "device": self.server.device,
                             "session_id": request.get("session_id"), "attempt": request.get("attempt"),
                             "op": request.get("op"), "allocated_before_bytes": before,
                             "allocated_after_bytes": torch.cuda.memory_allocated(self.server.device),
@@ -76,6 +94,7 @@ class Handler(socketserver.StreamRequestHandler):
                             "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.server.device)})
                 if request.get("drop_reply") and response.get("status") == "ok":
                     hooks.event("transport_drop_after_commit", {
+                        "offer_id": request["offer_id"],
                         "session_id": request.get("session_id"), "attempt": request.get("attempt"),
                         "op": request.get("op"), "revision": response.get("revision")})
                     return
@@ -90,7 +109,7 @@ class Handler(socketserver.StreamRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arm", required=True, choices=["native", "djinn"])
+    parser.add_argument("--arm", required=True, choices=["native", "djinn", "direct"])
     parser.add_argument("--inputs", required=True, type=Path)
     parser.add_argument("--events", required=True, type=Path)
     parser.add_argument("--ready", required=True, type=Path)
@@ -98,7 +117,10 @@ def main():
     parser.add_argument("--assets", default=ASSETS, type=Path)
     parser.add_argument("--offload-video-to-cpu", action="store_true")
     parser.add_argument("--offload-state-to-cpu", action="store_true")
+    parser.add_argument("--benchmark", action="store_true", help="disable correctness tracing and measure serial GPU offers")
     args = parser.parse_args()
+    if args.arm == "direct" and not args.benchmark:
+        parser.error("direct SAM is a benchmark baseline only")
     if args.device == "cpu":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ.setdefault("DJINN_IMPORT_MODE", "managed")
@@ -117,10 +139,15 @@ def main():
     predictor = build_sam2_video_predictor(
         "configs/sam2.1/sam2.1_hiera_t.yaml",
         str(args.assets / "checkpoints/sam2.1_hiera_tiny.pt"), device=args.device)
-    hooks = Hooks(args.events)
-    hooks.instrument(predictor)
+    if args.device.startswith("cuda") and args.offload_state_to_cpu:
+        synchronize_offloaded_outputs(predictor, args.device)
+    hooks = Hooks(args.events, enabled=not args.benchmark)
+    if not args.benchmark:
+        hooks.instrument(predictor)
     if args.arm == "native":
         from native_worker import NativeWorker as Worker
+    elif args.arm == "direct":
+        from benchmark import DirectWorker as Worker
     else:
         from djinn_worker import DjinnWorker as Worker
     incarnation = str(uuid.uuid4())
@@ -131,7 +158,9 @@ def main():
                     offload_state_to_cpu=args.offload_state_to_cpu)
     with Server(("127.0.0.1", 0), Handler) as server:
         server.hooks, server.worker, server.device = hooks, worker, args.device
-        args.ready.write_text(json.dumps({"port": server.server_address[1],
+        server.benchmark = args.benchmark
+        args.ready.write_text(json.dumps({"port": server.server_address[1], "arm": args.arm,
+                                          "benchmark": args.benchmark,
                                           "worker_incarnation": incarnation,
                                           "pid": os.getpid(), "device": args.device,
                                           "placement": {"offload_video_to_cpu": args.offload_video_to_cpu,
