@@ -6,6 +6,7 @@ mode=${2:-shared}
 case "$mode" in
   shared) grid=(--model-positions) ;;
   baseline) grid=() ;;
+  host) grid=(--omit-model-positions --host-continuations) ;;
   omission) grid=(--omit-model-positions) ;;
   *) exit 2 ;;
 esac

@@ -61,6 +61,8 @@ class Trial:
                    "--inputs", str(self.args.inputs), "--events", str(self.events),
                    "--ready", str(self.ready), "--device", self.args.device,
                    "--assets", str(self.args.assets)]
+        if self.arm == "djinn" and getattr(self.args, "host_continuations", False):
+            command.append("--host-continuations")
         if getattr(self.args, "model_positions", False):
             command.append("--model-positions")
         if self.arm == "djinn" and getattr(self.args, "omit_model_positions", False):
@@ -346,6 +348,7 @@ def main():
     parser.add_argument("--inputs", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--model-positions", action="store_true")
+    parser.add_argument("--host-continuations", action="store_true")
     parser.add_argument("--omit-model-positions", action="store_true",
                         help="enable model-owned grids on both arms and Djinn schema omission")
     parser.add_argument("--assets", type=Path, default=REPO.parent / "Djinn_v4_integrated_data_plane/artifacts/asplos/sam2_assets")

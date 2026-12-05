@@ -11,7 +11,7 @@ from run import (ALICE_CORRECTION, ALICE_INITIAL, BOB_INITIAL, DEFAULT_ASSETS, E
                  Hooks, Trial, build_predictor_generation, build_worker, check_mask, torch)
 
 
-def qualify(out, placement, drop):
+def qualify(out, placement, drop, host_checkpoint=False):
     sys.path.insert(0,str(DEFAULT_ASSETS/"sam2"))
     torch.set_num_threads(2)
     torch.set_num_interop_threads(1)
@@ -25,8 +25,8 @@ def qualify(out, placement, drop):
     out.mkdir(parents=True, exist_ok=False)
     hooks = Hooks(out/"events.jsonl")
     offload = placement=="offloaded"
-    args = SimpleNamespace(arm="native", device="cuda:0", assets=DEFAULT_ASSETS, inputs=base/"inputs",
-                           model_positions=True, omit_model_positions=False, inline_model_positions=False,
+    args = SimpleNamespace(arm="djinn" if host_checkpoint else "native", host_continuations=host_checkpoint, device="cuda:0", assets=DEFAULT_ASSETS, inputs=base/"inputs",
+                           model_positions=True, omit_model_positions=host_checkpoint, inline_model_positions=False,
                            benchmark=False, offload_video_to_cpu=offload, offload_state_to_cpu=offload)
     worker = build_worker(args, hooks, "qual")
     envelope = SimpleNamespace(incarnation="qual")
@@ -48,7 +48,13 @@ def qualify(out, placement, drop):
 
     offer("alice","open","open",0,{"video":"alice"})
     offer("alice","edit","initial",0,ALICE_INITIAL,("edit_1_preview",))
-    moved = worker.park_session("alice",1,1,discard_features=drop)
+    if host_checkpoint:
+        inventory = worker.store.resource_inventory()
+        assert inventory["complete"] and inventory["storages"]
+        assert all(r["device"] == "cpu" for r in inventory["storages"])
+        moved = 0
+    else:
+        moved = worker.park_session("alice",1,1,discard_features=drop)
     first = worker.generation_status()["current"]
     second = worker.reload_predictor(lambda: build_predictor_generation(args,hooks))
     offer("bob","open","open",0,{"video":"bob"})
@@ -61,17 +67,19 @@ def qualify(out, placement, drop):
     offer("bob","close","close",2,{})
     assert not worker.generation_status()["session_generations"]
     (out/"audit.json").write_text(json.dumps(dict(passed=True,cap_mib=1536,placement=placement,
-        discard_features=drop, moved_bytes=moved, checked=checked),indent=2)+"\n")
+        host_continuations=host_checkpoint, discard_features=drop, moved_bytes=moved, checked=checked),indent=2)+"\n")
 
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out",type=Path)
     parser.add_argument("placement",choices=("resident","offloaded"))
-    parser.add_argument("--discard",action="store_true")
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument("--discard",action="store_true")
+    mode.add_argument("--host-continuations",action="store_true")
     args=parser.parse_args()
     with ExitStack() as locks:
         for name in ("host-performance","gpu0"):
             lock=locks.enter_context(open("/tmp/djinn-resource-locks/"+name+".lock","a"))
             fcntl.flock(lock,fcntl.LOCK_EX)
-        qualify(args.out,args.placement,args.discard)
+        qualify(args.out,args.placement,args.discard,args.host_continuations)

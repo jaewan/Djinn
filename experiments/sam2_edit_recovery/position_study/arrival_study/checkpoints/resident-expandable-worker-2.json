@@ -1,0 +1,192 @@
+{
+  "schema_version": 2,
+  "checkpoint": "worker",
+  "source_sha256": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "9e3fa4196cce56da1bf2aa4791e6154c68ba02843704d1647d81e69a708593cd",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "4efa1d56d80aaa5cdf3d1c3197f2911b427e98c226e9a478788708c28176452c",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "733cb4c1172de67e1cfd0dae06040adf585b2caf4990933d4ce420cd342a3b68",
+    "experiments/sam2_edit_recovery/native_worker.py": "1c25774ef13e013a340babe7bf82e365e5dfcee7fbddd995115025d047be04e9",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "052c152f0272095817deaca824e870fcd9c3ad259304d7976a191364af302201",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "4ad665f4772ea2195f509482c2e01eaccd3f9f1e8f58a9eb2b95b0fc2444d062",
+    "experiments/sam2_edit_recovery/serve.py": "835cdbd05c25c97520ae9a22b097b101511bf1d7348d79c36b3cfe6dfae205b4"
+  },
+  "runner_sha256": "d9a97005b98052b41916ed033184870b6fc049c13a382f614c7c89655f7e5e43",
+  "allocator": "expandable",
+  "total_segments": 3,
+  "expandable_segments": 3,
+  "arm": "djinn",
+  "placement": "resident",
+  "policy": "hold",
+  "arrival": "early",
+  "block": 2,
+  "cap_mib": 1000,
+  "gpu": "NVIDIA A40",
+  "torch": "2.8.0",
+  "oracle_sha256": "313f5947ce27b8ea7bc705cb38305d64fd1ea3e3e0f4e5d789bd9669e723d904",
+  "generation_ids": [
+    "f0f4045154f44c848f85438bb2dd86c5",
+    "6cb620f233174375852d62718fb02d69"
+  ],
+  "releases_ms": {
+    "alice": 1000,
+    "bob": 0
+  },
+  "bob_preview_ms": 932.7636808156967,
+  "alice_correction_ms": 294.258251786232,
+  "joint_finish_ms": null,
+  "drain_wait_ms": 0,
+  "cleanup_sessions": [
+    "alice",
+    "bob"
+  ],
+  "offers": [
+    {
+      "user": "bob",
+      "operation": "reload",
+      "due_ms": 0,
+      "start_ms": 0.01741945743560791,
+      "finish_ms": 467.8059369325638,
+      "observer_end_ms": 467.94936805963516,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 719516160,
+      "reserved_bytes": 744488960,
+      "status": "ok",
+      "checkpoint_bytes": 42214316,
+      "checkpoint_devices": [
+        "cuda"
+      ]
+    },
+    {
+      "user": "bob",
+      "operation": "open",
+      "due_ms": 0,
+      "start_ms": 470.350906252861,
+      "finish_ms": 711.8828594684601,
+      "observer_end_ms": 712.4014645814896,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 979563008,
+      "reserved_bytes": 1017118720,
+      "status": "ok",
+      "revision": 0,
+      "verified_masks": 0,
+      "mask_sha256": [],
+      "checkpoint_bytes": 84161961,
+      "checkpoint_devices": [
+        "cuda"
+      ],
+      "retry": false,
+      "session_generation": "6cb620f233174375852d62718fb02d69"
+    },
+    {
+      "user": "bob",
+      "operation": "initial",
+      "due_ms": 711.8828594684601,
+      "start_ms": 713.548943400383,
+      "finish_ms": 932.7636808156967,
+      "observer_end_ms": 932.9925179481506,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 820992512,
+      "reserved_bytes": 1019215872,
+      "status": "ok",
+      "revision": 1,
+      "verified_masks": 1,
+      "mask_sha256": [
+        "1c91eb282d9d2ff94bb92d39d13efbf0b11fcf28d6bc50e5c2ae8aaa5742135b"
+      ],
+      "checkpoint_bytes": 84428630,
+      "checkpoint_devices": [
+        "cuda"
+      ],
+      "retry": false,
+      "session_generation": "6cb620f233174375852d62718fb02d69"
+    },
+    {
+      "user": "bob",
+      "operation": "track",
+      "due_ms": 932.7636808156967,
+      "start_ms": 933.4310442209244,
+      "finish_ms": 1076.6441449522972,
+      "observer_end_ms": 1077.1477296948433,
+      "oom_count": 1,
+      "allocation_retries": 1,
+      "peak_bytes": 917240320,
+      "reserved_bytes": 1021313024,
+      "status": "error",
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 96.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.20 GiB is free. Including non-PyTorch memory, this process has 1.24 GiB memory in use. 1000.00 MiB allowed; Of the allocated memory 873.75 MiB is allocated by PyTorch, and 76.25 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+      "checkpoint_bytes": 84428630,
+      "checkpoint_devices": [
+        "cuda"
+      ],
+      "retry": false,
+      "session_generation": "6cb620f233174375852d62718fb02d69"
+    },
+    {
+      "user": "alice",
+      "operation": "correct",
+      "due_ms": 1000,
+      "start_ms": 1078.1955942511559,
+      "finish_ms": 1294.258251786232,
+      "observer_end_ms": 1294.5311293005943,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 821524480,
+      "reserved_bytes": 998244352,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 1,
+      "mask_sha256": [
+        "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8"
+      ],
+      "checkpoint_bytes": 84428643,
+      "checkpoint_devices": [
+        "cuda"
+      ],
+      "retry": false,
+      "session_generation": "f0f4045154f44c848f85438bb2dd86c5"
+    },
+    {
+      "user": "alice",
+      "operation": "track",
+      "due_ms": 1294.258251786232,
+      "start_ms": 1294.893242418766,
+      "finish_ms": 1418.3518067002296,
+      "observer_end_ms": 1418.7559485435486,
+      "oom_count": 1,
+      "allocation_retries": 1,
+      "peak_bytes": 917685760,
+      "reserved_bytes": 1000341504,
+      "status": "error",
+      "code": "execution_aborted",
+      "message": "CUDA out of memory. Tried to allocate 96.00 MiB. GPU 0 has a total capacity of 44.45 GiB of which 43.22 GiB is free. Including non-PyTorch memory, this process has 1.22 GiB memory in use. 1000.00 MiB allowed; Of the allocated memory 874.17 MiB is allocated by PyTorch, and 55.83 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+      "checkpoint_bytes": 84428643,
+      "checkpoint_devices": [
+        "cuda"
+      ],
+      "retry": false,
+      "session_generation": "f0f4045154f44c848f85438bb2dd86c5"
+    },
+    {
+      "user": "alice",
+      "operation": "close",
+      "status": "missing_predecessor"
+    },
+    {
+      "user": "bob",
+      "operation": "close",
+      "status": "missing_predecessor"
+    }
+  ]
+}

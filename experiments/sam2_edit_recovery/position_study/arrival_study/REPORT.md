@@ -1,6 +1,8 @@
 # Can native PyTorch make the same two-client reload decision?
 
-**Informed native PyTorch matched the early-preview benefit in all four early-arrival parking runs and returned both users’ previews faster than Djinn.** At 1,000 MiB, parking helped when the goal was immediate feedback. Only the drain policy completed both tracks when Bob arrived early. Retain generation-safe snapshot omission in the Djinn SAM adapter. These measurements support closing the claim of a Djinn-specific scheduling advantage on this workload.
+**Informed native PyTorch matched the early-preview benefit in all four early-arrival parking runs and returned both users’ previews faster than Djinn.** At 1,000 MiB, parking helped when the goal was immediate feedback. With the default PyTorch allocator tested here, only the drain policy completed both tracks when Bob arrived early. Retain generation-safe snapshot omission in the Djinn SAM adapter. These measurements support closing the claim of a Djinn-specific scheduling advantage on this workload.
+
+The subsequent review found that expandable allocator segments change joint completion at the same cap and tested a host-backed Djinn checkpoint. [Allocator and checkpoint review](REVIEW.md)
 
 ## What the clients experienced
 

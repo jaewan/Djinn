@@ -190,6 +190,10 @@ def sam_transition(*, tensors, metadata, inputs):
         reply = {"status": "ok", "revision": revision, "frames": frames}
     else:
         raise ValueError("unknown registered transition")
+    if worker.store.device.type == "cpu" and worker.device.type == "cuda":
+        # The registered-transition fence follows the store device. SAM still
+        # executes on CUDA when its committed checkpoint lives in host RAM.
+        torch.cuda.current_stream(worker.device).synchronize()
     next_tensors, next_metadata = _pack(state, generation.positions)
     response = canonical(reply)
     worker.hooks.event("copy", {"stage": "receipt_json", "bytes": len(response),
@@ -287,7 +291,7 @@ class _MeasuredStore(PersistentStateStore):
 
 class DjinnWorker:
     def __init__(self, predictor, videos, *, incarnation, reply_budget, hooks,
-                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None):
+                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None, host_continuations=False):
         self.generations = PredictorGenerations(predictor, positions, device)
         self.videos = dict(videos)
         self.incarnation, self.reply_budget = incarnation, int(reply_budget)
@@ -296,7 +300,7 @@ class DjinnWorker:
         self.offload_state = offload_state_to_cpu
         self.manager = SessionManager(vmu=None, heartbeat_timeout_secs=None,
                                       monitor_interval_secs=3600)
-        self.store = _MeasuredStore(device=self.device, hooks=hooks, generations=self.generations,
+        self.store = _MeasuredStore(device="cpu" if host_continuations else self.device, hooks=hooks, generations=self.generations,
                                     session_lock=self._lock_for, session_manager=self.manager,
                                     max_receipt_bytes=256 * 1024 * 1024)
         self.registry = TransitionRegistry()

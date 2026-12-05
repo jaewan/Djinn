@@ -33,7 +33,7 @@ STEPS = {
 ARRIVALS = {"early": {"alice":1000, "bob":0}, "late":{"alice":1000, "bob":1500}}
 
 
-def run_cell(arm, placement, policy, arrival, block, allocator):
+def run_cell(arm, placement, policy, arrival, block, allocator, *, checkpoint=None):
     if not __debug__:
         raise RuntimeError("benchmark verification requires Python assertions")
     source = source_identity()
@@ -53,6 +53,7 @@ def run_cell(arm, placement, policy, arrival, block, allocator):
     offload = placement == "offloaded"
     options = SimpleNamespace(arm=arm, device=device, assets=DEFAULT_ASSETS, inputs=qual/"inputs",
         model_positions=True, omit_model_positions=arm=="djinn", inline_model_positions=False,
+        host_continuations=checkpoint=="cpu",
         offload_video_to_cpu=offload, offload_state_to_cpu=offload, benchmark=True)
     hooks = Hooks("/dev/null", enabled=False)
     worker = build_worker(options, hooks, "arrival")
@@ -104,6 +105,13 @@ def run_cell(arm, placement, policy, arrival, block, allocator):
                    allocation_retries=end_stats["num_alloc_retries"]-stats["num_alloc_retries"],
                    peak_bytes=torch.cuda.max_memory_allocated(), reserved_bytes=torch.cuda.max_memory_reserved(),
                    **response)
+        if checkpoint is not None:
+            inventory = worker.store.resource_inventory()
+            assert inventory["complete"]
+            devices = {x["device"].split(":")[0] for x in inventory["storages"]}
+            assert devices <= ({"cpu"} if checkpoint=="cpu" else {"cuda"})
+            row["checkpoint_bytes"] = sum(x["physical_bytes"] for x in inventory["storages"])
+            row["checkpoint_devices"] = sorted(devices)
         rows.append(row)
         if row["status"] != "ok" and "out of memory" not in str(row.get("message","")).lower():
             raise RuntimeError(f"unexpected non-capacity failure: {row}")
@@ -208,7 +216,7 @@ def run_cell(arm, placement, policy, arrival, block, allocator):
     segments = torch.cuda.memory_snapshot()
     expandable = sum(segment["is_expandable"] for segment in segments)
     assert segments and bool(expandable) == (allocator == "expandable")
-    return dict(schema_version=2, source_sha256=source["source_sha256"], runner_sha256=runner_digest,
+    return dict(schema_version=2, checkpoint=checkpoint, source_sha256=source["source_sha256"], runner_sha256=runner_digest,
                 allocator=allocator, total_segments=len(segments), expandable_segments=expandable,
                 arm=arm, placement=placement, policy=policy, arrival=arrival, block=block, cap_mib=1000,
                 gpu=torch.cuda.get_device_name(0), torch=str(torch.__version__), oracle_sha256=sha256(oracle_bytes).hexdigest(),

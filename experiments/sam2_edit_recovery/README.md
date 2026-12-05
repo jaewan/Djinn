@@ -1,5 +1,7 @@
 # SAM 2 edit recovery on a shared worker
 
+The [allocator and checkpoint review](position_study/arrival_study/REVIEW.md) tests the two-client reload decision at 1,000 MiB with both PyTorch allocator configurations and an opt-in host-backed Djinn checkpoint.
+
 The [matched native and Djinn reload comparison](position_study/arrival_study/REPORT.md) measures when Alice and Bob receive correct masks under a shared A40 memory limit.
 
 The [A40 snapshot and predictor reload study](position_study/SCHEMA_AND_RELOAD.md) compares schema omission, scoped grid references and native recovery, including what happens to two live clients at a model change.

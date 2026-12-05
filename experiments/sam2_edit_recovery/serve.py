@@ -139,6 +139,10 @@ def build_worker(args, hooks, incarnation):
     else:
         from djinn_worker import DjinnWorker as Worker
     options = {"positions": positions} if args.arm in ("native", "djinn") and not args.inline_model_positions else {}
+    if getattr(args, "host_continuations", False):
+        if args.arm != "djinn":
+            raise ValueError("host continuations require the Djinn worker")
+        options["host_continuations"] = True
     return Worker(predictor, {u: str(args.inputs / u) for u in ("alice", "bob")},
                     incarnation=incarnation, reply_budget=32 * 1024 * 1024,
                     hooks=hooks, device=args.device,
@@ -157,6 +161,8 @@ def main():
     parser.add_argument("--offload-video-to-cpu", action="store_true")
     parser.add_argument("--offload-state-to-cpu", action="store_true")
     parser.add_argument("--model-positions", action="store_true")
+    parser.add_argument("--host-continuations", action="store_true",
+                        help="store Djinn's committed manifest and payload in CPU memory")
     parser.add_argument("--inline-model-positions", action="store_true",
                         help="share position grids during inference but serialize them in Djinn continuations")
     parser.add_argument("--omit-model-positions", action="store_true",
@@ -164,6 +170,8 @@ def main():
     parser.add_argument("--allocator-mib", type=int)
     parser.add_argument("--benchmark", action="store_true", help="disable correctness tracing and measure serial GPU offers")
     args = parser.parse_args()
+    if args.host_continuations and args.arm != "djinn":
+        parser.error("--host-continuations requires --arm djinn")
     if args.omit_model_positions:
         if args.arm != "djinn" or args.inline_model_positions:
             parser.error("omission requires the Djinn worker and excludes the inline control")
@@ -208,6 +216,7 @@ def main():
                                           "benchmark": args.benchmark, "model_positions": args.model_positions,
                                           "inline_model_positions": args.inline_model_positions,
                                           "omit_model_positions": args.omit_model_positions, "startup_gpu": startup_gpu,
+                                          "host_continuations": args.host_continuations,
                                           "allocator_mib": args.allocator_mib,
                                           "worker_incarnation": incarnation,
                                           "pid": os.getpid(), "device": args.device,

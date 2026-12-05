@@ -1,0 +1,44 @@
+{
+  "passed": true,
+  "cap_mib": 1536,
+  "placement": "offloaded",
+  "discard_features": false,
+  "moved_bytes": 29361168,
+  "checked": [
+    [
+      "alice",
+      "edit_1_preview",
+      "0ab1758c0024915c5d5d7d244a9d4c04e5bd7bfefef1e1866f60988304daaa01"
+    ],
+    [
+      "bob",
+      "edit_1_preview",
+      "af25e1186777f64199a79f0bbcae620e44e5d7679121b340a933ad6ce57f4ed4"
+    ],
+    [
+      "bob",
+      "tracked_frame_0",
+      "af25e1186777f64199a79f0bbcae620e44e5d7679121b340a933ad6ce57f4ed4"
+    ],
+    [
+      "bob",
+      "tracked_frame_1",
+      "77513ef9f2915d0f3000461398a3392082d703f135db9a2a911ffd5a6462d9c5"
+    ],
+    [
+      "alice",
+      "edit_2_preview",
+      "b92194dbcc6ab328168e930cffbcc68f665e8aa11c59953529311b2812fd05a6"
+    ],
+    [
+      "alice",
+      "tracked_frame_0",
+      "b92194dbcc6ab328168e930cffbcc68f665e8aa11c59953529311b2812fd05a6"
+    ],
+    [
+      "alice",
+      "tracked_frame_1",
+      "b0b04494a71fb4aa84e8918b13cff95848603ee52fc5b7cfb2ff48e173727ac0"
+    ]
+  ]
+}
