@@ -2,8 +2,11 @@
 
 import argparse
 from collections import Counter
+from hashlib import sha256
 import json
 from pathlib import Path
+from random import Random
+from statistics import mean, median
 
 
 def read(path):
@@ -19,10 +22,10 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check_actions(actions):
+def check_actions(actions, initial_allocated=None):
     outstanding = None
     publications = set()
-    last_allocated = None
+    last_allocated = initial_allocated
     for event in actions:
         kind = event["event"]
         if kind == "dispatch":
@@ -109,14 +112,115 @@ def check_handoff(path, sam_references, llama_oracle):
             "released_bytes": receipt.get("physical_release_bytes", 0)}
 
 
+ARMS = ("djinn-local", "native-joint", "djinn-joint", "native-local")
+OFFERS = ("edit", "track", "decode")
+
+
+def grade_trial(trial, pattern, config, sam, llama, cap):
+    require(set(trial["offers"]) == set(OFFERS), "missing or extra offered work")
+    require(trial["peak_reserved"] <= int(cap * (1 << 30)), "allocator exceeded cap")
+    publications = check_actions(trial["actions"], trial["initial_memory"]["allocated"])
+    commits = Counter(row["attempt"] for row in trial["commits"] if row["attempt"] in {"track", "edit"})
+    require(all(count == 1 for count in commits.values()), "duplicate native or Djinn SAM commit")
+    refs = {"edit": [sam["edit_2_preview"]],
+            "track": [sam["tracked_frame_0"], sam["tracked_frame_1"]]}
+    correct, ontime, latencies = {}, {}, {}
+    for name in OFFERS:
+        reply = trial["offers"][name]
+        is_decode = name == "decode"
+        offer_ns = pattern["llama_ns"] if is_decode else pattern["sam_ns"]
+        require(reply["offer"] == name and reply["offered_ns"] == offer_ns, "offer did not follow the frozen trace")
+        correct[name] = ontime[name] = False
+        if reply["status"] != "ok":
+            require(reply["status"] in {"error", "timeout", "missing"}, "unknown reply status")
+            continue
+        require(offer_ns <= reply["dispatched_ns"] <= reply["sent_ns"] <= reply["received_ns"],
+                "reply timing violates the offer or completion order")
+        proof = [row for row in trial["actions"] if row["event"] == "publication"
+                 and row["authority"]["attempt"] == name]
+        require(len(proof) == 1 and proof[0]["version"] == reply["revision"], "delivered result lacks one exact commit")
+        require(any(key[-1] == name for key in publications), "missing guarded publication")
+        if is_decode:
+            correct[name] = (reply["logits"] == [llama] and reply["seq_length"] == 513 and reply["revision"] == 2)
+        else:
+            require(commits[name] == 1, "missing SAM application commit")
+            correct[name] = (reply["logits"] == [ref["logit_sha256"] for ref in refs[name]]
+                             and reply["masks"] == [ref["mask_sha256"] for ref in refs[name]]
+                             and reply["revision"] == (2 if name == "edit" else 3))
+        elapsed = reply["received_ns"] - offer_ns
+        latencies[name] = elapsed / 1e6
+        ontime[name] = correct[name] and elapsed <= config["deadlines_ns"][name]
+    return dict(joint=all(ontime.values()), ontime=ontime, correct=correct, latency_ms=latencies,
+                missed_optimum=max(0, trial["model_optimum"] - sum(ontime.values())),
+                peak_allocated=trial["peak_allocated"], peak_reserved=trial["peak_reserved"],
+                moves_ns=sum(move["stop_ns"] - move["start_ns"] for move in trial["moves"]),
+                flush_ns=sum(event["memory"]["flush_ns"] for event in trial["actions"] if event["event"] == "settled"),
+                staged_bytes=trial["staging_bytes"], staging_cpu_ns=trial["staging_cpu_ns"])
+
+
+def paired_interval(differences):
+    random = Random(0)
+    estimates = sorted(mean(random.choices(differences, k=len(differences))) for _ in range(10_000))
+    return [estimates[250], estimates[9749]]
+
+
+def grade_campaign(paths, manifest_path, sam_references, llama_oracle):
+    raw = manifest_path.read_bytes()
+    config = json.loads(raw)
+    expected = sha256(raw).hexdigest()
+    campaigns = {cap: {} for cap in config["caps"]}
+    for path in paths:
+        report = read(path)
+        cap, block = report["cap"], report["block"]
+        require(cap in campaigns and block not in campaigns[cap], "unexpected or duplicate block")
+        require(report["manifest_sha256"] == expected, "block used a different frozen manifest")
+        keys = [(row["arm"], row["pattern"]) for row in report["results"]]
+        order = [ARMS[(block + position) % len(ARMS)] for position in (0, 1, 3, 2)]
+        require(report["order"] == order and keys == [(arm, p) for arm in order for p in config["patterns"]],
+                "blocks did not preserve all offers and counterbalanced arm order")
+        campaigns[cap][block] = {
+            (trial["arm"], trial["pattern"]): grade_trial(
+                trial, config["patterns"][trial["pattern"]], config, sam_references["old"]["alice"],
+                llama_oracle["oracle_sha256"], cap) for trial in report["results"]}
+    summary = {}
+    for cap, blocks in campaigns.items():
+        require(set(blocks) == set(range(config["blocks_per_cap"])), "missing matched process blocks")
+        report = summary[str(cap)] = {}
+        for arm in ARMS:
+            scored = [trial for block in blocks.values() for (mode, _), trial in block.items() if arm == mode]
+            report[arm] = dict(joint=sum(item["joint"] for item in scored), trials=len(scored),
+                               exact={name: sum(item["correct"][name] for item in scored) for name in OFFERS},
+                               ontime={name: sum(item["ontime"][name] for item in scored) for name in OFFERS},
+                               median_latency_ms={name: median([item["latency_ms"][name] for item in scored
+                                                   if name in item["latency_ms"]]) if any(
+                                                       name in item["latency_ms"] for item in scored) else None for name in OFFERS},
+                               peak_allocated=max(item["peak_allocated"] for item in scored),
+                               peak_reserved=max(item["peak_reserved"] for item in scored),
+                               median_moves_ms=median(item["moves_ns"] for item in scored) / 1e6,
+                               median_flush_ms=median(item["flush_ns"] for item in scored) / 1e6,
+                               median_staging_bytes=median(item["staged_bytes"] for item in scored),
+                               median_staging_cpu_ms=median(item["staging_cpu_ns"] for item in scored) / 1e6,
+                               missed_modeled_offers=sum(item["missed_optimum"] for item in scored))
+        for reference in ("djinn-local", "native-joint"):
+            difference = [mean(block["djinn-joint", p]["joint"] - block[reference, p]["joint"]
+                               for p in config["patterns"]) for block in blocks.values()]
+            interval = paired_interval(difference)
+            report[f"joint_vs_{reference}"] = dict(delta=mean(difference), ci95=interval,
+                                                    gain=mean(difference) >= 0.1 and interval[0] > 0)
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sam-oracle", required=True, type=Path)
     parser.add_argument("--llama-oracle", required=True, type=Path)
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("receipts", type=Path, nargs="+")
     args = parser.parse_args()
     sam_oracle, llama_oracle = read(args.sam_oracle), read(args.llama_oracle)
-    print(json.dumps([check_handoff(path, sam_oracle, llama_oracle) for path in args.receipts], indent=2))
+    report = (grade_campaign(args.receipts, args.manifest, sam_oracle, llama_oracle) if args.manifest else
+              [check_handoff(path, sam_oracle, llama_oracle) for path in args.receipts])
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

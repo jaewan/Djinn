@@ -1,0 +1,356 @@
+"""Calibrate deadlines and execute fresh, counterbalanced mixed process blocks."""
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+from dataclasses import replace
+import gc
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import resource
+from time import monotonic_ns
+from uuid import uuid4
+
+import torch
+from transformers import AutoModelForCausalLM
+
+from djinn.backend.runtime.host_memory import HostMemoryBudget, get_host_memory_budget
+from djinn.server.gpu_reservation import GpuReservationRejected, get_gpu_reservation_controller
+from djinn.server.host_swap_pool_v2 import get_swap_pool
+from experiments.llama_phase_placement.qualify import GIB, MIB, SNAPSHOT
+from experiments.sam_llama_placement.device_owner import Authority, DeviceOwner
+from experiments.sam_llama_placement.llama_adapter import LlamaAdapter
+from experiments.sam_llama_placement.native_adapter import NativeLlamaAdapter, NativeSamAdapter
+from experiments.sam_llama_placement.policy import Cut, Offer, choose, optimum
+from experiments.sam_llama_placement.qualify import (
+    ALICE_CORRECTION, ALICE_INITIAL, SAM_RESTORE_HOST, SAM_WORKSPACE,
+    Hooks, SamAdapter, check_sam_reply, configure, memory,
+)
+
+ARMS = ("djinn-local", "native-joint", "djinn-joint", "native-local")
+ORDERS = tuple(tuple(ARMS[(offset + position) % len(ARMS)] for position in (0, 1, 3, 2))
+               for offset in range(len(ARMS)))
+OFFERS = ("edit", "track", "decode")
+
+
+class Capture(Hooks):
+    def __init__(self):
+        super().__init__("/dev/null")
+        self.logits = []
+        self.commits = []
+        self.staging_bytes = 0
+        self.staging_cpu_ns = 0
+
+    def staging_time(self, elapsed):
+        self.staging_cpu_ns += elapsed
+
+    def event(self, name, data=None):
+        if name == "logits":
+            self.logits.append(data["logit_sha256"])
+        elif name == "commit":
+            self.commits.append(dict(self.local.identity, revision=data["revision"]))
+        elif name == "copy":
+            self.staging_bytes += data.get("bytes", data.get("serialized_bytes", 0))
+
+
+def settle():
+    started = monotonic_ns()
+    before = memory()
+    torch.cuda.empty_cache()
+    return dict(**memory(), pre_flush=before, flush_ns=monotonic_ns() - started)
+
+
+class Block:
+    def __init__(self, args):
+        self.args = args
+        self.cap = int(args.cap * GIB)
+        self.host = get_host_memory_budget()
+        self.pin = HostMemoryBudget(2 * GIB)
+        self.pool = get_swap_pool()
+        self.model = AutoModelForCausalLM.from_pretrained(
+            SNAPSHOT, torch_dtype=torch.float16, attn_implementation="sdpa", local_files_only=True).cuda().eval()
+        self.sam_ref = json.loads(args.sam_oracle.read_text())["old"]["alice"]
+        self.llama_ref = json.loads(args.llama_oracle.read_text())["oracle_sha256"]
+
+    @asynccontextmanager
+    async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB):
+        trace = []
+        hooks = Capture()
+        controller = get_gpu_reservation_controller()
+        owner = DeviceOwner(controller, self.host, lambda event, **row: trace.append(
+            dict(event=event, ns=monotonic_ns(), **row)), memory=settle)
+        pin_pool = self.pin.reserve("kv-pool", "kv_pinned_capacity", GIB)
+        trial = Trial(arm, self, owner, hooks, trace)
+        try:
+            if llama:
+                if arm == "djinn":
+                    trial.llama = LlamaAdapter(self.model, owner, trial.incarnation, workspace=workspace)
+                else:
+                    trial.llama = NativeLlamaAdapter(self.model, owner, workspace=workspace, incarnation=trial.incarnation)
+                await trial.llama.seed()
+            if sam:
+                adapter = SamAdapter if arm == "djinn" else NativeSamAdapter
+                with self.host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
+                    trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks, incarnation=trial.incarnation)
+                trial.sid = trial.sam.issue_session_id()
+                assert (await trial.sam.call(trial.sid, "open", "open", 0, {"video": "alice"}))["status"] == "ok"
+                check_sam_reply(await trial.sam.call(trial.sid, "initial", "edit", 0, ALICE_INITIAL),
+                                [self.sam_ref["edit_1_preview"]])
+                trial.revision = 1
+            settle()
+            yield trial
+        finally:
+            await trial.close()
+            pin_pool.release()
+            gc.collect()
+            settle()
+            assert self.host.snapshot()["reserved_bytes"] == 0, self.host.snapshot()
+            assert self.pin.snapshot()["reserved_bytes"] == 0 and not self.pool.swapped_sessions
+
+
+class Trial:
+    def __init__(self, arm, block, owner, hooks, trace):
+        self.arm, self.block, self.owner, self.hooks, self.trace = arm, block, owner, hooks, trace
+        self.sam = self.llama = None
+        self.revision = 0
+        self.client_tasks = {}
+        self.physical_release = 0
+        self.incarnation = uuid4().hex
+
+    def cut(self, start, committed):
+        margin = self.owner.controller.safety_margin_bytes
+        state = self.sam.placement()
+        resident = state.startswith("gpu:")
+        restore = self.sam.restore_demand()
+        # The frozen measured SAM predictor recovery is a lower bound on both
+        # arms. Native additionally parks its own exact snapshot.
+        reclaimable = self.block.args.release_bytes if resident else 0
+        grants = self.owner.controller.guaranteed("llama")
+        return Cut(monotonic_ns() - start, max(0, memory()["driver_free"] - margin),
+                   resident, reclaimable, restore, self.prediction["release"], self.prediction["restore"],
+                   frozenset(committed), sum(grants[:2]) if grants is not None else 0,
+                   release_authorized=resident, restore_authorized=state in {"host", "partial-snapshot"})
+
+    async def move(self, name):
+        result = await self.sam.move(self.sid, self.revision, name)
+        return result.released_bytes
+
+    async def submit(self, name, start, offered_ns):
+        begin = monotonic_ns() - start
+        first_logit = len(self.hooks.logits)
+        try:
+            if name == "decode":
+                reply = (await self.llama.decode(Authority(self.incarnation, "llama", 1, 1, "decode"))).reply
+            else:
+                payload = ALICE_CORRECTION if name == "edit" else {"start_frame": 0}
+                reply = await self.sam.call(self.sid, name, name, self.revision, payload)
+                if reply["status"] == "ok":
+                    self.revision = reply["revision"]
+        except GpuReservationRejected as error:
+            reply = error.response()
+        logits = self.hooks.logits[first_logit:]
+        sent = monotonic_ns() - start
+        self.client_tasks[name] = asyncio.create_task(asyncio.to_thread(
+            self.verify, name, reply, logits, start, offered_ns, begin, sent))
+        return reply["status"] == "ok"
+
+    def verify(self, name, reply, logits, start, offered, begun, sent):
+        import base64
+
+        receipt = dict(offer=name, offered_ns=offered, dispatched_ns=begun, sent_ns=sent,
+                       revision=reply.get("revision"), status=reply["status"])
+        if reply["status"] == "ok":
+            if name == "decode":
+                receipt.update(logits=[reply["logit_sha256"]], seq_length=reply["seq_length"])
+            else:
+                receipt.update(logits=logits, masks=[
+                    sha256(base64.b64decode(mask["mask_b64"], validate=True)).hexdigest()
+                    for mask in reply.get("frames", [reply])])
+        else:
+            receipt["code"] = reply.get("code")
+        receipt["received_ns"] = monotonic_ns() - start
+        return receipt
+
+    async def receipts(self):
+        return {key: await task for key, task in self.client_tasks.items()}
+
+    async def close(self):
+        if self.sam is not None:
+            if self.revision and self.sid:
+                assert (await self.sam.call(self.sid, "close", "close", self.revision, {}))["status"] == "ok"
+            if self.arm == "djinn":
+                self.sam.worker.manager.close()
+                self.sam.worker.server._experimental_registered_dispatch = None
+            self.sam = None
+        if self.llama is not None:
+            await self.llama.close()
+            self.llama = None
+
+    async def timing(self, pattern, config):
+        self.prediction = config["predictions"][self.arm]
+        deadlines = config["deadlines_ns"]
+        offers = tuple(Offer(name, pattern["sam_ns"] if name != "decode" else pattern["llama_ns"],
+                            (pattern["sam_ns"] if name != "decode" else pattern["llama_ns"]) + deadlines[name],
+                            self.prediction[name],
+                            SAM_WORKSPACE if name != "decode" else self.llama.workspace + self.llama.next_bytes,
+                            0 if name != "decode" else 128 * 1024,
+                            frozenset({"edit"}) if name == "track" else frozenset()) for name in OFFERS)
+        offers_by_name = {offer.name: offer for offer in offers}
+        scheduled, committed = set(), set()
+        moves = []
+        notice_used = pattern["notice_ns"] is None
+        torch.cuda.reset_peak_memory_stats()
+        first_trace = len(self.trace)
+        initial_memory = memory()
+        first_copy_bytes = self.hooks.staging_bytes
+        first_staging_cpu = self.hooks.staging_cpu_ns
+        start = monotonic_ns()
+        initial_cut = self.cut(start, committed)
+        oracle = optimum(replace(initial_cut, now_ns=0), offers, notice_ns=pattern["notice_ns"])
+
+        while len(scheduled) < len(offers):
+            cut = self.cut(start, committed)
+            remaining = [offer for offer in offers if offer.name not in scheduled]
+            notice = not notice_used and pattern["notice_ns"] <= cut.now_ns
+            upcoming = offers_by_name["decode"] if self.joint and "decode" not in scheduled else None
+            plan = choose(cut, remaining, joint=self.joint, notice=notice, upcoming_decode=upcoming)
+            ready = [offer for offer in remaining if offer.ready_ns <= cut.now_ns and offer.requires <= committed]
+            if notice:
+                notice_used = True
+                if (not self.joint and not ready and upcoming is None and cut.resident
+                        and cut.reclaimable and cut.free < self.llama.workspace + self.llama.next_bytes):
+                    plan = replace(plan, steps=("release",))
+            if plan.steps:
+                action = plan.steps[0]
+                if action in ("release", "restore"):
+                    if len(moves) >= 2 * len(offers):
+                        raise RuntimeError("placement decisions failed to make progress")
+                    begun = monotonic_ns() - start
+                    try:
+                        self.physical_release += await self.move(action)
+                    except GpuReservationRejected:
+                        break
+                    moves.append(dict(action=action, start_ns=begun, stop_ns=monotonic_ns() - start))
+                    continue
+                offer = offers_by_name[action]
+            elif ready:
+                # Deliver a typed refusal for an offered action that cannot fit.
+                offer = min(ready, key=lambda item: (item.deadline_ns, item.ready_ns, item.name))
+                if offer.name != "decode" and not cut.resident:
+                    break
+            else:
+                future = [offer.ready_ns for offer in remaining if offer.ready_ns > cut.now_ns]
+                if not notice_used:
+                    future.append(pattern["notice_ns"])
+                if not future:
+                    break
+                await asyncio.sleep(max(0, min(future) - (monotonic_ns() - start)) / 1e9)
+                continue
+            scheduled.add(offer.name)
+            if await self.submit(offer.name, start, offer.ready_ns):
+                committed.add(offer.name)
+
+        received = await self.receipts()
+        for offer in offers:
+            received.setdefault(offer.name, {"offer": offer.name, "offered_ns": offer.ready_ns, "status": "missing"})
+        return dict(offers=received, moves=moves, actions=self.trace[first_trace:], initial_memory=initial_memory,
+                    model_optimum=oracle.on_time, model_optimum_order=oracle.steps,
+                    offer_duration_predictions=self.prediction,
+                    staging_bytes=self.hooks.staging_bytes - first_copy_bytes, commits=self.hooks.commits.copy(),
+                    staging_cpu_ns=self.hooks.staging_cpu_ns - first_staging_cpu,
+                    peak_allocated=torch.cuda.max_memory_allocated(), peak_reserved=torch.cuda.max_memory_reserved(),
+                    peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+
+
+async def calibrate(block, repetitions):
+    samples = {}
+    workspace = []
+    for arm in ("djinn", "native"):
+        measured = {key: [] for key in (*OFFERS, "edit_compute", "track_compute", "release", "restore")}
+        for _ in range(repetitions):
+            async with block.trial(arm, llama=False) as trial:
+                for move in ("release", "restore"):
+                    before = monotonic_ns()
+                    await trial.move(move)
+                    measured[move].append(monotonic_ns() - before)
+                started = monotonic_ns()
+                assert await trial.submit("edit", started, 0)
+                assert await trial.submit("track", started, 0)
+                replies = await trial.receipts()
+                for name in ("edit", "track"):
+                    measured[name].append(replies[name]["received_ns"])
+                    measured[name + "_compute"].append(replies[name]["sent_ns"] - replies[name]["dispatched_ns"])
+                assert replies["edit"]["logits"] == [block.sam_ref["edit_2_preview"]["logit_sha256"]]
+                assert replies["track"]["logits"] == [block.sam_ref[f"tracked_frame_{i}"]["logit_sha256"] for i in range(2)]
+            async with block.trial(arm, sam=False) as trial:
+                torch.cuda.reset_peak_memory_stats()
+                allocated = torch.cuda.memory_allocated()
+                expected_growth = trial.llama.next_bytes
+                assert await trial.submit("decode", monotonic_ns(), 0)
+                reply = (await trial.receipts())["decode"]
+                assert reply["logits"] == [block.llama_ref]
+                measured["decode"].append(reply["received_ns"])
+                workspace.append(max(0, torch.cuda.max_memory_allocated() - allocated - expected_growth))
+        samples[arm] = measured
+    return dict(samples=samples, native_workspace=(math.ceil(max(workspace) / MIB) + 2) * MIB)
+
+
+async def run(args):
+    configure(int(args.cap * GIB))
+    block = Block(args)
+    if args.calibrate:
+        return await calibrate(block, args.calibrate)
+    raw = args.manifest.read_bytes()
+    config = json.loads(raw)
+    if (sha256(args.sam_oracle.read_bytes()).hexdigest() != config["baseline"]["sam_oracle_sha256"]
+            or block.llama_ref != config["baseline"]["llama_oracle_sha256"]
+            or json.loads((args.inputs / "input_manifest.json").read_text()) != config["baseline"]["sam_assets"]):
+        raise ValueError("comparison inputs differ from the frozen manifest")
+    args.release_bytes = config["release_bytes"]
+    if args.resident:
+        async with block.trial("native", workspace=config["native_workspace"]) as trial:
+            assert await trial.submit("decode", monotonic_ns(), 0)
+            return dict(offers=await trial.receipts(), actions=trial.trace, workspace=config["native_workspace"])
+    if args.cap not in config["caps"]:
+        raise ValueError("mixed timing cap was not frozen")
+    results = []
+    order = ORDERS[args.block % len(ORDERS)]
+    for mode in order:
+        arm, rule = mode.split("-")
+        for name, pattern in config["patterns"].items():
+            async with block.trial(arm) as trial:
+                trial.joint = rule == "joint"
+                result = await trial.timing(pattern, config)
+            results.append(dict(arm=mode, pattern=name, **result))
+            with args.output.with_suffix(".partial.jsonl").open("a") as raw_file:
+                raw_file.write(json.dumps(results[-1]) + "\n")
+    return dict(block=args.block, cap=args.cap, order=order, results=results,
+                manifest_sha256=sha256(raw).hexdigest())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cap", type=float, required=True)
+    parser.add_argument("--inputs", type=Path, required=True)
+    parser.add_argument("--sam-oracle", type=Path, required=True)
+    parser.add_argument("--llama-oracle", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--calibrate", type=int, default=0)
+    parser.add_argument("--block", type=int, default=0)
+    parser.add_argument("--resident", action="store_true")
+    parser.add_argument("--release-bytes", type=int, default=300836352)
+    args = parser.parse_args()
+    if not args.calibrate and args.manifest is None:
+        parser.error("--manifest is required for timed blocks and the resident control")
+    if args.output.exists() or args.output.with_suffix(".partial.jsonl").exists():
+        parser.error("use a new evidence file")
+    with args.output.open("x") as handle:
+        json.dump(asyncio.run(run(args)), handle, indent=2)
+        handle.write("\n")
+
+
+if __name__ == "__main__":
+    main()

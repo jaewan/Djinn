@@ -73,7 +73,7 @@ def memory():
 
 
 class SamAdapter:
-    def __init__(self, owner, host, pinned, inputs, hooks):
+    def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION):
         self.owner = owner
         self.hooks = hooks
         predictor, positions = load_sam(CHECKPOINT)
@@ -84,7 +84,7 @@ class SamAdapter:
 
         self.worker = DjinnWorker(
             predictor, {name: str(inputs / name) for name in ("alice", "bob")},
-            incarnation=INCARNATION, reply_budget=32 * MIB, hooks=hooks, device="cuda:0",
+            incarnation=incarnation, reply_budget=32 * MIB, hooks=hooks, device="cuda:0",
             offload_video_to_cpu=False, offload_state_to_cpu=False, positions=positions,
             host_continuations=True, host_budget=host, session_limit=64, caller_owned_dispatch=True,
             generation_factory=generation,
@@ -106,6 +106,9 @@ class SamAdapter:
     def restore_demand(self):
         return SAM_RESTORE_GPU
 
+    def placement(self):
+        return self.slot.placement()
+
     async def _validate_session(self, sid, revision, scope):
         with self.worker.lock:
             session = self.worker.sessions.get(sid)
@@ -115,15 +118,15 @@ class SamAdapter:
             self.slot.get(sid, scope, activate=False)
 
     async def call(self, sid, attempt, op, revision, payload, *, replay=False):
-        identity = Authority(INCARNATION, sid, 1, revision, attempt)
+        identity = Authority(self.worker.incarnation, sid, 1, revision, attempt)
         envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=1, base_revision=revision,
-                        worker_incarnation=INCARNATION, payload=payload, offer_id=attempt,
+                        worker_incarnation=self.worker.incarnation, payload=payload, offer_id=attempt,
                         payload_digest=sha256(canonical(payload)).hexdigest())
 
         async def validate():
             if op in ("edit", "track") and not replay:
                 await self._validate_session(sid, revision, self.scope(sid))
-                if not self.slot.placement().startswith("gpu:"):
+                if not self.placement().startswith("gpu:"):
                     raise RuntimeError("SAM inference requires a resident predictor")
             elif op == "open" and not self._is_issued(sid):
                 raise RuntimeError("SAM open requires an issued identity")
@@ -132,13 +135,13 @@ class SamAdapter:
             reply = await self._dispatch(envelope)
             return ActionResult(reply, reply["revision"] if reply["status"] == "ok" and not replay else None)
 
-        action = Action(f"sam_{op}", identity, validate, execute, self.slot.placement,
+        action = Action(f"sam_{op}", identity, validate, execute, self.placement,
                         workspace=0 if replay or op == "close" else SAM_WORKSPACE)
         return (await self.owner.run(action)).reply
 
     async def move(self, sid, revision, op, *, interrupt=False):
         scope = self.scope(sid)
-        identity = Authority(INCARNATION, sid, 1, revision, op + ("-interrupt" if interrupt else ""))
+        identity = Authority(self.worker.incarnation, sid, 1, revision, op + ("-interrupt" if interrupt else ""))
 
         async def validate():
             await self._validate_session(sid, revision, scope)

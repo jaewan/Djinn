@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from time import thread_time_ns
 from typing import Any, Callable, ContextManager, Mapping, Optional
 
 import torch
@@ -305,6 +306,7 @@ def execute_registered_transition(
     publication_guard: Optional[Callable[[], ContextManager[Any]]] = None,
     restore_recorded_devices: bool = False,
     copy_observer: Optional[Callable[[str, int, str, str], None]] = None,
+    staging_observer: Optional[Callable[[int], None]] = None,
 ) -> dict[str, Any]:
     """Admit, execute once from a consistent snapshot, and publish atomically."""
     session_id = request.get("session_id")
@@ -366,6 +368,7 @@ def execute_registered_transition(
     with store.borrow_many_for_execution(
         session_id=session_id, expected_versions=dict(expected_versions)
     ) as borrowed:
+        staging_started = thread_time_ns() if staging_observer is not None else 0
         manifest = _state_tensor_to_bytes(borrowed[state_ids[MANIFEST_STATE_KEY]])
         payload = _state_tensor_to_bytes(borrowed[state_ids[PAYLOAD_STATE_KEY]])
         if copy_observer is not None:
@@ -428,6 +431,8 @@ def execute_registered_transition(
         borrowed_bytes = sum(
             int(t.numel()) * int(t.element_size()) for t in borrowed.values()
         )
+        if staging_observer is not None:
+            staging_observer(thread_time_ns() - staging_started)
 
         result = spec.implementation(
             tensors=tensors, metadata=metadata, inputs=admitted.inputs
@@ -444,6 +449,7 @@ def execute_registered_transition(
 
     # The storage graph may change shape freely: it is described by the manifest,
     # not by the set of states, so the state set stays fixed at two.
+    staging_started = thread_time_ns() if staging_observer is not None else 0
     next_bundle, next_manifest = _build_with_header(
         session_id=bundle.session_id,
         continuation_id=bundle.continuation_id,
@@ -476,6 +482,8 @@ def execute_registered_transition(
         state_ids[key]: (int(expected_versions[state_ids[key]]), value)
         for key, value in next_values.items()
     }
+    if staging_observer is not None:
+        staging_observer(thread_time_ns() - staging_started)
 
     # 4. One atomic publication for the manifest and payload together.
     receipt = store.compare_and_swap_many(

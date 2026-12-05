@@ -866,6 +866,7 @@ class DjinnWorker:
                         publication_guard=lambda: self._mutation_publication(
                             hold, terminal, sid, trans["transition_id"]),
                         restore_recorded_devices=True,
+                        staging_observer=getattr(self.hooks, "staging_time", None),
                         copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
                 finally:
                     _CURRENT.reset(token)

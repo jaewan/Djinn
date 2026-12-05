@@ -80,7 +80,7 @@ def _copy_containers(root, tensor_map=None):
         del clone
 
 
-def _move_backings(state, destination, origins=None):
+def _move_backings(state, destination, origins=None, host_copy=None):
     """Copy selected dense storages once, preserving tensor identity and view layout."""
     copies = {}
     backings = {}
@@ -104,7 +104,8 @@ def _move_backings(state, destination, origins=None):
         if copied is None:
             raw = torch.empty(0, device=tensor.device, dtype=torch.uint8).set_(
                 storage, 0, (storage.nbytes(),), (1,))
-            copied = raw.to(device, copy=True).untyped_storage()
+            value = host_copy(raw) if host_copy is not None and torch.device(device).type == "cpu" else raw.to(device, copy=True)
+            copied = value.untyped_storage()
             copies[ident] = copied
             moved += storage.nbytes()
         view = torch.empty(0, device=device, dtype=tensor.dtype).set_(
@@ -177,8 +178,9 @@ class NativeWorker:
     MAX_INTENTS = 1024
 
     def __init__(self, predictor, videos, *, incarnation, reply_budget, hooks,
-                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None):
-        self.generations = PredictorGenerations(predictor, positions, device)
+                 device, offload_video_to_cpu, offload_state_to_cpu, positions=None,
+                 generation_factory=PredictorGenerations):
+        self.generations = generation_factory(predictor, positions, device)
         self.videos = dict(videos)
         self.incarnation = incarnation
         self.reply_budget = reply_budget
@@ -405,6 +407,7 @@ class NativeWorker:
                         return problem
                     response = {"status": "ok", "revision": 0, "session_epoch": epoch}
                     receipt = self._receipt(request, response)
+                    self._fence_publication()
                     session.snapshot = Snapshot(state, 0, {(epoch, request["attempt"]): receipt}, 0)
                     self.sessions[sid] = session
                 finally:
@@ -465,6 +468,12 @@ class NativeWorker:
                                   "tensor_payload_bytes": 0, "host_to_device_bytes": 0,
                                   "device_to_host_bytes": 0})
         return staged
+
+    def _fence_publication(self):
+        pass
+
+    def _publish_mutation(self, session, snapshot, receipt):
+        session.snapshot = snapshot
 
     def _mask(self, logits):
         # Unlike the harness's independent logit hash, the serving path sends
@@ -572,6 +581,7 @@ class NativeWorker:
         self.hooks.event("copy", {"kind": "receipt_index_staging", "container_bytes": sys.getsizeof(receipts),
                                   "tensor_payload_bytes": 0})
         new = Snapshot(staged, revision, receipts, snapshot.used + charge)
+        self._fence_publication()
         # One pointer swap publishes both state and immutable reply while the
         # authority lock prevents an old owner from winning after revocation.
         with session.authority_lock:
@@ -580,7 +590,7 @@ class NativeWorker:
                                              "committed": False})
                 return _error("stale_owner", "session epoch has been revoked", revision=snapshot.revision,
                               session_epoch=session.epoch, execution_started=True, committed=False)
-            session.snapshot = new
+            self._publish_mutation(session, new, receipt)
             session.staged_attempt = None
         self.hooks.event("commit", {"revision": revision, "operation": op, "charge_bytes": charge,
                                     "used_bytes": new.used, "execution_started": True, "committed": True})
