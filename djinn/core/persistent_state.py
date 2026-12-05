@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+import weakref
 from typing import Any, Optional
 
 import torch
@@ -149,7 +150,10 @@ class PersistentTensor:
         "_dtype",
         "_version",
         "_closed",
-        "_lease_renewer",
+        "_lease_registration",
+        "_stop_renewing",
+        "_activation_handle",
+        "__weakref__",
     )
 
     def __init__(
@@ -171,7 +175,9 @@ class PersistentTensor:
         self._dtype = dtype
         self._version = int(version)
         self._closed = False
-        self._lease_renewer = None
+        self._lease_registration = None
+        self._stop_renewing = None
+        self._activation_handle = False
 
     @property
     def state_id(self) -> str:
@@ -299,22 +305,40 @@ class PersistentTensor:
             return
         from ..backend.runtime.blocking_async_bridge import run_coroutine_blocking
 
-        coordinator = _require_coordinator()
+        from ..errors import StaleEpochError, StateNotFoundError, StateVersionConflictError
+        coordinator = (self._lease_registration.coordinator if self._lease_registration is not None
+                       else _require_coordinator())
         try:
-            run_coroutine_blocking(
-                coordinator.release_remote_state(
-                    state_id=self._state_id,
-                    session_id=self._session_id,
-                    epoch=self._epoch,
-                )
-            )
-        finally:
-            # Mark closed even if release failed: the handle must not be reused,
-            # and the worker's own cleanup owns any orphaned bytes.
-            self._closed = True
-            if self._lease_renewer is not None:
-                self._lease_renewer.unregister(self._session_id)
-                self._lease_renewer = None
+            run_coroutine_blocking(coordinator.release_remote_state(
+                state_id=self._state_id, session_id=self._session_id,
+                epoch=self._epoch, **({'expected_version': self._version} if self._activation_handle else {})))
+        except (StaleEpochError, StateNotFoundError, StateVersionConflictError):
+            self._retire_handle()
+            raise
+        # An uncertain delivery or a busy session can be retried using this
+        # exact handle. Keep its lease registered until a terminal outcome.
+        self._retire_handle()
+
+    def _retire_handle(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._stop_renewing is not None:
+            self._stop_renewing()
+            self._stop_renewing = self._lease_registration = None
+
+    def _register_lease(self, renewer, coordinator):
+        registration = renewer.register(self._session_id, coordinator, epoch=self._epoch)
+        self._lease_registration = registration
+        # Dropping the last handle stops client renewal. The normal worker TTL
+        # then cleans the session; garbage collection never performs a wire RPC.
+        try:
+            self._stop_renewing = weakref.finalize(
+                self, renewer.unregister, self._session_id, registration)
+        except BaseException:
+            renewer.unregister(self._session_id, registration)
+            self._lease_registration = None
+            raise
 
     def __enter__(self) -> "PersistentTensor":
         return self
@@ -390,8 +414,9 @@ def adopt_remote_state(
         epoch=epoch,
         version=version,
     )
+    handle._activation_handle = True
     try:
-        lease_renewer.register(session_id, coordinator, epoch=epoch)
+        handle._register_lease(lease_renewer, coordinator)
     except BaseException:
         # The worker already holds the state, so compensate exactly as persist
         # does rather than leaving state whose lease can never be renewed.
@@ -402,6 +427,7 @@ def adopt_remote_state(
                     state_id=state_id,
                     session_id=session_id,
                     epoch=epoch,
+                    expected_version=version,
                 )
             )
         except Exception:
@@ -410,7 +436,6 @@ def adopt_remote_state(
                 state_id,
             )
         raise
-    handle._lease_renewer = lease_renewer
     logger.debug(
         "Adopted worker-created state %s for session %s (%s, %s)",
         state_id,
@@ -743,7 +768,7 @@ def persist(tensor: torch.Tensor, name: Optional[str] = None) -> PersistentTenso
         version=version,
     )
     try:
-        lease_renewer.register(session_id, coordinator, epoch=epoch)
+        handle._register_lease(lease_renewer, coordinator)
     except BaseException:
         # Registration is local and happens after the worker acknowledgement.
         # Compensate if it fails so the worker is never left with an owner that
@@ -762,7 +787,6 @@ def persist(tensor: torch.Tensor, name: Optional[str] = None) -> PersistentTenso
                 state_id,
             )
         raise
-    handle._lease_renewer = lease_renewer
     logger.debug(
         "Persisted %s state %s for session %s", tuple(payload.shape), state_id, session_id
     )

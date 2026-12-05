@@ -14,6 +14,7 @@ from .gpu_reservation import device_allocation_preflight, get_gpu_reservation_co
 from .gpu_serialization import gpu_execution_guard
 from .persistent_state_store import (
     get_persistent_state_store,
+    ActivationHandleCapacityError,
     StateNotFound,
     StateOwnershipViolation,
     StateVersionConflict,
@@ -612,6 +613,8 @@ async def execute_grid(server, request):
         return server._v1_error("PATCH_GRID_REFUSED", str(exc))
     except GpuReservationRejected as exc:
         return exc.response()
+    except ActivationHandleCapacityError as exc:
+        return server._v1_error("STATE_RECEIPT_CAPACITY", str(exc))
     except HostMemoryRejected as exc:
         return server._v1_error("V1_OUTPUT_ADMISSION_REFUSED", str(exc))
     except torch.cuda.OutOfMemoryError:

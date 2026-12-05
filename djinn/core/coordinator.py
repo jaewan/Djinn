@@ -1936,7 +1936,8 @@ class DjinnCoordinator:
             message = response.get('message', 'unknown error')
             if response.get('code') == 'STALE_EPOCH' or response.get('reason') == 'stale_epoch':
                 raise StaleEpochError(message)
-            if response.get('reason') == 'not_found' or 'not found' in str(message).lower():
+            if (response.get('code') == 'SESSION_NOT_FOUND' or response.get('reason') == 'not_found'
+                    or 'not found' in str(message).lower()):
                 raise StateNotFoundError(
                     f"persistent state {request.get('state_id')} is no longer held by "
                     f"{server_address}: {message}"
@@ -1960,6 +1961,9 @@ class DjinnCoordinator:
                 f"persistent-state request {request.get('type')} failed on "
                 f"{server_address}: {message}"
             )
+        if message_type == MessageType.RELEASE_ACTIVATION and (
+                response_msg_type != message_type or response.get('_request_id') != request_id):
+            raise RemoteExecutionError("worker reply does not match the activation release request")
         return response
 
     async def persist_remote_state(
@@ -2460,22 +2464,33 @@ class DjinnCoordinator:
         session_id: str,
         epoch: Optional[int] = None,
         worker_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
     ) -> None:
         """Destroy designated state. Distinct from parking it."""
         from djinn.wire.transport.protocol import MessageType
 
         request = {
-            'type': 'RELEASE_STATE',
+            'type': 'RELEASE_ACTIVATION' if expected_version is not None else 'RELEASE_STATE',
             'state_id': state_id,
             'session_id': session_id,
         }
         if epoch is not None:
             request['epoch'] = epoch
-        await self._state_request(
-            MessageType.RELEASE_STATE,
+        if expected_version is not None:
+            request['expected_version'] = expected_version
+        response = await self._state_request(
+            MessageType.RELEASE_ACTIVATION if expected_version is not None else MessageType.RELEASE_STATE,
             request,
             worker_id=worker_id,
         )
+        if expected_version is not None and (
+                type(response.get('released')) is not bool
+                or response.get('state_id') != state_id or response.get('session_id') != session_id
+                or 'epoch' not in response or type(response['epoch']) is not type(epoch)
+                or response['epoch'] != epoch or type(response.get('expected_version')) is not int
+                or response['expected_version'] != expected_version):
+            from ..errors import RemoteExecutionError
+            raise RemoteExecutionError("worker did not acknowledge this activation and revision")
 
     async def renew_remote_state_session(
         self, session_id: str, epoch: Optional[int] = None,
@@ -3591,13 +3606,20 @@ class DjinnCoordinator:
         request: Dict[str, Any] = {"session_id": session_id}
         if epoch is not None:
             request["epoch"] = epoch
-        return await self._state_request(
+        response = await self._state_request(
             MessageType.CLOSE_SESSION,
             request,
             timeout=self._central_config.performance.operation_timeout,
             worker_id=worker_id,
         )
-    
+        # Adopted handles select this coordinator's default endpoint. A close
+        # aimed at another worker does not own their keepalives.
+        workers = getattr(self, 'workers', None)
+        if worker_id is None or (workers is not None and workers.resolve(worker_id) == workers.resolve()):
+            from .session_lease import retire_closed_session
+            retire_closed_session(session_id, self, epoch)
+        return response
+
     async def stop(self):
         """Shutdown coordinator."""
         logger.info("Stopping DjinnCoordinator...")

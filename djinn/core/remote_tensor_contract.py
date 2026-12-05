@@ -6,6 +6,8 @@ import json
 import hashlib
 import torch
 
+from djinn.wire.control_frame import MAX_CONTROL_FRAME_BYTES as RENEWAL_MAX_BYTES, bounded_control_fields
+
 SCHEMA = "djinn.remote-tensor/1"
 OUTCOME_SCHEMA = "djinn.remote-outcome/1"
 # Version 2 requires the dedicated REMOTE_TENSOR_RENEW frame (0x21).
@@ -347,30 +349,8 @@ def decode_tree(value, tensor, depth=0, *, device=None):
     raise ValueError("invalid argument value")
 
 
-RENEWAL_MAX_BYTES = 64 * 1024
-
-
 def is_bounded_renewal(payload):
-    """Recognize bounded flat control metadata without tensor deserialization."""
-    import json
-    import struct
-    from djinn.core.secure_serializer import PROTOCOL_VERSION
-    if not 5 <= len(payload) <= RENEWAL_MAX_BYTES or payload[0] != PROTOCOL_VERSION:
-        return False
-    size = struct.unpack_from(">I", payload, 1)[0]
-    if size != len(payload) - 5:
-        return False
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate renewal field")
-            result[key] = value
-        return result
-    try:
-        value = json.loads(payload[5:], object_pairs_hook=unique)
-    except (ValueError, TypeError, RecursionError):
-        return False
+    value = bounded_control_fields(payload)
     fields = {"op", "schema", "renewal_schema", "session_id", "epoch", "token", "worker_epoch"}
     return (type(value) is dict and set(value) == fields
             and value["op"] == "renew" and value["schema"] == SCHEMA

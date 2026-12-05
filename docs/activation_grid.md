@@ -21,6 +21,12 @@ djinn.close_session(session_id, epoch=0)
 
 Supply unpadded CPU `torch.int64` token IDs of shape `[1, sequence]`. Inputs, donor IDs and their observed versions are fixed when the plan is constructed. A successful execution also binds subsequent inspections to the registered placement and numerical settings. A concurrent revision can finish while a running grid holds its private snapshot. A later read of a superseded named version raises an error. To revise, call `capture_grid_donors(..., [layer], position=position, replace=old_handle)` and construct a plan with the returned handle. Create a distinct donor name when the application needs to keep both versions available.
 
+The ordinary `djinn.patch_activation(model, module, handle)` call also uses the handle's version. A successful forward checks the worker's read receipt. Keep the handle returned by a revision to patch with its new value. A plain hooked forward in an explicit epoch leaves the session's retained KV unchanged.
+
+An open handle renews its owning model session during an idle notebook cell. Phase hints are optional. To release one donor, call `handle.close()` on its current version. An interrupted close can be retried with the same handle. Closing an older version raises a conflict and preserves the newer donor. Use `djinn.close_session(session_id, epoch=epoch)` to release all remaining state for that incarnation.
+
+Dropping a Python handle stops that handle's lease renewal. Its worker allocation can persist while another handle keeps the same session alive. Explicit close frees the donor's backing. Each published model donor reserves one metadata entry until session cleanup so a delayed close cannot destroy a newly published donor with the same ID. These entries share the worker's replay budget (`DJINN_STATE_REPLAY_MAX_ENTRIES` and `DJINN_STATE_REPLAY_MAX_BYTES`, default 4,096 entries and 256 MiB). Exhaustion can refuse new captures while already accepted model donors remain individually releasable.
+
 The qualified recipient is resident Hugging Face GPT-2 with Transformers 4.44.2, FP32 SDPA, unmodified evaluation modules, highest FP32 matmul precision and a single unpadded sequence. A branch replaces the residual output of a named block at the final token. The vocabulary head uses the full sequence shape. The display returns one int32 token and one FP32 probability per branch, using worker-host CPU softmax. A full inspection recomputes its branch and incurs the full output transfer. Request-local cuts and donor snapshots expire at completion. The worker bounds output size and accounts CPU readouts against its shared host budget. Each GPU turn obtains the same execution guard as ordinary model traffic.
 
 ### Joint preparation
@@ -40,6 +46,8 @@ djinn.close_session(session_id, epoch=0)
 ```
 
 Joint preparation charges the session for one private FP32 recipient residual per distinct target layer and one row per source layer. `plan.preparation_metrics` reports both byte counts and the number of clean forwards. Display and later inspections snapshot only the required layers and donor versions. The worker binds the cuts to the exact recipient tokens, layer list, model placement and numerical settings. Release is idempotent, retains the donors and lets later calls rebuild the recipient. Session close or expiry releases the entire bank. The preparation belongs to this live worker. A detached or imported cut without its original derivation is refused.
+
+Each new call to `prepare_activation_grid` creates a fresh bank. If the reply was lost after publication, repeating the call can create a second bank. Closing the session reclaims both.
 
 ### Grouped compact display
 

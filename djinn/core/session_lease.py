@@ -98,7 +98,7 @@ class SessionLeaseRenewer:
         coordinator: Any,
         *,
         epoch: Optional[int] = None,
-    ) -> None:
+    ) -> _LeaseRegistration:
         """Keep ``session_id`` alive while one or more handles are registered."""
         if not session_id:
             raise ValueError("session_id is required for lease renewal")
@@ -112,22 +112,18 @@ class SessionLeaseRenewer:
             if self._stop.is_set():
                 raise RuntimeError("session lease renewer is stopped")
             registration = self._registrations.get(session_id)
-            if registration is None:
-                self._registrations[session_id] = _LeaseRegistration(
-                    coordinator, epoch=epoch
-                )
+            if registration is not None and registration.coordinator is not coordinator:
+                raise RuntimeError(f"session {session_id} cannot move between coordinators")
+            if registration is None or (epoch is not None and (
+                    registration.epoch is None or epoch > registration.epoch)):
+                registration = self._registrations[session_id] = _LeaseRegistration(coordinator, epoch)
+            elif registration.epoch != epoch:
+                raise RuntimeError(f"session {session_id} already has a newer local incarnation")
             else:
-                if registration.coordinator is not coordinator:
-                    raise RuntimeError(
-                        f"session {session_id} cannot move between coordinators"
-                    )
-                if epoch is not None and (
-                    registration.epoch is None or epoch > registration.epoch
-                ):
-                    registration.epoch = epoch
                 registration.handles += 1
             self._start_locked()
             self._wake_locked()
+            return registration
 
     def _start_locked(self):
         if self._thread is None or not self._thread.is_alive():
@@ -183,16 +179,25 @@ class SessionLeaseRenewer:
             self._wake_locked()
             return removed
 
-    def unregister(self, session_id: str) -> bool:
+    def unregister(self, session_id: str, registration=None) -> bool:
         """Drop one local handle registration, idempotently."""
         with self._lock:
-            registration = self._registrations.get(session_id)
-            if registration is None:
+            current = self._registrations.get(session_id)
+            if current is None or (registration is not None and current is not registration):
                 return False
-            registration.handles -= 1
-            if registration.handles <= 0:
+            current.handles -= 1
+            if current.handles <= 0:
                 del self._registrations[session_id]
             return True
+
+    def retire_session(self, session_id, coordinator, epoch, registration=None):
+        """Remove keepalives only for the exact coordinator and closed incarnation."""
+        with self._lock:
+            current = self._registrations.get(session_id)
+            if (current is not None and current.coordinator is coordinator and current.epoch == epoch
+                    and (registration is None or current is registration)):
+                del self._registrations[session_id]
+                self._wake_locked()
 
     def stats(self) -> dict[str, int | float]:
         with self._lock:
@@ -273,7 +278,7 @@ class SessionLeaseRenewer:
                         for sid, item in self._registrations.items():
                             identity = ("legacy", sid)
                             if identity not in pending:
-                                task = asyncio.create_task(self._renew_one(sid, item.coordinator, item.epoch))
+                                task = asyncio.create_task(self._renew_one(sid, item.coordinator, item.epoch, item))
                                 pending[identity] = (task, item)
                                 task.add_done_callback(lambda _: wake.set())
                         legacy_due = now + self.interval_seconds
@@ -308,8 +313,9 @@ class SessionLeaseRenewer:
         )
 
     async def _renew_one(
-        self, session_id: str, coordinator: Any, epoch: Optional[int]
+        self, session_id: str, coordinator: Any, epoch: Optional[int], registration=None
     ) -> bool:
+        from djinn.errors import StaleEpochError, StateNotFoundError
         try:
             renewal = (
                 coordinator.renew_remote_state_session(session_id)
@@ -326,6 +332,9 @@ class SessionLeaseRenewer:
                     session_id,
                 )
             return bool(acknowledged)
+        except (StaleEpochError, StateNotFoundError):
+            self.retire_session(session_id, coordinator, epoch, registration)
+            return False
         except (Exception, asyncio.CancelledError) as exc:
             logger.warning(
                 "Lease renewal RPC failed for session %s: %s",
@@ -346,6 +355,12 @@ def get_session_lease_renewer() -> SessionLeaseRenewer:
         if _renewer is None:
             _renewer = SessionLeaseRenewer()
         return _renewer
+
+
+def retire_closed_session(session_id, coordinator, epoch):
+    with _renewer_lock:
+        if _renewer is not None:
+            _renewer.retire_session(session_id, coordinator, epoch)
 
 
 def shutdown_session_lease_renewer() -> bool:

@@ -29,7 +29,7 @@ _V1_REFUSED = frozenset({
     MessageType.EXECUTE_SUBGRAPH, MessageType.EXECUTE_BATCH,
     MessageType.EXECUTE_STAGE, MessageType.EXECUTE_WITH_BREAKPOINT,
     MessageType.RESUME_FROM_CHECKPOINT, MessageType.PERSIST_STATE,
-    MessageType.READ_STATE, MessageType.WRITE_STATE, MessageType.RELEASE_STATE,
+    MessageType.READ_STATE, MessageType.WRITE_STATE, MessageType.RELEASE_STATE, MessageType.RELEASE_ACTIVATION,
     MessageType.COMPARE_AND_SWAP_STATE, MessageType.EXECUTE_STATE_PROGRAM,
     MessageType.EXPORT_STATE, MessageType.IMPORT_STATE,
     MessageType.TENSOR_PROCESS_ADOPT, MessageType.TENSOR_PROCESS_EXECUTE,
@@ -87,7 +87,13 @@ class DeploymentProfile:
         if self.name != "compatibility" and self.configuration != tuple(env.get(k) for k in _PROFILE_ENV):
             raise ProfileConfigurationChanged("deployment profile configuration changed after startup")
 
+    def activation_handle_control(self, opcode):
+        return (opcode in (MessageType.RELEASE_STATE, MessageType.RELEASE_ACTIVATION)
+                and self.name == "model-v1" and self.v1_activation_directives)
+
     def allows(self, opcode):
+        if self.activation_handle_control(opcode):
+            return True
         if self.name == "compatibility":
             return True  # Existing handlers retain their compatibility policy.
         return opcode in (_COMMON | (_REMOTE if self.name == "managed-tensor-v1" else _MODEL))
@@ -114,6 +120,8 @@ class DeploymentProfile:
                 disposition = "not_dispatched"
             elif opcode in _INGRESS_REFUSED:
                 disposition = "ingress_refused"
+            elif self.activation_handle_control(opcode):
+                disposition = "epoch_bound_activation_handles"
             elif self.lifetime_v1 and opcode in _V1_REFUSED:
                 disposition = "lifetime_refused"
             elif opcode in _REMOTE and not self.remote_enabled:

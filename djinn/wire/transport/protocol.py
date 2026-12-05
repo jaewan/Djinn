@@ -67,6 +67,7 @@ class MessageType(IntEnum):
     # Optional, separately schema-negotiated eager tensor-handle extension.
     REMOTE_TENSOR = 0x20
     REMOTE_TENSOR_RENEW = 0x21
+    RELEASE_ACTIVATION = 0x22  # Exact handle release; an older worker must refuse before mutation.
     ERROR = 0xFF
 
     @classmethod

@@ -442,7 +442,9 @@ class WorkerSupervisor:
                 )
                 response_bound = self.response_max_bytes
                 try:
-                    if message_type == MessageType.REMOTE_TENSOR_RENEW:
+                    model_renewal = (message_type == MessageType.RELEASE_STATE
+                                     and self.deployment_profile.activation_handle_control(message_type))
+                    if model_renewal or message_type == MessageType.REMOTE_TENSOR_RENEW:
                         ingress_budget = self.control_budget
                         ingress_charge = ingress_budget.reserve(length)
                         response_budget = self.control_budget
@@ -450,12 +452,24 @@ class WorkerSupervisor:
                         response_charge = response_budget.reserve(response_bound)
                         async with asyncio.timeout(min(5.0, self.request_timeout)):
                             payload = await reader.readexactly(length)
-                        if not self._is_bounded_renewal(payload):
+                        if model_renewal:
+                            from djinn.wire.control_frame import model_activation_control
+                            if model_activation_control(payload, message_type) is None:
+                                raise ValueError("invalid bounded activation control frame")
+                        elif not self._is_bounded_renewal(payload):
                             raise ValueError("control frame requires bounded renewal")
                     else:
+                        if message_type == MessageType.RELEASE_ACTIVATION and length > self.control_max_bytes:
+                            raise ValueError("activation release exceeds the control frame limit")
                         ingress_charge = ingress_budget.reserve(length)
                         payload = await reader.readexactly(length)
-                        if message_type == MessageType.REMOTE_TENSOR:
+                        if message_type == MessageType.RELEASE_ACTIVATION:
+                            from djinn.wire.control_frame import model_activation_control
+                            if model_activation_control(payload, message_type,
+                                                        require_epoch=self.deployment_profile.lifetime_v1) is None:
+                                raise ValueError("invalid activation release frame")
+                            response_bound = min(response_bound, self.control_max_bytes)
+                        elif message_type == MessageType.REMOTE_TENSOR:
                             # Inspect only bounded JSON metadata after ingress
                             # admission. Binary tensor data is neither decoded
                             # nor copied in the supervisor.

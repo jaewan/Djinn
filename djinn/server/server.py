@@ -2357,6 +2357,7 @@ class DjinnServer:
         if not hasattr(self, "_request_budget"):
             self._request_budget = RequestBudget()
         from djinn.core.remote_tensor_contract import RENEWAL_MAX_BYTES, is_bounded_renewal
+        from djinn.wire.control_frame import InvalidActivationControl, model_activation_control
         if not hasattr(self, "_request_control_budget"):
             self._request_control_budget = RequestBudget(
                 capacity=int(os.environ.get("DJINN_WORKER_CONTROL_BUFFER_BYTES", 64 * 1024**2)),
@@ -2388,12 +2389,30 @@ class DjinnServer:
                 # Reserve before any body read or binary deserialization. Hold the
                 # charge through dispatch and response publication, including errors.
                 request_bytes = None
-                if msg_type == MessageType.REMOTE_TENSOR_RENEW:
+                model_renewal = (msg_type == MessageType.RELEASE_STATE
+                                 and self._route_profile().activation_handle_control(msg_type))
+                exact_release = msg_type == MessageType.RELEASE_ACTIVATION
+                if exact_release:
+                    if length > RENEWAL_MAX_BYTES:
+                        raise InvalidActivationControl("activation release exceeds the control frame limit")
+                    request_charge = ingress_budget.reserve(length)
+                    request_bytes = await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
+                    request = model_activation_control(request_bytes, msg_type,
+                                                       require_epoch=self._route_profile().lifetime_v1)
+                    if request is None:
+                        raise InvalidActivationControl("invalid activation release frame")
+                elif model_renewal or msg_type == MessageType.REMOTE_TENSOR_RENEW:
                     ingress_budget = self._request_control_budget
                     request_charge = ingress_budget.reserve(length)
                     request_bytes = await asyncio.wait_for(reader.readexactly(length), timeout=5.0)
-                    admitted_renewal = is_bounded_renewal(request_bytes)
+                    if model_renewal:
+                        request = model_activation_control(request_bytes, msg_type)
+                        admitted_renewal = request is not None
+                    else:
+                        admitted_renewal = is_bounded_renewal(request_bytes)
                     if not admitted_renewal:
+                        if model_renewal:
+                            raise InvalidActivationControl("invalid bounded session control frame")
                         raise ValueError("control frame requires bounded renewal")
                 else:
                     request_charge = ingress_budget.reserve(length)
@@ -2427,7 +2446,10 @@ class DjinnServer:
                 logger.info(f"Deserializing request (msg_type=0x{msg_type:02x})...")
                 try:
                     from djinn.core.model_execution_serializer import ModelExecutionSerializer
-                    if msg_type == MessageType.RESUME_FROM_CHECKPOINT:
+                    if exact_release or model_renewal:
+                        # Already decoded from a bounded, tensor-free control frame.
+                        pass
+                    elif msg_type == MessageType.RESUME_FROM_CHECKPOINT:
                         logger.info("🔍 Detected resume-from-checkpoint binary request")
                         session_id, fingerprint, modified_activation, layer_index, use_stored_activation, return_last_token_only = ModelExecutionSerializer.deserialize_resume_from_checkpoint_request(request_bytes)
                         request = {
@@ -2801,6 +2823,7 @@ class DjinnServer:
                     MessageType.READ_STATE,
                     MessageType.WRITE_STATE,
                     MessageType.RELEASE_STATE,
+                    MessageType.RELEASE_ACTIVATION,
                 ):
                     response = await self._handle_persistent_state(msg_type, request)
                 elif msg_type == MessageType.COMPARE_AND_SWAP_STATE:
@@ -3020,6 +3043,8 @@ class DjinnServer:
                     'status': 'error',
                     'message': str(e)
                 }
+                if isinstance(e, InvalidActivationControl):
+                    error_response['code'] = e.code
                 try:
                     error_bytes = SecureSerializer.serialize_response(error_response)
                 except Exception as serialize_error:
@@ -4090,6 +4115,60 @@ class DjinnServer:
         except Exception as exc:
             return {'status': 'error', 'code': 'STATE_IMPORT_FAILED', 'message': str(exc)}
 
+    def _handle_activation_control(self, msg_type, request, *, model_v1):
+        """Operate on an existing model lease; never create, fence, or reopen it."""
+        from djinn.wire.control_frame import model_activation_control_fields
+        from .persistent_state_store import StateVersionConflict, StateOwnershipViolation, peek_persistent_state_store
+        from .session_manager import SessionLeaseInvalid, StaleEpochError, get_session_manager
+
+        if model_activation_control_fields(request, msg_type, require_epoch=model_v1) is None:
+            return self._v1_error("INVALID_ACTIVATION_CONTROL", "invalid activation handle control")
+        sid, epoch = request['session_id'], request.get('epoch')
+        manager = get_session_manager()
+        try:
+            with manager.lock:
+                lease = manager.sessions.get(sid)
+                if lease is None or lease.protected_v1 != model_v1 or not lease.is_alive:
+                    return self._v1_error("SESSION_NOT_FOUND", "model session is no longer live")
+                if epoch != lease.epoch:
+                    return self._v1_error("STALE_EPOCH", "activation control epoch does not match the live session")
+                if request['type'] == 'LEASE_RENEW':
+                    return {'status': 'success', 'released': manager.heartbeat(sid, expected_epoch=epoch)}
+                # An exact release never creates, reopens, or fences a session.
+                hold = None
+                if model_v1:
+                    hold = manager.admit_request(
+                        sid, epoch, str(uuid.uuid4()), time.monotonic() + 30,
+                        uses_vmu_arena=lease.uses_vmu_arena, model_step=lease.model_step_protocol)
+            try:
+                if hold is not None:
+                    hold.grant_started()
+                store = peek_persistent_state_store()
+                released = False
+                if store is not None:
+                    with store.request_scope(hold) if hold is not None else nullcontext():
+                        released = store.release(
+                            state_id=request['state_id'], session_id=sid, expected_version=request['expected_version'],
+                            expected_lease=lease, expected_epoch=epoch)
+                return {'status': 'success', 'released': released, 'state_id': request['state_id'],
+                        'session_id': sid, 'epoch': epoch, 'expected_version': request['expected_version']}
+            finally:
+                if hold is not None:
+                    hold.release()
+        except StateVersionConflict as exc:
+            return self._v1_error("STATE_VERSION_CONFLICT", str(exc), state_id=exc.state_id,
+                                  actual_version=exc.actual, expected_version=exc.expected)
+        except StateOwnershipViolation as exc:
+            return self._v1_error("STATE_OWNERSHIP", str(exc))
+        except (SessionLeaseInvalid, StaleEpochError) as exc:
+            return self._v1_error("STALE_EPOCH", str(exc))
+        except MemoryError as exc:
+            return self._v1_error("STATE_RECEIPT_CAPACITY", str(exc))
+        except RuntimeError as exc:
+            if str(exc) == 'REQUEST_LIFETIME_SESSION_BUSY':
+                return self._v1_error("REQUEST_LIFETIME_SESSION_BUSY", str(exc))
+            raise
+
     async def _handle_persistent_state(self, msg_type, request: Dict) -> Dict:
         """Serve the explicit persistent-state contract (0x13-0x16).
 
@@ -4101,6 +4180,8 @@ class DjinnServer:
         decision and must not be reachable from a client request.
         """
         if request_lifetime_v1_enabled():
+            if self._route_profile().activation_handle_control(msg_type):
+                return self._handle_activation_control(msg_type, request, model_v1=True)
             return self._v1_error(
                 'REQUEST_LIFETIME_UNSUPPORTED',
                 'persistent-state RPC is outside the V1 request-lifetime profile')
@@ -4112,6 +4193,15 @@ class DjinnServer:
         )
         from .transport.protocol import MessageType
 
+        if msg_type == MessageType.RELEASE_ACTIVATION:
+            return self._handle_activation_control(msg_type, request, model_v1=False)
+        if msg_type == MessageType.RELEASE_STATE and 'expected_version' in request:
+            # Raw same-build compatibility callers may have added the version
+            # to 0x16. The public exact client uses 0x22 for older-worker safety.
+            fields = dict(request, type='RELEASE_ACTIVATION')
+            if request.get('type') != 'RELEASE_STATE':
+                return self._v1_error("INVALID_ACTIVATION_CONTROL", "invalid activation release")
+            return self._handle_activation_control(MessageType.RELEASE_ACTIVATION, fields, model_v1=False)
         store = get_persistent_state_store()
         state_id = request.get('state_id')
         session_id = request.get('session_id')
@@ -7286,7 +7376,9 @@ class DjinnServer:
             if isinstance(e, HostMemoryRejected):
                 return self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(e))
             from .activation_hooks import ActivationDirectiveError
-            from .persistent_state_store import StateOwnershipViolation, StateVersionConflict
+            from .persistent_state_store import ActivationHandleCapacityError, StateOwnershipViolation, StateVersionConflict
+            if isinstance(e, ActivationHandleCapacityError):
+                return self._v1_error('STATE_RECEIPT_CAPACITY', str(e))
             if isinstance(e, StateVersionConflict):
                 from .completion_safe_launch import release_completed_error_frames
                 result = {'status': 'error', 'code': 'STATE_VERSION_CONFLICT', 'message': str(e),

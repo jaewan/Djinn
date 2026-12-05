@@ -50,6 +50,10 @@ class StateOwnershipViolation(PermissionError):
     """The requesting session does not own the requested state."""
 
 
+class ActivationHandleCapacityError(MemoryError):
+    """The bounded retirement ledger cannot admit a new public model activation."""
+
+
 class StateVersionConflict(RuntimeError):
     """A conditional state publication observed a different committed version."""
 
@@ -117,6 +121,7 @@ class StateEntry:
     # Worker-only derivation identity. A new generic entry cannot impersonate
     # a prepared result by recreating its former name and version zero.
     capture_origin: Optional[str] = field(default=None, repr=False, compare=False)
+    activation_handle: bool = False
 
     def __post_init__(self) -> None:
         self.borrow_condition = threading.Condition(self.lock)
@@ -230,6 +235,10 @@ class PersistentStateStore:
         if recorder is not None:
             recorder.record(op, session_id, **fields)
 
+    def persist_activation(self, **kwargs) -> StateEntry:
+        """Publish an activation whose returned handle owns individual release."""
+        return self.persist(**kwargs, _activation_handle=True)
+
     def persist(
         self,
         *,
@@ -238,6 +247,7 @@ class PersistentStateStore:
         tensor: torch.Tensor,
         name: Optional[str] = None,
         expected_version: Optional[int] = None,
+        _activation_handle: bool = False,
     ) -> StateEntry:
         """Place a snapshot on the worker device, replacing the owner's value."""
         if not torch.is_tensor(tensor):
@@ -257,7 +267,11 @@ class PersistentStateStore:
                 raise StateOwnershipViolation(
                     f"state {state_id} belongs to another session"
                 )
+            if (_activation_handle and existing is not None and not existing.activation_handle
+                    and lease is not None and lease.protected_v1):
+                raise StateOwnershipViolation("private model state cannot be replaced by an activation")
             if existing is None:
+                self._check_released_activation_locked(session_id, epoch, state_id)
                 self._check_capture_version(state_id, expected_version, -1)
 
         resident = self._copy_to_device(tensor)
@@ -269,6 +283,7 @@ class PersistentStateStore:
             residency=Residency.RESIDENT,
             nbytes_value=_tensor_nbytes(resident),
             name=name,
+            activation_handle=_activation_handle,
             publication_lease=lease,
             publication_epoch=epoch,
         )
@@ -365,6 +380,7 @@ class PersistentStateStore:
         with self._state_publication_guard(session_id, epoch, lease), self._lock:
             self._ensure_not_exporting(session_id)
             for state_id, expected in conditions:
+                self._check_released_activation_locked(session_id, epoch, state_id)
                 entry = self._entries.get(state_id)
                 if entry is not None and (entry.session_id != session_id
                                           or entry.publication_lease is not lease
@@ -389,6 +405,7 @@ class PersistentStateStore:
                 device_tensor=resident, host_tensor=None, residency=Residency.RESIDENT,
                 nbytes_value=_tensor_nbytes(resident), publication_lease=lease, publication_epoch=epoch,
                 capture_origin=origins.get(state_id) if origins else None,
+                activation_handle=not origins or state_id not in origins,
             )
         registered = []
         with self._state_publication_guard(session_id, epoch, lease), self._lock:
@@ -1292,15 +1309,18 @@ class PersistentStateStore:
                     total += int(entry.nbytes)
         return total
 
-    def release(self, *, state_id: str, session_id: str, expected_origin: Optional[str] = None) -> bool:
-        """Destroy the owner's state.  Absent is idempotent; foreign is refused."""
+    def release(self, *, state_id: str, session_id: str, expected_origin: Optional[str] = None,
+                expected_version: Optional[int] = None, expected_lease=None, expected_epoch=None) -> bool:
+        """Destroy the owner's state. Absent is idempotent and foreign is refused."""
         from djinn.wire.transport.protocol import LEASE_RENEW_STATE_ID
         from .completion_safe_launch import assert_gpu_completion_known
         assert_gpu_completion_known()
-
         if state_id == LEASE_RENEW_STATE_ID:
             return self.renew_session_lease(session_id)
 
+        hold = self._request_hold(session_id) if expected_version is not None else None
+        if expected_version is not None and (expected_lease is None or self._session_manager is None):
+            raise StateOwnershipViolation("conditional release requires a live session incarnation")
         with self._lock:
             entry = self._entries.get(state_id)
         if entry is None:
@@ -1308,43 +1328,67 @@ class PersistentStateStore:
         if entry.session_id != session_id:
             raise StateOwnershipViolation(f"state {state_id} belongs to another session")
 
+        def publication_guard():
+            if expected_version is not None:
+                return self._state_publication_guard(session_id, expected_epoch, expected_lease)
+            # Session cleanup must also work after ACTIVE -> DEAD.
+            return self._session_manager.lock if self._session_manager is not None else nullcontext()
+
         with entry.lock:
             if expected_origin is not None and entry.capture_origin != expected_origin:
                 raise ValueError("prepared state does not match its derivation")
-            self._drain_borrows_locked(entry)
-            # Cleanup also uses this path after ACTIVE -> DEAD. Hold identity
-            # without requiring a live lease, and retire its reference before
-            # a same-ID replacement can register a new reference.
-            guard = (self._session_manager.lock
-                     if self._session_manager is not None else nullcontext())
-            with guard, self._lock:
-                current = self._entries.get(state_id)
-                if current is None:
-                    return False
-                if current is not entry:
-                    raise RuntimeError(f"state {state_id} changed during release")
-                if current.session_id != session_id:
-                    raise StateOwnershipViolation(
-                        f"state {state_id} belongs to another session"
-                    )
-                charge = entry.placement_host_reserved_bytes
-                if charge is None:
-                    charge = entry.nbytes if entry.residency is Residency.PARKED else 0
-                # Destruction is already fenced. Drop actual backing before
-                # retiring its charge, but retain the entry until every fallible
-                # accounting operation succeeds so cleanup can retry exactly.
-                entry.device_tensor = None
-                entry.host_tensor = None
-                if charge:
-                    before = self._host_reserved_bytes
-                    try:
-                        self._release_host_bytes_locked(charge)
-                    finally:
-                        entry.placement_host_reserved_bytes = charge - (before - self._host_reserved_bytes)
-                if self._session_manager is not None:
-                    self._session_manager.release_ref(session_id, state_id)
-                self._remove_entry_locked(entry)
-
+            retired_name = None
+            was_draining = entry.draining
+            if expected_version is not None:
+                with publication_guard(), self._lock:
+                    if (entry.publication_lease is not expected_lease or entry.publication_epoch != expected_epoch
+                            or (hold is not None and not entry.activation_handle)):
+                        raise StateOwnershipViolation("state is not an activation handle of this incarnation")
+                    self._check_capture_version(state_id, expected_version, entry.version)
+                    key = self._released_activation_key(session_id, expected_epoch, state_id)
+                    if self._reserve_receipt_locked(key, None):
+                        retired_name = key
+            changing_backing = False
+            try:
+                # All preconditions and metadata admission precede this fence.
+                self._drain_borrows_locked(entry)
+                with publication_guard(), self._lock:
+                    current = self._entries.get(state_id)
+                    if current is None:
+                        return False
+                    if current is not entry:
+                        raise RuntimeError(f"state {state_id} changed during release")
+                    charge = entry.placement_host_reserved_bytes
+                    if charge is None:
+                        charge = entry.nbytes if entry.residency is Residency.PARKED else 0
+                    changing_backing = True
+                    entry.device_tensor = None
+                    entry.host_tensor = None
+                    if charge:
+                        before = self._host_reserved_bytes
+                        try:
+                            self._release_host_bytes_locked(charge)
+                        finally:
+                            entry.placement_host_reserved_bytes = charge - (before - self._host_reserved_bytes)
+                    if self._session_manager is not None:
+                        self._session_manager.release_ref(session_id, state_id)
+                    self._remove_entry_locked(entry)
+                    # Internal rollback (or whole-session cleanup) never
+                    # returned this name as an individually released handle.
+                    if expected_version is None and entry.activation_handle:
+                        self._drop_receipt_locked(self._released_activation_key(
+                            session_id, entry.publication_epoch, state_id))
+            except GpuCompletionUnknown:
+                # An unjoined kernel may still own the backing. Keep its fence.
+                raise
+            except BaseException:
+                if expected_version is not None and not changing_backing:
+                    with self._lock:
+                        if self._entries.get(state_id) is entry:
+                            entry.draining = was_draining
+                            if retired_name is not None:
+                                self._drop_receipt_locked(retired_name)
+                raise
         logger.info("Released state %s for session %s", state_id, session_id)
         self._record("release", session_id, state_id=state_id)
         return True
@@ -2095,16 +2139,43 @@ class PersistentStateStore:
         self._max_host_reserved_bytes = max(
             self._max_host_reserved_bytes, self._host_reserved_bytes)
 
+    @staticmethod
+    def _released_activation_key(session_id, epoch, state_id):
+        return (f"released_activation/{epoch}", session_id, state_id)
+
+    def _check_released_activation_locked(self, session_id, epoch, state_id):
+        if (state_id not in self._entries
+                and self._released_activation_key(session_id, epoch, state_id) in self._receipt_sizes):
+            raise StateOwnershipViolation("released activation names cannot be reused within their epoch")
+
     def _publish_entries_locked(self, session_id: str, staged: dict[str, StateEntry]) -> None:
         """Publish names verified absent by the caller under the same lock."""
         if not staged:
             return
+        for state_id, entry in staged.items():
+            self._check_released_activation_locked(session_id, entry.publication_epoch, state_id)
         ids = self._session_state_ids.setdefault(session_id, set())
+        reserved = []
         try:
+            # Reserve the right to retire each published model handle. An
+            # exhausted metadata budget can refuse a new capture, never the
+            # release of a capture that this worker has acknowledged.
+            for state_id, entry in staged.items():
+                if (entry.activation_handle and entry.publication_lease is not None
+                        and entry.publication_lease.protected_v1):
+                    key = self._released_activation_key(session_id, entry.publication_epoch, state_id)
+                    try:
+                        admitted = self._reserve_receipt_locked(key, None)
+                    except MemoryError as exc:
+                        raise ActivationHandleCapacityError(str(exc)) from exc
+                    if admitted:
+                        reserved.append(key)
             ids.update(staged)
             self._entries.update(staged)
         except BaseException:
             # Either update can run out of memory partway through a bank.
+            for key in reserved:
+                self._drop_receipt_locked(key)
             for state_id, entry in staged.items():
                 if self._entries.get(state_id) is entry:
                     del self._entries[state_id]

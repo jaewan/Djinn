@@ -22,6 +22,7 @@ from djinn.frontend.core.activation_patch import (
     active_directive_count,
     pending_directives,
     settle_captures,
+    verify_patch_reads,
 )
 
 
@@ -187,21 +188,27 @@ def test_capture_adopts_a_legacy_worker_report(local_capture_client):
         assert capture.handle.version == 0
         assert "version" not in capture.worker_report
         assert capture.worker_report["nbytes"] == 7680
+    with djinn.patch_activation(wrapper, "h.0", capture):
+        assert pending_directives()["patch"][0]["expected_version"] == 0
 
 
-def test_two_forwards_adopt_worker_versions_and_old_handle_patches_current_value(
+def test_two_forwards_pin_the_observed_version_on_each_handle(
     local_capture_client, monkeypatch
 ):
     from djinn.frontend.core.model_loader_interceptor import DjinnModelWrapper
     from djinn.server.activation_hooks import ActivationSession
-    from djinn.server.persistent_state_store import PersistentStateStore
+    from djinn.server.persistent_state_store import PersistentStateStore, StateVersionConflict
 
     store = PersistentStateStore(device="cpu")
+    report_reads = True
 
     async def execute_locally(model, inputs, *, model_id, hints, return_metrics):
-        with ActivationSession(model, hints[DIRECTIVES_HINT_KEY], store=store) as hooks:
+        with ActivationSession(model, (hints or {}).get(DIRECTIVES_HINT_KEY), store=store) as hooks:
             result = model(inputs["input_ids"])
-        return result, {CAPTURES_METRICS_KEY: hooks.captures}
+        metrics = {CAPTURES_METRICS_KEY: hooks.captures}
+        if report_reads:
+            metrics["activation_reads"] = hooks.reads
+        return result, metrics
 
     manager = Mock(execute_model=execute_locally)
     monkeypatch.setattr(
@@ -217,8 +224,64 @@ def test_two_forwards_adopt_worker_versions_and_old_handle_patches_current_value
         assert capture.handle.version == capture.worker_report["version"] == 1
 
     assert original.version == 0
-    with djinn.patch_activation(model, "0", original):
-        assert model(torch.zeros(1, 1, 1)).item() == 29.0
+    with djinn.patch_activation(model, "0", original), pytest.raises(StateVersionConflict) as err:
+        model(torch.zeros(1, 1, 1))
+    assert (err.value.state_id, err.value.expected, err.value.actual) == (capture.state_id, 0, 1)
+    for source in (capture, capture.handle):
+        with djinn.patch_activation(model, "0", source):
+            assert model(torch.zeros(1, 1, 1)).item() == 29.0
+    report_reads = False
+    with djinn.patch_activation(model, "0", capture), pytest.raises(ActivationPatchError, match="receipts"):
+        model(torch.zeros(1, 1, 1))
+    assert model(torch.zeros(1, 1, 1)).item() == 0.0
+
+
+@pytest.mark.parametrize("receipts", [
+    None, [], [{"state_id": "donor", "version": True}],
+    [{"state_id": "donor", "version": 0}], [{"state_id": "other", "version": 1}],
+    [{"state_id": "donor", "version": 1}] * 2,
+])
+def test_unconfirmed_versioned_patch_cannot_return_a_result(receipts):
+    directives = {"patch": [{"state_id": "donor", "expected_version": 1}]}
+    metrics = {} if receipts is None else {"activation_reads": receipts}
+    with pytest.raises(ActivationPatchError, match="read receipts"):
+        verify_patch_reads(directives, metrics)
+
+
+def test_version_receipts_may_follow_model_order_and_repeat_a_donor():
+    patches = [{"state_id": state, "expected_version": 0} for state in ("b", "a", "b")]
+    reads = [{"state_id": state, "version": 0} for state in ("a", "b", "b")]
+    verify_patch_reads({"patch": patches}, {"activation_reads": reads})
+
+
+def test_legacy_name_only_patch_stays_unconditional():
+    with djinn.patch_activation(_Wrapper(), "h.0", _FakeHandle()):
+        directives = pending_directives()
+        assert "expected_version" not in directives["patch"][0]
+        verify_patch_reads(directives, {})
+
+
+@pytest.mark.parametrize("version", [None, False, -1, 1.5, "1"])
+def test_invalid_patch_handle_version_is_refused(version):
+    handle = _FakeHandle()
+    handle.version = version
+    with pytest.raises(ActivationPatchError, match="invalid activation handle version"):
+        with djinn.patch_activation(_Wrapper(), "h.0", handle):
+            pytest.fail("invalid generation reached the forward")
+
+
+def test_versioned_patch_uses_the_handle_epoch_at_every_forward(local_capture_client):
+    with djinn.session(session_id="lab", epoch=1):
+        with djinn.capture_activation(_Wrapper(), "h.0") as capture:
+            settle_captures({CAPTURES_METRICS_KEY: [
+                {"state_id": capture.state_id, "shape": [1, 1, 1], "dtype": "float32", "version": 0}
+            ]})
+        with djinn.patch_activation(_Wrapper(), "h.0", capture.handle):
+            assert pending_directives()["patch"][0]["expected_version"] == 0
+            for owner, epoch in (("lab", 2), ("another", 1), ("lab", None)):
+                with djinn.session(session_id=owner, epoch=epoch), pytest.raises(ActivationPatchError, match="epoch"):
+                    pending_directives()
+            assert pending_directives()["patch"][0]["expected_version"] == 0
 
 
 @pytest.mark.parametrize("invalid_version", [None, False, -1, 1.5, "1"])

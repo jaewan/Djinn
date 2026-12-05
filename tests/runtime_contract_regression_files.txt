@@ -36,6 +36,7 @@ tests/test_session_continuation_reconciliation.py
 tests/test_session_kv_binding.py
 tests/test_session_kv_retry_history.py
 tests/test_session_lease_exact_registration.py
+tests/test_model_activation_handle_lifecycle.py
 tests/test_stale_lease_containment.py
 tests/test_startup_resource_isolation.py
 tests/test_v1_continuation_ownership.py

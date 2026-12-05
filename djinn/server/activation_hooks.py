@@ -305,9 +305,10 @@ class ActivationSession:
         return contextlib.nullcontext()
 
     def _commit_staged(self, store, committed) -> None:
+        persist = getattr(store, "persist_activation", store.persist)
         for item in self._staged:
             with self._admitted_scope(item["admitted"]):
-                entry = store.persist(
+                entry = persist(
                     state_id=item["state_id"],
                     session_id=item["session_id"],
                     tensor=item["tensor"],

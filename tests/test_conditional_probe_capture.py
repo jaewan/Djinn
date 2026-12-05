@@ -109,6 +109,59 @@ def test_bank_releases_registered_refs_on_late_rejection(monkeypatch):
         harness.shutdown()
 
 
+def test_public_epoch_patch_leaves_notebook_kv_unchanged(monkeypatch, model):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import djinn
+    from djinn.core.enhanced_model_manager import EnhancedModelManager
+    from djinn.core.model_execution_serializer import ModelExecutionSerializer as codec
+    from djinn.frontend.core.model_loader_interceptor import DjinnModelWrapper
+
+    harness, caches, _ = _handler(monkeypatch, model)
+    store = PersistentStateStore(device="cpu", session_manager=harness.manager)
+    monkeypatch.setattr("djinn.server.persistent_state_store.get_persistent_state_store", lambda: store)
+    monkeypatch.setattr("djinn.core.persistent_state._require_coordinator", Mock())
+    monkeypatch.setattr("djinn.core.session_lease.get_session_lease_renewer", Mock())
+    phases = []
+
+    async def execute_remote_model(*, fingerprint, inputs, semantic_hints, **_kwargs):
+        frame = codec.serialize_execute_request(fingerprint, inputs, extra_metadata=semantic_hints)
+        fp, inputs, _, extras = codec.deserialize_execute_request(frame)
+        body = {"fingerprint": fp, "inputs": inputs, "_binary_protocol": True}
+        harness.server._normalize_qos_metadata(body, extras)
+        harness.server._attach_stage_metadata(body, extras)
+        phases.append(body.get("_execution_phase"))
+        response = await harness.server._handle_execute_model(body)
+        assert response["status"] == "success", response
+        return _logits(response), response["metrics"]
+
+    manager = EnhancedModelManager(coordinator=SimpleNamespace(execute_remote_model=execute_remote_model))
+    fingerprint, _ = manager._compute_fingerprint(model, model_id="notebook")
+    manager.registered_models[fingerprint] = {}
+    monkeypatch.setattr("djinn.core.enhanced_model_manager.get_model_manager", lambda: manager)
+    notebook = DjinnModelWrapper(model, "notebook")
+    try:
+        with djinn.session(session_id="s", epoch=1):
+            notebook(torch.tensor([[1, 2, 3]]))
+            session = caches._sessions["s"]
+            old_cache, old_tokens, version = session.kv_cache, session.token_ids.clone(), session.content_version
+            source, target = torch.tensor([[7, 5]]), torch.tensor([[4, 5]])
+            with torch.no_grad():
+                baseline = model(input_ids=target).logits
+            with djinn.capture_activation(notebook, "transformer.h.0") as donor:
+                clean = notebook(source).logits
+            with djinn.patch_activation(notebook, "transformer.h.0", donor):
+                patched = notebook(target).logits
+            torch.testing.assert_close(patched, clean, rtol=0, atol=0)
+            assert not torch.equal(patched, baseline)
+            assert session.kv_cache is old_cache and session.content_version == version
+            assert torch.equal(session.token_ids, old_tokens)
+            assert phases == ["prefill", None, None]
+    finally:
+        harness.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_stale_capture_preserves_newer_logits_through_v1(monkeypatch, model):
     import djinn.server.persistent_state_store as stores

@@ -164,6 +164,7 @@ class DjinnModelWrapper(nn.Module):
             pending_values,
             settle_captures,
             settle_returned_values,
+            verify_patch_reads,
         )
         from .response_contract import (
             CONTRACT_HINT_KEY,
@@ -195,7 +196,10 @@ class DjinnModelWrapper(nn.Module):
             from ...core.semantic_hints import get_current_hints
 
             _ctx = get_current_hints()
-            if _ctx is not None and _ctx.session_id and _ctx.phase is None:
+            # V1 accepts hooks on ordinary forwards or explicit probes. An
+            # inferred KV commit cannot publish the result of an intervention.
+            if (_ctx is not None and _ctx.session_id and _ctx.phase is None
+                    and not (directives and _ctx.epoch is not None)):
                 _ids = inputs_dict.get("input_ids")
                 if _ids is not None and getattr(_ids, "shape", None) is not None \
                         and len(_ids.shape) >= 1:
@@ -233,6 +237,7 @@ class DjinnModelWrapper(nn.Module):
         # outputs.logits means, and every check downstream would inherit that.
         verify_response(metrics, reduction)
         if directives:
+            verify_patch_reads(directives, metrics)
             # Turn the worker's capture reports into handles before returning, so
             # capture.handle is usable as soon as the forward call returns.
             settle_captures(metrics)

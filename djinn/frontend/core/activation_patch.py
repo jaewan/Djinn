@@ -65,6 +65,7 @@ VALUE_INPUT_PREFIX = "__djinn_activation_value__:"
 RETURNED_KEY_PREFIX = "activation:"
 RESULT_OUTPUT_KEY = "output"
 OMITTED_METRICS_KEY = "activation_values_omitted"
+_UNVERSIONED = object()
 
 
 class ActivationPatchError(DjinnError):
@@ -76,7 +77,7 @@ class _State(threading.local):
 
     def __init__(self) -> None:
         self.captures: List["ActivationCapture"] = []
-        self.patches: List[Dict[str, Any]] = []
+        self.patches: list[tuple[dict, Optional[int]]] = []
         # Inline patch sources (D6b): wire name -> tensor, sent with the request.
         self.values: Dict[str, Any] = {}
 
@@ -401,7 +402,12 @@ def patch_activation(
         model: The Djinn-loaded model whose forward will run in this context.
         module: Dotted path to the module whose output to patch.
         source: A :class:`~djinn.core.persistent_state.PersistentTensor`, or an
-            :class:`ActivationCapture` whose forward has completed.
+            :class:`ActivationCapture` whose forward has completed. The patch
+            uses the version observed on entering this context. A subsequent
+            revision requires a current handle. The worker must confirm the
+            version it used, including on the implicit-session path.
+            Legacy handle-like objects exposing only the state and session IDs
+            select the current value by name.
         positions: Distinct token positions to overwrite, or ``None`` to replace the whole
             activation. When ``source`` holds exactly these positions its rows are
             used in order; when it holds a full activation the same positions are
@@ -435,13 +441,14 @@ def patch_activation(
             "output_index": int(output_index),
         }
         _state.values[VALUE_INPUT_PREFIX + value_name] = source.detach()
-        _state.patches.append(directive)
+        patch = (directive, None)
+        _state.patches.append(patch)
         try:
             yield
         finally:
             _state.values.pop(VALUE_INPUT_PREFIX + value_name, None)
             try:
-                _state.patches.remove(directive)
+                _state.patches.remove(patch)
             except ValueError:  # pragma: no cover - defensive
                 logger.debug("Patch directive for %s was already removed", module)
         return
@@ -469,12 +476,20 @@ def patch_activation(
         "positions": _normalize_positions(positions),
         "output_index": int(output_index),
     }
-    _state.patches.append(directive)
+    # Legacy handle-like objects can name only the current value. A supplied
+    # version, including zero, must be enforced or explicitly refused.
+    version = getattr(source, "version", _UNVERSIONED)
+    if version is not _UNVERSIONED:
+        if type(version) is not int or version < 0:
+            raise ActivationPatchError(f"invalid activation handle version {version!r}")
+        directive["expected_version"] = version
+    patch = (directive, getattr(source, "epoch", None))
+    _state.patches.append(patch)
     try:
         yield
     finally:
         try:
-            _state.patches.remove(directive)
+            _state.patches.remove(patch)
         except ValueError:  # pragma: no cover - defensive
             logger.debug("Patch directive for %s was already removed", module)
 
@@ -485,11 +500,43 @@ def pending_directives() -> Optional[Dict[str, Any]]:
     Called by the ghost-model wrapper. Returns plain JSON-safe data so it can
     ride in the request's semantic metadata.
     """
-    captures = [capture.as_directive() for capture in _state.captures]
-    patches = [dict(directive) for directive in _state.patches]
-    if not captures and not patches:
+    if not _state.captures and not _state.patches:
         return None
+    from ...core.persistent_state import current_session_epoch, current_session_id
+    captures = [capture.as_directive() for capture in _state.captures]
+    patches = []
+    for directive, epoch in _state.patches:
+        if "expected_version" in directive:
+            active_epoch = current_session_epoch()
+            if (epoch != active_epoch or
+                    (epoch is not None and directive["session_id"] != current_session_id())):
+                raise ActivationPatchError(
+                    f"activation {directive['state_id']!r} belongs to session "
+                    f"{directive['session_id']!r} at epoch {epoch!r}, while the current "
+                    f"session is {current_session_id()!r} at epoch {active_epoch!r}"
+                )
+        patches.append(dict(directive))
     return {"capture": captures, "patch": patches}
+
+
+def verify_patch_reads(directives: dict, metrics: Any) -> None:
+    """Check each versioned read against the worker's receipt for this forward."""
+    expected = [(d["state_id"], d["expected_version"]) for d in directives["patch"]
+                if "expected_version" in d]
+    if not expected:
+        return
+    reads = metrics.get("activation_reads") if isinstance(metrics, dict) else None
+    if not isinstance(reads, list) or not all(
+        isinstance(row, dict) and isinstance(row.get("state_id"), str)
+        and type(row.get("version")) is int for row in reads
+    ):
+        raise ActivationPatchError("worker did not return valid exact-version activation read receipts")
+    observed = [(row["state_id"], row["version"]) for row in reads]
+    # Execution order follows the model. Multiple layers can read one donor.
+    if sorted(observed) != sorted(expected):
+        raise ActivationPatchError(
+            f"activation read receipts {observed!r} differ from requested versions {expected!r}"
+        )
 
 
 def pending_values() -> Dict[str, Any]:
