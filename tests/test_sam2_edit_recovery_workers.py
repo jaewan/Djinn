@@ -179,3 +179,55 @@ def test_discarded_staging_releases_tensor_without_cyclic_collection(monkeypatch
     finally:
         if was_enabled:
             gc.enable()
+
+
+def test_cache_grant_fences_revisions_replacement_and_close(worker_factory):
+    from dataclasses import replace
+    from experiments.sam2_edit_recovery.reclaim_study.cache_reclaim import CacheGrant, release_cached_features
+
+    worker = worker_factory("native")
+    assert worker.handle(request("open", "open", {"video": "alice"}))["status"] == "ok"
+    edit = request("edit", "edit", EDIT)
+    reply = worker.handle(edit)
+    session = worker.sessions["alice"]
+    committed = session.snapshot
+    committed.state["cached_features"] = {0: torch.ones(1)}
+    grant = CacheGrant("worker", "alice", 1, 1)
+
+    assert release_cached_features(worker, replace(grant, worker_incarnation="prior")) == "stale_worker"
+    assert release_cached_features(worker, replace(grant, session_id="missing")) == "unknown_session"
+    assert release_cached_features(worker, replace(grant, revision=0)) == "stale_revision"
+    assert committed.state["cached_features"]
+    assert release_cached_features(worker, grant) == "released"
+    assert release_cached_features(worker, grant) == "empty"
+    assert session.snapshot is committed
+    assert worker.handle(edit) == reply
+    assert worker.handle(request("edit", "later", EDIT, 1))["revision"] == 2
+    session.snapshot.state["cached_features"][1] = torch.ones(1)
+    assert release_cached_features(worker, grant) == "stale_revision"
+    assert session.snapshot.state["cached_features"]
+    assert worker.handle(request("close", "close", {}, 2))["status"] == "ok"
+    assert release_cached_features(worker, replace(grant, revision=2)) == "closed"
+
+
+def test_reclaim_racing_edit_and_revocation(worker_factory):
+    from experiments.sam2_edit_recovery.reclaim_study.cache_reclaim import CacheGrant, release_cached_features
+
+    worker = worker_factory("native")
+    assert worker.handle(request("open", "open", {"video": "alice"}))["status"] == "ok"
+    session = worker.sessions["alice"]
+    session.snapshot.state["cached_features"] = {0: torch.ones(1)}
+    grant = CacheGrant("worker", "alice", 1, 0)
+    worker.hooks.arm("alice", "edit", "candidate", "pause")
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(worker.handle, request("edit", "edit", EDIT))
+        try:
+            assert worker.hooks.wait_reached("alice", "edit", "candidate", 10)
+            assert release_cached_features(worker, grant) == "busy"
+            assert worker.handle(request("revoke", "edit", {}))["session_epoch"] == 2
+        finally:
+            worker.hooks.release("alice", "edit", "candidate")
+        assert pending.result(timeout=10)["code"] == "stale_owner"
+    assert release_cached_features(worker, grant) == "stale_owner"
+    assert session.snapshot.state["cached_features"]
+    assert release_cached_features(worker, CacheGrant("worker", "alice", 2, 0)) == "released"
