@@ -35,8 +35,8 @@ def _error(code, message, **extra):
 def _copy_containers(root, tensor_map=None):
     """Copy mutable structure, preserve aliases and share pre-existing tensors.
 
-    Count allocated shallow Python container bytes with sys.getsizeof; tensor
-    payloads are not copied.  SAM's tracking preflight mutates nested output
+    Count shallow Python container bytes with sys.getsizeof. The default shares
+    tensor payloads. Parking supplies a mapper for moving selected backings.  SAM's tracking preflight mutates nested output
     dictionaries, hence copying only the top-level dictionary is insufficient.
     """
     seen = {}
@@ -83,27 +83,55 @@ def _copy_containers(root, tensor_map=None):
 def _move_backings(state, destination, origins=None):
     """Copy selected dense storages once, preserving tensor identity and view layout."""
     copies = {}
+    backings = {}
     moved = 0
 
     def move(tensor):
         nonlocal moved
         device = destination(tensor)
+        storage = tensor.untyped_storage()
+        ident = storage._cdata
+        if ident not in backings:
+            start = storage.data_ptr()
+            backings[ident] = (str(tensor.device), start, start + storage.nbytes(), device)
+        elif backings[ident][3] != device:
+            raise ValueError("one backing has conflicting parking destinations")
         if device is None:
             return tensor
-        storage = tensor.untyped_storage()
-        copied = copies.get(storage._cdata)
+        if tensor.layout != torch.strided or tensor.is_quantized:
+            raise ValueError("parking requires a dense, unquantized tensor")
+        copied = copies.get(ident)
         if copied is None:
             raw = torch.empty(0, device=tensor.device, dtype=torch.uint8).set_(
                 storage, 0, (storage.nbytes(),), (1,))
             copied = raw.to(device, copy=True).untyped_storage()
-            copies[storage._cdata] = copied
-            if origins is not None:
-                origins[copied._cdata] = tensor.device
+            copies[ident] = copied
             moved += storage.nbytes()
-        return torch.empty(0, device=device, dtype=tensor.dtype).set_(
+        view = torch.empty(0, device=device, dtype=tensor.dtype).set_(
             copied, tensor.storage_offset(), tensor.size(), tensor.stride())
+        if tensor.is_conj():
+            view = view.conj()
+        if tensor.is_neg():
+            view = torch._neg_view(view)
+        return view
 
     projected, _ = _copy_containers(state, move)
+    # DLPack can wrap the interior of an allocation in a distinct StorageImpl.
+    # Refuse a split before publishing the new snapshot or its restore map.
+    last_device = None
+    end_any = end_moved = 0
+    for device, start, stop, target in sorted(backings.values(), key=lambda v: v[:3]):
+        if start == stop:
+            continue
+        if device != last_device:
+            last_device, end_any, end_moved = device, 0, 0
+        if start < end_moved or (target is not None and start < end_any):
+            raise ValueError("overlapping storage handles cannot be parked independently")
+        end_any = max(end_any, stop)
+        if target is not None:
+            end_moved = max(end_moved, stop)
+    if origins is not None:
+        origins.update({storage._cdata: torch.device(backings[key][0]) for key, storage in copies.items()})
     return projected, moved
 
 
@@ -263,12 +291,12 @@ class NativeWorker:
             if snapshot.closed:
                 return _error("session_closed", "session is closed", revision=snapshot.revision)
             if op == "observe":
-                return self._observe(session, self._restore(session), request)
+                return self._observe(session, snapshot, request)
             if request["base_revision"] != snapshot.revision:
                 return _error("stale_revision", "base revision does not match", revision=snapshot.revision)
             if op == "close":
                 return self._close(session, snapshot, request)
-            return self._mutate(session, self._restore(session), request)
+            return self._mutate(session, snapshot, request)
 
     @staticmethod
     def _validate_envelope(request):
@@ -446,10 +474,11 @@ class NativeWorker:
         return list(value.shape), result
 
     def _observe(self, session, snapshot, request):
-        state = self._stage(snapshot.state)
-        if not state["obj_ids"]:
+        if not snapshot.state["obj_ids"]:
             return _error("invalid_request", "no object has been edited", revision=snapshot.revision)
-        frames = self._track_outputs(self.generations.get(request["session_id"], session.scope).predictor, state, phase="tracked")
+        state = self._stage(self._restore(session).state)
+        predictor = self.generations.get(request["session_id"], session.scope).predictor
+        frames = self._track_outputs(predictor, state, phase="tracked")
         # The snapshot remains unchanged, even though SAM tracking mutates state.
         with session.authority_lock:
             if request["session_epoch"] != session.epoch:
@@ -496,7 +525,7 @@ class NativeWorker:
                 return _error("stale_owner", "session epoch has been revoked", session_epoch=session.epoch)
             session.staged_attempt = request["attempt"]
         try:
-            return self._execute_mutation(session, snapshot, request, charge)
+            return self._execute_mutation(session, self._restore(session), request, charge)
         finally:
             with session.authority_lock:
                 session.staged_attempt = None

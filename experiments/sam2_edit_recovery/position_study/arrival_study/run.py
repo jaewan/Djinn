@@ -33,7 +33,11 @@ STEPS = {
 ARRIVALS = {"early": {"alice":1000, "bob":0}, "late":{"alice":1000, "bob":1500}}
 
 
-def run_cell(arm, placement, policy, arrival, block):
+def run_cell(arm, placement, policy, arrival, block, allocator):
+    if not __debug__:
+        raise RuntimeError("benchmark verification requires Python assertions")
+    source = source_identity()
+    runner_digest = sha256(Path(__file__).read_bytes()).hexdigest()
     sys.path.insert(0, str(DEFAULT_ASSETS / "sam2"))
     device = "cuda:0"
     assert "A40" in torch.cuda.get_device_name(0)
@@ -65,12 +69,13 @@ def run_cell(arm, placement, policy, arrival, block):
             return response
         expected = rev + int(op in ("edit","track"))
         assert response["revision"] == expected
+        digests = []
         if refs:
             outputs = response["frames"] if op=="track" else [response]
             assert len(outputs) == len(refs)
             for frame, (out, ref) in enumerate(zip(outputs,refs)):
-                check_mask(out, oracle[user+"_single"][ref], frame, 2 if user=="alice" else 1)
-        return {"status":"ok", "revision":expected, "verified_masks":len(refs)}
+                digests.append(check_mask(out, oracle[user+"_single"][ref], frame, 2 if user=="alice" else 1))
+        return {"status":"ok", "revision":expected, "verified_masks":len(refs), "mask_sha256":digests}
 
     assert call("alice","open","open",0,{"video":"alice"},())["status"]=="ok"
     assert call("alice","edit","initial",0,ALICE_INITIAL,("edit_1_preview",))["status"]=="ok"
@@ -86,12 +91,17 @@ def run_cell(arm, placement, policy, arrival, block):
     def measure(user, op, due, fn):
         begin = now()
         torch.cuda.reset_peak_memory_stats()
+        stats = torch.cuda.memory_stats()
         try:
             response = fn()
         except torch.cuda.OutOfMemoryError as exc:
             response = {"status":"error", "code":"allocator_oom", "message":str(exc)}
+        finish = now()
         torch.cuda.synchronize()
-        row = dict(user=user, operation=op, due_ms=due, start_ms=begin, finish_ms=now(),
+        end_stats = torch.cuda.memory_stats()
+        row = dict(user=user, operation=op, due_ms=due, start_ms=begin, finish_ms=finish,
+                   observer_end_ms=now(), oom_count=end_stats["num_ooms"]-stats["num_ooms"],
+                   allocation_retries=end_stats["num_alloc_retries"]-stats["num_alloc_retries"],
                    peak_bytes=torch.cuda.max_memory_allocated(), reserved_bytes=torch.cuda.max_memory_reserved(),
                    **response)
         rows.append(row)
@@ -154,6 +164,7 @@ def run_cell(arm, placement, policy, arrival, block):
         if failure is None or failure["status"] == "ok":
             result = measure(user, label, due, lambda: call(user, op, label, base, payload, refs))
             result["retry"] = key in attempted
+            result["session_generation"] = worker.generation_status()["session_generations"].get(user)
             if user == "alice" and result["status"] == "ok":
                 parked = False
         else:
@@ -194,7 +205,12 @@ def run_cell(arm, placement, policy, arrival, block):
     assert not worker.generation_status()["session_generations"]
     ok = {(r["user"],r["operation"]):r["finish_ms"] for r in rows if r["status"]=="ok"}
     both = all((u,"track") in ok for u in STEPS)
-    return dict(arm=arm, placement=placement, policy=policy, arrival=arrival, block=block, cap_mib=1000,
+    segments = torch.cuda.memory_snapshot()
+    expandable = sum(segment["is_expandable"] for segment in segments)
+    assert segments and bool(expandable) == (allocator == "expandable")
+    return dict(schema_version=2, source_sha256=source["source_sha256"], runner_sha256=runner_digest,
+                allocator=allocator, total_segments=len(segments), expandable_segments=expandable,
+                arm=arm, placement=placement, policy=policy, arrival=arrival, block=block, cap_mib=1000,
                 gpu=torch.cuda.get_device_name(0), torch=str(torch.__version__), oracle_sha256=sha256(oracle_bytes).hexdigest(),
                 generation_ids=[first_scope,next_scope], releases_ms=ARRIVALS[arrival],
                 bob_preview_ms=(ok["bob","initial"]-ARRIVALS[arrival]["bob"]) if ("bob","initial") in ok else None,
@@ -230,10 +246,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--cell", nargs=5)
+    parser.add_argument("--allocator", choices=("default","expandable","paired"), default="default")
     args = parser.parse_args()
     if args.cell:
         arm, placement, policy, arrival, block = args.cell
-        result = run_cell(arm, placement, policy, arrival, int(block))
+        result = run_cell(arm, placement, policy, arrival, int(block), args.allocator)
         with args.out.open("x") as f:
             json.dump(result, f, indent=2)
             f.write("\n")
@@ -243,15 +260,27 @@ if __name__ == "__main__":
                           DJINN_IMPORT_MODE="managed", TQDM_DISABLE="1", PYTHONHASHSEED="0")
         for var in ("CUDA_LAUNCH_BLOCKING","PYTORCH_ALLOC_CONF","PYTORCH_CUDA_ALLOC_CONF"):
             os.environ.pop(var, None)
-        manifest = dict(schedule=schedule(), source=source_identity(), runner_sha256=sha256(Path(__file__).read_bytes()).hexdigest())
-        (args.out/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+        modes = ("default","expandable") if args.allocator == "paired" else (args.allocator,)
+        destinations = {}
+        for mode in modes:
+            folder = args.out if len(modes)==1 else args.out/mode
+            folder.mkdir(exist_ok=True)
+            destinations[mode] = folder
+            manifest = dict(schema_version=2, allocator=mode, schedule=schedule(), source=source_identity(),
+                            runner_sha256=sha256(Path(__file__).read_bytes()).hexdigest())
+            (folder/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
         for case in schedule():
             key = "-".join(map(str,case))
-            with ExitStack() as locks:
-                for name in ("host-performance","gpu0"):
-                    path = Path("/tmp/djinn-resource-locks") / (name+".lock")
-                    path.parent.mkdir(exist_ok=True)
-                    lock = locks.enter_context(path.open("a"))
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                print(key, flush=True)
-                subprocess.run([sys.executable,"-B",__file__,str(args.out/(key+".json")),"--cell",*map(str,case)],check=True)
+            for mode in modes if case[-1]==1 else reversed(modes):
+                env = os.environ.copy()
+                if mode=="expandable":
+                    env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+                with ExitStack() as locks:
+                    for name in ("host-performance","gpu0"):
+                        path = Path("/tmp/djinn-resource-locks") / (name+".lock")
+                        path.parent.mkdir(exist_ok=True)
+                        lock = locks.enter_context(path.open("a"))
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                    print(mode, key, flush=True)
+                    subprocess.run([sys.executable,"-B",__file__,str(destinations[mode]/(key+".json")),
+                                    "--allocator",mode,"--cell",*map(str,case)],env=env,check=True)

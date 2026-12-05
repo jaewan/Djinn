@@ -55,10 +55,12 @@ class DirectWorker:
 
 def check_mask(entry, expected, frame, obj):
     raw = base64.b64decode(entry["mask_b64"], validate=True)
+    digest = hashlib.sha256(raw).hexdigest()
     if (entry["frame"] != frame or entry["object_id"] != obj or entry["shape"] != expected["shape"]
             or len(raw) != expected["mask_bytes"]
-            or hashlib.sha256(raw).hexdigest() != expected["mask_sha256"]):
+            or digest != expected["mask_sha256"]):
         raise ValueError("delivered mask differs from qualified same-device oracle")
+    return digest
 
 
 def episode(trial, index, reference, samples, warmup):

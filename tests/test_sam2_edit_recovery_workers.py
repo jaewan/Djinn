@@ -34,12 +34,12 @@ def worker_factory(monkeypatch, tmp_path):
 
     workers = []
 
-    def create(arm, predictor=None, positions=None):
+    def create(arm, predictor=None, positions=None, *, device="cpu"):
         cls = DjinnWorker if arm == "djinn" else NativeWorker
         options = {"positions": positions}
         worker = cls(predictor or Predictor(), {"alice": "alice"}, incarnation="worker",
                      reply_budget=1_000_000, hooks=Hooks(tmp_path / "events.jsonl"),
-                     device="cpu", offload_video_to_cpu=False, offload_state_to_cpu=False, **options)
+                     device=device, offload_video_to_cpu=False, offload_state_to_cpu=False, **options)
         if arm == "djinn":
             workers.append(worker)
         return worker
@@ -472,3 +472,67 @@ def test_native_parked_retry_and_failed_open_keep_authority(worker_factory, monk
     assert worker.handle(track)["revision"] == 2
     assert worker.handle(request("close", "close", {}, 2))["status"] == "ok"
     assert worker.generation_status()["session_generations"] == {}
+
+
+def test_parking_preserves_lazy_view_bits_and_refuses_split_backings(worker_factory):
+    from native_worker import _move_backings
+
+    base = torch.tensor([2+3j, 4+5j])
+    views = [base, base.conj(), torch._neg_view(base.conj())]
+    moved, size = _move_backings(views, lambda t: t.device)
+    assert size == base.untyped_storage().nbytes()
+    assert all(torch.equal(x, y) for x, y in zip(views, moved))
+    assert [(x.is_neg(), x.is_conj()) for x in moved] == [(x.is_neg(), x.is_conj()) for x in views]
+    moved[0][0] = 7+9j
+    assert moved[2][0].item() == -7+9j
+
+    backing = torch.arange(8)
+    inside = torch.from_dlpack(backing[2:])
+    for retain in (None, inside, backing):
+        origins = {}
+        with pytest.raises(ValueError, match="overlapping"):
+            _move_backings([inside, backing], lambda t: None if t is retain else t.device, origins)
+        assert origins == {}
+    assert backing[2].item() == inside[0].item()
+
+
+def test_parked_refusals_do_not_require_gpu_restore(worker_factory, monkeypatch):
+    worker = worker_factory("native")
+    assert worker.handle(request("open", "open", {"video":"alice", "reply_budget":1}))["status"] == "ok"
+    worker.park_session("alice", 1, 0)
+    snapshot = worker.sessions["alice"].snapshot
+    def unexpected_restore(*args):
+        raise AssertionError("restore before metadata-only validation")
+    monkeypatch.setattr(worker, "_restore", unexpected_restore)
+    for op, tag, payload, code in (("edit", "bad", {}, "invalid_request"),
+                                   ("track", "empty", {"start_frame":0}, "invalid_request"),
+                                   ("observe", "empty-observe", {}, "invalid_request"),
+                                   ("edit", "edit", EDIT, "reply_budget_exhausted")):
+        assert worker.handle(request(op, tag, payload))["code"] == code
+        assert worker.sessions["alice"].snapshot is snapshot
+    assert worker.handle(request("close", "close", {}))["status"] == "ok"
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a real CUDA device")
+def test_cuda_park_refuses_external_alias_before_publication(worker_factory):
+    worker = worker_factory("native",device="cuda:0")
+    assert worker.handle(request("open", "open", {"video":"alice"}))["status"] == "ok"
+    session = worker.sessions["alice"]
+    snapshot = session.snapshot
+    original = torch.arange(16,device="cuda:0")
+    alias = torch.from_dlpack(original[3:])
+    snapshot.state["private"] = [original, alias]
+    with pytest.raises(ValueError, match="overlapping"):
+        worker.park_session("alice",1,0)
+    assert session.snapshot is snapshot and session.parked_devices is None
+    original[3] = 111
+    assert alias[0].item() == 111
+    snapshot.state["private"][1] = original[3:]
+    size = worker.park_session("alice",1,0)
+    assert size >= original.untyped_storage().nbytes()
+    host, offset = session.snapshot.state["private"]
+    assert host.device.type == "cpu" and host.untyped_storage()._cdata == offset.untyped_storage()._cdata
+    assert worker.handle(request("edit","initial",EDIT))["status"] == "ok"
+    restored, view = session.snapshot.state["private"]
+    assert restored.is_cuda and restored.untyped_storage()._cdata == view.untyped_storage()._cdata
+    assert view[0].item() == 111 and view.storage_offset() == 3
+    assert worker.handle(request("close","close",{},1))["status"] == "ok"
