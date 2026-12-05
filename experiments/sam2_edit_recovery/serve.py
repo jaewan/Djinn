@@ -78,20 +78,23 @@ class Handler(socketserver.StreamRequestHandler):
                 if gpu_measure:
                     import torch
                     torch.cuda.synchronize(self.server.device)
-                    before = torch.cuda.memory_allocated(self.server.device)
+                    # Retiring the prior RPC thread may free tensors between these
+                    # calls. Read the starting value inside the peak window.
                     torch.cuda.reset_peak_memory_stats(self.server.device)
+                    before = torch.cuda.memory_allocated(self.server.device)
                 try:
                     response = self.server.worker.handle(request)
                 finally:
                     if gpu_measure:
                         torch.cuda.synchronize(self.server.device)
+                        stats = torch.cuda.memory_stats(self.server.device)
                         hooks.event("benchmark_gpu_allocation" if self.server.benchmark else "bob_gpu_allocation", {
                             "offer_id": request["offer_id"], "device": self.server.device,
                             "session_id": request.get("session_id"), "attempt": request.get("attempt"),
                             "op": request.get("op"), "allocated_before_bytes": before,
-                            "allocated_after_bytes": torch.cuda.memory_allocated(self.server.device),
-                            "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.server.device),
-                            "peak_reserved_bytes": torch.cuda.max_memory_reserved(self.server.device)})
+                            "allocated_after_bytes": stats["allocated_bytes.all.current"],
+                            "peak_allocated_bytes": stats["allocated_bytes.all.peak"],
+                            "peak_reserved_bytes": stats["reserved_bytes.all.peak"]})
                 if request.get("drop_reply") and response.get("status") == "ok":
                     hooks.event("transport_drop_after_commit", {
                         "offer_id": request["offer_id"],
