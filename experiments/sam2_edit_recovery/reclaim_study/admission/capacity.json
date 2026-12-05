@@ -1,0 +1,68 @@
+[
+  {
+    "cap_mib": 800,
+    "policy": "reactive",
+    "joint": false,
+    "ooms": 6,
+    "encoders": 11,
+    "before_track": 0,
+    "alice_correction_ms": 52.937995,
+    "bob_track_ms": null,
+    "episode_ms": 677.021696
+  },
+  {
+    "cap_mib": 800,
+    "policy": "djinn",
+    "joint": false,
+    "ooms": 6,
+    "encoders": 11,
+    "before_track": 0,
+    "alice_correction_ms": 53.27785,
+    "bob_track_ms": null,
+    "episode_ms": 682.525924
+  },
+  {
+    "cap_mib": 1000,
+    "policy": "reactive",
+    "joint": true,
+    "ooms": 0,
+    "encoders": 4,
+    "before_track": 0,
+    "alice_correction_ms": 21.793756,
+    "bob_track_ms": 92.064599,
+    "episode_ms": 658.421044
+  },
+  {
+    "cap_mib": 1000,
+    "policy": "djinn",
+    "joint": true,
+    "ooms": 0,
+    "encoders": 6,
+    "before_track": 2,
+    "alice_correction_ms": 47.793646,
+    "bob_track_ms": 89.493885,
+    "episode_ms": 728.663491
+  },
+  {
+    "cap_mib": 1536,
+    "policy": "reactive",
+    "joint": true,
+    "ooms": 0,
+    "encoders": 4,
+    "before_track": 0,
+    "alice_correction_ms": 21.596317,
+    "bob_track_ms": 88.795323,
+    "episode_ms": 670.669929
+  },
+  {
+    "cap_mib": 1536,
+    "policy": "djinn",
+    "joint": true,
+    "ooms": 0,
+    "encoders": 4,
+    "before_track": 0,
+    "alice_correction_ms": 21.521783,
+    "bob_track_ms": 90.279554,
+    "episode_ms": 659.78912
+  }
+]
