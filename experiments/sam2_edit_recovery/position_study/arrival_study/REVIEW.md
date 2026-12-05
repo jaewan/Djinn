@@ -2,6 +2,8 @@
 
 A tuned native worker completed both users’ tracks while Alice stayed live across reload. Djinn also completed that schedule after moving its committed checkpoint to host RAM and enabling PyTorch expandable segments. Checkpoint placement recovers capacity for Djinn. The native result rules out a framework-exclusive timing advantage on this workload.
 
+The [online admission follow-up](online/REPORT.md) compares a ready-queue signal, a capacity-only policy and fixed admission decisions under matched deadline workloads.
+
 ## What changed the scheduling result
 
 Both users completed their tracks in the following number of early-arrival runs. Each column pools two fresh processes with resident SAM video/state and two with both offloaded.

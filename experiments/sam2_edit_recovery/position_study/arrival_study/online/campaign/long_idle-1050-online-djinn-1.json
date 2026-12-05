@@ -1,0 +1,245 @@
+{
+  "schema_version": 2,
+  "checkpoint": "cpu",
+  "source_sha256": {
+    "djinn/server/persistent_state_store.py": "e42880560947c87b8ce11d0589dcd691d0efdcc6c1dde4676853462489957bf2",
+    "djinn/server/registered_transition.py": "893998b6db467e167ecdc9b2f9a23adfd2fa990b88e9b5d9797d4419aff63f64",
+    "djinn/server/server.py": "482f415726abde1ba7beb8948064b7be84867cae453d62d238d90fb77bf8e6c7",
+    "djinn/server/session_manager.py": "0955f7e3cac6322aeb16aae6316c68cfc8bc87fdab516f68a75303bbea37a73a",
+    "experiments/sam2_edit_recovery/audit_receipts.py": "61e9931d344a5177249717591a0d20874f079d7e0b27ec6a3d422bc42a813966",
+    "experiments/sam2_edit_recovery/benchmark.py": "9e3fa4196cce56da1bf2aa4791e6154c68ba02843704d1647d81e69a708593cd",
+    "experiments/sam2_edit_recovery/djinn_worker.py": "4efa1d56d80aaa5cdf3d1c3197f2911b427e98c226e9a478788708c28176452c",
+    "experiments/sam2_edit_recovery/harness_support.py": "49e7be679959cda8919cc16b8f787bc902463e147bc7edbd63d1b6e959ca8177",
+    "experiments/sam2_edit_recovery/model_positions.py": "733cb4c1172de67e1cfd0dae06040adf585b2caf4990933d4ce420cd342a3b68",
+    "experiments/sam2_edit_recovery/native_worker.py": "1c25774ef13e013a340babe7bf82e365e5dfcee7fbddd995115025d047be04e9",
+    "experiments/sam2_edit_recovery/oracle.py": "ded7154c7ea9a9e9fe62057a9b65dc3e4ade207ec460e9356b83c7a8cd390920",
+    "experiments/sam2_edit_recovery/predictor_generations.py": "052c152f0272095817deaca824e870fcd9c3ad259304d7976a191364af302201",
+    "experiments/sam2_edit_recovery/prepare_inputs.py": "9d3829ba72286e17d898423e772b2928a5c6f7decbebccc0840951c058f9388e",
+    "experiments/sam2_edit_recovery/reproduce.py": "d99038424128dffd28349ec17362832ff4212f092ea837f8fa4987224ca9a768",
+    "experiments/sam2_edit_recovery/run_comparison.py": "4ad665f4772ea2195f509482c2e01eaccd3f9f1e8f58a9eb2b95b0fc2444d062",
+    "experiments/sam2_edit_recovery/serve.py": "835cdbd05c25c97520ae9a22b097b101511bf1d7348d79c36b3cfe6dfae205b4"
+  },
+  "runner_sha256": "35a12b6ac87aa70e53d0bf5201ebc36d2a422e8e719607fa49bd33806a237ce2",
+  "allocator": "expandable",
+  "total_segments": 2,
+  "expandable_segments": 2,
+  "arm": "djinn",
+  "placement": "resident",
+  "policy": "hold",
+  "arrival": "long_idle",
+  "block": 1,
+  "cap_mib": 1050,
+  "gpu": "NVIDIA A40",
+  "torch": "2.8.0",
+  "oracle_sha256": "313f5947ce27b8ea7bc705cb38305d64fd1ea3e3e0f4e5d789bd9669e723d904",
+  "generation_ids": [
+    "d109695083534b209a98fe446a8258c7",
+    "55d86cca07424c6581f14f05a961ecfc"
+  ],
+  "releases_ms": {
+    "alice": 1562,
+    "bob": 0
+  },
+  "bob_preview_ms": 938.3337423205376,
+  "alice_correction_ms": 224.38697415590286,
+  "joint_finish_ms": 2065.177470445633,
+  "drain_wait_ms": 0,
+  "cleanup_sessions": [],
+  "offers": [
+    {
+      "user": "bob",
+      "operation": "reload",
+      "due_ms": 0,
+      "start_ms": 0.02931058406829834,
+      "finish_ms": 461.08321100473404,
+      "observer_end_ms": 461.22270077466965,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 677301248,
+      "reserved_bytes": 702545920,
+      "status": "ok",
+      "checkpoint_bytes": 42214316,
+      "checkpoint_devices": [
+        "cpu"
+      ]
+    },
+    {
+      "user": "bob",
+      "operation": "open",
+      "due_ms": 0,
+      "start_ms": 463.71161192655563,
+      "finish_ms": 723.0015844106674,
+      "observer_end_ms": 723.5401645302773,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 937348096,
+      "reserved_bytes": 975175680,
+      "status": "ok",
+      "revision": 0,
+      "verified_masks": 0,
+      "mask_sha256": [],
+      "checkpoint_bytes": 84161961,
+      "checkpoint_devices": [
+        "cpu"
+      ],
+      "retry": false,
+      "session_generation": "55d86cca07424c6581f14f05a961ecfc"
+    },
+    {
+      "user": "bob",
+      "operation": "initial",
+      "due_ms": 723.0015844106674,
+      "start_ms": 724.7193604707718,
+      "finish_ms": 938.3337423205376,
+      "observer_end_ms": 938.5127052664757,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 694606848,
+      "reserved_bytes": 977272832,
+      "status": "ok",
+      "revision": 1,
+      "verified_masks": 1,
+      "mask_sha256": [
+        "1c91eb282d9d2ff94bb92d39d13efbf0b11fcf28d6bc50e5c2ae8aaa5742135b"
+      ],
+      "checkpoint_bytes": 84428630,
+      "checkpoint_devices": [
+        "cpu"
+      ],
+      "retry": false,
+      "session_generation": "55d86cca07424c6581f14f05a961ecfc"
+    },
+    {
+      "user": "bob",
+      "operation": "track",
+      "due_ms": 938.3337423205376,
+      "start_ms": 938.8457462191582,
+      "finish_ms": 1259.3818455934525,
+      "observer_end_ms": 1259.5540583133698,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 957591040,
+      "reserved_bytes": 1002438656,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 2,
+      "mask_sha256": [
+        "1c91eb282d9d2ff94bb92d39d13efbf0b11fcf28d6bc50e5c2ae8aaa5742135b",
+        "609a08b7c1c31594c8a9a1d091e47feb9b905730e4fbdd3f2727128dffaa77f7"
+      ],
+      "checkpoint_bytes": 86792280,
+      "checkpoint_devices": [
+        "cpu"
+      ],
+      "retry": false,
+      "session_generation": "55d86cca07424c6581f14f05a961ecfc"
+    },
+    {
+      "user": "bob",
+      "operation": "close",
+      "due_ms": 1259.3818455934525,
+      "start_ms": 1259.8802745342255,
+      "finish_ms": 1263.080783188343,
+      "observer_end_ms": 1263.2182836532593,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 610192384,
+      "reserved_bytes": 1002438656,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 0,
+      "mask_sha256": [],
+      "checkpoint_bytes": 42214316,
+      "checkpoint_devices": [
+        "cpu"
+      ],
+      "retry": false,
+      "session_generation": null
+    },
+    {
+      "user": "alice",
+      "operation": "correct",
+      "due_ms": 1562,
+      "start_ms": 1562.1243938803673,
+      "finish_ms": 1786.3869741559029,
+      "observer_end_ms": 1786.6943180561066,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 694871552,
+      "reserved_bytes": 1002438656,
+      "status": "ok",
+      "revision": 2,
+      "verified_masks": 1,
+      "mask_sha256": [
+        "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8"
+      ],
+      "checkpoint_bytes": 42214329,
+      "checkpoint_devices": [
+        "cpu"
+      ],
+      "retry": false,
+      "session_generation": "d109695083534b209a98fe446a8258c7"
+    },
+    {
+      "user": "alice",
+      "operation": "track",
+      "due_ms": 1786.3869741559029,
+      "start_ms": 1787.2560620307922,
+      "finish_ms": 2065.177470445633,
+      "observer_end_ms": 2065.35392254591,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 958036480,
+      "reserved_bytes": 1002438656,
+      "status": "ok",
+      "revision": 3,
+      "verified_masks": 2,
+      "mask_sha256": [
+        "afb1d248d05ebcf6ac55f35c63078b1fe276117b7995700852ce9c98e6fccef8",
+        "fde66f83075b1c3bfd7b8334d0cc5fc35fdd87b0ed9a54ba5aea15b7fb1a1e3a"
+      ],
+      "checkpoint_bytes": 44577979,
+      "checkpoint_devices": [
+        "cpu"
+      ],
+      "retry": false,
+      "session_generation": "d109695083534b209a98fe446a8258c7"
+    },
+    {
+      "user": "alice",
+      "operation": "close",
+      "due_ms": 2065.177470445633,
+      "start_ms": 2065.6592324376106,
+      "finish_ms": 2134.805418550968,
+      "observer_end_ms": 2135.344482958317,
+      "oom_count": 0,
+      "allocation_retries": 0,
+      "peak_bytes": 610192384,
+      "reserved_bytes": 1002438656,
+      "status": "ok",
+      "revision": 3,
+      "verified_masks": 0,
+      "mask_sha256": [],
+      "checkpoint_bytes": 0,
+      "checkpoint_devices": [],
+      "retry": false,
+      "session_generation": null
+    }
+  ],
+  "decision": {
+    "at_ms": 0.014737248420715332,
+    "after_offers": 0,
+    "cap_mib": 1050,
+    "alice_live": true,
+    "alice_ready": false,
+    "action": "hold"
+  },
+  "rule": "online",
+  "process_peak_rss_kib": 1931336,
+  "harness_hashes": {
+    "policy.py": "833dfa1bdf44333df9c6271bb7714e8443ab47d4115cc0afe7ac047be6239063",
+    "study.py": "aa8781258ca7fc4b3c37465b2ff2195c10763f7389e351661df6de29b30d704d",
+    "PROTOCOL.md": "ded5929a9fe287659c5be7a22557b8cff2b329581547153460ad655fc7c62e3f",
+    "run.py": "35a12b6ac87aa70e53d0bf5201ebc36d2a422e8e719607fa49bd33806a237ce2"
+  }
+}
