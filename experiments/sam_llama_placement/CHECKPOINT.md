@@ -30,3 +30,20 @@ env PYTHONPATH="$PWD" DJINN_IMPORT_MODE=managed CUDA_VISIBLE_DEVICES='' \
 
 The next gate is common device dispatch and settlement. The commit that
 introduces this checkpoint records the verified lifecycle implementation.
+
+## Common dispatch
+
+The focused CPU suite passed with 150 passes and one skip. The separate CUDA
+suite passed all six selected tests. The witness recorded zero release with a
+live borrower. The mixed dispatch regression cancelled a staged offer twice,
+withdrew its original epoch, and observed only the successor publication.
+An injected terminal fence failure retained its eight-byte host charge and
+refused the following dispatch before either admission or placement sampling.
+The lock review traced admission and cleanup to the same task. An admitted
+action settles inside that task even when the caller is cancelled. SAM checks
+the completion fence before its guarded publication, and Llama uses the
+completed-state path to avoid acquiring the device guard a second time.
+The Llama adapter's mixed CUDA launch is part of the next gate.
+
+Recheck this gate with the CPU command above or select
+`-k 'mixed_dispatch or mixed_owner'`. The next gate is the forced A40 handoff.

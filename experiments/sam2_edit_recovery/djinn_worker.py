@@ -30,8 +30,11 @@ from djinn.core.continuation_bundle import (
 )
 from djinn.core.secure_serializer import SecureSerializer
 from djinn.core.transition_registry import TransitionRegistry, canonical_request_digest
+from djinn.server.completion_safe_launch import (
+    GpuCompletionUnknown, completion_cleanup_allowed, mark_gpu_completion_unknown, run_completion_safe,
+)
 from djinn.server.flow_control import FlowController
-from djinn.server.gpu_serialization import gpu_execution_guard
+from djinn.server.gpu_serialization import gpu_execution_guard, gpu_guard_owned_by_current_task
 from djinn.server.persistent_state_store import (
     PersistentStateStore, StateTransitionCollision, StateVersionConflict,
 )
@@ -308,8 +311,9 @@ class _MeasuredStore(PersistentStateStore):
                 # The storage wrapper lives as long as any tensor alias. A
                 # CAS can replace the entry while a borrower still has it.
                 weakref.finalize(result.untyped_storage(), self._resident_cpu_quota.release, size)
-            except BaseException:
-                self._resident_cpu_quota.release(size)
+            except BaseException as error:
+                if completion_cleanup_allowed(error):
+                    self._resident_cpu_quota.release(size)
                 raise
         self.hooks.event("copy", {"stage": "store_device_copy",
                          "bytes": int(result.numel()) * int(result.element_size()),
@@ -322,7 +326,7 @@ class DjinnWorker:
                  device, offload_video_to_cpu, offload_state_to_cpu, positions=None, host_continuations=False,
                  terminal_reply_bytes=256 * 1024 * 1024, terminal_reply_entries=4096,
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
-                 clock=time.monotonic):
+                 clock=time.monotonic, caller_owned_dispatch=False):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = PredictorGenerations(predictor, positions, device)
@@ -357,10 +361,13 @@ class DjinnWorker:
         self.locks = {}
         self.lock = threading.RLock()
         self.active = {}
-        self.loop = asyncio.new_event_loop()
-        self.loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True,
-                                            name="sam2-djinn-dispatch")
-        self.loop_thread.start()
+        self.caller_owned_dispatch = caller_owned_dispatch
+        self.loop = self.loop_thread = None
+        if not caller_owned_dispatch:
+            self.loop = asyncio.new_event_loop()
+            self.loop_thread = threading.Thread(target=self.loop.run_forever, daemon=True,
+                                                name="sam2-djinn-dispatch")
+            self.loop_thread.start()
         self.server = object.__new__(DjinnServer)
         self.server.node_id = incarnation
         self.server.flow_controller = FlowController()
@@ -427,6 +434,8 @@ class DjinnWorker:
         # Revocation must reach the manager while another thread is in a barrier.
         if request.get("op") == "revoke":
             return self._revoke(request)
+        if self.caller_owned_dispatch:
+            raise RuntimeError("use dispatch on the caller-owned device loop")
         future = asyncio.run_coroutine_threadsafe(self._framed_dispatch(request), self.loop)
         try:
             return future.result(timeout=300)
@@ -461,7 +470,30 @@ class DjinnWorker:
         reply.pop("_request_id", None)
         return reply
 
+    async def dispatch(self, request):
+        """Run the registered transition inside the caller's GPU reservation."""
+        if not self.caller_owned_dispatch or not gpu_guard_owned_by_current_task():
+            raise RuntimeError("caller-owned SAM dispatch requires its device guard")
+        return await self._framed_dispatch(request)
+
+    def _fence_device(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+
+    def _fence_publication(self):
+        if self.caller_owned_dispatch:
+            try:
+                self._fence_device()
+            except BaseException as error:
+                mark_gpu_completion_unknown(error, owners=(self,))
+
     async def _dispatch_registered(self, request):
+        if self.caller_owned_dispatch:
+            if not gpu_guard_owned_by_current_task():
+                raise RuntimeError("caller-owned SAM dispatch requires its device guard")
+            return await run_completion_safe(
+                lambda: self._handle_sync(request), self._fence_device,
+                cuda_device=self.device if self.device.type == "cuda" else None)
         async with gpu_execution_guard(phase="sam2_registered_transition", timeout_seconds=300):
             task = asyncio.create_task(asyncio.to_thread(self._handle_sync, request))
             try:
@@ -550,6 +582,8 @@ class DjinnWorker:
             except InjectedFault as exc:
                 self.hooks.event("abort", {"message": str(exc)})
                 return {"status": "error", "code": "execution_aborted", "message": str(exc)}
+            except GpuCompletionUnknown:
+                raise
             except Exception as exc:
                 # Preserve the real failure in receipts; an unexpected exception
                 # is never converted to a successful or recoverable answer.
@@ -643,6 +677,7 @@ class DjinnWorker:
                                             tensors=tensors, metadata=metadata)
                 self.hooks.event("copy", {"stage": "open_build_payload", "bytes": len(bundle.payload),
                                           "source": "state_devices", "destination": "cpu"})
+                self._fence_publication()
                 state_ids, _ = seed_continuation(self.store, session_id=sid,
                                                   bundle=bundle, prefix=f"sam2:{sid}")
                 with self.manager.request_publication_guard(hold):
@@ -662,10 +697,11 @@ class DjinnWorker:
             self.hooks.event("commit", {"revision": 0})
             return dict(reply)
         finally:
-            if hold is not None:
-                self._release(sid, request["attempt"], hold)
-            if not published:
-                self._discard_unpublished_open(sid)
+            if completion_cleanup_allowed():
+                if hold is not None:
+                    self._release(sid, request["attempt"], hold)
+                if not published:
+                    self._discard_unpublished_open(sid)
 
     def _discard_unpublished_open(self, sid):
         # The application lock excludes a second open. No request for this
@@ -753,6 +789,7 @@ class DjinnWorker:
 
     @contextmanager
     def _mutation_publication(self, hold, terminal, sid, transition_id):
+        self._fence_publication()
         with self.manager.request_publication_guard(hold):
             yield
             # A successful CAS has installed its immutable store receipt.
@@ -837,18 +874,19 @@ class DjinnWorker:
                                            "resource_receipt": result["server_resource_receipt"]})
             return json.loads(result["outputs"]["reply_json"])
         finally:
-            if terminal is not None:
-                self.terminal_replay.abort(terminal)
-            self._release(sid, attempt, hold)
-            if reserved and not committed:
-                # A callback failure after CAS must not refund a committed reply.
-                try:
-                    committed = self.store.replay_transition_receipt(session_id=sid,
-                        transition_id=trans["transition_id"], transition_digest=digest) is not None
-                except Exception:
-                    committed = False
-                if not committed:
-                    session["spent"] -= charge
+            if completion_cleanup_allowed():
+                if terminal is not None:
+                    self.terminal_replay.abort(terminal)
+                self._release(sid, attempt, hold)
+                if reserved and not committed:
+                    # A callback failure after CAS must not refund a committed reply.
+                    try:
+                        committed = self.store.replay_transition_receipt(session_id=sid,
+                            transition_id=trans["transition_id"], transition_digest=digest) is not None
+                    except Exception:
+                        committed = False
+                    if not committed:
+                        session["spent"] -= charge
 
     def _observe(self, sid, epoch, session):
         attempt = f"observe-{uuid.uuid4().hex}"

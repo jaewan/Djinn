@@ -49,9 +49,10 @@ def worker_factory(monkeypatch, tmp_path):
 
     for worker in workers:
         worker.manager.close()
-        worker.loop.call_soon_threadsafe(worker.loop.stop)
-        worker.loop_thread.join()
-        worker.loop.close()
+        if worker.loop is not None:
+            worker.loop.call_soon_threadsafe(worker.loop.stop)
+            worker.loop_thread.join()
+            worker.loop.close()
 
 
 def request(op, attempt, payload, revision=0, epoch=1):
@@ -154,6 +155,92 @@ def test_mixed_sam_quota_failure_preserves_version_and_charges_alias(worker_fact
     size = alias.numel()
     del alias, borrowed
     assert budget.snapshot()["categories"]["sam_cpu_continuations"]["quota_reserved_bytes"] == owned - size
+
+
+@pytest.mark.asyncio
+async def test_mixed_dispatch_joins_cancelled_offer_and_fences_revoked_publication(worker_factory, monkeypatch):
+    import asyncio
+    from djinn.backend.runtime.host_memory import HostMemoryBudget
+    from djinn.server import gpu_serialization
+    from djinn.server.gpu_reservation import GpuReservationController
+    from experiments.sam_llama_placement.device_owner import Action, ActionResult, Authority, DeviceOwner
+
+    monkeypatch.setattr(gpu_serialization, "_lock", None)
+    monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
+    budget = HostMemoryBudget(1 << 20)
+    events = []
+    owner = DeviceOwner(GpuReservationController(), budget, lambda event, **data: events.append((event, data)))
+    worker = worker_factory("djinn", caller_owned_dispatch=True, session_limit=64,
+                            host_continuations=True, host_budget=budget)
+    sid = worker.issue_session_id()
+
+    async def validate():
+        pass
+
+    async def offer(req):
+        identity = Authority("worker", sid, req["session_epoch"], req["base_revision"], req["attempt"])
+
+        async def dispatch():
+            reply = await worker.dispatch(dict(req, session_id=sid))
+            return ActionResult(reply, reply.get("revision") if reply["status"] == "ok" else None)
+
+        return await owner.run(Action("sam", identity, validate, dispatch, lambda: "cpu"))
+
+    with pytest.raises(RuntimeError, match="device guard"):
+        await worker.dispatch(request("open", "bad", {"video": "alice"}))
+    assert (await offer(request("open", "open", {"video": "alice"}))).reply["status"] == "ok"
+    worker.hooks.arm(sid, "edit", "candidate", "pause")
+    pending = asyncio.create_task(offer(request("edit", "edit", EDIT)))
+    try:
+        assert await asyncio.to_thread(worker.hooks.wait_reached, sid, "edit", "candidate", 5)
+        other = asyncio.create_task(offer(request("edit", "next", EDIT, epoch=2)))
+        pending.cancel()
+        await asyncio.sleep(0)
+        pending.cancel()
+        await asyncio.sleep(0)
+        assert not other.done() and not pending.done()
+        revoked = worker.handle(dict(request("revoke", "edit", {}), session_id=sid))
+        assert revoked == {"status": "ok", "session_epoch": 2, "revision": 0}
+    finally:
+        worker.hooks.release(sid, "edit", "candidate")
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert (await other).reply["revision"] == 1
+    assert [data["authority"]["attempt"] for event, data in events if event == "publication"] == ["open", "next"]
+
+
+@pytest.mark.asyncio
+async def test_mixed_owner_retains_charge_when_fence_fails(monkeypatch):
+    from djinn.backend.runtime.host_memory import HostMemoryBudget
+    from djinn.server import completion_safe_launch, gpu_serialization
+    from djinn.server.gpu_reservation import GpuReservationController
+    from experiments.sam_llama_placement.device_owner import Action, Authority, DeviceOwner
+
+    monkeypatch.setattr(gpu_serialization, "_lock", None)
+    monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
+    monkeypatch.setattr(completion_safe_launch, "_completion_fault", None)
+    monkeypatch.setattr(completion_safe_launch, "_quarantine", [])
+    budget = HostMemoryBudget(8)
+    events = []
+    owner = DeviceOwner(GpuReservationController(), budget, lambda event, **data: events.append(event))
+
+    async def validate():
+        pass
+
+    def broken_fence():
+        raise RuntimeError("injected fence failure")
+
+    async def execute():
+        await completion_safe_launch.run_completion_safe(lambda: None, broken_fence)
+
+    action = Action("copy", Authority("worker", "sam", 1, 0, "copy"),
+                    validate, execute, lambda: pytest.fail("quarantine sampled placement"), host=8)
+    with pytest.raises(completion_safe_launch.GpuCompletionUnknown):
+        await owner.run(action)
+    with pytest.raises(completion_safe_launch.GpuCompletionUnknown):
+        await owner.run(action)
+    assert events == ["dispatch", "quarantined"]
+    assert budget.snapshot()["reserved_bytes"] == 8
 
 
 def test_djinn_partial_seed_can_retry_and_close(worker_factory, monkeypatch):
