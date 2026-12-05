@@ -55,6 +55,12 @@ kernel-only rate. Freeze the measured rate and generate paired schedules at
 0.5, 1.0 and 1.25 times that rate, with **1.0 primary**. Fresh demand schedules
 are independently generated per worker block, fixed before the first arm and
 identical across the three arms in that block. Rotate and reverse arm order.
+After the resized bring-up, the development pilot uses four independent paired
+worker/schedule blocks, 15 seconds of offered arrivals per load, four-second
+drain gaps, and the framework claim as its prespecified power target. Pilot
+arrival seed 77421 and the development-only peer pool are distinct from the
+bring-up schedules. Confirmation inputs and seeds must be freshly generated;
+the already used peer-oracle rows cannot be represented as unused inputs.
 
 An offer registers the grid preparation/display, its independently submitted
 peer at offer +25 ms, and the later full inspection at offer +1 s **before any

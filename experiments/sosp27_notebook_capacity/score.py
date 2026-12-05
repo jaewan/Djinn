@@ -16,7 +16,9 @@ ARMS = ('retained', 'release', 'native')
 PAIR = struct.Struct('<if')
 HARD_FAILURE_MARKERS = ('STATE_VERSION_CONFLICT', 'KV_READ_VERSION_CONFLICT',
                         'false receipt', 'completion is unknown',
-                        'GPU_COMPLETION_UNKNOWN', 'MODEL_STEP_OUTCOME_UNKNOWN')
+                        'GPU_COMPLETION_UNKNOWN', 'MODEL_STEP_OUTCOME_UNKNOWN',
+                        'wrong resident-chat opening version', 'wrong resident-chat continuation version',
+                        'wrong donor version')
 
 
 def _digest_display(rows):
@@ -119,6 +121,8 @@ def audit_resident_chat(record, chat_oracle, grid_oracle):
             raise ValueError('resident-chat registration or oracle mismatch')
         latency = _latency(item.get('chat'), spec['chat_ns'])
         peer = item['chat'].get('observation', {})
+        if not peer:
+            invalid += 1
         if peer and (peer.get('version') != 2 or peer.get('row') != reference[spec['index']]):
             raise ValueError('resident-chat output or version differs from isolation')
         open_receipt = item.get('open', {}).get('observation', {})
