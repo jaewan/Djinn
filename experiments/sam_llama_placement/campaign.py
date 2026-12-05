@@ -131,7 +131,8 @@ class Trial:
         return Cut(monotonic_ns() - start, max(0, memory()["driver_free"] - margin),
                    resident, reclaimable, restore, self.prediction["release"], self.prediction["restore"],
                    frozenset(committed), sum(grants[:2]) if grants is not None else 0,
-                   release_authorized=resident, restore_authorized=state in {"host", "partial-snapshot"})
+                   release_authorized=resident or state == "host",
+                   restore_authorized=resident or state in {"host", "partial-snapshot"})
 
     async def move(self, name):
         result = await self.sam.move(self.sid, self.revision, name)

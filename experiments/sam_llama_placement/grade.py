@@ -8,6 +8,8 @@ from pathlib import Path
 from random import Random
 from statistics import mean, median
 
+from experiments.sam_llama_placement.model_check import compare
+
 
 def read(path):
     return json.loads(path.read_text())
@@ -151,7 +153,6 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
         latencies[name] = elapsed / 1e6
         ontime[name] = correct[name] and elapsed <= config["deadlines_ns"][name]
     return dict(joint=all(ontime.values()), ontime=ontime, correct=correct, latency_ms=latencies,
-                missed_optimum=max(0, trial["model_optimum"] - sum(ontime.values())),
                 peak_allocated=trial["peak_allocated"], peak_reserved=trial["peak_reserved"],
                 moves_ns=sum(move["stop_ns"] - move["start_ns"] for move in trial["moves"]),
                 flush_ns=sum(event["memory"]["flush_ns"] for event in trial["actions"] if event["event"] == "settled"),
@@ -178,10 +179,13 @@ def grade_campaign(paths, manifest_path, sam_references, llama_oracle):
         order = [ARMS[(block + position) % len(ARMS)] for position in (0, 1, 3, 2)]
         require(report["order"] == order and keys == [(arm, p) for arm in order for p in config["patterns"]],
                 "blocks did not preserve all offers and counterbalanced arm order")
-        campaigns[cap][block] = {
-            (trial["arm"], trial["pattern"]): grade_trial(
+        scored_block = campaigns[cap][block] = {}
+        for trial in report["results"]:
+            scored = grade_trial(
                 trial, config["patterns"][trial["pattern"]], config, sam_references["old"]["alice"],
-                llama_oracle["oracle_sha256"], cap) for trial in report["results"]}
+                llama_oracle["oracle_sha256"], cap)
+            scored["model"] = compare(trial, config["patterns"][trial["pattern"]], config)
+            scored_block[trial["arm"], trial["pattern"]] = scored
     summary = {}
     for cap, blocks in campaigns.items():
         require(set(blocks) == set(range(config["blocks_per_cap"])), "missing matched process blocks")
@@ -200,7 +204,10 @@ def grade_campaign(paths, manifest_path, sam_references, llama_oracle):
                                median_flush_ms=median(item["flush_ns"] for item in scored) / 1e6,
                                median_staging_bytes=median(item["staged_bytes"] for item in scored),
                                median_staging_cpu_ms=median(item["staging_cpu_ns"] for item in scored) / 1e6,
-                               missed_modeled_offers=sum(item["missed_optimum"] for item in scored))
+                               missed_modeled_offers={
+                                   pattern: sum(block[arm, pattern]["model"]["missed_modeled_offers"]
+                                                for block in blocks.values())
+                                   for pattern in config["patterns"]})
         for reference in ("djinn-local", "native-joint"):
             difference = [mean(block["djinn-joint", p]["joint"] - block[reference, p]["joint"]
                                for p in config["patterns"]) for block in blocks.values()]

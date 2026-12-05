@@ -1,0 +1,69 @@
+"""Replay the online choices and exhaustive oracle under one frozen cost model."""
+
+from dataclasses import replace
+
+from experiments.sam_llama_placement.policy import Cut, Offer, choose, optimum
+
+
+def replay(cut, offers, *, joint, notice_ns):
+    pending = {offer.name: offer for offer in offers}
+    moves = 0
+    on_time = 0
+    notice_used = notice_ns is None
+    while pending:
+        notice = not notice_used and notice_ns <= cut.now_ns
+        decode = pending.get("decode")
+        plan = choose(cut, pending.values(), joint=joint, notice=notice,
+                      upcoming_decode=decode if joint else None)
+        if notice:
+            notice_used = True
+            if (not joint and not plan.steps and decode is not None and cut.resident
+                    and cut.reclaimable and cut.free < decode.demand):
+                plan = replace(plan, steps=("release",))
+        if not plan.steps:
+            future = [offer.ready_ns for offer in pending.values() if offer.ready_ns > cut.now_ns]
+            if not notice_used:
+                future.append(notice_ns)
+            if not future:
+                break
+            cut = replace(cut, now_ns=min(future))
+            continue
+        step = plan.steps[0]
+        if step == "release":
+            cut = replace(cut, now_ns=cut.now_ns + cut.release_ns, resident=False,
+                          free=cut.free + cut.reclaimable)
+        elif step == "restore":
+            cut = replace(cut, now_ns=cut.now_ns + cut.restore_ns, resident=True,
+                          free=cut.free - cut.restore_bytes)
+        else:
+            offer = pending.pop(step)
+            now = cut.now_ns + offer.duration_ns
+            on_time += now <= offer.deadline_ns
+            cut = replace(cut, now_ns=now, committed=cut.committed | {step}, free=cut.free - offer.growth)
+            continue
+        moves += 1
+        if moves > 2 * len(offers):
+            raise ValueError("modeled placement decisions did not make progress")
+    return on_time
+
+
+def compare(trial, pattern, config):
+    # These are the two qualified adapter demand vectors used by timed blocks.
+    mib = 1 << 20
+    prediction = trial["offer_duration_predictions"]
+    offers = []
+    for name, demand in (("edit", 480 * mib), ("track", 480 * mib), ("decode", 832 * mib + 128 * 1024)):
+        decode = name == "decode"
+        ready = pattern["llama_ns" if decode else "sam_ns"]
+        offers.append(Offer(name, ready, ready + config["deadlines_ns"][name], prediction[name], demand,
+                            growth=128 * 1024 if decode else 0,
+                            requires=frozenset({"edit"}) if name == "track" else frozenset()))
+    margin = next(event["admission"]["margin_bytes"] for event in trial["actions"]
+                  if "margin_bytes" in event.get("admission", {}))
+    free = max(0, trial["initial_memory"]["driver_free"] - margin)
+    cut = Cut(0, free, True, config["release_bytes"], 320 * mib,
+              prediction["release"], prediction["restore"])
+    exhaustive = optimum(cut, offers, notice_ns=pattern["notice_ns"])
+    online = replay(cut, offers, joint=trial["arm"].endswith("-joint"), notice_ns=pattern["notice_ns"])
+    return {"online_on_time": online, "exhaustive_on_time": exhaustive.on_time,
+            "exhaustive_order": exhaustive.steps, "missed_modeled_offers": max(0, exhaustive.on_time - online)}
