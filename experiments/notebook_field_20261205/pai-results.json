@@ -1,0 +1,68 @@
+{
+  "distinct_peer_jobs": 22,
+  "example": {
+    "actor": "c4cbaac9966d",
+    "first_id": "63ceeb489940edc682ea470fce42ea598d94ca5169d4442cbfb04b9b2a87",
+    "gpu": "/dev/nvidia0",
+    "group_tag": "7755b21bfabe33c2399770fd4f3be0f9",
+    "machine": "8b6010469bca955ebf056a33",
+    "next_average_gb": 1.7086944580078125,
+    "next_end": 3335093.0,
+    "next_finish": 3335093.0,
+    "next_id": "174ca3867bc6a9a34a202f0d63a47c335732fc1312c0ea673f310f3a3adc",
+    "next_job_name": "b6edc79147b70ef1054b3219",
+    "next_peak_gb": 2.2685546875,
+    "next_start": 3334784.0,
+    "next_submit": 3334781.0,
+    "next_util_percent": 42.0625,
+    "next_worker": "ebd56ecb45d7ca603a094fc3b90ddc78994ba97a0e37be00769d4d29147d",
+    "peer_actor": "2696bef2a72a",
+    "peer_average_gb": 0.12548828125,
+    "peer_end": 3334323.0,
+    "peer_finish": 3334323.0,
+    "peer_id": "7616c630320747dc704f3f882bb9bdf42742f0186486b622aa2d0031a3a3",
+    "peer_job_name": "58c2fa9d6dabe9a37dc58c8a",
+    "peer_peak_gb": 0.2509765625,
+    "peer_start": 3334302.0,
+    "peer_submit": 3334298.0,
+    "peer_util_percent": 6.5,
+    "peer_worker": "4548a6119a46b82bb2b36c369cd7fd0ba1e849dc7eb9b4f689f420ae2f9b",
+    "prior_average_gb": 4.012018019153227,
+    "prior_end": 3334253.0,
+    "prior_finish": 3334253.0,
+    "prior_job_name": "103ed9babeb76c5c908b8202",
+    "prior_peak_gb": 5.2705078125,
+    "prior_start": 3333954.0,
+    "prior_submit": 3333951.0,
+    "prior_util_percent": 41.903225806451616,
+    "prior_worker": "f880020ab5b69b844a49fc714258e982ba0b8ad9524b697c4dfd666accdc",
+    "source_records": {
+      "group_tag": {
+        "first": 24877,
+        "next": 24878
+      },
+      "instance": {
+        "first": 3372710,
+        "next": 929976,
+        "peer": 904090
+      },
+      "job": {
+        "first": 33129,
+        "next": 33130,
+        "peer": 381564
+      },
+      "sensor": {
+        "first": 63057,
+        "next": 63058,
+        "peer": 494383
+      }
+    }
+  },
+  "gap_peer_matches": 22,
+  "gaps_with_peer": 11,
+  "observed_devices": 11,
+  "returning_actors": 8,
+  "same_group_device_gaps": 442,
+  "single_instance_sensor_runs": 243604,
+  "timestamped_jobs": 1051838
+}

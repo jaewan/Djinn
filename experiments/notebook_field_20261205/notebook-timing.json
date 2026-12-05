@@ -1,0 +1,95 @@
+{
+  "all_adjacent": {
+    "above_100ms": 1,
+    "adjacent_code_cell_pairs": 221,
+    "maximum_us": 43153654028,
+    "median_us": 1077,
+    "minimum_us": -43154504273,
+    "negative": 1
+  },
+  "all_cross_cell_patch_adjacent": {
+    "above_100ms": 0,
+    "adjacent_code_cell_pairs": 69,
+    "maximum_us": 17107,
+    "median_us": 1010,
+    "minimum_us": 797,
+    "negative": 0
+  },
+  "code_cells": 828,
+  "code_cells_with_busy_and_idle": 239,
+  "cross_cell_patch_notebooks": 9,
+  "gaps_outside_0_to_100ms": [
+    {
+      "following_busy": "2026-04-02T19:46:49.754033Z",
+      "gap_us": -43154504273,
+      "left": 3,
+      "left_count": 4,
+      "path": "demos/Santa_Coder.ipynb",
+      "previous_idle": "2026-04-03T07:46:04.258306Z",
+      "repo": "TransformerLensOrg/TransformerLens",
+      "right": 4,
+      "right_count": null
+    },
+    {
+      "following_busy": "2026-04-03T07:46:04.793781Z",
+      "gap_us": 43153654028,
+      "left": 5,
+      "left_count": null,
+      "path": "demos/Santa_Coder.ipynb",
+      "previous_idle": "2026-04-02T19:46:51.139753Z",
+      "repo": "TransformerLensOrg/TransformerLens",
+      "right": 6,
+      "right_count": 7
+    }
+  ],
+  "manifest_sha256": "3af56cf17595cebd5ec3110521122ddc1223d8e93f81df9fa69b8e45d050fce5",
+  "notebooks": 52,
+  "notebooks_with_busy_and_idle": 16,
+  "original_gpu_science_example": {
+    "baseline_top1": " French",
+    "busy": "2026-09-09T07:38:51.568481Z",
+    "clamped_top1": " Mandarin",
+    "device_cell": 4,
+    "idle": "2026-09-09T07:38:52.444400Z",
+    "model_device_output": "loaded gemma-2-2b: 26 layers, d_model=2304, device='cuda'",
+    "path": "demos/Jacobian_Lens_Demo.ipynb",
+    "prompt": "Most people in France speak",
+    "repo": "TransformerLensOrg/TransformerLens",
+    "treatment_cell": 12
+  },
+  "timed_cross_cell_patch": [
+    {
+      "above_100ms": 0,
+      "adjacent_code_cell_pairs": 42,
+      "maximum_us": 17107,
+      "median_us": 960.5,
+      "minimum_us": 797,
+      "negative": 0,
+      "path": "demos/Attribution_Patching_Demo.ipynb"
+    },
+    {
+      "above_100ms": 0,
+      "adjacent_code_cell_pairs": 22,
+      "maximum_us": 2856,
+      "median_us": 1195.0,
+      "minimum_us": 854,
+      "negative": 0,
+      "path": "demos/Natural_Language_Autoencoders_Demo.ipynb"
+    },
+    {
+      "above_100ms": 0,
+      "adjacent_code_cell_pairs": 5,
+      "maximum_us": 1610,
+      "median_us": 1149,
+      "minimum_us": 1041,
+      "negative": 0,
+      "path": "demos/direct_path_patching_ioi.ipynb"
+    }
+  ],
+  "upstream_commits": {
+    "TransformerLensOrg/TransformerLens": "402647fd4d12cf6e3cc94c785e59f427f7491225",
+    "ericwtodd/function_vectors": "fb9eac7b6dc707ea1475a717379916007fe448d5",
+    "kmeng01/rome": "0874014cd9837e4365f3e6f3c71400ef11509e04",
+    "ndif-team/nnsight": "362198085a8d51db4dec4766b0f76ceae3499170"
+  }
+}
