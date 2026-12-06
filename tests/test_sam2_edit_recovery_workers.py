@@ -26,6 +26,11 @@ class Predictor:
 
 @pytest.fixture
 def worker_factory(monkeypatch, tmp_path):
+    from djinn.server import gpu_serialization
+
+    # The worker loop is local to this test, so its contended guard must be too.
+    monkeypatch.setattr(gpu_serialization, "_lock", None)
+    monkeypatch.setattr(gpu_serialization, "_owner_task", None)
     exp = Path(__file__).resolve().parents[1] / "experiments" / "sam2_edit_recovery"
     monkeypatch.syspath_prepend(str(exp))
     from djinn_worker import DjinnWorker
