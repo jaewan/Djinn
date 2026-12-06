@@ -230,3 +230,71 @@ The 16.25 GiB boundary probe refused SAM open with the 480 MiB allowance. With a
 [Boundary probe](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/optimized-16.25-diagnostic/workspace-448-rerun.log)
 
 The matched campaign source was `92e6c75`. The calibration, sample blocks, allocator receipts, and verification logs are in `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/optimized-campaign`. [Independent score](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/optimized-campaign/summary.json)
+
+## Fenced SAM device phases
+
+The mixed runner can validate the committed CPU continuation before acquiring
+the GPU guard. The device owner admits and fences CUDA materialization,
+inference and the host copy. CPU hashing and atomic continuation and reply
+publication follow the terminal fence. Tracking can return the device between
+frames, before export, and at an optional cut after populating the pinned
+predictor's next-frame feature cache. The private track state stays charged across
+cuts, and every resumed device phase rechecks the original request authority.
+The independent grader requires a final fenced settlement for a CPU publication.
+
+The reference and phased profiles used the same frozen deadlines, arrivals,
+workspace, and reply verifier in eight counterbalanced process pairs per cap.
+The phased profile also retained the allocator cache after routine resident
+operations in both arms. Explicit placement still flushed and accounted for
+driver bytes. Each table entry counts workflows with three exact on-time
+replies out of 32 trials.
+
+| Cap | Djinn local, reference → phased | Djinn joint, reference → phased | Native joint, reference → phased | Djinn joint median early-return decode | Djinn joint median longest tracking device interval |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16.5 GiB | 8 → 23 | 6 → 15 | 30 → 30 | 211.1 → 106.3 ms | 236.3 → 66.2 ms |
+| 19.5 GiB | 8 → 18 | 11 → 16 | 30 → 30 | 136.0 → 87.2 ms | 210.9 → 66.7 ms |
+
+The phased Djinn local gains were 46.88 points at 16.5 GiB (paired 95%
+interval 21.88 to 65.63) and 31.25 points at 19.5 GiB (15.63 to 46.88).
+The phased Djinn joint gains over its own reference were 28.13 points
+(0.00 to 59.38) and 15.63 points (−9.38 to 40.63). Within the phased profile,
+Djinn joint trailed Djinn local by 25.00 points (−43.75 to −6.25) and
+6.25 points (−25.00 to 9.38). The two Djinn policies used the same device
+dispatch sequence for each arrival pattern on both caps. The configured
+joint gain criterion remained unmet. Djinn joint median track delivery
+rose from 429 to 443 ms at 16.5 GiB and from 391 to 427 ms at 19.5 GiB.
+[Paired profile comparison](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phased-sam/matched/comparison.json) · [Independent phased scores](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phased-sam/matched/phased/summary.json)
+
+The two follow-up diagnostics each ran two fresh blocks per cap. Skipping
+tracking cuts once Llama had finished delivered 5/8 and 7/8 Djinn joint
+workflows at 16.5 and 19.5 GiB, respectively. Adding the finer frame-feature
+cut moved those counts to 4/8 and 8/8. Median early-return decode for Djinn
+joint fell from 104.6 to 84.1 ms at 16.5 GiB and from 73.6 to 69.6 ms at
+19.5 GiB across those diagnostics. Keep the finer cut opt-in on this evidence.
+[Pending-decode diagnostic](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phased-sam/matched/pending-only/summary.json) · [Frame-feature diagnostic](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phased-sam/matched/frame-features/summary.json)
+
+All 1,920 replies across the 40 primary and diagnostic process blocks were
+exact. All profiles made zero timed placement moves and stayed below
+15.75 GiB reserved. Separate 16.5 GiB controls passed the forced handoff,
+grant protection, interrupted restore, and A→B→A, including exact replay.
+The finer frame-feature path separately passed the forced and interrupted
+controls. CPU tests exercised revocation at a cut, exact replay, rejection of
+premature publication and skipping a cut after decode completion.
+[Admission audit](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phased-sam/matched/admission-audit.json) · [Forced handoff with the finer cut](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phased-sam/matched/frame-features/handoff-bracket-grade.json) · [CPU verification](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phased-sam/matched/cpu-final.log)
+
+The runtime commits are `690ade0`, `580fe7e`, and `a3cac87`. To rerun
+one frozen frame-feature block from the study worktree, set `evidence` to the
+evidence root above the `phased-sam` directory and use a fresh output path.
+
+```sh
+baseline="$evidence/baseline"
+manifest="$evidence/phased-sam/matched/frame-features/manifest.json"
+export PYTHONPATH="$PWD:$baseline/sam-deps" DJINN_IMPORT_MODE=managed CUDA_VISIBLE_DEVICES=0
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+flock /tmp/djinn-resource-locks/host-performance.lock flock /tmp/djinn-resource-locks/gpu0.lock \
+  ../.venv-a40-py311/bin/python -B -m experiments.sam_llama_placement.campaign \
+    --inputs "$baseline/inputs" --sam-oracle "$baseline/baseline-images/oracle.json" \
+    --llama-oracle "$baseline/llama-19.5.json" --cap 19.5 --block 0 \
+    --manifest "$manifest" --output "$(mktemp -d)/block-0-19.5.json"
+```
