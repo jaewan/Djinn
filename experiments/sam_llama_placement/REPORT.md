@@ -114,7 +114,9 @@ serialized actions and the frozen one-A40 arrivals.
 The final regression run passed 251 CPU tests with four skips. All six
 selected CUDA regressions passed.
 
-From the study worktree, rerun the matched comparison into a new directory.
+Use `d7fe60e` to reproduce the original timing profile. The current runner
+freezes the calibrated continuation profile described in the follow-up.
+Run from the study worktree into a new directory.
 
 ```sh
 bash experiments/sam_llama_placement/run_campaign.sh \
@@ -161,5 +163,31 @@ maximum reservation by 54 MiB in eight diagnostic trials per condition. Each
 condition delivered 6/8 joint completions. The original roomy Djinn joint arm
 also spent a median 356.3 ms of thread CPU time staging the continuation,
 making its repeated copies and rebuilds a larger remaining opportunity.
-The chooser can still evict early after a notice even when it predicts that
-decode will already miss its deadline. [Cache-flush diagnostic](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/red-team/flush-summary.log)
+The original chooser could evict early after a notice even when it predicted
+that decode would already miss its deadline.
+[Cache-flush diagnostic](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/red-team/flush-summary.log)
+
+## Optimization follow-up
+
+New manifests use the same measured workspace allowance for both adapters
+on the frozen Llama decode shape and reserve the full replacement KV. The
+joint chooser requires a predicted on-time decode before starting an idle
+eviction. The compact SAM path validates the borrowed CPU payload in place,
+rebuilds private inference tensors, and stages the replacement directly for
+the existing atomic compare-and-swap. CPU regressions checked canonical byte
+equality, replay, concurrent publication, revocation, and host quotas.
+
+In the paired A40 staging diagnostic at 16.5 GiB, both paths used the same
+11 MiB workspace, frozen arrivals, and deadlines. Across eight trials per
+path, median staging CPU fell from **325.8 to 82.1 ms**, and instrumented
+copy traffic fell from **744.7 to 418.2 MiB** per workflow. Median edit
+latency fell from **334.7 to 171.7 ms** and track delivery from **667.8 to
+395.9 ms**. All 48 replies were exact. Joint on-time completion moved from
+5/8 to 6/8 in this short diagnostic. [Paired staging diagnostic](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/performance-followup/staging-summary.json)
+
+One fresh process block per cap exercised the integrated profile. All 96
+replies matched isolation with zero placement moves. Separate forced
+handoff runs exercised grant protection and interrupted restore with compact
+staging enabled. These checks use the original frozen deadlines.
+The focused CPU suite passed 262 tests with four skips.
+[Integrated smoke results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/performance-followup/integrated-smoke-summary.json) · [Grant control](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/performance-followup/grant-grade.json) · [Interrupted restore](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/performance-followup/interrupted-grade.json)
