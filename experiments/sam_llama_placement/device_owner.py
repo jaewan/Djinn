@@ -5,9 +5,11 @@ from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Awaitable, Callable
 
+import torch
+
 from djinn.server.completion_safe_launch import (
     assert_gpu_completion_known, await_uninterruptibly, completion_cleanup_allowed,
-    quarantine_if_completion_unknown,
+    quarantine_if_completion_unknown, run_completion_safe,
 )
 from djinn.server.gpu_serialization import gpu_execution_guard, gpu_serialization_enabled
 
@@ -44,6 +46,89 @@ class Action:
     is_replay: Callable[[], bool] | None = None
 
 
+@dataclass(frozen=True)
+class Phase:
+    """One schedulable device segment with its peak incremental demand."""
+
+    name: str
+    validate: Callable[[], Awaitable[None]]
+    placement: Callable[[], str]
+    workspace: int
+    growth: int = 0
+    host: int = 0
+    step_shape: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True)
+class PhaseProgress:
+    complete: bool
+    value: object = None
+    # Physical custody stays with this operation until the next fenced phase.
+    retained: tuple[object, ...] = ()
+
+
+class PhaseOperation:
+    """Own the attempt across yields and issue one final publication receipt."""
+
+    def __init__(self, owner, authority, device):
+        self._owner = owner
+        self._authority = authority
+        self._device = device
+        self._in_flight = False
+        self._terminal = None
+        self._closed = False
+        self._retained = ()
+
+    async def run(self, phase: Phase, launch: Callable[[], PhaseProgress]):
+        if self._in_flight or self._closed or self._terminal is not None:
+            raise RuntimeError("phase operation is already active or finished")
+        self._in_flight = True
+
+        async def execute():
+            progress = await self._owner.fence(launch, self._device)
+            if not isinstance(progress, PhaseProgress) or (progress.complete and progress.retained):
+                raise RuntimeError("phase outcomes must declare whether their backing is retained")
+            if progress.complete:
+                self._terminal = phase.name
+                self._retained = ()
+            else:
+                # The launch owns the suspended computation. The backing stays
+                # allocated and contributes to the next driver's admission sample.
+                self._retained = (launch, *progress.retained)
+            return ActionResult(progress, host_commit_ready=progress.complete)
+
+        try:
+            result = await self._owner.run(Action(
+                phase.name, self._authority, phase.validate, execute, phase.placement,
+                workspace=phase.workspace, growth=phase.growth, host=phase.host, step_shape=phase.step_shape))
+            return result.reply
+        finally:
+            self._in_flight = False
+
+    def require_completion(self):
+        assert_gpu_completion_known()
+        if self._terminal is None or self._closed:
+            raise RuntimeError("publication requires a final fenced phase")
+
+    def record_publication(self, version):
+        # Reporting may follow a producer-level atomic commit. The proof is
+        # specific to this attempt, and a later fault cannot undo that commit.
+        if self._terminal is None or self._closed:
+            raise RuntimeError("publication requires a final fenced phase")
+        if version != self._authority.version + 1:
+            raise RuntimeError("publication does not advance the admitted version")
+        self._closed = True
+        self._owner.record("host_publication", phase=self._terminal, authority=asdict(self._authority),
+                           version=version)
+
+    def close(self):
+        if self._in_flight:
+            raise RuntimeError("cannot close an active phase operation")
+        if not quarantine_if_completion_unknown(self):
+            self._retained = ()
+        self._closed = True
+
+
 class DeviceOwner:
     def __init__(self, controller, host_budget, record, *, memory=lambda phase: {}):
         if not gpu_serialization_enabled():
@@ -53,6 +138,19 @@ class DeviceOwner:
         self.host_budget = host_budget
         self.record = record
         self.memory = memory
+
+    def operation(self, authority, device):
+        return PhaseOperation(self, authority, torch.device(device))
+
+    async def fence(self, launch, device):
+        """Join the actual device completion inside the admitting guard."""
+        cuda_device = device if device.type == "cuda" else None
+
+        def synchronize():
+            if cuda_device is not None:
+                torch.cuda.synchronize(cuda_device)
+
+        return await run_completion_safe(launch, synchronize, cuda_device=cuda_device)
 
     async def run(self, action):
         if asyncio.get_running_loop() is not self.loop:

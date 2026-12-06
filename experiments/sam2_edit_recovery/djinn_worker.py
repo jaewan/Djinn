@@ -32,12 +32,12 @@ from djinn.core.continuation_bundle import (
 from djinn.core.secure_serializer import SecureSerializer
 from djinn.core.transition_registry import TransitionRegistry, canonical_request_digest
 from djinn.server.completion_safe_launch import (
-    GpuCompletionUnknown, assert_gpu_completion_known, completion_cleanup_allowed, mark_gpu_completion_unknown, run_completion_safe,
+    GpuCompletionUnknown, completion_cleanup_allowed, mark_gpu_completion_unknown, run_completion_safe,
 )
 from djinn.server.gpu_reservation import GpuReservationRejected
 from djinn.server.flow_control import FlowController
 from djinn.server.gpu_serialization import gpu_execution_guard, gpu_guard_owned_by_current_task
-from djinn.server.owned_thread import run_owned_thread_in
+from djinn.server.owned_thread import run_owned_thread, run_owned_thread_in
 from djinn.server.persistent_state_store import (
     PersistentStateStore, StateTransitionCollision, StateVersionConflict,
 )
@@ -56,6 +56,7 @@ from terminal_replay import TerminalReplay
 
 _CURRENT = ContextVar("sam2_djinn_transition_worker")
 _DEVICE_PHASE = ContextVar("sam2_djinn_device_phase", default=None)
+_REPLAY_ONLY = ContextVar("sam2_djinn_replay_only", default=False)
 
 
 class Refusal(Exception):
@@ -502,22 +503,30 @@ class DjinnWorker:
         reply.pop("_request_id", None)
         return reply
 
-    async def dispatch(self, request, *, run_device_phase=None, yield_needed=None):
+    async def dispatch(self, request, *, run_device_phase=None, require_phase_completion=None,
+                       yield_needed=None, replay_only=False):
         """Run the registered transition inside the caller's GPU reservation."""
         if not self.caller_owned_dispatch:
             raise RuntimeError("SAM dispatch requires a caller-owned device loop")
+        if replay_only and (run_device_phase is not None or request.get("op") not in {"edit", "track"}):
+            raise ValueError("SAM replay-only dispatch requires an edit or track receipt")
         if run_device_phase is not None:
             if (request.get("op") not in {"edit", "track"} or not self.compact_host_staging
-                    or self.store.device.type != "cpu" or gpu_guard_owned_by_current_task()):
+                    or self.store.device.type != "cpu" or gpu_guard_owned_by_current_task()
+                    or not callable(require_phase_completion)):
                 raise RuntimeError("SAM phase dispatch requires an unguarded CPU-backed mutation")
-            token = _DEVICE_PHASE.set((run_device_phase, yield_needed))
+            token = _DEVICE_PHASE.set((run_device_phase, yield_needed, require_phase_completion))
             try:
                 return await self._framed_dispatch(request)
             finally:
                 _DEVICE_PHASE.reset(token)
         if not gpu_guard_owned_by_current_task():
             raise RuntimeError("caller-owned SAM dispatch requires its device guard")
-        return await self._framed_dispatch(request)
+        token = _REPLAY_ONLY.set(replay_only)
+        try:
+            return await self._framed_dispatch(request)
+        finally:
+            _REPLAY_ONLY.reset(token)
 
     def _fence_device(self):
         if self.device.type == "cuda":
@@ -542,6 +551,11 @@ class DjinnWorker:
                 return reply
             if not gpu_guard_owned_by_current_task():
                 raise RuntimeError("caller-owned SAM dispatch requires its device guard")
+            if _REPLAY_ONLY.get():
+                reply, cancellation = await run_owned_thread(self._handle_sync, request)
+                if cancellation is not None:
+                    raise cancellation
+                return reply
             return await run_completion_safe(
                 lambda: self._handle_sync(request), self._fence_device,
                 cuda_device=self.device if self.device.type == "cuda" else None)
@@ -843,10 +857,11 @@ class DjinnWorker:
 
     @contextmanager
     def _mutation_publication(self, hold, terminal, sid, transition_id):
-        if _DEVICE_PHASE.get() is None:
+        phases = _DEVICE_PHASE.get()
+        if phases is None:
             self._fence_publication()
         else:
-            assert_gpu_completion_known()  # the device phase already fenced its staged host bytes
+            phases[2]()
         with self.manager.request_publication_guard(hold):
             yield
             # A successful CAS has installed its immutable store receipt.
@@ -856,7 +871,9 @@ class DjinnWorker:
 
     def _mutate(self, request, sid, epoch, session):
         payload, op, attempt = request["payload"], request["op"], request["attempt"]
-        self._bind_attempt(request, epoch, session)
+        replay_only = _REPLAY_ONLY.get()
+        if not replay_only:
+            self._bind_attempt(request, epoch, session)
         if op == "edit":
             if set(payload) != {"frame", "object_id", "points", "labels", "clear_old_points"}:
                 raise Refusal("invalid_request", "edit payload has unexpected fields")
@@ -892,6 +909,8 @@ class DjinnWorker:
                     if prior is not None:
                         self.hooks.event("replay", {"revision": prior["continuation_version"]})
                         return json.loads(prior["outputs"]["reply_json"])
+                    if replay_only:
+                        raise Refusal("replay_miss", "no committed receipt for this attempt")
                     if request["base_revision"] != self._current_revision(sid, session):
                         raise Refusal("stale_revision", "base revision is not current")
                 pixels = session["height"] * session["width"]
@@ -942,6 +961,7 @@ class DjinnWorker:
                         restore_recorded_devices=True,
                         compact_host_staging=self.compact_host_staging,
                         run_device_phase=compute_on_device if run_device_phase is not None else None,
+                        cpu_only_phase_cleanup=run_device_phase is not None,
                         staging_observer=getattr(self.hooks, "staging_time", None),
                         copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
                 finally:

@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 import gc
-from dataclasses import asdict
 from hashlib import sha256
 import json
 import os
@@ -22,7 +21,7 @@ from djinn.server.completion_safe_launch import (
 from djinn.server.gpu_reservation import GpuReservationRejected, get_gpu_reservation_controller
 from djinn.server.host_swap_pool_v2 import get_swap_pool
 from experiments.llama_phase_placement.qualify import GIB, MIB, SNAPSHOT
-from experiments.sam_llama_placement.device_owner import Action, ActionResult, Authority, DeviceOwner
+from experiments.sam_llama_placement.device_owner import Action, ActionResult, Authority, DeviceOwner, Phase, PhaseProgress
 from experiments.sam_llama_placement.llama_adapter import LlamaAdapter
 
 SAM = Path(__file__).resolve().parents[1] / "sam2_edit_recovery"
@@ -112,8 +111,8 @@ class SamAdapter:
     def _is_issued(self, sid):
         return sid in self.worker._issued
 
-    async def _dispatch(self, envelope):
-        return await self.worker.dispatch(envelope)
+    async def _dispatch(self, envelope, *, replay_only=False):
+        return await self.worker.dispatch(envelope, replay_only=replay_only)
 
     def restore_demand(self):
         return SAM_RESTORE_GPU
@@ -136,6 +135,8 @@ class SamAdapter:
             return await self._call(sid, attempt, op, revision, payload, replay=replay, yield_needed=yield_needed)
 
     async def _call(self, sid, attempt, op, revision, payload, *, replay, yield_needed):
+        if replay and op not in {"edit", "track"}:
+            raise ValueError("SAM replay-only dispatch requires an edit or track receipt")
         identity = Authority(self.worker.incarnation, sid, 1, revision, attempt)
         envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=1, base_revision=revision,
                         worker_incarnation=self.worker.incarnation, payload=payload, offer_id=attempt,
@@ -150,44 +151,42 @@ class SamAdapter:
                 raise RuntimeError("SAM open requires an issued identity")
 
         async def execute():
-            reply = await self._dispatch(envelope)
+            reply = await self._dispatch(envelope, replay_only=replay)
             return ActionResult(reply, reply["revision"] if reply["status"] == "ok" and not replay else None)
 
         if self.phased_sam and op in {"edit", "track"} and not replay:
-            completed = False
+            operation = self.owner.operation(identity, self.worker.device)
             started = False
             cancelled = False
 
             async def device_phase(compute):
-                async def launch():
+                def launch():
                     nonlocal started
                     started = True
-                    device = self.worker.device if self.worker.device.type == "cuda" else None
-                    done, result = await run_completion_safe(compute, self.worker._fence_device,
-                                                             cuda_device=device)
-                    return ActionResult((done, result), host_commit_ready=done)
+                    done, result = compute()
+                    return PhaseProgress(done, result)
 
                 async def validate_phase():
                     if cancelled and not started:
                         raise RuntimeError("SAM offer cancelled before device dispatch")
                     await validate()
 
-                result = await self.owner.run(Action(f"sam_{op}", identity, validate_phase, launch,
-                                                     self.placement, workspace=SAM_WORKSPACE))
-                return result.reply
+                progress = await operation.run(Phase(f"sam_{op}", validate_phase, self.placement, SAM_WORKSPACE), launch)
+                return progress.complete, progress.value
 
             def run_device_phase(compute):
-                nonlocal completed
-                result = asyncio.run_coroutine_threadsafe(device_phase(compute), self.owner.loop).result()
-                completed = result[0]
-                return result
+                return asyncio.run_coroutine_threadsafe(device_phase(compute), self.owner.loop).result()
 
             async def host_transition():
-                reply = await self.worker.dispatch(envelope, run_device_phase=run_device_phase, yield_needed=yield_needed)
-                if completed and reply["status"] == "ok":
-                    self.owner.record("host_publication", phase=f"sam_{op}", authority=asdict(identity),
-                                      version=reply["revision"])
-                return reply
+                try:
+                    reply = await self.worker.dispatch(envelope, run_device_phase=run_device_phase,
+                                                       require_phase_completion=operation.require_completion,
+                                                       yield_needed=yield_needed)
+                    if started and reply["status"] == "ok":
+                        operation.record_publication(reply["revision"])
+                    return reply
+                finally:
+                    operation.close()
 
             task = asyncio.create_task(host_transition())
             try:

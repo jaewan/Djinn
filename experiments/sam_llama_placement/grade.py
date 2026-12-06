@@ -147,6 +147,11 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
         is_decode = name == "decode"
         offer_ns = pattern["llama_ns"] if is_decode else pattern["sam_ns"]
         require(reply["offer"] == name and reply["offered_ns"] == offer_ns, "offer did not follow the frozen trace")
+        verifier_fields = ("verification_enqueued_ns", "verification_started_ns", "verification_finished_ns")
+        if any(field in reply for field in verifier_fields):
+            require(all(field in reply for field in verifier_fields)
+                    and reply["sent_ns"] <= reply[verifier_fields[0]] <= reply[verifier_fields[1]]
+                    <= reply[verifier_fields[2]] == reply["received_ns"], "invalid client verification timing")
         correct[name] = ontime[name] = False
         if reply["status"] != "ok":
             require(reply["status"] in {"error", "timeout", "missing"}, "unknown reply status")

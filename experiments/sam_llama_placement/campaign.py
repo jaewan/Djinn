@@ -172,8 +172,9 @@ class Trial:
             self.decode_finished.set()
         logits = self.hooks.logits[first_logit:]
         sent = monotonic_ns() - start
+        verification_enqueued = monotonic_ns() - start
         self.client_tasks[name] = asyncio.create_task(asyncio.to_thread(
-            self.verify, name, reply, logits, start, offered_ns, begin, sent))
+            self.verify, name, reply, logits, start, offered_ns, begin, sent, verification_enqueued))
         return reply["status"] == "ok"
 
     async def submit_with_resident_offer(self, offer, other, start, committed, scheduled):
@@ -196,10 +197,12 @@ class Trial:
             elif not first.cancelled():
                 first.exception()
 
-    def verify(self, name, reply, logits, start, offered, begun, sent):
+    def verify(self, name, reply, logits, start, offered, begun, sent, verification_enqueued):
+        verification_started = monotonic_ns() - start
         import base64
 
         receipt = dict(offer=name, offered_ns=offered, dispatched_ns=begun, sent_ns=sent,
+                       verification_enqueued_ns=verification_enqueued, verification_started_ns=verification_started,
                        revision=reply.get("revision"), status=reply["status"])
         if reply["status"] == "ok":
             if name == "decode":
@@ -210,7 +213,7 @@ class Trial:
                     for mask in reply.get("frames", [reply])])
         else:
             receipt["code"] = reply.get("code")
-        receipt["received_ns"] = monotonic_ns() - start
+        receipt["verification_finished_ns"] = receipt["received_ns"] = monotonic_ns() - start
         return receipt
 
     async def receipts(self):

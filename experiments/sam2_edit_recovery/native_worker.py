@@ -240,18 +240,20 @@ class NativeWorker:
             session.parked_devices = None
         return session.snapshot
 
-    def handle(self, request):
+    def handle(self, request, *, replay_only=False):
         if not isinstance(request, dict):
             return _error("invalid_request", "request must be an object")
         op = request.get("op")
+        if replay_only and op not in {"edit", "track"}:
+            return _error("invalid_request", "SAM replay-only dispatch requires an edit or track receipt")
         sid = request.get("session_id")
         attempt = request.get("attempt", "observe")
         with self.hooks.scope(sid, attempt, op, request.get("offer_id")):
             try:
                 if op == "revoke":
-                    return self._handle(request)
+                    return self._handle(request, replay_only=replay_only)
                 with self.generations.execution():
-                    return self._handle(request)
+                    return self._handle(request, replay_only=replay_only)
             except GenerationError as exc:
                 return _error(exc.code, str(exc))
             except Exception as exc:
@@ -260,7 +262,7 @@ class NativeWorker:
                 self.hooks.event("abort", {"message": str(exc), "exception": type(exc).__name__})
                 return _error("execution_aborted", str(exc), exception=type(exc).__name__)
 
-    def _handle(self, request):
+    def _handle(self, request, *, replay_only=False):
         if request.get("worker_incarnation") != self.incarnation:
             return _error("stale_worker", "worker incarnation does not match")
         op = request.get("op")
@@ -289,12 +291,15 @@ class NativeWorker:
                     return _error("stale_owner", "session epoch has been revoked", session_epoch=session.epoch)
             snapshot = session.snapshot
             if op in {"edit", "track", "close"}:
-                conflict = self._bind_intent(session, request)
-                if conflict is not None:
-                    return conflict
+                if not replay_only:
+                    conflict = self._bind_intent(session, request)
+                    if conflict is not None:
+                        return conflict
                 replay = self._replay(snapshot, request)
                 if replay is not None:
                     return replay
+                if replay_only:
+                    return _error("replay_miss", "no committed receipt for this attempt")
             if snapshot.closed:
                 return _error("session_closed", "session is closed", revision=snapshot.revision)
             if op == "observe":

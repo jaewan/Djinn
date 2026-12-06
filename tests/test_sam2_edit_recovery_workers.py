@@ -287,6 +287,8 @@ async def test_tracking_yield_keeps_private_state_until_publication(worker_facto
     monkeypatch.setattr(sam, "placement", lambda: "gpu:test")
     sid = sam.issue_session_id()
     assert (await sam.call(sid, "open", "open", 0, {"video": "alice"}))["status"] == "ok"
+    assert (await sam.call(sid, "edit", "edit", 0, EDIT, replay=True))["code"] == "replay_miss"
+    assert worker._current_revision(sid, worker.sessions[sid]) == 0
     assert (await sam.call(sid, "edit", "edit", 0, EDIT))["revision"] == 1
 
     cut = asyncio.Event()
@@ -297,7 +299,7 @@ async def test_tracking_yield_keeps_private_state_until_publication(worker_facto
     async def stop_at_first_frame(action):
         result = await run(action)
         if action.phase == "sam_track" and not cut.is_set():
-            assert result.reply == (False, None)
+            assert result.reply.complete is False and result.reply.value is None
             cut.set()
             await asyncio.wait_for(resume.wait(), 5)
         return result

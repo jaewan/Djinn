@@ -317,6 +317,7 @@ def execute_registered_transition(
     staging_observer: Optional[Callable[[int], None]] = None,
     compact_host_staging: bool = False,
     run_device_phase: Optional[Callable] = None,
+    cpu_only_phase_cleanup: bool = False,
 ) -> dict[str, Any]:
     """Admit, execute from one snapshot, and publish atomically.
 
@@ -464,6 +465,8 @@ def execute_registered_transition(
                 staging_observer(thread_time_ns() - staging_started)
             result = spec.implementation(tensors=tensors, metadata=metadata, inputs=admitted.inputs)
             if isinstance(result, GeneratorType) and run_device_phase is not None:
+                if not cpu_only_phase_cleanup:
+                    raise RegisteredTransitionError("yielding transitions require CPU-only generator cleanup")
                 result = yield from result
             if store.device.type == "cuda":
                 torch.cuda.current_stream(store.device).synchronize()

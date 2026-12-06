@@ -6,7 +6,7 @@ from time import monotonic
 import torch
 from transformers import DynamicCache
 
-from djinn.server.completion_safe_launch import completion_cleanup_allowed, run_completion_safe
+from djinn.server.completion_safe_launch import completion_cleanup_allowed
 from djinn.server.multi_tenant.kv_session_manager import KVSessionManager, kv_seq_length
 from djinn.server.session_manager import SessionManager
 from djinn.server.state_publication import CompletedState, StateCompletion
@@ -60,8 +60,7 @@ class LlamaAdapter:
                 event.record()
                 return result.past_key_values, digest, event
 
-            cache, digest, event = await run_completion_safe(launch, torch.cuda.synchronize,
-                                                              cuda_device="cuda:0")
+            cache, digest, event = await self.owner.fence(launch, torch.device("cuda:0"))
             state = CompletedState.capture(identity, cache, owner=self, store_owned=True,
                                            completion=StateCompletion.from_event(event, "cuda:0"))
             await self.manager.update_kv(self.sid, cache, publication_guard=guard,

@@ -11,6 +11,7 @@ import torch
 from djinn.server.completion_safe_launch import (
     completion_cleanup_allowed, mark_gpu_completion_unknown, run_completion_safe,
 )
+from djinn.server.owned_thread import run_owned_thread
 from experiments.llama_phase_placement.qualify import MIB, TOKENS, logits_digest, step
 from experiments.sam_llama_placement.device_owner import Action, ActionResult, Authority
 from experiments.sam_llama_placement.qualify import (
@@ -73,7 +74,7 @@ class NativeStudyWorker(NativeWorker):
                     self._pending_receipt.release()
                 self._ticket = self._pending_receipt = None
 
-    def _handle(self, request):
+    def _handle(self, request, *, replay_only=False):
         session = self.sessions.get(request.get("session_id"))
         if (session and session.snapshot.closed and request.get("op") in {"edit", "track"}
                 and request.get("worker_incarnation") == self.incarnation
@@ -85,7 +86,7 @@ class NativeStudyWorker(NativeWorker):
                 reply = json.loads(ticket.reply)
                 self.hooks.event("replay", {"revision": reply["revision"], "terminal": True})
                 return reply
-        return super()._handle(request)
+        return super()._handle(request, replay_only=replay_only)
 
     def _host_copy(self, raw):
         size = raw.numel()
@@ -159,7 +160,12 @@ class NativeSamAdapter(SamAdapter):
                 raise RuntimeError("native SAM placement authority changed")
         self.slot.get(sid, scope, activate=False)
 
-    async def _dispatch(self, envelope):
+    async def _dispatch(self, envelope, *, replay_only=False):
+        if replay_only:
+            reply, cancellation = await run_owned_thread(self.worker.handle, envelope, replay_only=True)
+            if cancellation is not None:
+                raise cancellation
+            return reply
         return await run_completion_safe(lambda: self.worker.handle(envelope), torch.cuda.synchronize,
                                           cuda_device="cuda:0")
 
