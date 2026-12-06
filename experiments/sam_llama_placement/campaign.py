@@ -129,6 +129,7 @@ class Trial:
         self.client_tasks = {}
         self.decode_finished = Event()
         self.skip_idle_yields = False
+        self.inline_decode_verification = False
         self.physical_release = 0
         self.incarnation = uuid4().hex
 
@@ -173,8 +174,15 @@ class Trial:
         logits = self.hooks.logits[first_logit:]
         sent = monotonic_ns() - start
         verification_enqueued = monotonic_ns() - start
-        self.client_tasks[name] = asyncio.create_task(asyncio.to_thread(
-            self.verify, name, reply, logits, start, offered_ns, begin, sent, verification_enqueued))
+        verification = (name, reply, logits, start, offered_ns, begin, sent, verification_enqueued)
+        if name == "decode" and self.inline_decode_verification:
+            # Decode already returns a digest and sequence length. It has no
+            # mask decoding or hashing to move onto a shared worker thread.
+            receipt = asyncio.get_running_loop().create_future()
+            receipt.set_result(self.verify(*verification))
+        else:
+            receipt = asyncio.create_task(asyncio.to_thread(self.verify, *verification))
+        self.client_tasks[name] = receipt
         return reply["status"] == "ok"
 
     async def submit_with_resident_offer(self, offer, other, start, committed, scheduled):
@@ -236,6 +244,7 @@ class Trial:
         deadlines = config["deadlines_ns"]
         profile = config.get("execution_profile", {})
         self.skip_idle_yields = profile.get("skip_idle_yields", False)
+        self.inline_decode_verification = profile.get("inline_decode_verification", False)
         deadline_notice = profile.get("deadline_notice", False)
         offers = tuple(Offer(name, pattern["sam_ns"] if name != "decode" else pattern["llama_ns"],
                             (pattern["sam_ns"] if name != "decode" else pattern["llama_ns"]) + deadlines[name],
