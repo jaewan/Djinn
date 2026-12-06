@@ -1,0 +1,81 @@
+import asyncio
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+
+from djinn.backend.runtime.host_memory import HostMemoryBudget
+from djinn.server import gpu_serialization
+from experiments.sam_llama_placement import llama_adapter, native_adapter, qualify
+from experiments.sam_llama_placement.device_owner import Authority, DeviceOwner
+
+
+@pytest.mark.parametrize("adapter", [qualify.SamAdapter, native_adapter.NativeSamAdapter])
+@pytest.mark.asyncio
+async def test_unknown_move_is_rejected_before_reservation(adapter):
+    with pytest.raises(ValueError, match="unsupported SAM placement action"):
+        await object.__new__(adapter).move("sam", 1, "restroe")
+
+
+@pytest.mark.parametrize("arm", ["djinn", "native"])
+@pytest.mark.asyncio
+async def test_duplicate_decode_replays_after_dispatch_without_reservation(arm, monkeypatch):
+    monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
+    monkeypatch.setattr(gpu_serialization, "_lock", None)
+    reservations = []
+
+    class Controller:
+        @contextmanager
+        def reservation(self, **request):
+            reservations.append(request["required_bytes"])
+            yield
+
+    owner = DeviceOwner(Controller(), HostMemoryBudget(1 << 20), lambda *args, **kwargs: None)
+    authority = Authority("audit", "llama", 1, 1, "decode")
+    started, finish = asyncio.Event(), asyncio.Event()
+    if arm == "djinn":
+        model = object.__new__(llama_adapter.LlamaAdapter)
+        model.incarnation, model.sid, model.workspace = "audit", "llama", 768 << 20
+        model.owner, model.next_token, model.reply = owner, None, None
+        model.leases = SimpleNamespace(capture_request_publication_guard=lambda sid: SimpleNamespace(epoch=1))
+        model.session = SimpleNamespace(content_version=1, kv_cache=object(), bytes_used=64 << 20)
+        monkeypatch.setattr(llama_adapter, "kv_seq_length", lambda _: 511 + model.session.content_version)
+
+        async def turn(*args):
+            started.set()
+            await finish.wait()
+            model.session.content_version = 2
+            return "expected"
+
+        model._turn = turn
+    else:
+        model = native_adapter.NativeLlamaAdapter(None, owner, incarnation="audit")
+        model.session.content_version = 1
+
+        async def turn(*args, **kwargs):
+            started.set()
+            await finish.wait()
+            return SimpleNamespace(get_seq_length=lambda: 513), "expected"
+
+        monkeypatch.setattr(native_adapter, "run_completion_safe", turn)
+
+    first = asyncio.create_task(model.decode(authority))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    duplicate = asyncio.create_task(model.decode(authority))
+
+    async def wait_for_duplicate():
+        while not gpu_serialization.guard_has_waiters():
+            await asyncio.sleep(0)
+
+    try:
+        await asyncio.wait_for(wait_for_duplicate(), timeout=2)
+    finally:
+        finish.set()
+    original, replay = await asyncio.gather(first, duplicate)
+    original.reply["logit_sha256"] = "changed by caller"
+    assert replay.reply["logit_sha256"] == "expected"
+    replay.reply["logit_sha256"] = "another mutation"
+    new_retry = await model.decode(authority)
+    assert new_retry.reply["logit_sha256"] == "expected"
+    assert reservations == [768 << 20]
+    assert original.published_version == 2 and replay.published_version is None

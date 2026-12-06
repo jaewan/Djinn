@@ -1,6 +1,7 @@
 """Apply one authority check, admission and completion boundary per action."""
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Awaitable, Callable
 
@@ -39,6 +40,7 @@ class Action:
     host: int = 0
     step_shape: tuple[int, int] | None = None
     protects_all_grants: bool = False
+    is_replay: Callable[[], bool] | None = None
 
 
 class DeviceOwner:
@@ -74,15 +76,21 @@ class DeviceOwner:
             launched = False
             try:
                 await action.validate()
-                if action.host:
+                # An identical request can commit while this caller waits for
+                # the guard. Resolve replay under that same guard.
+                replay = action.is_replay is not None and action.is_replay()
+                if action.host and not replay:
                     host = self.host_budget.reserve(action.authority.session, action.phase, action.host)
-                with self.controller.reservation(
+                if replay:
+                    admission["replay"] = True
+                reservation = nullcontext() if replay else self.controller.reservation(
                     phase=action.phase, required_bytes=action.workspace,
                     session_id=action.authority.session, step_shape=action.step_shape,
                     persistent_bytes=0 if action.protects_all_grants else action.growth,
                     durable_bytes=action.growth if action.protects_all_grants else 0,
                     restore_trace=admission,
-                ):
+                )
+                with reservation:
                     admitted.set()
                     launched = True
                     self.record("dispatch", phase=action.phase, authority=identity, admission=admission)

@@ -128,3 +128,38 @@ Physical handoff receipts are at `/home/anna_yoon/Djinn_asplos_A40_handoff_20260
 matched process receipts are at `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/campaign/final`.
 The CLI in [grade.py](grade.py) grades both the physical gate and timed
 campaign from frozen reference digests.
+
+## Post-campaign red-team review
+
+On the A40, an unrecognized placement action reached restore with zero GPU
+and host growth, displaced an issued Llama grant, and caused its decode to
+refuse. A CPU reproduction also showed that either Llama adapter accepted a
+caller’s mutation of a cached reply and that a queued identical native
+request could refuse after the first attempt committed. The follow-up
+rejects unrecognized moves before admission and resolves replay under the
+device guard without reserving decode workspace. It also checks the
+publication phase, incarnation, session, epoch, and base version in the
+timed grader. Regrading the original receipts produced byte-for-byte equal
+scores. [A40 grant reproduction](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/red-team/grant-16.5.log) · [Adapter and grading reproductions](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/red-team/counterexamples-verified.log)
+
+The A40 follow-up refused the unknown action and honored the original
+grant. The exact Llama reply replayed after a caller mutated its first
+response. The targeted CPU suite passed 90 tests with one skip.
+[A40 grant fix](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/red-team/grant-fix-16.5.log)
+
+At 16.5 GiB, a diagnostic repeated the four frozen arrivals twice per arm
+and workspace allowance. With 768 MiB of workspace, Djinn joint delivered
+0/8 joint completions and made 18 placement moves. With 11 MiB of workspace
+and the same full 64.125 MiB replacement KV reservation, it delivered 6/8
+and made zero moves. Native joint went from 0/8 to 8/8, with moves falling
+from 20 to zero. All 96 replies were exact. The 11 MiB allowance is qualified
+only by this diagnostic for the frozen one-token shape. [A40 workspace diagnostic](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/red-team/audit-summary.log)
+
+With calibrated decode and resident SAM at 19.5 GiB, removing the per-action
+cache flush changed median decode latency from 61.2 to 54.8 ms and raised the
+maximum reservation by 54 MiB in eight diagnostic trials per condition. Each
+condition delivered 6/8 joint completions. The original roomy Djinn joint arm
+also spent a median 356.3 ms of thread CPU time staging the continuation,
+making its repeated copies and rebuilds a larger remaining opportunity.
+The chooser can still evict early after a notice even when it predicts that
+decode will already miss its deadline. [Cache-flush diagnostic](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/red-team/flush-summary.log)

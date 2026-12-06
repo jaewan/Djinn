@@ -97,31 +97,33 @@ class LlamaAdapter:
         return self.session.bytes_used + self.session.bytes_used // TOKENS
 
     async def decode(self, authority):
+        def is_replay():
+            return self.reply is not None and self.reply[0] == authority
+
         async def validate():
             lease = self.leases.capture_request_publication_guard(self.sid)
             if ((authority.incarnation, authority.session, authority.epoch, authority.version)
                     != (self.incarnation, self.sid, lease.epoch, 1)):
                 raise RuntimeError("Llama decode authority is stale")
-            if self.reply is not None and self.reply[0] == authority:
+            if is_replay():
                 return
             if (self.session.content_version != authority.version
                     or kv_seq_length(self.session.kv_cache) != TOKENS):
                 raise RuntimeError("Llama decode base version is stale")
 
         async def execute():
-            if self.reply is not None:
-                return ActionResult(self.reply[1])
+            if is_replay():
+                return ActionResult(self.reply[1].copy())
             digest = await self._turn(authority, self.next_token, self.session.kv_cache)
             response = {"status": "ok", "logit_sha256": digest, "revision": 2,
                         "seq_length": kv_seq_length(self.session.kv_cache)}
             self.reply = (authority, response)
-            return ActionResult(response, published_version=2)
+            return ActionResult(response.copy(), published_version=2)
 
-        replay = self.reply is not None and self.reply[0] == authority
+        growth = self.next_bytes if self.session is not None else 0
         return await self.owner.run(Action("decode", authority, validate, execute, self.placement,
-                                           workspace=0 if replay else self.workspace,
-                                           growth=0 if replay else self.next_bytes, step_shape=(0, 1),
-                                           host=0 if replay else MIB))
+                                           workspace=self.workspace, growth=growth, step_shape=(0, 1),
+                                           host=MIB, is_replay=is_replay))
 
     async def close(self):
         await self.manager.close_session(self.sid)

@@ -174,6 +174,8 @@ class NativeSamAdapter(SamAdapter):
         return physical
 
     async def move(self, sid, revision, op, *, interrupt=False):
+        if op not in {"release", "restore"}:
+            raise ValueError(f"unsupported SAM placement action {op!r}")
         if interrupt:
             raise ValueError("native interrupted restore is outside the matched timing workload")
         scope = self.scope(sid)
@@ -229,11 +231,14 @@ class NativeLlamaAdapter:
 
     async def _run(self, authority, *, prefill):
         session = self.session
-        replay = self.reply is not None and self.reply[0] == authority
+
+        def is_replay():
+            return not prefill and self.reply is not None and self.reply[0] == authority
 
         async def validate():
             if (authority.incarnation != self.incarnation or authority.session != "llama" or session is not self.session
-                    or authority.epoch != session.epoch or (not replay and authority.version != session.content_version)):
+                    or authority.epoch != session.epoch
+                    or (not is_replay() and authority.version != session.content_version)):
                 raise RuntimeError("native Llama authority changed")
 
         @torch.no_grad()
@@ -247,8 +252,8 @@ class NativeLlamaAdapter:
             return output.past_key_values, logits_digest(output.logits[:, -1])
 
         async def execute():
-            if replay:
-                return ActionResult(self.reply[1])
+            if is_replay():
+                return ActionResult(self.reply[1].copy())
             cache, digest = await run_completion_safe(launch, torch.cuda.synchronize, cuda_device="cuda:0")
             await validate()
             session.kv_cache = cache
@@ -258,13 +263,13 @@ class NativeLlamaAdapter:
             reply = {"status": "ok", "logit_sha256": digest, "revision": 2,
                      "seq_length": cache.get_seq_length()}
             self.reply = (authority, reply)
-            return ActionResult(reply, published_version=2)
+            return ActionResult(reply.copy(), published_version=2)
 
         return await self.owner.run(Action(
             "prefill" if prefill else "decode", authority, validate, execute, self.placement,
-            workspace=0 if replay else 384 * MIB if prefill else self.workspace,
-            growth=0 if replay else 64 * MIB if prefill else self.next_bytes, host=0 if prefill or replay else MIB,
-            step_shape=None if prefill else (0, 1)))
+            workspace=384 * MIB if prefill else self.workspace,
+            growth=64 * MIB if prefill else self.next_bytes, host=0 if prefill else MIB,
+            step_shape=None if prefill else (0, 1), is_replay=is_replay))
 
     async def close(self):
         self.session.kv_cache = None

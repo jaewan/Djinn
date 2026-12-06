@@ -6,7 +6,8 @@ from experiments.sam_llama_placement.grade import check_actions, grade_trial
 
 
 def publication(phase, attempt, revision):
-    authority = {"incarnation": "one", "session": phase, "epoch": 1, "version": revision - 1,
+    authority = {"incarnation": "one", "session": "llama" if phase == "decode" else "1",
+                 "epoch": 1, "version": revision - 1,
                  "attempt": attempt}
     return [
         {"event": "dispatch", "phase": phase, "authority": authority},
@@ -22,7 +23,7 @@ def case():
     commits = []
     for name, revision, hashes in (("edit", 2, ["correct"]), ("track", 3, ["frame0", "frame1"]),
                                     ("decode", 2, ["next"])):
-        actions.extend(publication(name, name, revision))
+        actions.extend(publication(name if name == "decode" else f"sam_{name}", name, revision))
         receipt = receipts[name] = {
             "offer": name, "status": "ok", "revision": revision, "logits": hashes,
             "offered_ns": 0, "dispatched_ns": 1, "sent_ns": 2, "received_ns": 3,
@@ -73,3 +74,12 @@ def test_grader_rejects_duplicate_commits_and_early_release_credit():
     repeated = publication("edit", "one", 2) * 2
     with pytest.raises(ValueError, match="duplicate"):
         check_actions(repeated)
+
+
+def test_grader_rejects_a_self_consistent_publication_from_the_wrong_owner():
+    trial, pattern, config, refs = case()
+    for event in trial["actions"]:
+        if event["phase"] == "sam_track":
+            event["authority"].update(session="other-session", epoch=99, version=-7)
+    with pytest.raises(ValueError, match="does not match the offer's authority"):
+        grade_trial(trial, pattern, config, refs, "next", 1)

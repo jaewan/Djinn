@@ -140,6 +140,8 @@ class SamAdapter:
         return (await self.owner.run(action)).reply
 
     async def move(self, sid, revision, op, *, interrupt=False):
+        if op not in {"release", "restore"}:
+            raise ValueError(f"unsupported SAM placement action {op!r}")
         scope = self.scope(sid)
         identity = Authority(self.worker.incarnation, sid, 1, revision, op + ("-interrupt" if interrupt else ""))
 

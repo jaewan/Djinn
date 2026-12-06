@@ -128,6 +128,7 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
             "track": [sam["tracked_frame_0"], sam["tracked_frame_1"]]}
     correct, ontime, latencies = {}, {}, {}
     outcomes = {}
+    incarnation = None
     for name in OFFERS:
         reply = trial["offers"][name]
         is_decode = name == "decode"
@@ -143,6 +144,14 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
         proof = [row for row in trial["actions"] if row["event"] == "publication"
                  and row["authority"]["attempt"] == name]
         require(len(proof) == 1 and proof[0]["version"] == reply["revision"], "delivered result lacks one exact commit")
+        authority = proof[0]["authority"]
+        if incarnation is None:
+            incarnation = authority["incarnation"]
+        require(bool(incarnation) and (authority["incarnation"], authority["session"], authority["epoch"],
+                                      authority["version"], proof[0]["phase"])
+                == (incarnation, "llama" if is_decode else "1", 1, 2 if name == "track" else 1,
+                    "decode" if is_decode else f"sam_{name}"),
+                "publication does not match the offer's authority")
         require(any(key[-1] == name for key in publications), "missing guarded publication")
         if is_decode:
             correct[name] = (reply["logits"] == [llama] and reply["seq_length"] == 513 and reply["revision"] == 2)
