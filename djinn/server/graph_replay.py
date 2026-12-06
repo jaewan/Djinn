@@ -33,11 +33,14 @@ import os
 import threading
 from typing import Any, Dict, Optional
 
+import logging
+
 import torch
 
 from .activation_hooks import (ActivationDirectiveError, _normalize_positions, _replace,
                                _resolve_module, _select)
 
+logger = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _ENTRIES: Dict[tuple, "_Entry"] = {}
 _MAX_ENTRIES = int(os.environ.get("DJINN_GRAPH_REPLAY_MAX", "64"))
@@ -204,13 +207,37 @@ def run(model, gpu_inputs, session, key_entry, stream):
     for handle in session._handles:
         handle.remove()
     ids = gpu_inputs["input_ids"]
-    if entry.graph is None:
-        _capture(model, ids, session, key, entry, stream)
-    else:
-        _stage_sources(session, key, entry)
-        entry.static_ids.copy_(ids)
-    entry.graph.replay()
+    debug = os.environ.get("DJINN_GRAPH_REPLAY_DEBUG") == "1"
+    step = "stage"
+    try:
+        if debug:
+            _check(stream, "before")
+        if entry.graph is None:
+            step = "capture"
+            _capture(model, ids, session, key, entry, stream)
+            if debug:
+                _check(stream, "capture")
+        else:
+            _stage_sources(session, key, entry)
+            entry.static_ids.copy_(ids)
+            if debug:
+                _check(stream, "stage")
+        step = "replay"
+        entry.graph.replay()
+        if debug:
+            _check(stream, "replay")
+    except Exception:
+        logger.exception("graph replay failed at %s (key layer=%s, thread=%s)",
+                         step, key[3], threading.current_thread().name)
+        raise
     return entry.output_type(logits=entry.static_logits)
+
+
+def _check(stream, where):
+    torch.cuda.synchronize()
+    error = torch.cuda.cudart().cudaGetLastError()
+    if int(error) != 0:
+        raise RuntimeError(f"graph replay: pending CUDA error {error} detected at {where}")
 
 
 def _capture(model, ids, session, key, entry, stream):
