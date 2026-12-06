@@ -24,7 +24,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check_actions(actions, initial_allocated=None, *, allow_host_publication=False, allow_frame_park=False):
+def check_actions(actions, initial_allocated=None, *, allow_host_publication=False,
+                  allow_frame_park=False, allow_backbone_reclaim=False):
     outstanding = None
     publications = set()
     fenced = set()
@@ -60,9 +61,10 @@ def check_actions(actions, initial_allocated=None, *, allow_host_publication=Fal
             allocated = event["memory"]["allocated"]
             released = event["released_bytes"]
             if released:
-                settled_placement = (event["phase"] == "sam_release" and event["placement"] == "host"
-                                     or allow_frame_park and event["phase"] == "sam_park_frames"
-                                     and event["placement"].startswith("gpu:"))
+                slot_release = event["phase"] == "sam_release" and event["placement"] == "host"
+                cache_release = (allow_frame_park and event["phase"] == "sam_park_frames"
+                                 or allow_backbone_reclaim and event["phase"] == "sam_reclaim_cache")
+                settled_placement = slot_release or cache_release and event["placement"].startswith("gpu:")
                 require(settled_placement and event["error"] is None and event["launched"]
                         and last_allocated is not None
                         and released <= last_allocated - allocated, "premature or unsupported physical release")
@@ -140,7 +142,8 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
     phased_sam = profile.get("phased_sam", False) and trial["arm"].startswith("djinn-")
     frame_park = profile.get("frame_references", False) and trial["arm"].startswith("djinn-")
     publications = check_actions(trial["actions"], trial["initial_memory"]["allocated"],
-                                 allow_host_publication=phased_sam, allow_frame_park=frame_park)
+                                 allow_host_publication=phased_sam, allow_frame_park=frame_park,
+                                 allow_backbone_reclaim=frame_park and profile.get("feature_cache_mode") == "resident")
     commits = Counter(row["attempt"] for row in trial["commits"] if row["attempt"] in {"track", "edit"})
     require(all(count == 1 for count in commits.values()), "duplicate native or Djinn SAM commit")
     refs = {"edit": [sam["edit_2_preview"]],

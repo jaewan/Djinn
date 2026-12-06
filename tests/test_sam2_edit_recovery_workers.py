@@ -137,6 +137,48 @@ def test_frame_reference_store_keeps_exact_frames_across_park(worker_factory):
         manager.close()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA backbone cache")
+def test_backbone_cache_never_exposes_canonical_maps_or_reuses_an_uncommitted_token(worker_factory):
+    from types import SimpleNamespace
+    from backbone_cache import BackboneCache, FEATURE_BYTES, FEATURE_SHAPES
+    from model_positions import PositionSchemaError
+
+    cleanups = []
+    observed = []
+    cache = BackboneCache(SimpleNamespace(register_cleanup_callback=cleanups.append),
+                          SimpleNamespace(event=observed.append), retain=True)
+    grids = [object(), object(), object()]
+    positions = SimpleNamespace(scope="a", cached_grids=lambda _: grids)
+    maps = [torch.full(shape, index + 1, device="cuda", dtype=torch.float32).contiguous(memory_format=torch.channels_last)
+            for index, shape in enumerate(FEATURE_SHAPES)]
+    source = {"cached_features": {0: (None, {
+        "vision_features": maps[-1], "backbone_fpn": maps, "vision_pos_enc": grids,
+    })}}
+
+    stripped, reference = cache.pack(source, positions, "sam")
+    assert stripped["cached_features"] == {} and cache.resident_bytes("sam") == FEATURE_BYTES
+    private = dict(stripped, images=torch.empty(2, 1, device="cuda"))
+    restored = cache.restore(private, reference, positions, "sam")["cached_features"][0][1]
+    assert restored["vision_features"] is restored["backbone_fpn"][-1]
+    assert restored["backbone_fpn"][0].stride() == maps[0].stride()
+    restored["backbone_fpn"][0].zero_()
+    retried = cache.restore(private, reference, positions, "sam")["cached_features"][0][1]
+    assert torch.equal(retried["backbone_fpn"][0], maps[0])
+
+    with pytest.raises(PositionSchemaError, match="does not belong"):
+        cache.restore(private, reference, SimpleNamespace(scope="b"), "sam")
+    with pytest.raises(PositionSchemaError, match="aliases backbone features"):
+        cache.pack(dict(source, escaped=maps[1][:, :, :1, :1]), positions, "sam")
+
+    # Publishing a new backing token is independent of the state's CAS.
+    # An aborted candidate must never become the prior revision's cache.
+    _, candidate = cache.pack(source, positions, "sam")
+    assert candidate != reference and cache.restore(private, reference, positions, "sam") is private
+    assert cleanups[0]("sam") == FEATURE_BYTES
+    assert cache.restore(private, candidate, positions, "sam") is private
+    assert observed.count("feature_cache_miss") == 2
+
+
 def test_mixed_sam_bounded_session_slots_and_close_replay(worker_factory):
     from djinn_worker import Refusal
 

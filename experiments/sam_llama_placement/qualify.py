@@ -27,6 +27,7 @@ from experiments.sam_llama_placement.llama_adapter import LlamaAdapter
 SAM = Path(__file__).resolve().parents[1] / "sam2_edit_recovery"
 sys.path.insert(0, str(SAM))
 from djinn_worker import DjinnWorker, canonical
+from backbone_cache import FEATURE_CACHE_MODES
 from frame_references import FRAME_BYTES
 from harness_support import Hooks
 from model_positions import ModelPositions
@@ -76,7 +77,7 @@ def memory():
 class SamAdapter:
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
                  compact_host_staging=False, phased_sam=False, yield_track=False, yield_frame_features=False,
-                 frame_references=False):
+                 frame_references=False, feature_cache_mode="inline"):
         self.owner = owner
         self.hooks = hooks
         if phased_sam and not compact_host_staging:
@@ -85,6 +86,8 @@ class SamAdapter:
             raise ValueError("SAM tracking can only yield through a phased device owner")
         if yield_frame_features and not yield_track:
             raise ValueError("SAM frame-feature yields require tracking checkpoints")
+        if feature_cache_mode != "inline" and not phased_sam:
+            raise ValueError("backbone cache requires the shared phase owner")
         self.phased_sam = phased_sam
         self._sam_lock = asyncio.Lock()
         predictor, positions = load_sam(CHECKPOINT)
@@ -102,6 +105,7 @@ class SamAdapter:
             yield_track=yield_track,
             yield_frame_features=yield_frame_features,
             frame_references=frame_references,
+            feature_cache_mode=feature_cache_mode,
         )
         self.slot = self.worker.generations
 
@@ -221,7 +225,9 @@ class SamAdapter:
 
     async def park_frames(self, sid, revision, shortfall):
         frames = self.worker.frames
-        if frames is None or self._sam_lock.locked() or not 0 < shortfall <= frames.resident_bytes(sid):
+        features = self.worker.features
+        discardable = features.resident_bytes(sid) if features is not None else 0
+        if frames is None or self._sam_lock.locked() or not 0 < shortfall <= frames.resident_bytes(sid) + discardable:
             return 0
         async with self._sam_lock:
             scope = self.scope(sid)
@@ -234,15 +240,19 @@ class SamAdapter:
                 if not self.placement().startswith("gpu:"):
                     return 0
                 before = torch.cuda.memory_allocated(self.worker.device)
-                result = frames.park(sid)
+                dropped = features.drop(sid) if discardable else 0
+                if dropped:
+                    self.hooks.event("feature_cache_reclaim", {"bytes": dropped})
+                parked = frames.park(sid)["moved_bytes"] if shortfall > dropped else 0
                 retired = max(0, before - torch.cuda.memory_allocated(self.worker.device))
-                return min(retired, result["moved_bytes"])
+                return min(retired, parked + dropped)
 
             async def execute():
                 released = await self.owner.fence(park, self.worker.device)
                 return ActionResult(released_bytes=released)
 
-            result = await self.owner.run(Action("sam_park_frames", identity, validate, execute, self.placement))
+            phase = "sam_reclaim_cache" if discardable else "sam_park_frames"
+            result = await self.owner.run(Action(phase, identity, validate, execute, self.placement))
             return result.released_bytes
 
     async def _move(self, sid, revision, op, *, interrupt):
@@ -256,6 +266,8 @@ class SamAdapter:
             if self.worker.frames is None:
                 return self.slot.evict()
             before = torch.cuda.memory_allocated(self.worker.device)
+            if self.worker.features is not None:
+                self.worker.features.drop_all()
             self.worker.frames.park_all()
             self.slot.evict()
             if self.slot.placement() != "host":
@@ -337,10 +349,12 @@ async def run_case(args, cap, record, settle, host, pinned):
         with host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
             sam = SamAdapter(owner, host, pinned, args.inputs, hooks, compact_host_staging=args.compact_host_staging,
                              phased_sam=args.phased_sam, yield_track=args.yield_track,
-                             yield_frame_features=args.yield_frame_features, frame_references=args.frame_references)
+                             yield_frame_features=args.yield_frame_features, frame_references=args.frame_references,
+                             feature_cache_mode=args.feature_cache_mode)
         sid = sam.worker.issue_session_id()
         scope_a = sam.slot.current.scope
-        await sam.call(sid, "open", "open", 0, {"video": "alice"})
+        opened = await sam.call(sid, "open", "open", 0, {"video": "alice"})
+        assert opened["status"] == "ok", opened
         alice = refs["old"]["alice"]
         check_sam_reply(await sam.call(sid, "initial", "edit", 0, ALICE_INITIAL), [alice["edit_1_preview"]])
         expected = [alice["edit_1_preview"]]
@@ -401,7 +415,8 @@ async def run_case(args, cap, record, settle, host, pinned):
                     scope_b = sam.slot.stage_slot_weights(torch.load(variant, map_location="cpu", weights_only=True)["model"])
                 sam.slot.finish_preparation(scope_b, publish=True)
                 bob = sam.worker.issue_session_id()
-                await sam.call(bob, "open-bob", "open", 0, {"video": "bob"})
+                opened = await sam.call(bob, "open-bob", "open", 0, {"video": "bob"})
+                assert opened["status"] == "ok", opened
                 assert sam.scope(bob) == scope_b != scope_a
                 bob_ref = refs["new"]["bob"]["edit_1_preview"]
                 check_sam_reply(await sam.call(bob, "initial-bob", "edit", 0, BOB_INITIAL), [bob_ref])
@@ -433,6 +448,8 @@ async def run_case(args, cap, record, settle, host, pinned):
         assert not sam.worker.manager.sessions and not sam.worker.locks and not sam.slot.status()["session_generations"]
         if sam.worker.frames is not None:
             assert not sam.worker.frames.store.inventory()
+        if sam.worker.features is not None:
+            assert not sam.worker.features.entries
         receipt["peak_allocated"] = torch.cuda.max_memory_allocated()
         receipt["peak_reserved"] = torch.cuda.max_memory_reserved()
         receipt["ooms"] = torch.cuda.memory_stats()["num_ooms"]
@@ -468,6 +485,7 @@ if __name__ == "__main__":
     parser.add_argument("--yield-track", action="store_true")
     parser.add_argument("--yield-frame-features", action="store_true")
     parser.add_argument("--frame-references", action="store_true")
+    parser.add_argument("--feature-cache-mode", choices=FEATURE_CACHE_MODES, default="inline")
     args = parser.parse_args()
     if args.output.exists() or args.output.with_suffix(".actions.jsonl").exists():
         parser.error("use a fresh evidence file")

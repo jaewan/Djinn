@@ -13,6 +13,7 @@ from experiments.llama_phase_placement.qualify import GIB, MIB
 from experiments.sam_llama_placement.campaign import Block, settle
 from experiments.sam_llama_placement.device_owner import Authority, Phase, PhaseProgress
 from experiments.sam_llama_placement.qualify import ALICE_CORRECTION, check_sam_reply, configure, memory
+from backbone_cache import FEATURE_CACHE_MODES
 from frame_references import FRAME_BYTES
 
 
@@ -64,9 +65,10 @@ async def resume_sam(block, trial, *, restore=True):
     assert await trial.sam.call(trial.sid, "track", "track", 2, {"start_frame": 0}, replay=True) == track
 
 
-async def qualify_arm(block, arm, count, *, frame_references=False):
+async def qualify_arm(block, arm, count, *, frame_references=False, feature_cache_mode="inline"):
     async with block.trial(arm, workspace=11 * MIB, compact_host_staging=True,
-                           phased_sam=True, yield_track=True, frame_references=frame_references) as trial:
+                           phased_sam=True, yield_track=True, frame_references=frame_references,
+                           feature_cache_mode=feature_cache_mode) as trial:
         uses_frames = arm == "djinn" and frame_references
         retained, before, during = await hold_prefix_copies(trial, count)
         begin = monotonic_ns()
@@ -106,9 +108,10 @@ async def qualify_arm(block, arm, count, *, frame_references=False):
                     wall_ns=monotonic_ns() - begin, actions=trial.trace.copy())
 
 
-async def time_pressure_arm(block, arm, count, *, advance, frame_references=False):
+async def time_pressure_arm(block, arm, count, *, advance, frame_references=False, feature_cache_mode="inline"):
     async with block.trial(arm, workspace=11 * MIB, compact_host_staging=True,
-                           phased_sam=True, yield_track=True, frame_references=frame_references) as trial:
+                           phased_sam=True, yield_track=True, frame_references=frame_references,
+                           feature_cache_mode=feature_cache_mode) as trial:
         retained, _, _ = await hold_prefix_copies(trial, count)
         authority = Authority(trial.incarnation, "llama", 1, 1, "decode")
         offer_at = monotonic_ns() + 343_000_000
@@ -139,11 +142,13 @@ async def run(args):
         for arm, advances in (("native", (False, True)), ("djinn", (True, False))):
             for advance in advances:
                 cases.append(await time_pressure_arm(
-                    block, arm, args.prefixes, advance=advance, frame_references=args.frame_references))
+                    block, arm, args.prefixes, advance=advance, frame_references=args.frame_references,
+                    feature_cache_mode=args.feature_cache_mode))
         return {"cap_gib": args.cap, "prefixes": args.prefixes, "frame_references": args.frame_references, "cases": cases}
     return {"cap_gib": args.cap, "workspace_bytes": 11 * MIB,
             "frame_references": args.frame_references, "cases": [
-                await qualify_arm(block, arm, args.prefixes, frame_references=args.frame_references)
+                await qualify_arm(block, arm, args.prefixes, frame_references=args.frame_references,
+                                  feature_cache_mode=args.feature_cache_mode)
                 for arm in ("native", "djinn")]}
 
 
@@ -153,6 +158,7 @@ def main():
     parser.add_argument("--prefixes", type=int, default=11)
     parser.add_argument("--compare-release-timing", action="store_true")
     parser.add_argument("--frame-references", action="store_true")
+    parser.add_argument("--feature-cache-mode", choices=FEATURE_CACHE_MODES, default="inline")
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--sam-oracle", type=Path, required=True)
     parser.add_argument("--llama-oracle", type=Path, required=True)

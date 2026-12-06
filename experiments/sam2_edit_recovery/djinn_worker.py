@@ -48,6 +48,7 @@ from djinn.server.registered_transition import (
 from djinn.server.server import DjinnServer
 from djinn.server.session_manager import SessionManager, SessionState
 from djinn.wire.transport.protocol import MessageType
+from backbone_cache import BackboneCache, FEATURE_CACHE_MODES, FEATURE_REFERENCE
 from frame_references import FRAME_REFERENCE, FrameReferences
 from harness_support import InjectedFault
 from predictor_generations import GenerationError, PredictorGenerations
@@ -357,7 +358,7 @@ class DjinnWorker:
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
                  clock=time.monotonic, caller_owned_dispatch=False,
                  generation_factory=PredictorGenerations, compact_host_staging=False, yield_track=False,
-                 yield_frame_features=False, frame_references=False):
+                 yield_frame_features=False, frame_references=False, feature_cache_mode="inline"):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = generation_factory(predictor, positions, device)
@@ -386,7 +387,11 @@ class DjinnWorker:
         if frame_references and (not host_continuations or not caller_owned_dispatch or session_limit is None
                                  or self.device.type != "cuda" or not self.generations.single_slot):
             raise ValueError("frame references require bounded, caller-owned CUDA SAM with host continuations")
+        if feature_cache_mode not in FEATURE_CACHE_MODES or (feature_cache_mode != "inline" and not frame_references):
+            raise ValueError("backbone cache omission requires the qualified frame-reference path")
         self.frames = FrameReferences(self.device, self.manager, host_budget, hooks) if frame_references else None
+        self.features = (None if feature_cache_mode == "inline" else
+                         BackboneCache(self.manager, hooks, retain=feature_cache_mode == "resident"))
         self.registry = TransitionRegistry()
         self.spec = self.registry.register(
             name="sam2.two_frame.edit_or_track", implementation=sam_transition,
@@ -430,16 +435,31 @@ class DjinnWorker:
         if self.frames is None:
             return _pack(state, positions)
         state, reference = self.frames.pack(state, positions, hold, seed=seed)
+        if self.features is not None:
+            state, features = self.features.pack(state, positions, hold.lease.session_id)
         tensors, metadata = _pack(state, positions)
         metadata[FRAME_REFERENCE] = reference
+        if self.features is not None:
+            metadata[FEATURE_REFERENCE] = features
+            if not tensors:
+                # The initial state can have only descriptors once both the
+                # frames and features are omitted. Bundles require a tensor.
+                tensors["sam_empty_state"] = torch.empty(0, dtype=torch.uint8)
+                metadata["sam_empty_state"] = TensorRef("sam_empty_state")
         return tensors, metadata
 
     def _restore_state(self, metadata, positions, hold):
         state = _unpack(metadata, positions)
         if self.frames is not None:
-            return self.frames.restore(state, metadata.get(FRAME_REFERENCE), positions, hold)
-        if FRAME_REFERENCE in metadata:
+            state = self.frames.restore(state, metadata.get(FRAME_REFERENCE), positions, hold)
+            if self.features is not None:
+                if FEATURE_REFERENCE not in metadata:
+                    raise PositionSchemaError("SAM backbone cache reference missing")
+                return self.features.restore(state, metadata[FEATURE_REFERENCE], positions, hold.lease.session_id)
+        elif FRAME_REFERENCE in metadata:
             raise PositionSchemaError("SAM frame reference store unavailable")
+        if FEATURE_REFERENCE in metadata:
+            raise PositionSchemaError("SAM backbone cache unavailable")
         return state
 
     def _expire_sessions_locked(self, now):

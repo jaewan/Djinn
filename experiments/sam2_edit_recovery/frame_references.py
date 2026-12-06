@@ -11,19 +11,19 @@ FRAME_BYTES = 24 * 1024**2
 FRAME_REFERENCE = "sam_normalized_frames_ref_v1"
 
 
-def _reject_aliases(value, span):
+def _reject_aliases(value, span, message="unexpected SAM tensor aliases normalized frames"):
     if torch.is_tensor(value):
         device, start, end = storage_span(value)
         other, low, high = span
         # Address ranges also catch aliases made through a distinct StorageImpl.
         if device == other and start < end and low < end and start < high:
-            raise PositionSchemaError("unexpected SAM tensor aliases normalized frames")
+            raise PositionSchemaError(message)
     elif isinstance(value, dict):
         for child in value.values():
-            _reject_aliases(child, span)
+            _reject_aliases(child, span, message)
     elif isinstance(value, (list, tuple)):
         for child in value:
-            _reject_aliases(child, span)
+            _reject_aliases(child, span, message)
 
 
 def _is_frame_view(image, view):
