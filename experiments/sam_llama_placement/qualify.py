@@ -75,13 +75,15 @@ def memory():
 
 class SamAdapter:
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
-                 compact_host_staging=False, phased_sam=False, yield_track=False):
+                 compact_host_staging=False, phased_sam=False, yield_track=False, yield_frame_features=False):
         self.owner = owner
         self.hooks = hooks
         if phased_sam and not compact_host_staging:
             raise ValueError("split SAM execution requires compact host staging")
         if yield_track and not phased_sam:
             raise ValueError("SAM tracking can only yield through a phased device owner")
+        if yield_frame_features and not yield_track:
+            raise ValueError("SAM frame-feature yields require tracking checkpoints")
         self.phased_sam = phased_sam
         self._sam_lock = asyncio.Lock()
         predictor, positions = load_sam(CHECKPOINT)
@@ -97,6 +99,7 @@ class SamAdapter:
             host_continuations=True, host_budget=host, session_limit=64, caller_owned_dispatch=True,
             generation_factory=generation, compact_host_staging=compact_host_staging,
             yield_track=yield_track,
+            yield_frame_features=yield_frame_features,
         )
         self.slot = self.worker.generations
 
@@ -287,7 +290,8 @@ async def run_case(args, cap, record, settle, host, pinned):
         settle()
         with host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
             sam = SamAdapter(owner, host, pinned, args.inputs, hooks, compact_host_staging=args.compact_host_staging,
-                             phased_sam=args.phased_sam, yield_track=args.yield_track)
+                             phased_sam=args.phased_sam, yield_track=args.yield_track,
+                             yield_frame_features=args.yield_frame_features)
         sid = sam.worker.issue_session_id()
         scope_a = sam.slot.current.scope
         await sam.call(sid, "open", "open", 0, {"video": "alice"})
@@ -414,6 +418,7 @@ if __name__ == "__main__":
     parser.add_argument("--compact-host-staging", action="store_true")
     parser.add_argument("--phased-sam", action="store_true")
     parser.add_argument("--yield-track", action="store_true")
+    parser.add_argument("--yield-frame-features", action="store_true")
     args = parser.parse_args()
     if args.output.exists() or args.output.with_suffix(".actions.jsonl").exists():
         parser.error("use a fresh evidence file")

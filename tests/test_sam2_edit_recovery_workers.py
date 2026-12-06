@@ -247,7 +247,7 @@ async def test_mixed_owner_retains_charge_when_fence_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("revoke", "track_phases"), [(False, 3), (False, 2), (True, 1)])
+@pytest.mark.parametrize(("revoke", "track_phases"), [(False, 3), (False, 2), (False, 4), (True, 1)])
 async def test_tracking_yield_keeps_private_state_until_publication(worker_factory, monkeypatch, revoke, track_phases):
     import asyncio
     from threading import Event
@@ -258,8 +258,18 @@ async def test_tracking_yield_keeps_private_state_until_publication(worker_facto
     from experiments.sam_llama_placement.qualify import SamAdapter
 
     class TrackingPredictor(Predictor):
+        def init_state(self, video, **placement):
+            return dict(super().init_state(video, **placement), cached_features={},
+                        output_dict_per_obj={0: {"cond_frame_outputs": {0: True}}})
+
+        def _get_image_feature(self, state, frame, batch_size):
+            assert batch_size == 1 and frame not in state["cached_features"]
+            state["cached_features"][frame] = True
+
         def propagate_in_video(self, state, start_frame_idx):
             for frame in range(start_frame_idx, 2):
+                if frame == 1:
+                    assert (frame in state["cached_features"]) == (track_phases == 4)
                 state["image"].add_(1)
                 yield frame, [2], state["image"].reshape(1, 1, 2, 2)
 
@@ -269,7 +279,8 @@ async def test_tracking_yield_keeps_private_state_until_publication(worker_facto
     events = []
     owner = DeviceOwner(GpuReservationController(), budget, lambda event, **row: events.append((event, row)))
     worker = worker_factory("djinn", TrackingPredictor(), caller_owned_dispatch=True, session_limit=64,
-                            host_continuations=True, host_budget=budget, compact_host_staging=True, yield_track=True)
+                            host_continuations=True, host_budget=budget, compact_host_staging=True, yield_track=True,
+                            yield_frame_features=track_phases == 4)
     sam = object.__new__(SamAdapter)
     sam.owner, sam.worker, sam.slot = owner, worker, worker.generations
     sam.phased_sam, sam._sam_lock = True, asyncio.Lock()

@@ -78,7 +78,7 @@ class Block:
 
     @asynccontextmanager
     async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB, compact_host_staging=False,
-                    phased_sam=False, yield_track=False, resident_cache=False):
+                    phased_sam=False, yield_track=False, resident_cache=False, yield_frame_features=False):
         trace = []
         hooks = Capture()
         controller = get_gpu_reservation_controller()
@@ -101,7 +101,7 @@ class Block:
             if sam:
                 adapter = SamAdapter if arm == "djinn" else NativeSamAdapter
                 options = (dict(compact_host_staging=compact_host_staging, phased_sam=phased_sam,
-                                yield_track=yield_track) if arm == "djinn" else {})
+                                yield_track=yield_track, yield_frame_features=yield_frame_features) if arm == "djinn" else {})
                 with self.host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
                     trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks,
                                         incarnation=trial.incarnation, **options)
@@ -382,7 +382,8 @@ async def run(args):
                                    compact_host_staging=profile.get("compact_host_staging", False),
                                    phased_sam=profile.get("phased_sam", False),
                                    yield_track=profile.get("yield_track", False),
-                                   resident_cache=profile.get("resident_cache", False)) as trial:
+                                   resident_cache=profile.get("resident_cache", False),
+                                   yield_frame_features=profile.get("yield_frame_features", False)) as trial:
                 trial.joint = rule == "joint"
                 result = await trial.timing(pattern, config)
             results.append(dict(arm=mode, pattern=name, **result))

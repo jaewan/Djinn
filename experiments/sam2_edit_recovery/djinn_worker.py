@@ -213,6 +213,16 @@ def _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_tra
             frames.append(_mask(worker.hooks, frame, ids[0], logits[0, 0], "tracked"))
             if yield_track is not None and yield_track():
                 yield
+                # The pinned predictor normally builds the next frame's
+                # backbone features immediately before its tracking decoder.
+                # Fill its private cache with that same method, then give the
+                # device back once more before the decoder uses the cache.
+                next_frame = frame + 1
+                if (worker.yield_frame_features and yield_track() and next_frame < state["num_frames"]
+                        and next_frame not in state["output_dict_per_obj"][0]["cond_frame_outputs"]
+                        and next_frame not in state["cached_features"]):
+                    generation.predictor._get_image_feature(state, next_frame, 1)
+                    yield
         reply = {"status": "ok", "revision": revision, "frames": frames}
     else:
         raise ValueError("unknown registered transition")
@@ -344,7 +354,8 @@ class DjinnWorker:
                  terminal_reply_bytes=256 * 1024 * 1024, terminal_reply_entries=4096,
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
                  clock=time.monotonic, caller_owned_dispatch=False,
-                 generation_factory=PredictorGenerations, compact_host_staging=False, yield_track=False):
+                 generation_factory=PredictorGenerations, compact_host_staging=False, yield_track=False,
+                 yield_frame_features=False):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = generation_factory(predictor, positions, device)
@@ -358,6 +369,7 @@ class DjinnWorker:
         self.host_budget = host_budget
         self.compact_host_staging = compact_host_staging
         self.yield_track = yield_track
+        self.yield_frame_features = yield_frame_features
         self.session_limit = session_limit
         self._clock = clock
         self._close_window = terminal_reply_window
