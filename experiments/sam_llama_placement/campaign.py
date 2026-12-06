@@ -313,6 +313,7 @@ class Trial:
         for offer in offers:
             received.setdefault(offer.name, {"offer": offer.name, "offered_ns": offer.ready_ns, "status": "missing"})
         return dict(offers=received, moves=moves, actions=self.trace[first_trace:], initial_memory=initial_memory,
+                    clock_origin_ns=start,
                     model_optimum=oracle.on_time, model_optimum_order=oracle.steps,
                     offer_duration_predictions=self.prediction,
                     staging_bytes=self.hooks.staging_bytes - first_copy_bytes, commits=self.hooks.commits.copy(),

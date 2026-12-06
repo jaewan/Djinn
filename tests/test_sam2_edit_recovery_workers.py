@@ -242,7 +242,7 @@ async def test_mixed_owner_retains_charge_when_fence_fails(monkeypatch):
         await owner.run(action)
     with pytest.raises(completion_safe_launch.GpuCompletionUnknown):
         await owner.run(action)
-    assert events == ["dispatch", "quarantined"]
+    assert events == ["ready", "dispatch", "quarantined"]
     assert budget.snapshot()["reserved_bytes"] == 8
 
 

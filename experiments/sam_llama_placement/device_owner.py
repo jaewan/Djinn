@@ -58,6 +58,10 @@ class Phase:
     host: int = 0
     step_shape: tuple[int, int] | None = None
 
+    def __post_init__(self):
+        if not all(type(amount) is int and amount >= 0 for amount in (self.workspace, self.growth, self.host)):
+            raise ValueError("phase resource claims must be non-negative byte counts")
+
 
 @dataclass(frozen=True)
 class PhaseProgress:
@@ -156,6 +160,7 @@ class DeviceOwner:
         if asyncio.get_running_loop() is not self.loop:
             raise RuntimeError("mixed placement dispatch belongs to one event loop")
         admitted = asyncio.Event()
+        self.record("ready", phase=action.phase, authority=asdict(action.authority))
         task = asyncio.create_task(self._run_guarded(action, admitted))
         try:
             return await asyncio.shield(task)
