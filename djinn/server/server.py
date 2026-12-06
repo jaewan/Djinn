@@ -6952,6 +6952,14 @@ class DjinnServer:
                                        and type(executor) is HybridExecutor and v1_hold is not None
                                        and phase_alias in prefill_phases and not kv_probe
                                        and step_context == 0 and step_tokens > 1 else {}),
+                                    **({'graph_replay': True}
+                                       if os.environ.get('DJINN_GRAPH_REPLAY') == '1'
+                                       and type(executor) is HybridExecutor and v1_hold is not None
+                                       and phase_alias not in prefill_phases | decode_phases
+                                       and kv_publication_identity is None and not kv_probe
+                                       and not borrowed and not preserve_patch and continuation is None
+                                       and public_key is None
+                                       else {}),
                                     **({'compact_last_logits': True}
                                        if type(executor) is HybridExecutor
                                        and v1_hold is not None

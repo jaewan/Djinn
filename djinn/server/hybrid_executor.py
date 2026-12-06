@@ -471,7 +471,8 @@ class HybridExecutor:
                                         opening_handoff: bool = False,
                                         opening_handoff_deadline: Optional[float] = None,
                                         borrowed_read: bool = False,
-                                        preserve_patch_placement: bool = False) -> Union[torch.Tensor, List]:
+                                        preserve_patch_placement: bool = False,
+                                        graph_replay: bool = False) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -631,6 +632,13 @@ class HybridExecutor:
                                     owner_baseline=allocator_baseline_bytes,
                                     owner_deadline=opening_handoff_deadline)
                     forward_model = window.forward
+            graph_key = None
+            if graph_replay and activation_directives and window is None and cuda_device is not None:
+                from . import graph_replay as _graph_replay
+                if _graph_replay.enabled():
+                    graph_key = _graph_replay.plan(
+                        gpu_model, prepared_inputs, gpu_inputs, activation_directives,
+                        compact_last_logits=compact_last_logits, compact_choice_ids=compact_choice_ids)
             prefill_timeline = None
             if (opening_timeline_path and cuda_device is not None
                     and not activation_directives and continuation_request is None
@@ -679,7 +687,15 @@ class HybridExecutor:
                             head_hook, head_length = _last_position_head(
                                 forward_model, gpu_inputs, compact_last_logits, activation_directives)
                             try:
-                                if prefill_timeline is None:
+                                if (graph_key is not None and head_hook is None and prefill_timeline is None
+                                        and forward_model is gpu_model):
+                                    if _graph_replay.ready_for_graph(graph_key):
+                                        execution_output = _graph_replay.run(
+                                            gpu_model, gpu_inputs, activation_session, graph_key, exec_stream)
+                                    else:
+                                        with _graph_replay.observe(gpu_model, graph_key):
+                                            execution_output = forward_model(**gpu_inputs)
+                                elif prefill_timeline is None:
                                     execution_output = forward_model(**gpu_inputs)
                                 else:
                                     with prefill_timeline.observe(gpu_model):

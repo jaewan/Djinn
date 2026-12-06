@@ -1,0 +1,251 @@
+"""CUDA-graph replay for repeated activation-patch forwards (study prototype).
+
+Opt-in with DJINN_GRAPH_REPLAY=1; the server additionally passes
+``graph_replay=True`` only for requests whose output KV is never used
+(no prefill/decode phase, no session KV, no probe, no borrowed or placement-
+preserving patch, no continuation).
+
+A key is (model, input shapes/dtypes, patch signature).  The first request for a
+key runs eagerly, with the ordinary ActivationSession hooks, and an observer
+records each patched module's live activation shape.  The second request captures
+one CUDA graph of the whole forward with plain static patch hooks that perform
+the same out-of-place clone + index_put as the eager hook.  Later requests:
+
+  * enter the ActivationSession as usual (module claims, version checks),
+  * detach its Python hooks (they would never run during replay anyway),
+  * borrow every patch source through the session's own ``_patch_source`` and
+    apply the eager hook's checks against the recorded activation shape,
+  * copy sources and inputs into the graph's static buffers on the exec stream,
+  * replay.
+
+The returned output aliases the graph's static logits.  The caller restricts
+the path to compact last-row responses, whose only consumer is the D2H copy
+issued on the same stream before the next replay can be enqueued.
+
+Limitations (prototype): graph pools are not charged to the reservation
+controller; KV output is dropped (use_cache=False); only an all-ones (or absent)
+attention mask; patch positions must be explicit.
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import threading
+from typing import Any, Dict, Optional
+
+import torch
+
+from .activation_hooks import (ActivationDirectiveError, _normalize_positions, _replace,
+                               _resolve_module, _select)
+
+_LOCK = threading.Lock()
+_ENTRIES: Dict[tuple, "_Entry"] = {}
+_MAX_ENTRIES = int(os.environ.get("DJINN_GRAPH_REPLAY_MAX", "64"))
+
+
+def enabled() -> bool:
+    return os.environ.get("DJINN_GRAPH_REPLAY") == "1"
+
+
+class _Entry:
+    __slots__ = ("model_ref", "seen", "shapes", "output_type", "graph", "static_ids",
+                 "static_sources", "index_tensors", "static_logits", "pool", "failed")
+
+    def __init__(self, model):
+        import weakref
+        self.model_ref = weakref.ref(model)
+        self.seen = 0
+        self.shapes = None          # module path -> (shape, dtype, device) observed eagerly
+        self.output_type = None
+        self.graph = None
+        self.static_ids = None
+        self.static_sources = None  # list aligned with patch directives
+        self.index_tensors = None
+        self.static_logits = None
+        self.pool = None
+        self.failed = False
+
+
+def _patch_signature(directives):
+    if not directives or directives.get("capture"):
+        return None
+    patches = directives.get("patch") or []
+    if not isinstance(patches, list) or not patches:
+        return None
+    signature = []
+    for directive in patches:
+        positions = directive.get("positions")
+        if (not isinstance(positions, (list, tuple)) or not positions
+                or not all(type(p) is int for p in positions)):
+            return None
+        signature.append((str(directive.get("module")), int(directive.get("output_index", 0)),
+                          tuple(positions)))
+    return tuple(signature)
+
+
+def plan(model, prepared_inputs, gpu_inputs, directives, *, compact_last_logits, compact_choice_ids):
+    """Return the cache entry and key to use for this request, or None for the eager path."""
+    if not compact_last_logits or compact_choice_ids is not None:
+        return None
+    signature = _patch_signature(directives)
+    if signature is None:
+        return None
+    if set(gpu_inputs) - {"input_ids", "attention_mask"} or "input_ids" not in gpu_inputs:
+        return None
+    ids = gpu_inputs["input_ids"]
+    if not torch.is_tensor(ids) or ids.device.type != "cuda" or ids.dim() != 2:
+        return None
+    mask = prepared_inputs.get("attention_mask")
+    if mask is not None:
+        # Host-side check: the CPU copy is what arrived on the wire.
+        if not torch.is_tensor(mask) or mask.device.type != "cpu" or mask.shape != ids.shape \
+                or not bool((mask == 1).all()):
+            return None
+    key = (id(model), tuple(ids.shape), ids.dtype, signature)
+    with _LOCK:
+        entry = _ENTRIES.get(key)
+        if entry is not None and entry.model_ref() is not model:
+            entry = None
+        if entry is None:
+            if len(_ENTRIES) >= _MAX_ENTRIES:
+                return None
+            entry = _ENTRIES[key] = _Entry(model)
+    if entry.failed:
+        return None
+    return key, entry
+
+
+@contextlib.contextmanager
+def observe(model, key_entry):
+    """Eager first sight: record each patched module's live (patched) activation shape."""
+    key, entry = key_entry
+    shapes = {}
+    handles = []
+    try:
+        for module_path, index, _ in key[3]:
+            module = _resolve_module(model, module_path)
+
+            def hook(_m, _a, output, module_path=module_path, index=index):
+                activation = _select(output, index)
+                shapes[module_path] = (tuple(activation.shape), activation.dtype, activation.device)
+            handles.append(module.register_forward_hook(hook))
+        yield
+        if len(shapes) == len(key[3]):
+            entry.shapes = shapes
+        entry.seen += 1
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+def ready_for_graph(key_entry) -> bool:
+    _, entry = key_entry
+    return entry.shapes is not None and not entry.failed
+
+
+def _stage_sources(session, key, entry):
+    """Borrow and validate every patch source exactly as the eager hook would, copy to static buffers."""
+    store = session._resolved_store()
+    patches = session._directives.get("patch") or []
+    with contextlib.ExitStack() as borrows:
+        for i, directive in enumerate(patches):
+            module_path, index, positions_spec = key[3][i]
+            if "expected_version" in directive:
+                session._mark_conditional_module(module_path)
+            shape, dtype, device = entry.shapes[module_path]
+            positions = _normalize_positions(list(positions_spec), shape[-2], f"patch {module_path}")
+            state_id = directive.get("state_id")
+            value_name = directive.get("value")
+            if value_name is not None:
+                state_id = f"<inline:{value_name}>"
+            source = borrows.enter_context(session._patch_source(
+                store, state_id, directive.get("session_id"), value_name, directive.get("expected_version")))
+            if source.dtype != dtype:
+                raise ActivationDirectiveError(
+                    f"patch source for {module_path} is {source.dtype} but the live activation is {dtype}")
+            if source.device != device:
+                raise ActivationDirectiveError(
+                    f"patch source for {module_path} is on {source.device} but the activation is on {device}")
+            if source.dim() != 3 or source.shape[0] != shape[0] or source.shape[-1] != shape[-1]:
+                raise ActivationDirectiveError(
+                    f"patch source for {module_path} has shape {tuple(source.shape)}, "
+                    f"incompatible with activation {shape}")
+            if source.shape[-2] != len(positions) and source.shape[-2] <= max(positions):
+                raise ActivationDirectiveError(
+                    f"patch source at {module_path} has sequence length {source.shape[-2]}")
+            indexed = source.shape[-2] != len(positions)
+            value = source[:, positions, :] if indexed else source
+            entry.static_sources[i].copy_(value)
+            if "expected_version" in directive:
+                session._reads.append({"state_id": state_id, "version": directive["expected_version"]})
+
+
+def run(model, gpu_inputs, session, key_entry, stream):
+    """Run this request's forward from the graph; capture it first if needed."""
+    key, entry = key_entry
+    # The session's own hooks must not fire during capture; replay never runs them.
+    for handle in session._handles:
+        handle.remove()
+    ids = gpu_inputs["input_ids"]
+    if entry.graph is None:
+        _capture(model, ids, session, key, entry, stream)
+    else:
+        _stage_sources(session, key, entry)
+        entry.static_ids.copy_(ids)
+    entry.graph.replay()
+    return entry.output_type(logits=entry.static_logits)
+
+
+def _capture(model, ids, session, key, entry, stream):
+    patches = key[3]
+    statics, indices = [], []
+    # Allocate static sources from the first staged borrow so shapes match the request.
+    store = session._resolved_store()
+    directives = session._directives.get("patch") or []
+    with contextlib.ExitStack() as borrows:
+        for i, (module_path, index, positions_spec) in enumerate(patches):
+            directive = directives[i]
+            shape, dtype, device = entry.shapes[module_path]
+            positions = _normalize_positions(list(positions_spec), shape[-2], f"patch {module_path}")
+            if "expected_version" in directive:
+                session._mark_conditional_module(module_path)
+            value_name = directive.get("value")
+            state_id = f"<inline:{value_name}>" if value_name is not None else directive.get("state_id")
+            source = borrows.enter_context(session._patch_source(
+                store, state_id, directive.get("session_id"), value_name, directive.get("expected_version")))
+            if (source.dtype != dtype or source.device != device or source.dim() != 3
+                    or source.shape[0] != shape[0] or source.shape[-1] != shape[-1]
+                    or (source.shape[-2] != len(positions) and source.shape[-2] <= max(positions))):
+                raise ActivationDirectiveError(f"patch source for {module_path} does not fit {shape}")
+            value = source[:, positions, :] if source.shape[-2] != len(positions) else source
+            statics.append(value.clone(memory_format=torch.contiguous_format))
+            indices.append(torch.tensor(positions, device=device, dtype=torch.long))
+            if "expected_version" in directive:
+                session._reads.append({"state_id": state_id, "version": directive["expected_version"]})
+    static_ids = ids.clone()
+    handles = []
+    try:
+        for (module_path, index, _), static, idx in zip(patches, statics, indices):
+            module = _resolve_module(model, module_path)
+
+            def hook(_m, _a, output, index=index, static=static, idx=idx):
+                activation = _select(output, index)
+                patched = activation.clone(memory_format=torch.contiguous_format)
+                patched[:, idx, :] = static
+                return _replace(output, index, patched)
+            handles.append(module.register_forward_hook(hook))
+        graph = torch.cuda.CUDAGraph()
+        pool = torch.cuda.graph_pool_handle()
+        try:
+            with torch.cuda.graph(graph, pool=pool, stream=stream, capture_error_mode="thread_local"):
+                output = model(input_ids=static_ids, use_cache=False)
+        except Exception:
+            entry.failed = True
+            raise
+    finally:
+        for handle in handles:
+            handle.remove()
+    entry.graph, entry.pool, entry.static_ids = graph, pool, static_ids
+    entry.static_sources, entry.index_tensors = statics, indices
+    entry.static_logits = output.logits
+    entry.output_type = type(output)
