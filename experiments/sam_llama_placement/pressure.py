@@ -13,6 +13,7 @@ from experiments.llama_phase_placement.qualify import GIB, MIB
 from experiments.sam_llama_placement.campaign import Block, settle
 from experiments.sam_llama_placement.device_owner import Authority, Phase, PhaseProgress
 from experiments.sam_llama_placement.qualify import ALICE_CORRECTION, check_sam_reply, configure, memory
+from frame_references import FRAME_BYTES
 
 
 async def hold_prefix_copies(trial, count):
@@ -59,11 +60,13 @@ async def resume_sam(block, trial):
         row["logit_sha256"] for row in (block.sam_ref["edit_2_preview"], *track_refs)]
     assert trial.llama.session.content_version == 2 and track["revision"] == 3
     assert torch.cuda.max_memory_reserved() <= block.cap
+    assert await trial.sam.call(trial.sid, "track", "track", 2, {"start_frame": 0}, replay=True) == track
 
 
-async def qualify_arm(block, arm, count):
+async def qualify_arm(block, arm, count, *, frame_references=False):
     async with block.trial(arm, workspace=11 * MIB, compact_host_staging=True,
-                           phased_sam=True, yield_track=True) as trial:
+                           phased_sam=True, yield_track=True, frame_references=frame_references) as trial:
+        uses_frames = arm == "djinn" and frame_references
         retained, before, during = await hold_prefix_copies(trial, count)
         begin = monotonic_ns()
         authority = Authority(trial.incarnation, "llama", 1, 1, "decode")
@@ -79,6 +82,9 @@ async def qualify_arm(block, arm, count):
             assert first["phase"] == "decode" and not first["launched"]
             released = await trial.move("release")
             assert released > 0 and trial.sam.placement() == "host"
+            parked_frames = trial.sam.worker.frames.parked_bytes(trial.sid) if uses_frames else 0
+            if uses_frames:
+                assert parked_frames == FRAME_BYTES
             decoded = (await trial.llama.decode(authority)).reply
             second = trial.trace[-1]
             assert second["launched"] and first["authority"] == second["authority"]
@@ -91,15 +97,17 @@ async def qualify_arm(block, arm, count):
             retained.clear()
             settled_departure = settle()
         await resume_sam(block, trial)
+        if uses_frames:
+            assert trial.sam.worker.frames.parked_bytes(trial.sid) == 0
         return dict(arm=arm, count=count, before=before, during=during, refusal=refusal,
                     refusal_admission=a, released_bytes=released, admitted=b, decoded=decoded,
-                    after_departure=settled_departure, exact_sam=True,
+                    after_departure=settled_departure, exact_sam=True, parked_frame_bytes=parked_frames,
                     wall_ns=monotonic_ns() - begin, actions=trial.trace.copy())
 
 
-async def time_pressure_arm(block, arm, count, *, advance):
+async def time_pressure_arm(block, arm, count, *, advance, frame_references=False):
     async with block.trial(arm, workspace=11 * MIB, compact_host_staging=True,
-                           phased_sam=True, yield_track=True) as trial:
+                           phased_sam=True, yield_track=True, frame_references=frame_references) as trial:
         retained, _, _ = await hold_prefix_copies(trial, count)
         authority = Authority(trial.incarnation, "llama", 1, 1, "decode")
         offer_at = monotonic_ns() + 343_000_000
@@ -129,10 +137,13 @@ async def run(args):
         cases = []
         for arm, advances in (("native", (False, True)), ("djinn", (True, False))):
             for advance in advances:
-                cases.append(await time_pressure_arm(block, arm, args.prefixes, advance=advance))
-        return {"cap_gib": args.cap, "prefixes": args.prefixes, "cases": cases}
+                cases.append(await time_pressure_arm(
+                    block, arm, args.prefixes, advance=advance, frame_references=args.frame_references))
+        return {"cap_gib": args.cap, "prefixes": args.prefixes, "frame_references": args.frame_references, "cases": cases}
     return {"cap_gib": args.cap, "workspace_bytes": 11 * MIB,
-            "cases": [await qualify_arm(block, arm, args.prefixes) for arm in ("native", "djinn")]}
+            "frame_references": args.frame_references, "cases": [
+                await qualify_arm(block, arm, args.prefixes, frame_references=args.frame_references)
+                for arm in ("native", "djinn")]}
 
 
 def main():
@@ -140,6 +151,7 @@ def main():
     parser.add_argument("--cap", type=float, default=16.5)
     parser.add_argument("--prefixes", type=int, default=11)
     parser.add_argument("--compare-release-timing", action="store_true")
+    parser.add_argument("--frame-references", action="store_true")
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--sam-oracle", type=Path, required=True)
     parser.add_argument("--llama-oracle", type=Path, required=True)

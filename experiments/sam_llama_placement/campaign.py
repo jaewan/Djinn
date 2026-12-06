@@ -44,6 +44,7 @@ class Capture(Hooks):
         self.commits = []
         self.staging_bytes = 0
         self.staging_cpu_ns = 0
+        self.continuation_transfer_bytes = {"upload": 0, "download": 0}
 
     def staging_time(self, elapsed):
         self.staging_cpu_ns += elapsed
@@ -55,6 +56,10 @@ class Capture(Hooks):
             self.commits.append(dict(self.local.identity, revision=data["revision"]))
         elif name == "copy":
             self.staging_bytes += data.get("bytes", data.get("serialized_bytes", 0))
+            if data.get("stage") == "restore_device_staging":
+                self.continuation_transfer_bytes["upload"] += data["bytes"]
+            elif data.get("stage") == "build_staging" and data.get("source") == "cuda":
+                self.continuation_transfer_bytes["download"] += data["bytes"]
 
 
 def settle():
@@ -78,7 +83,8 @@ class Block:
 
     @asynccontextmanager
     async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB, compact_host_staging=False,
-                    phased_sam=False, yield_track=False, resident_cache=False, yield_frame_features=False):
+                    phased_sam=False, yield_track=False, resident_cache=False, yield_frame_features=False,
+                    frame_references=False):
         trace = []
         hooks = Capture()
         controller = get_gpu_reservation_controller()
@@ -101,7 +107,8 @@ class Block:
             if sam:
                 adapter = SamAdapter if arm == "djinn" else NativeSamAdapter
                 options = (dict(compact_host_staging=compact_host_staging, phased_sam=phased_sam,
-                                yield_track=yield_track, yield_frame_features=yield_frame_features) if arm == "djinn" else {})
+                                yield_track=yield_track, yield_frame_features=yield_frame_features,
+                                frame_references=frame_references) if arm == "djinn" else {})
                 with self.host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
                     trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks,
                                         incarnation=trial.incarnation, **options)
@@ -233,6 +240,8 @@ class Trial:
                 assert (await self.sam.call(self.sid, "close", "close", self.revision, {}))["status"] == "ok"
             if self.arm == "djinn":
                 self.sam.worker.manager.close()
+                if self.sam.worker.frames is not None:
+                    assert not self.sam.worker.frames.store.inventory()
                 self.sam.worker.server._experimental_registered_dispatch = None
             self.sam = None
         if self.llama is not None:
@@ -260,6 +269,7 @@ class Trial:
         first_trace = len(self.trace)
         initial_memory = memory()
         first_copy_bytes = self.hooks.staging_bytes
+        first_transfer_bytes = self.hooks.continuation_transfer_bytes.copy()
         first_staging_cpu = self.hooks.staging_cpu_ns
         start = monotonic_ns()
         initial_cut = self.cut(start, committed)
@@ -326,6 +336,8 @@ class Trial:
                     model_optimum=oracle.on_time, model_optimum_order=oracle.steps,
                     offer_duration_predictions=self.prediction,
                     staging_bytes=self.hooks.staging_bytes - first_copy_bytes, commits=self.hooks.commits.copy(),
+                    continuation_transfer_bytes={direction: total - first_transfer_bytes[direction]
+                                                 for direction, total in self.hooks.continuation_transfer_bytes.items()},
                     staging_cpu_ns=self.hooks.staging_cpu_ns - first_staging_cpu,
                     peak_allocated=torch.cuda.max_memory_allocated(), peak_reserved=torch.cuda.max_memory_reserved(),
                     peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
@@ -396,7 +408,8 @@ async def run(args):
                                    phased_sam=profile.get("phased_sam", False),
                                    yield_track=profile.get("yield_track", False),
                                    resident_cache=profile.get("resident_cache", False),
-                                   yield_frame_features=profile.get("yield_frame_features", False)) as trial:
+                                   yield_frame_features=profile.get("yield_frame_features", False),
+                                   frame_references=profile.get("frame_references", False)) as trial:
                 trial.joint = rule == "joint"
                 result = await trial.timing(pattern, config)
             results.append(dict(arm=mode, pattern=name, **result))

@@ -155,6 +155,7 @@ class PersistentStateStore:
         max_receipt_bytes: Optional[int] = None,
         max_export_bytes: Optional[int] = None,
         host_budget=None,
+        pin_host_copies: bool = True,
     ) -> None:
         if device is None:
             device = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
@@ -170,6 +171,7 @@ class PersistentStateStore:
             raise ValueError("host_capacity_bytes must be non-negative")
 
         self.host_capacity_bytes = int(host_capacity_bytes)
+        self._pin_host_copies = pin_host_copies
         self._host_reserved_bytes = 0
         self._max_host_reserved_bytes = 0
         from djinn.backend.runtime.host_memory import get_host_memory_budget
@@ -2058,7 +2060,7 @@ class PersistentStateStore:
         if source.is_cuda:
             from .completion_safe_launch import assert_gpu_completion_known
             assert_gpu_completion_known()
-        should_pin = self.device.type == "cuda" and torch.cuda.is_available()
+        should_pin = self._pin_host_copies and self.device.type == "cuda" and torch.cuda.is_available()
         host = torch.empty_like(
             source,
             device="cpu",
@@ -2078,7 +2080,7 @@ class PersistentStateStore:
                 current = torch.cuda.current_stream(source.device)
                 stream.wait_stream(current)
                 with torch.cuda.stream(stream):
-                    host.copy_(source, non_blocking=True)
+                    host.copy_(source, non_blocking=should_pin)
                     source.record_stream(stream)
                     completed = torch.cuda.Event()
                     completed.record(stream)

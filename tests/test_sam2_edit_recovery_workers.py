@@ -67,6 +67,76 @@ EDIT = {"frame": 0, "object_id": 2, "points": [[1, 1]], "labels": [1],
         "clear_old_points": True}
 
 
+def test_frame_reference_checks_cached_view_and_other_aliases(worker_factory):
+    from frame_references import project_frames
+    from model_positions import PositionSchemaError
+
+    frames = torch.arange(16, dtype=torch.float32).view(2, 2, 2, 2)
+    state = {"images": frames, "cached_features": {1: (frames[1:2], {})}}
+    stripped = project_frames(state, frames, restore=False)
+    assert stripped["images"] is None and stripped["cached_features"] == {1: (None, {})}
+    private = frames.clone()
+    restored = project_frames(stripped, private, restore=True)
+    restored["cached_features"][1][0].zero_()
+    assert not private[1].count_nonzero() and frames[1].count_nonzero()
+
+    with pytest.raises(PositionSchemaError, match="exact normalized frame view"):
+        project_frames(dict(state, cached_features={1: (frames[:1], {})}), frames, restore=False)
+    with pytest.raises(PositionSchemaError, match="aliases normalized frames"):
+        project_frames(dict(state, unexpected=torch.from_dlpack(frames[1])), frames, restore=False)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA frame storage")
+def test_frame_reference_store_keeps_exact_frames_across_park(worker_factory):
+    from time import monotonic
+    from types import SimpleNamespace
+    from djinn.backend.runtime.host_memory import HostMemoryBudget
+    from djinn.server.session_manager import SessionManager
+    from frame_references import FRAME_BYTES, FRAME_SHAPE, FrameReferences
+    from model_positions import PositionSchemaError
+
+    manager = SessionManager(vmu=None, heartbeat_timeout_secs=None)
+    budget = HostMemoryBudget(FRAME_BYTES)
+    bank = FrameReferences("cuda:0", manager, budget, SimpleNamespace(event=lambda *args: None))
+    positions = SimpleNamespace(omit_cached_positions=True, scope="predictor-a")
+    frames = torch.zeros(FRAME_SHAPE, device="cuda")
+    state = {"images": frames, "cached_features": {0: (frames[:1], {})}}
+    try:
+        manager.create_session(session_id="a", uses_vmu_arena=False)
+        manager.accept_epoch("a", 1)
+        hold = manager.admit_request("a", 1, "open", monotonic() + 30, uses_vmu_arena=False)
+        manager.grant_request_started(hold)
+        try:
+            stripped, reference = bank.pack(state, positions, hold, seed=True)
+            private = bank.restore(stripped, reference, positions, hold)
+            private["images"].add_(1)
+            with pytest.raises(PositionSchemaError, match="modified immutable"):
+                bank.pack(private, positions, hold)
+            with pytest.raises(PositionSchemaError, match="does not belong"):
+                bank.restore(stripped, dict(reference, session="b"), positions, hold)
+            with pytest.raises(PositionSchemaError, match="does not belong"):
+                bank.restore(stripped, reference, SimpleNamespace(omit_cached_positions=True, scope="b"), hold)
+        finally:
+            manager.release_request_hold(hold)
+
+        bank.park_all()
+        assert bank.parked_bytes("a") == FRAME_BYTES
+        assert budget.snapshot()["reserved_bytes"] == FRAME_BYTES
+        hold = manager.admit_request("a", 1, "track", monotonic() + 30, uses_vmu_arena=False)
+        manager.grant_request_started(hold)
+        try:
+            restored = bank.restore(stripped, reference, positions, hold)
+            assert torch.equal(restored["images"], frames)
+            assert bank.parked_bytes("a") == 0
+        finally:
+            manager.release_request_hold(hold)
+        manager.kill_session("a")
+        assert bank.store.inventory() == []
+        assert budget.snapshot()["reserved_bytes"] == 0
+    finally:
+        manager.close()
+
+
 def test_mixed_sam_bounded_session_slots_and_close_replay(worker_factory):
     from djinn_worker import Refusal
 

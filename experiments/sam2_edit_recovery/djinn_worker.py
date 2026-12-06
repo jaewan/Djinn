@@ -48,6 +48,7 @@ from djinn.server.registered_transition import (
 from djinn.server.server import DjinnServer
 from djinn.server.session_manager import SessionManager, SessionState
 from djinn.wire.transport.protocol import MessageType
+from frame_references import FRAME_REFERENCE, FrameReferences
 from harness_support import InjectedFault
 from predictor_generations import GenerationError, PredictorGenerations
 from model_positions import PositionSchemaError, project_cached_positions
@@ -174,8 +175,8 @@ def _mask(hooks, frame, object_id, logits, phase):
 
 def sam_transition(*, tensors, metadata, inputs):
     """Registered implementation: runs against a private restored snapshot."""
-    worker, generation, reply_limit, yield_track = _CURRENT.get()
-    steps = _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_track)
+    worker, generation, hold, reply_limit, yield_track = _CURRENT.get()
+    steps = _sam_transition(worker, generation, hold, reply_limit, metadata, inputs, yield_track)
     if yield_track is not None:
         return steps
     try:
@@ -185,8 +186,8 @@ def sam_transition(*, tensors, metadata, inputs):
     raise RuntimeError("ordinary SAM transitions cannot yield")
 
 
-def _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_track):
-    state = _unpack(metadata, generation.positions)
+def _sam_transition(worker, generation, hold, reply_limit, metadata, inputs, yield_track):
+    state = worker._restore_state(metadata, generation.positions, hold)
     payload = json.loads(inputs["payload_json"])
     revision = int(inputs["base_revision"]) + 1
     operation = inputs["operation"]
@@ -231,7 +232,7 @@ def _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_tra
         # The registered-transition fence follows the store device. SAM still
         # executes on CUDA when its committed checkpoint lives in host RAM.
         torch.cuda.current_stream(worker.device).synchronize()
-    next_tensors, next_metadata = _pack(state, generation.positions)
+    next_tensors, next_metadata = worker._project_state(state, generation.positions, hold)
     response = canonical(reply)
     if len(response) > reply_limit:
         raise RuntimeError("serialized reply exceeded reserved budget")
@@ -356,7 +357,7 @@ class DjinnWorker:
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
                  clock=time.monotonic, caller_owned_dispatch=False,
                  generation_factory=PredictorGenerations, compact_host_staging=False, yield_track=False,
-                 yield_frame_features=False):
+                 yield_frame_features=False, frame_references=False):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = generation_factory(predictor, positions, device)
@@ -382,6 +383,10 @@ class DjinnWorker:
                                     session_lock=self._lock_for, session_manager=self.manager,
                                     host_budget=host_budget, charge_cpu=host_continuations and host_budget is not None,
                                     max_receipt_bytes=256 * 1024 * 1024)
+        if frame_references and (not host_continuations or not caller_owned_dispatch or session_limit is None
+                                 or self.device.type != "cuda" or not self.generations.single_slot):
+            raise ValueError("frame references require bounded, caller-owned CUDA SAM with host continuations")
+        self.frames = FrameReferences(self.device, self.manager, host_budget, hooks) if frame_references else None
         self.registry = TransitionRegistry()
         self.spec = self.registry.register(
             name="sam2.two_frame.edit_or_track", implementation=sam_transition,
@@ -420,6 +425,22 @@ class DjinnWorker:
 
     def generation_status(self):
         return self.generations.status()
+
+    def _project_state(self, state, positions, hold, *, seed=False):
+        if self.frames is None:
+            return _pack(state, positions)
+        state, reference = self.frames.pack(state, positions, hold, seed=seed)
+        tensors, metadata = _pack(state, positions)
+        metadata[FRAME_REFERENCE] = reference
+        return tensors, metadata
+
+    def _restore_state(self, metadata, positions, hold):
+        state = _unpack(metadata, positions)
+        if self.frames is not None:
+            return self.frames.restore(state, metadata.get(FRAME_REFERENCE), positions, hold)
+        if FRAME_REFERENCE in metadata:
+            raise PositionSchemaError("SAM frame reference store unavailable")
+        return state
 
     def _expire_sessions_locked(self, now):
         if self.session_limit is None:
@@ -740,7 +761,7 @@ class DjinnWorker:
                 if state["num_frames"] != 2:
                     raise ValueError("the frozen protocol requires exactly two frames")
                 height, width = int(state["video_height"]), int(state["video_width"])
-                tensors, metadata = _pack(state, generation.positions)
+                tensors, metadata = self._project_state(state, generation.positions, hold, seed=True)
                 bundle = build_continuation(session_id=sid, continuation_id="sam2-state",
                                             tensors=tensors, metadata=metadata)
                 self.hooks.event("copy", {"stage": "open_build_payload", "bytes": len(bundle.payload),
@@ -935,7 +956,7 @@ class DjinnWorker:
                 if phases and self.yield_track and op == "track":
                     yield_needed = phases[1] if phases[1] is not None else lambda: True
                 generation = self.generations.get(sid, session["generation"]) if run_device_phase is None else None
-                token = _CURRENT.set((self, generation, charge, None))
+                token = _CURRENT.set((self, generation, hold, charge, None))
                 try:
                     def compute_on_device(compute):
                         def bound_compute():
@@ -943,7 +964,7 @@ class DjinnWorker:
                                   self.hooks.scope(sid, attempt, op, request.get("offer_id"))):
                                 self.manager.check_request_authority(hold)
                                 generation = self.generations.get(sid, session["generation"])
-                                device_token = _CURRENT.set((self, generation, charge, yield_needed))
+                                device_token = _CURRENT.set((self, generation, hold, charge, yield_needed))
                                 try:
                                     return compute()
                                 finally:
@@ -1000,7 +1021,7 @@ class DjinnWorker:
                     bundle = join_continuation(manifest, payload)
                     _, metadata = materialize_continuation(bundle, device=None)
                 generation = self.generations.get(sid, session["generation"])
-                state = _unpack(metadata, generation.positions)
+                state = self._restore_state(metadata, generation.positions, hold)
                 self.hooks.event("copy", {"stage": "observe_snapshot", "bytes": len(payload),
                                           "source": self.store.device.type, "destination": "cpu"})
                 if not state["obj_ids"]:

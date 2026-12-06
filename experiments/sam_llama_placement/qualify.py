@@ -27,6 +27,7 @@ from experiments.sam_llama_placement.llama_adapter import LlamaAdapter
 SAM = Path(__file__).resolve().parents[1] / "sam2_edit_recovery"
 sys.path.insert(0, str(SAM))
 from djinn_worker import DjinnWorker, canonical
+from frame_references import FRAME_BYTES
 from harness_support import Hooks
 from model_positions import ModelPositions
 from prepare_inputs import DEFAULT_ASSETS
@@ -74,7 +75,8 @@ def memory():
 
 class SamAdapter:
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
-                 compact_host_staging=False, phased_sam=False, yield_track=False, yield_frame_features=False):
+                 compact_host_staging=False, phased_sam=False, yield_track=False, yield_frame_features=False,
+                 frame_references=False):
         self.owner = owner
         self.hooks = hooks
         if phased_sam and not compact_host_staging:
@@ -99,6 +101,7 @@ class SamAdapter:
             generation_factory=generation, compact_host_staging=compact_host_staging,
             yield_track=yield_track,
             yield_frame_features=yield_frame_features,
+            frame_references=frame_references,
         )
         self.slot = self.worker.generations
 
@@ -119,6 +122,9 @@ class SamAdapter:
 
     def placement(self):
         return self.slot.placement()
+
+    def _frame_growth(self, sid):
+        return self.worker.frames.parked_bytes(sid) if self.worker.frames is not None else 0
 
     async def _validate_session(self, sid, revision, scope):
         with self.worker.lock:
@@ -171,7 +177,9 @@ class SamAdapter:
                         raise RuntimeError("SAM offer cancelled before device dispatch")
                     await validate()
 
-                progress = await operation.run(Phase(f"sam_{op}", validate_phase, self.placement, SAM_WORKSPACE), launch)
+                progress = await operation.run(
+                    Phase(f"sam_{op}", validate_phase, self.placement, SAM_WORKSPACE,
+                          growth=self._frame_growth(sid)), launch)
                 return progress.complete, progress.value
 
             def run_device_phase(compute):
@@ -196,8 +204,11 @@ class SamAdapter:
                 await await_uninterruptibly(asyncio.gather(task, return_exceptions=True), reraise_deferred=False)
                 raise
 
+        growth = 0
+        if not replay and op != "close" and getattr(self.worker, "frames", None) is not None:
+            growth = FRAME_BYTES if op == "open" else self._frame_growth(sid)
         action = Action(f"sam_{op}", identity, validate, execute, self.placement,
-                        workspace=0 if replay or op == "close" else SAM_WORKSPACE)
+                        workspace=0 if replay or op == "close" else SAM_WORKSPACE, growth=growth)
         return (await self.owner.run(action)).reply
 
     async def move(self, sid, revision, op, *, interrupt=False):
@@ -215,9 +226,19 @@ class SamAdapter:
         async def validate():
             await self._validate_session(sid, revision, scope)
 
+        def release():
+            if self.worker.frames is None:
+                return self.slot.evict()
+            before = torch.cuda.memory_allocated(self.worker.device)
+            self.worker.frames.park_all()
+            self.slot.evict()
+            if self.slot.placement() != "host":
+                return 0
+            return max(0, before - torch.cuda.memory_allocated(self.worker.device))
+
         async def execute():
             if op == "release":
-                released = await run_completion_safe(self.slot.evict, torch.cuda.synchronize, cuda_device="cuda:0")
+                released = await run_completion_safe(release, torch.cuda.synchronize, cuda_device="cuda:0")
                 return ActionResult(released_bytes=released)
             try:
                 await run_completion_safe(lambda: self.slot.restore(sid, scope, interrupt=interrupt),
@@ -290,7 +311,7 @@ async def run_case(args, cap, record, settle, host, pinned):
         with host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
             sam = SamAdapter(owner, host, pinned, args.inputs, hooks, compact_host_staging=args.compact_host_staging,
                              phased_sam=args.phased_sam, yield_track=args.yield_track,
-                             yield_frame_features=args.yield_frame_features)
+                             yield_frame_features=args.yield_frame_features, frame_references=args.frame_references)
         sid = sam.worker.issue_session_id()
         scope_a = sam.slot.current.scope
         await sam.call(sid, "open", "open", 0, {"video": "alice"})
@@ -384,6 +405,8 @@ async def run_case(args, cap, record, settle, host, pinned):
         for attempt in ("correction", "track"):
             assert sum(row["event"] == "commit" and row["attempt"] == attempt for row in events) == int(result["status"] == "ok")
         assert not sam.worker.manager.sessions and not sam.worker.locks and not sam.slot.status()["session_generations"]
+        if sam.worker.frames is not None:
+            assert not sam.worker.frames.store.inventory()
         receipt["peak_allocated"] = torch.cuda.max_memory_allocated()
         receipt["peak_reserved"] = torch.cuda.max_memory_reserved()
         receipt["ooms"] = torch.cuda.memory_stats()["num_ooms"]
@@ -418,6 +441,7 @@ if __name__ == "__main__":
     parser.add_argument("--phased-sam", action="store_true")
     parser.add_argument("--yield-track", action="store_true")
     parser.add_argument("--yield-frame-features", action="store_true")
+    parser.add_argument("--frame-references", action="store_true")
     args = parser.parse_args()
     if args.output.exists() or args.output.with_suffix(".actions.jsonl").exists():
         parser.error("use a fresh evidence file")
