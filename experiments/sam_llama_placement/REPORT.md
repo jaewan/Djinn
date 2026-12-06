@@ -191,3 +191,42 @@ handoff runs exercised grant protection and interrupted restore with compact
 staging enabled. These checks use the original frozen deadlines.
 The focused CPU suite passed 262 tests with four skips.
 [Integrated smoke results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/performance-followup/integrated-smoke-summary.json) · [Grant control](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/performance-followup/grant-grade.json) · [Interrupted restore](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/performance-followup/interrupted-grade.json)
+
+## Expanded optimized-profile campaign
+
+The fresh isolation calibration froze deadlines of 181.5 ms for edit, 470.0 ms for track, and 78.0 ms for decode. The earlier profile used 394.1, 865.0 and 76.6 ms, respectively. Each optimized timed decode reserved 11 MiB of workspace and 64.125 MiB for replacement KV.
+
+| Cap | Djinn local | Djinn joint | Native local | Native joint |
+| --- | ---: | ---: | ---: | ---: |
+| 16.5 GiB | 22/80 | 26/80 | 75/80 | 75/80 |
+| 19.5 GiB | 16/80 | 19/80 | 75/80 | 75/80 |
+
+Across 40 fresh process blocks, 1,920 of 1,920 replies were exact. The grader counted 301 late replies. The allocator audit matched all 640 decode admissions and publications and recorded zero placement moves. [Admission audit](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/optimized-campaign/admission-verification.json)
+
+At 16.5 GiB, Djinn joint changed joint completion by +5.00 points (paired 95% interval -7.50 to +17.50) against its local arm and -61.25 points (paired 95% interval -72.50 to -48.75) against native joint.
+
+At 19.5 GiB, Djinn joint changed joint completion by +3.75 points (paired 95% interval -10.00 to +17.50) against its local arm and -70.00 points (paired 95% interval -82.50 to -56.25) against native joint.
+
+Both local comparisons fell short of the 10-point gain criterion. The paired 95% intervals included zero.
+
+| Cap | Arm | Median edit / track / decode (ms) | Maximum reserved (GiB) |
+| --- | --- | ---: | ---: |
+| 16.5 GiB | Djinn local | 179.2 / 411.4 / 62.0 | 15.69 |
+| 16.5 GiB | Djinn joint | 177.2 / 400.0 / 61.8 | 15.69 |
+| 16.5 GiB | Native local | 50.7 / 147.4 / 57.3 | 15.71 |
+| 16.5 GiB | Native joint | 50.8 / 147.7 / 57.0 | 15.71 |
+| 19.5 GiB | Djinn local | 185.1 / 427.2 / 64.8 | 15.67 |
+| 19.5 GiB | Djinn joint | 182.6 / 421.2 / 63.8 | 15.67 |
+| 19.5 GiB | Native local | 49.5 / 147.6 / 57.6 | 15.67 |
+| 19.5 GiB | Native joint | 50.9 / 149.5 / 58.4 | 15.67 |
+
+Isolated Djinn edit median was 245.0 ms in the earlier calibration and 126.9 ms in the optimized calibration.
+
+Isolated Djinn track median was 614.4 ms in the earlier calibration and 335.0 ms in the optimized calibration.
+
+The expanded CPU suite passed 575 tests with 34 skips after the expiry test was updated to inject its fake clock. All 24 hardware CUDA regressions passed. The 128-case continuation differential check matched exact wire bytes, alias topology, and duplicate replay. The A40 distinct-generation control passed with the compact staging path.
+
+The 16.25 GiB boundary probe refused SAM open with the 480 MiB allowance. With a diagnostic 448 MiB allowance, both arms completed all 24 replies exactly with 0 placement moves. Djinn joint completed 1/4 on time and native joint completed 4/4.
+[Boundary probe](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/optimized-16.25-diagnostic/workspace-448-rerun.log)
+
+The matched campaign source was `92e6c75`. The calibration, sample blocks, allocator receipts, and verification logs are in `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/optimized-campaign`. [Independent score](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/optimized-campaign/summary.json)
