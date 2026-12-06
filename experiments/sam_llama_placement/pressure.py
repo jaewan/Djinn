@@ -44,6 +44,23 @@ async def hold_prefix_copies(trial, count):
     return retained, before, after
 
 
+async def resume_sam(block, trial):
+    await trial.move("restore")
+    edit = await trial.sam.call(trial.sid, "edit", "edit", 1, ALICE_CORRECTION)
+    if edit["status"] == "ok":
+        trial.revision = edit["revision"]
+    check_sam_reply(edit, [block.sam_ref["edit_2_preview"]])
+    track = await trial.sam.call(trial.sid, "track", "track", 2, {"start_frame": 0})
+    if track["status"] == "ok":
+        trial.revision = track["revision"]
+    track_refs = [block.sam_ref[f"tracked_frame_{i}"] for i in range(2)]
+    check_sam_reply(track, track_refs)
+    assert trial.hooks.logits[-3:] == [
+        row["logit_sha256"] for row in (block.sam_ref["edit_2_preview"], *track_refs)]
+    assert trial.llama.session.content_version == 2 and track["revision"] == 3
+    assert torch.cuda.max_memory_reserved() <= block.cap
+
+
 async def qualify_arm(block, arm, count):
     async with block.trial(arm, workspace=11 * MIB, compact_host_staging=True,
                            phased_sam=True, yield_track=True) as trial:
@@ -73,29 +90,47 @@ async def qualify_arm(block, arm, count):
         finally:
             retained.clear()
             settled_departure = settle()
-        await trial.move("restore")
-        edit = await trial.sam.call(trial.sid, "edit", "edit", 1, ALICE_CORRECTION)
-        if edit["status"] == "ok":
-            trial.revision = edit["revision"]
-        check_sam_reply(edit, [block.sam_ref["edit_2_preview"]])
-        track = await trial.sam.call(trial.sid, "track", "track", 2, {"start_frame": 0})
-        if track["status"] == "ok":
-            trial.revision = track["revision"]
-        track_refs = [block.sam_ref[f"tracked_frame_{i}"] for i in range(2)]
-        check_sam_reply(track, track_refs)
-        assert trial.hooks.logits[-3:] == [
-            row["logit_sha256"] for row in (block.sam_ref["edit_2_preview"], *track_refs)]
-        assert trial.llama.session.content_version == 2 and track["revision"] == 3
-        assert torch.cuda.max_memory_reserved() <= block.cap
+        await resume_sam(block, trial)
         return dict(arm=arm, count=count, before=before, during=during, refusal=refusal,
                     refusal_admission=a, released_bytes=released, admitted=b, decoded=decoded,
                     after_departure=settled_departure, exact_sam=True,
                     wall_ns=monotonic_ns() - begin, actions=trial.trace.copy())
 
 
+async def time_pressure_arm(block, arm, count, *, advance):
+    async with block.trial(arm, workspace=11 * MIB, compact_host_staging=True,
+                           phased_sam=True, yield_track=True) as trial:
+        retained, _, _ = await hold_prefix_copies(trial, count)
+        authority = Authority(trial.incarnation, "llama", 1, 1, "decode")
+        offer_at = monotonic_ns() + 343_000_000
+        try:
+            if advance:
+                assert await trial.move("release") > 0
+            await asyncio.sleep(max(0, offer_at - monotonic_ns()) / 1e9)
+            if not advance:
+                assert await trial.move("release") > 0
+            decoded = (await trial.llama.decode(authority)).reply
+            assert decoded["logit_sha256"] == block.llama_ref and decoded["seq_length"] == 513
+            latency = monotonic_ns() - offer_at
+            assert len(retained) == count
+        finally:
+            retained.clear()
+            settle()
+        await resume_sam(block, trial)
+        return dict(arm=arm, advance=advance, notice_lead_ns=343_000_000, decode_deadline_ns=78_000_000,
+                    decode_verified_latency_ns=latency, decode_on_time=latency <= 78_000_000,
+                    exact_sam=True, actions=trial.trace.copy())
+
+
 async def run(args):
     configure(int(args.cap * GIB))
     block = Block(args)
+    if args.compare_release_timing:
+        cases = []
+        for arm, advances in (("native", (False, True)), ("djinn", (True, False))):
+            for advance in advances:
+                cases.append(await time_pressure_arm(block, arm, args.prefixes, advance=advance))
+        return {"cap_gib": args.cap, "prefixes": args.prefixes, "cases": cases}
     return {"cap_gib": args.cap, "workspace_bytes": 11 * MIB,
             "cases": [await qualify_arm(block, arm, args.prefixes) for arm in ("native", "djinn")]}
 
@@ -104,6 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cap", type=float, default=16.5)
     parser.add_argument("--prefixes", type=int, default=11)
+    parser.add_argument("--compare-release-timing", action="store_true")
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--sam-oracle", type=Path, required=True)
     parser.add_argument("--llama-oracle", type=Path, required=True)
