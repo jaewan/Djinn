@@ -101,6 +101,30 @@ def _restore_structured_output(result: Any, metrics: Any) -> Any:
 _ABSOLUTE_NAMES: dict = {}
 
 
+_INLINE = threading.local()
+
+
+def _run_inline(coroutine):
+    """Experiment: drive the model invocation on the caller's thread.
+
+    Uses a private loop per calling thread, so there is no hand-off to the
+    bridge thread and no wake-up back. The application's running loop on this
+    thread (e.g. an IPython kernel's) is set aside for the duration, which is
+    no different from what the blocking bridge call already does: that thread
+    is blocked either way.
+    """
+    import asyncio
+    loop = getattr(_INLINE, "loop", None)
+    if loop is None or loop.is_closed():
+        loop = _INLINE.loop = asyncio.new_event_loop()
+    outer = asyncio.events._get_running_loop()
+    asyncio.events._set_running_loop(None)
+    try:
+        return loop.run_until_complete(coroutine)
+    finally:
+        asyncio.events._set_running_loop(outer)
+
+
 def _lazy_module(name: str):
     """Return the module ``name`` (relative to this package), importing on demand.
 
@@ -241,7 +265,10 @@ class DjinnModelWrapper(nn.Module):
         run_coroutine_blocking = _lazy_module(
             "...backend.runtime.blocking_async_bridge").run_coroutine_blocking
 
-        result, metrics = run_coroutine_blocking(execute_remote())
+        if os.environ.get("DJINN_CLIENT_INLINE_LOOP") == "1":
+            result, metrics = _run_inline(execute_remote())
+        else:
+            result, metrics = run_coroutine_blocking(execute_remote())
         # Verify the response contract before anything reads the payload: a
         # silently unreduced (or unrequested-reduced) result changes what
         # outputs.logits means, and every check downstream would inherit that.
