@@ -6792,6 +6792,27 @@ class DjinnServer:
                                     gpu_index, required, controller.safety_margin_bytes, attempt))
                             guard = parked_reader_guard(window, session_id, request.get('_offer_deadline'),
                                                        fits, **guard_options)
+                    # Plan a stateless step before waiting for the guard, so the
+                    # guard is not held while planning. Reused under the guard only
+                    # if no controller state it read changed (plan_version) and the
+                    # request carries no KV; anything else is planned under the
+                    # guard exactly as before.
+                    early_plan = None
+                    plan_version = getattr(controller, 'plan_version', None)
+                    if (callable(plan_version) and inputs.get('past_key_values') is None
+                            and parked is None and split_forward is None
+                            and os.environ.get('DJINN_PLAN_BEFORE_GUARD', '1') == '1'):
+                        try:
+                            from .hybrid_executor import last_position_head_enabled as _lph
+                            early_last = (request.get('_logits_reduction') == 'last_token' and _lph()
+                                          and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
+                            early_version = plan_version()
+                            early_plan = (early_version, early_last, _plan_step_admission(
+                                controller, model, inputs, session_id,
+                                'probe' if kv_probe else execution_phase, fingerprint, gpu_index,
+                                last_token_only=early_last, read_only_probe=retained_probe))
+                        except Exception:
+                            early_plan = None   # plan under the guard, where errors are handled
                     async with guard:
                         borrowed = reader_candidate and prefill_handoff.is_reader()
                         if step_trace is not None:
@@ -6812,11 +6833,16 @@ class DjinnServer:
                         last_token_only = (request.get('_logits_reduction') == 'last_token'
                                            and last_position_head_enabled()
                                            and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
-                        plan = _plan_step_admission(controller, model, inputs, session_id,
-                                                    'probe' if kv_probe else execution_phase,
-                                                    fingerprint, gpu_index,
-                                                    last_token_only=last_token_only,
-                                                    read_only_probe=retained_probe)
+                        if (early_plan is not None and early_plan[0] == controller.plan_version()
+                                and early_plan[1] == last_token_only
+                                and inputs.get('past_key_values') is None):
+                            plan = early_plan[2]
+                        else:
+                            plan = _plan_step_admission(controller, model, inputs, session_id,
+                                                        'probe' if kv_probe else execution_phase,
+                                                        fingerprint, gpu_index,
+                                                        last_token_only=last_token_only,
+                                                        read_only_probe=retained_probe)
                         public_key = hit = private_turn = None
                         split_opening = False
                         if (public_id is not None and type(executor) is HybridExecutor and last_token_only

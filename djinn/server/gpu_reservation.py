@@ -122,6 +122,11 @@ class GpuReservationController:
                 )
             )
         self.safety_margin_bytes = max(0, int(safety_margin_bytes))
+        # Bumped whenever state read by step-admission planning changes
+        # (workspace estimates, floors, session shapes and turn history), so a
+        # plan computed before the GPU guard can be reused under it only if
+        # nothing it read has changed since.
+        self._plan_version = 0
         default_workspace = int(
             os.environ.get("DJINN_DEFAULT_FORWARD_WORKSPACE_BYTES", 768 * MIB)
         )
@@ -206,6 +211,10 @@ class GpuReservationController:
             return "decode" if value != "restore" else "restore"
         return "unknown"
 
+    def plan_version(self) -> int:
+        with self._lock:
+            return self._plan_version
+
     def workspace_bytes(self, phase: Optional[str]) -> int:
         key = self.normalize_phase(phase)
         with self._lock:
@@ -221,6 +230,8 @@ class GpuReservationController:
     def register_workspace_floor(self, name: str, floor) -> None:
         """Register ``floor(tokens, context) -> bytes or None`` for a model."""
         with self._lock:
+            if str(name) not in self._workspace_floors:
+                self._plan_version += 1
             self._workspace_floors[str(name)] = floor
 
     def workspace_floor(self, tokens: Optional[int], context: Optional[int]) -> Optional[int]:
@@ -278,8 +289,10 @@ class GpuReservationController:
         with self._lock:
             if measured > self._bucketed.get(bucket, -1):
                 self._bucketed[bucket] = measured
+                self._plan_version += 1
             if measured > self._workspace_highwater.get(key, 0):
                 self._workspace_highwater[key] = measured
+                self._plan_version += 1
 
     def note_session_step(self, session_id: Optional[str], phase: Optional[str],
                           tokens: int, context: int, next_kv_bytes: int = 0) -> None:
@@ -287,6 +300,7 @@ class GpuReservationController:
         if not session_id:
             return
         with self._lock:
+            self._plan_version += 1
             last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
             if self.normalize_phase(phase) == "prefill":
                 last_prefill = max(1, int(tokens))
@@ -394,6 +408,7 @@ class GpuReservationController:
             if pending is None:
                 return False
             session_id, shape, next_kv = pending[:3]
+            self._plan_version += 1
             self._session_shapes[session_id] = shape
             self._resident_sessions[session_id] = shape
             self._session_next_kv[session_id] = next_kv
@@ -433,6 +448,7 @@ class GpuReservationController:
 
     def note_session_resident(self, session_id: str, context: int, device: int = 0) -> None:
         with self._lock:
+            self._plan_version += 1
             last_prefill = self._session_shapes.get(session_id, (1, 0))[0]
             shape = (last_prefill, int(context))
             self._session_shapes[session_id] = shape
@@ -458,6 +474,7 @@ class GpuReservationController:
         """Forget both residency and shape for a retired session."""
         if session_id:
             with self._lock:
+                self._plan_version += 1
                 self._resident_sessions.pop(session_id, None)
                 self._session_shapes.pop(session_id, None)
                 self._session_next_kv.pop(session_id, None)
@@ -603,6 +620,7 @@ class GpuReservationController:
             )
             if measured > current:
                 self._workspace_highwater[key] = measured
+                self._plan_version += 1
 
     @contextmanager
     def reservation(
