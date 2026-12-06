@@ -1,0 +1,221 @@
+{
+  "gallery_frames": 80,
+  "gallery_sha256": "92c580cd225f4c1acfa3e698c6f76684b80d2c908778786241bcc9e508f7be72",
+  "weights_sha256": "397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0",
+  "patterns": {
+    "overlap": {
+      "prefixes": 0,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 90,
+        "decode": 310,
+        "gallery-feedback": 650,
+        "gallery-refined": 690,
+        "edit": 360,
+        "track": 460
+      },
+      "decode_notice_ms": 170
+    },
+    "sustained": {
+      "prefixes": 2,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 90,
+        "decode": 310,
+        "gallery-feedback": 540,
+        "gallery-refined": 570,
+        "edit": 360,
+        "track": 460
+      },
+      "decode_notice_ms": 170,
+      "notices_ms": {
+        "gallery-feedback": 285
+      }
+    },
+    "notice_park": {
+      "prefixes": 9,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 90,
+        "decode": 310,
+        "gallery-feedback": 540,
+        "gallery-refined": 570,
+        "edit": 650,
+        "track": 730
+      },
+      "decode_notice_ms": 135,
+      "departure_ms": 490,
+      "notices_ms": {
+        "gallery-feedback": 110,
+        "edit": 118
+      }
+    },
+    "notice_drop": {
+      "prefixes": 9,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 90,
+        "decode": 310,
+        "gallery-feedback": 540,
+        "gallery-refined": 570,
+        "edit": 650,
+        "track": 730
+      },
+      "decode_notice_ms": 135,
+      "departure_ms": 490
+    },
+    "no_notice": {
+      "prefixes": 9,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 90,
+        "decode": 310,
+        "gallery-feedback": 540,
+        "gallery-refined": 570,
+        "edit": 650,
+        "track": 730
+      },
+      "departure_ms": 490
+    },
+    "near_return": {
+      "prefixes": 9,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 287,
+        "decode": 310,
+        "gallery-feedback": 540,
+        "gallery-refined": 570,
+        "edit": 650,
+        "track": 730
+      },
+      "decode_notice_ms": 135,
+      "departure_ms": 490
+    },
+    "late_notice": {
+      "prefixes": 9,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 90,
+        "decode": 310,
+        "gallery-feedback": 540,
+        "gallery-refined": 570,
+        "edit": 650,
+        "track": 730
+      },
+      "decode_notice_ms": 300,
+      "departure_ms": 490,
+      "notices_ms": {
+        "gallery-feedback": 110
+      }
+    },
+    "visible_return": {
+      "prefixes": 9,
+      "arrivals_ms": {
+        "gallery-a": 5,
+        "gallery-b": 287,
+        "decode": 310,
+        "gallery-feedback": 540,
+        "gallery-refined": 570,
+        "edit": 650,
+        "track": 730
+      },
+      "decode_notice_ms": 135,
+      "departure_ms": 490,
+      "notices_ms": {
+        "gallery-b": 115,
+        "gallery-feedback": 110,
+        "edit": 120
+      }
+    }
+  },
+  "deadline_ms": {
+    "gallery-a": 60,
+    "gallery-b": 60,
+    "decode": 78,
+    "gallery-feedback": 65,
+    "gallery-refined": 60,
+    "edit": 181,
+    "track": 470
+  },
+  "estimate_ms": {
+    "gallery-a": 7,
+    "gallery-b": 7,
+    "decode": 61,
+    "gallery-feedback": 7,
+    "gallery-refined": 7,
+    "edit": 92,
+    "track": 161
+  },
+  "gallery_move_ms": {
+    "park": 130,
+    "restore": 46,
+    "build": 80,
+    "drop": 8
+  },
+  "prefix_tokens": [
+    512,
+    512,
+    512,
+    512,
+    512,
+    512,
+    512,
+    512,
+    256
+  ],
+  "gallery_oracle": {
+    "gallery-a": {
+      "sha256": "b7e45efe7eadfc4e72d25738fabd4573835854c284e094dd7635b92730212e67",
+      "top": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ]
+    },
+    "gallery-b": {
+      "sha256": "a81862b08e1e4b0532f2f2803c457dd9869eb25dc8992b5c00fa4122b97ac70b",
+      "top": [
+        0,
+        1,
+        2,
+        4,
+        3
+      ]
+    },
+    "gallery-feedback": {
+      "sha256": "47c5ec1b2cf7f7edd68308a314ee813042b34a29bd347ffb1eceac204db83e96",
+      "top": [
+        0,
+        1,
+        2,
+        4,
+        5
+      ]
+    },
+    "gallery-refined": {
+      "sha256": "3e5aa409f8fe3803ebe9ebd726e9a23142c1a059fab54298b84b791590045ebb",
+      "top": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ]
+    }
+  },
+  "sam_oracle_sha256": "bb6ece43f64365e6d181cd02b5bf05c9c4779564e34dee19e71262ee829fef11",
+  "llama_oracle_sha256": "c1ab7d2b17faa9ad0b1adda381dfecb3a4e56b00e1bfd340ab20cb75f6c720ff",
+  "corpus_sha256": "f0e088f1315f5125d17282801565184632bb98ef17a792f209becc1e513fac9e",
+  "design": {
+    "tight_cap_gib": 16.5,
+    "roomy_cap_gib": 19.5,
+    "tight_blocks": 12,
+    "roomy_blocks": 4,
+    "primary": "All seven exact and on time, averaged across eight controlled patterns per paired process block",
+    "minimum_gain_pp": 10,
+    "resampling_unit": "fresh process block",
+    "paired_bootstrap_draws": 10000
+  }
+}
