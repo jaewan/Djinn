@@ -246,6 +246,80 @@ async def test_mixed_owner_retains_charge_when_fence_fails(monkeypatch):
     assert budget.snapshot()["reserved_bytes"] == 8
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_tracking_yield_keeps_private_state_until_publication(worker_factory, monkeypatch, revoke):
+    import asyncio
+    from djinn.backend.runtime.host_memory import HostMemoryBudget
+    from djinn.server import gpu_serialization
+    from djinn.server.gpu_reservation import GpuReservationController
+    from experiments.sam_llama_placement.device_owner import Action, ActionResult, Authority, DeviceOwner
+    from experiments.sam_llama_placement.qualify import SamAdapter
+
+    class TrackingPredictor(Predictor):
+        def propagate_in_video(self, state, start_frame_idx):
+            for frame in range(start_frame_idx, 2):
+                state["image"].add_(1)
+                yield frame, [2], state["image"].reshape(1, 1, 2, 2)
+
+    monkeypatch.setattr(gpu_serialization, "_lock", None)
+    monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
+    budget = HostMemoryBudget(1 << 20)
+    events = []
+    owner = DeviceOwner(GpuReservationController(), budget, lambda event, **row: events.append((event, row)))
+    worker = worker_factory("djinn", TrackingPredictor(), caller_owned_dispatch=True, session_limit=64,
+                            host_continuations=True, host_budget=budget, compact_host_staging=True, yield_track=True)
+    sam = object.__new__(SamAdapter)
+    sam.owner, sam.worker, sam.slot = owner, worker, worker.generations
+    sam.phased_sam, sam._sam_lock = True, asyncio.Lock()
+    monkeypatch.setattr(sam, "placement", lambda: "gpu:test")
+    sid = sam.issue_session_id()
+    assert (await sam.call(sid, "open", "open", 0, {"video": "alice"}))["status"] == "ok"
+    assert (await sam.call(sid, "edit", "edit", 0, EDIT))["revision"] == 1
+
+    cut = asyncio.Event()
+    resume = asyncio.Event()
+    run = owner.run
+
+    async def stop_at_first_frame(action):
+        result = await run(action)
+        if action.phase == "sam_track" and not cut.is_set():
+            assert result.reply == (False, None)
+            cut.set()
+            await asyncio.wait_for(resume.wait(), 5)
+        return result
+
+    monkeypatch.setattr(owner, "run", stop_at_first_frame)
+    pending = asyncio.create_task(sam.call(sid, "track", "track", 1, {"start_frame": 0}))
+    try:
+        await asyncio.wait_for(cut.wait(), 5)
+        assert worker._current_revision(sid, worker.sessions[sid]) == 1
+
+        async def validate():
+            pass
+
+        async def execute():
+            return ActionResult(reply="served")
+
+        decoded = await owner.run(Action("decode", Authority("worker", "llama", 1, 1, "decode"),
+                                         validate, execute, lambda: "gpu"))
+        assert decoded.reply == "served"
+        if revoke:
+            assert worker.handle(dict(request("revoke", "track", {}), session_id=sid))["session_epoch"] == 2
+    finally:
+        resume.set()
+        reply = await asyncio.wait_for(pending, 5)
+    if revoke:
+        assert reply["code"] == "stale_owner"
+        assert worker._current_revision(sid, worker.sessions[sid]) == 1
+    else:
+        assert reply["revision"] == 2
+        assert len(reply["frames"]) == 2
+        assert await sam.call(sid, "track", "track", 1, {"start_frame": 0}, replay=True) == reply
+    publications = [event for event, row in events if row["phase"] == "sam_track" and event == "host_publication"]
+    assert publications == ([] if revoke else ["host_publication"])
+
+
 def test_djinn_partial_seed_can_retry_and_close(worker_factory, monkeypatch):
     worker = worker_factory("djinn")
     original_copy = worker.store._copy_to_device

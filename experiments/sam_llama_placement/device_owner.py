@@ -26,6 +26,7 @@ class ActionResult:
     reply: object = None
     published_version: int | None = None
     released_bytes: int = 0
+    host_commit_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class Action:
 
 
 class DeviceOwner:
-    def __init__(self, controller, host_budget, record, *, memory=lambda: {}):
+    def __init__(self, controller, host_budget, record, *, memory=lambda phase: {}):
         if not gpu_serialization_enabled():
             raise ValueError("mixed placement requires GPU serialization")
         self.loop = asyncio.get_running_loop()
@@ -109,10 +110,11 @@ class DeviceOwner:
                 if completion_cleanup_allowed(error):
                     if host is not None:
                         host.release()
+                    proof = {"host_commit_ready": True} if result is not None and result.host_commit_ready else {}
                     self.record("settled", phase=action.phase, authority=identity,
                                 launched=launched, placement=action.placement(),
                                 released_bytes=result.released_bytes if result is not None else 0,
                                 error=type(error).__name__ if error is not None else None,
-                                admission=admission, memory=self.memory())
+                                admission=admission, memory=self.memory(action.phase), **proof)
                 else:
                     self.record("quarantined", phase=action.phase, authority=identity, launched=launched)

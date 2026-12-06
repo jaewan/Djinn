@@ -42,6 +42,7 @@ import hashlib
 import json
 import re
 from time import thread_time_ns
+from types import GeneratorType
 from typing import Any, Callable, ContextManager, Mapping, Optional
 
 import torch
@@ -55,6 +56,7 @@ from djinn.core.continuation_bundle import (
     _pinned_staging,
     _build_with_header,
     _rebuild,
+    _stage_continuation,
     _validate_continuation,
     build_continuation,
     restore_continuation,
@@ -67,6 +69,7 @@ from djinn.core.transition_registry import (
     canonical_request_digest,
     validate_values,
 )
+from .completion_safe_launch import completion_cleanup_allowed
 from .persistent_state_store import PersistentStateStore
 
 # A decoder that parses before it bounds has no bound. json.loads on a deeply
@@ -313,9 +316,16 @@ def execute_registered_transition(
     copy_observer: Optional[Callable[[str, int, str, str], None]] = None,
     staging_observer: Optional[Callable[[int], None]] = None,
     compact_host_staging: bool = False,
+    run_device_phase: Optional[Callable] = None,
 ) -> dict[str, Any]:
-    """Admit, execute once from a consistent snapshot, and publish atomically."""
+    """Admit, execute from one snapshot, and publish atomically.
+
+    A trusted device-phase runner may advance a registered generator one step
+    at a time. Only its final return value can become a continuation.
+    """
     compact_host_staging = compact_host_staging and store.device.type == "cpu"
+    if run_device_phase is not None and not compact_host_staging:
+        raise ValueError("partitioned transitions require a dedicated CPU staging buffer")
     session_id = request.get("session_id")
     transition_id = request.get("transition_id")
     continuation_id = request.get("continuation_id")
@@ -425,39 +435,67 @@ def execute_registered_transition(
                     f"{bundle.produced_by[:16]}... but the request requires "
                     f"{str(expected_producer)[:16]}...")
 
-        device = None if restore_recorded_devices else store.device
-        tensors, metadata = _rebuild(bundle, device, False, False,
-                                     borrowed_host_payload=borrowed_payload if compact_host_staging else None)
-        if copy_observer is not None:
-            payload_bytes = len(bundle.payload)
-            # _rebuild constructs a host bytearray and fills independent tensor
-            # storages. On CUDA it also stages the entire payload to the device.
-            if not compact_host_staging:
-                copy_observer("restore_host_bytearray", payload_bytes, "cpu", "cpu")
-            storage_destinations = [
-                (entry["device_class"] if restore_recorded_devices else store.device.type,
-                 int(entry["nbytes"])) for entry in bundle.storages
-            ]
-            if any(device != "cpu" and size for device, size in storage_destinations):
-                copy_observer("restore_device_staging", payload_bytes, "cpu", "cuda")
-            for device in {device for device, _ in storage_destinations}:
-                copy_observer("restore_storage_fill", sum(size for dest, size in storage_destinations if dest == device), device, device)
         borrowed_bytes = sum(
             int(t.numel()) * int(t.element_size()) for t in borrowed.values()
         )
         if staging_observer is not None:
             staging_observer(thread_time_ns() - staging_started)
 
-        result = spec.implementation(
-            tensors=tensors, metadata=metadata, inputs=admitted.inputs
-        )
-        if store.device.type == "cuda":
-            torch.cuda.current_stream(store.device).synchronize()
+        def compute():
+            staging_started = thread_time_ns() if staging_observer is not None else 0
+            device = None if restore_recorded_devices else store.device
+            tensors, metadata = _rebuild(bundle, device, False, False,
+                                         borrowed_host_payload=borrowed_payload if compact_host_staging else None)
+            if copy_observer is not None:
+                payload_bytes = len(bundle.payload)
+                # _rebuild constructs a host bytearray and fills independent tensor
+                # storages. On CUDA it also stages the entire payload to the device.
+                if not compact_host_staging:
+                    copy_observer("restore_host_bytearray", payload_bytes, "cpu", "cpu")
+                storage_destinations = [
+                    (entry["device_class"] if restore_recorded_devices else store.device.type,
+                     int(entry["nbytes"])) for entry in bundle.storages
+                ]
+                if any(device != "cpu" and size for device, size in storage_destinations):
+                    copy_observer("restore_device_staging", payload_bytes, "cpu", "cuda")
+                for device in {device for device, _ in storage_destinations}:
+                    copy_observer("restore_storage_fill", sum(size for dest, size in storage_destinations if dest == device), device, device)
+            if staging_observer is not None:
+                staging_observer(thread_time_ns() - staging_started)
+            result = spec.implementation(tensors=tensors, metadata=metadata, inputs=admitted.inputs)
+            if isinstance(result, GeneratorType) and run_device_phase is not None:
+                result = yield from result
+            if store.device.type == "cuda":
+                torch.cuda.current_stream(store.device).synchronize()
+            if not isinstance(result, Mapping) or "tensors" not in result:
+                raise RegisteredTransitionError(f"transition {spec.name!r} must return a mapping with a 'tensors' key")
+            if run_device_phase is None:
+                return result, None
+            staging_started = thread_time_ns() if staging_observer is not None else 0
+            staged = _stage_continuation(result["tensors"], dedicated=True)
+            if staging_observer is not None:
+                staging_observer(thread_time_ns() - staging_started)
+            return {"outputs": result.get("outputs", {}), "metadata": result.get("metadata")}, staged
 
-    if not isinstance(result, Mapping) or "tensors" not in result:
-        raise RegisteredTransitionError(
-            f"transition {spec.name!r} must return a mapping with a 'tensors' key"
-        )
+        steps = compute()
+
+        def advance():
+            try:
+                next(steps)
+            except StopIteration as finished:
+                return True, finished.value
+            return False, None
+
+        try:
+            complete, value = advance() if run_device_phase is None else run_device_phase(advance)
+            while not complete:
+                complete, value = run_device_phase(advance)
+        except BaseException as error:
+            if completion_cleanup_allowed(error):
+                steps.close()
+            raise
+        result, staged = value
+
     outputs = result.get("outputs", {})
     validate_values(outputs, spec.output_schema, label="outputs")
 
@@ -467,14 +505,15 @@ def execute_registered_transition(
     next_bundle, next_manifest = _build_with_header(
         session_id=bundle.session_id,
         continuation_id=bundle.continuation_id,
-        tensors=result["tensors"],
+        tensors=result.get("tensors"),
         metadata=result.get("metadata"),
         version=bundle.version + 1,
         produced_by=spec.digest,
         temporary_payload=compact_host_staging,
+        staged=staged,
     )
     if copy_observer is not None:
-        # _stage_and_digest_storages copies every unique storage to the host
+        # Staging copies every unique storage to the host
         # staging buffer, then bytes(buffer) makes the immutable payload.
         for device in {entry["device_class"] for entry in next_bundle.storages}:
             copy_observer("build_staging", sum(int(entry["nbytes"]) for entry in next_bundle.storages if entry["device_class"] == device), device, "cpu")

@@ -129,6 +129,8 @@ class NativeStudyWorker(NativeWorker):
 
 
 class NativeSamAdapter(SamAdapter):
+    phased_sam = False
+
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION):
         self.owner, self.hooks = owner, hooks
         predictor, positions = load_sam(CHECKPOINT)

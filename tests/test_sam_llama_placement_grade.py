@@ -83,3 +83,18 @@ def test_grader_rejects_a_self_consistent_publication_from_the_wrong_owner():
             event["authority"].update(session="other-session", epoch=99, version=-7)
     with pytest.raises(ValueError, match="does not match the offer's authority"):
         grade_trial(trial, pattern, config, refs, "next", 1)
+
+
+def test_host_publication_requires_final_fenced_device_phase():
+    dispatch, publish, settled = publication("sam_track", "track", 3)
+    publish["event"] = "host_publication"
+    settled["error"] = None
+    with pytest.raises(ValueError, match="without successful device settlement"):
+        check_actions([dispatch, settled, publish], allow_host_publication=True)
+    final = dict(settled, host_commit_ready=True)
+    events = [dispatch, settled, dispatch, final, *publication("decode", "decode", 2), publish]
+    assert len(check_actions(events, allow_host_publication=True)) == 2
+    with pytest.raises(ValueError, match="without successful device settlement"):
+        check_actions(events)
+    with pytest.raises(ValueError, match="duplicate publication"):
+        check_actions(events + [publish], allow_host_publication=True)

@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import gc
+from dataclasses import asdict
 from hashlib import sha256
 import json
 import os
@@ -16,7 +17,7 @@ from transformers import AutoModelForCausalLM
 
 from djinn.backend.runtime.host_memory import HostMemoryBudget, get_host_memory_budget
 from djinn.server.completion_safe_launch import (
-    completion_cleanup_allowed, release_completed_error_frames, run_completion_safe,
+    await_uninterruptibly, completion_cleanup_allowed, release_completed_error_frames, run_completion_safe,
 )
 from djinn.server.gpu_reservation import GpuReservationRejected, get_gpu_reservation_controller
 from djinn.server.host_swap_pool_v2 import get_swap_pool
@@ -74,9 +75,15 @@ def memory():
 
 class SamAdapter:
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
-                 compact_host_staging=False):
+                 compact_host_staging=False, phased_sam=False, yield_track=False):
         self.owner = owner
         self.hooks = hooks
+        if phased_sam and not compact_host_staging:
+            raise ValueError("split SAM execution requires compact host staging")
+        if yield_track and not phased_sam:
+            raise ValueError("SAM tracking can only yield through a phased device owner")
+        self.phased_sam = phased_sam
+        self._sam_lock = asyncio.Lock()
         predictor, positions = load_sam(CHECKPOINT)
 
         def generation(predictor, positions, device):
@@ -89,6 +96,7 @@ class SamAdapter:
             offload_video_to_cpu=False, offload_state_to_cpu=False, positions=positions,
             host_continuations=True, host_budget=host, session_limit=64, caller_owned_dispatch=True,
             generation_factory=generation, compact_host_staging=compact_host_staging,
+            yield_track=yield_track,
         )
         self.slot = self.worker.generations
 
@@ -119,6 +127,12 @@ class SamAdapter:
             self.slot.get(sid, scope, activate=False)
 
     async def call(self, sid, attempt, op, revision, payload, *, replay=False):
+        if not self.phased_sam:
+            return await self._call(sid, attempt, op, revision, payload, replay=replay)
+        async with self._sam_lock:
+            return await self._call(sid, attempt, op, revision, payload, replay=replay)
+
+    async def _call(self, sid, attempt, op, revision, payload, *, replay):
         identity = Authority(self.worker.incarnation, sid, 1, revision, attempt)
         envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=1, base_revision=revision,
                         worker_incarnation=self.worker.incarnation, payload=payload, offer_id=attempt,
@@ -136,6 +150,50 @@ class SamAdapter:
             reply = await self._dispatch(envelope)
             return ActionResult(reply, reply["revision"] if reply["status"] == "ok" and not replay else None)
 
+        if self.phased_sam and op in {"edit", "track"} and not replay:
+            completed = False
+            started = False
+            cancelled = False
+
+            async def device_phase(compute):
+                async def launch():
+                    nonlocal started
+                    started = True
+                    device = self.worker.device if self.worker.device.type == "cuda" else None
+                    done, result = await run_completion_safe(compute, self.worker._fence_device,
+                                                             cuda_device=device)
+                    return ActionResult((done, result), host_commit_ready=done)
+
+                async def validate_phase():
+                    if cancelled and not started:
+                        raise RuntimeError("SAM offer cancelled before device dispatch")
+                    await validate()
+
+                result = await self.owner.run(Action(f"sam_{op}", identity, validate_phase, launch,
+                                                     self.placement, workspace=SAM_WORKSPACE))
+                return result.reply
+
+            def run_device_phase(compute):
+                nonlocal completed
+                result = asyncio.run_coroutine_threadsafe(device_phase(compute), self.owner.loop).result()
+                completed = result[0]
+                return result
+
+            async def host_transition():
+                reply = await self.worker.dispatch(envelope, run_device_phase=run_device_phase)
+                if completed and reply["status"] == "ok":
+                    self.owner.record("host_publication", phase=f"sam_{op}", authority=asdict(identity),
+                                      version=reply["revision"])
+                return reply
+
+            task = asyncio.create_task(host_transition())
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+                await await_uninterruptibly(asyncio.gather(task, return_exceptions=True), reraise_deferred=False)
+                raise
+
         action = Action(f"sam_{op}", identity, validate, execute, self.placement,
                         workspace=0 if replay or op == "close" else SAM_WORKSPACE)
         return (await self.owner.run(action)).reply
@@ -143,6 +201,12 @@ class SamAdapter:
     async def move(self, sid, revision, op, *, interrupt=False):
         if op not in {"release", "restore"}:
             raise ValueError(f"unsupported SAM placement action {op!r}")
+        if not self.phased_sam:
+            return await self._move(sid, revision, op, interrupt=interrupt)
+        async with self._sam_lock:
+            return await self._move(sid, revision, op, interrupt=interrupt)
+
+    async def _move(self, sid, revision, op, *, interrupt):
         scope = self.scope(sid)
         identity = Authority(self.worker.incarnation, sid, 1, revision, op + ("-interrupt" if interrupt else ""))
 
@@ -211,18 +275,19 @@ async def run_case(args, cap, record, settle, host, pinned):
     assert sha256(CHECKPOINT.read_bytes()).hexdigest() == refs["checkpoints"][0]
     llama_oracle = json.loads(args.llama_oracle.read_text())["oracle_sha256"]
     controller = get_gpu_reservation_controller()
-    owner = DeviceOwner(controller, host, record, memory=settle)
+    owner = DeviceOwner(controller, host, record, memory=lambda phase: settle())
     pool = get_swap_pool()
     model = AutoModelForCausalLM.from_pretrained(SNAPSHOT, torch_dtype=torch.float16,
                       attn_implementation="sdpa", local_files_only=True).cuda().eval()
     llama = LlamaAdapter(model, owner, INCARNATION)
     sam = None
-    receipt = dict(cap_bytes=cap, control=args.control)
+    receipt = dict(cap_bytes=cap, control=args.control, phased_sam=args.phased_sam)
     try:
         await llama.seed()
         settle()
         with host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
-            sam = SamAdapter(owner, host, pinned, args.inputs, hooks, compact_host_staging=args.compact_host_staging)
+            sam = SamAdapter(owner, host, pinned, args.inputs, hooks, compact_host_staging=args.compact_host_staging,
+                             phased_sam=args.phased_sam, yield_track=args.yield_track)
         sid = sam.worker.issue_session_id()
         scope_a = sam.slot.current.scope
         await sam.call(sid, "open", "open", 0, {"video": "alice"})
@@ -347,6 +412,8 @@ if __name__ == "__main__":
     parser.add_argument("--llama-oracle", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compact-host-staging", action="store_true")
+    parser.add_argument("--phased-sam", action="store_true")
+    parser.add_argument("--yield-track", action="store_true")
     args = parser.parse_args()
     if args.output.exists() or args.output.with_suffix(".actions.jsonl").exists():
         parser.error("use a fresh evidence file")

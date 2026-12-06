@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import hashlib
@@ -31,10 +32,12 @@ from djinn.core.continuation_bundle import (
 from djinn.core.secure_serializer import SecureSerializer
 from djinn.core.transition_registry import TransitionRegistry, canonical_request_digest
 from djinn.server.completion_safe_launch import (
-    GpuCompletionUnknown, completion_cleanup_allowed, mark_gpu_completion_unknown, run_completion_safe,
+    GpuCompletionUnknown, assert_gpu_completion_known, completion_cleanup_allowed, mark_gpu_completion_unknown, run_completion_safe,
 )
+from djinn.server.gpu_reservation import GpuReservationRejected
 from djinn.server.flow_control import FlowController
 from djinn.server.gpu_serialization import gpu_execution_guard, gpu_guard_owned_by_current_task
+from djinn.server.owned_thread import run_owned_thread_in
 from djinn.server.persistent_state_store import (
     PersistentStateStore, StateTransitionCollision, StateVersionConflict,
 )
@@ -52,6 +55,7 @@ from terminal_replay import TerminalReplay
 
 
 _CURRENT = ContextVar("sam2_djinn_transition_worker")
+_DEVICE_PHASE = ContextVar("sam2_djinn_device_phase", default=None)
 
 
 class Refusal(Exception):
@@ -169,7 +173,18 @@ def _mask(hooks, frame, object_id, logits, phase):
 
 def sam_transition(*, tensors, metadata, inputs):
     """Registered implementation: runs against a private restored snapshot."""
-    worker, generation, reply_limit = _CURRENT.get()
+    worker, generation, reply_limit, yield_track = _CURRENT.get()
+    steps = _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_track)
+    if yield_track:
+        return steps
+    try:
+        next(steps)
+    except StopIteration as finished:
+        return finished.value
+    raise RuntimeError("ordinary SAM transitions cannot yield")
+
+
+def _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_track):
     state = _unpack(metadata, generation.positions)
     payload = json.loads(inputs["payload_json"])
     revision = int(inputs["base_revision"]) + 1
@@ -196,10 +211,12 @@ def sam_transition(*, tensors, metadata, inputs):
             if len(ids) != 1:
                 raise ValueError("SAM returned an unexpected object set")
             frames.append(_mask(worker.hooks, frame, ids[0], logits[0, 0], "tracked"))
+            if yield_track:
+                yield
         reply = {"status": "ok", "revision": revision, "frames": frames}
     else:
         raise ValueError("unknown registered transition")
-    if worker.store.device.type == "cpu" and worker.device.type == "cuda":
+    if _DEVICE_PHASE.get() is None and worker.store.device.type == "cpu" and worker.device.type == "cuda":
         # The registered-transition fence follows the store device. SAM still
         # executes on CUDA when its committed checkpoint lives in host RAM.
         torch.cuda.current_stream(worker.device).synchronize()
@@ -327,7 +344,7 @@ class DjinnWorker:
                  terminal_reply_bytes=256 * 1024 * 1024, terminal_reply_entries=4096,
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
                  clock=time.monotonic, caller_owned_dispatch=False,
-                 generation_factory=PredictorGenerations, compact_host_staging=False):
+                 generation_factory=PredictorGenerations, compact_host_staging=False, yield_track=False):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = generation_factory(predictor, positions, device)
@@ -340,6 +357,7 @@ class DjinnWorker:
                                               terminal_reply_window, host_budget=host_budget, clock=clock)
         self.host_budget = host_budget
         self.compact_host_staging = compact_host_staging
+        self.yield_track = yield_track
         self.session_limit = session_limit
         self._clock = clock
         self._close_window = terminal_reply_window
@@ -472,9 +490,20 @@ class DjinnWorker:
         reply.pop("_request_id", None)
         return reply
 
-    async def dispatch(self, request):
+    async def dispatch(self, request, *, run_device_phase=None):
         """Run the registered transition inside the caller's GPU reservation."""
-        if not self.caller_owned_dispatch or not gpu_guard_owned_by_current_task():
+        if not self.caller_owned_dispatch:
+            raise RuntimeError("SAM dispatch requires a caller-owned device loop")
+        if run_device_phase is not None:
+            if (request.get("op") not in {"edit", "track"} or not self.compact_host_staging
+                    or self.store.device.type != "cpu" or gpu_guard_owned_by_current_task()):
+                raise RuntimeError("SAM phase dispatch requires an unguarded CPU-backed mutation")
+            token = _DEVICE_PHASE.set(run_device_phase)
+            try:
+                return await self._framed_dispatch(request)
+            finally:
+                _DEVICE_PHASE.reset(token)
+        if not gpu_guard_owned_by_current_task():
             raise RuntimeError("caller-owned SAM dispatch requires its device guard")
         return await self._framed_dispatch(request)
 
@@ -491,6 +520,14 @@ class DjinnWorker:
 
     async def _dispatch_registered(self, request):
         if self.caller_owned_dispatch:
+            if _DEVICE_PHASE.get() is not None:
+                # This thread can wait for a GPU phase, whose launch needs a
+                # separate worker even on loops with a one-thread executor.
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sam-host") as executor:
+                    reply, cancellation = await run_owned_thread_in(executor, self._handle_sync, request)
+                if cancellation is not None:
+                    raise cancellation
+                return reply
             if not gpu_guard_owned_by_current_task():
                 raise RuntimeError("caller-owned SAM dispatch requires its device guard")
             return await run_completion_safe(
@@ -542,7 +579,8 @@ class DjinnWorker:
     def _handle_scoped(self, request):
         op, sid, attempt = request.get("op"), request.get("session_id"), request.get("attempt")
         with (self.hooks.scope(sid, attempt, op, request.get("offer_id")),
-              self.generations.execution(), torch.inference_mode()):
+              self.generations.execution() if _DEVICE_PHASE.get() is None else nullcontext(),
+              torch.inference_mode()):
             try:
                 sid, epoch = self._validate(request, mutable=op in {"open", "edit", "track", "close"})
                 if op not in {"open", "edit", "track", "observe", "close"}:
@@ -581,6 +619,8 @@ class DjinnWorker:
             except HostMemoryRejected as exc:
                 self.hooks.event("refusal", {"code": exc.code, "message": str(exc)})
                 return {"status": "error", "code": exc.code, "message": str(exc)}
+            except GpuReservationRejected as exc:
+                return exc.response()
             except InjectedFault as exc:
                 self.hooks.event("abort", {"message": str(exc)})
                 return {"status": "error", "code": "execution_aborted", "message": str(exc)}
@@ -791,7 +831,10 @@ class DjinnWorker:
 
     @contextmanager
     def _mutation_publication(self, hold, terminal, sid, transition_id):
-        self._fence_publication()
+        if _DEVICE_PHASE.get() is None:
+            self._fence_publication()
+        else:
+            assert_gpu_completion_known()  # the device phase already fenced its staged host bytes
         with self.manager.request_publication_guard(hold):
             yield
             # A successful CAS has installed its immutable store receipt.
@@ -855,9 +898,23 @@ class DjinnWorker:
                 reserved = True
                 self.hooks.event("budget_reserved", {"bytes": charge, "spent": session["spent"]})
                 self.hooks.event("reservation", {"bytes": charge, "spent": session["spent"]})
-                generation = self.generations.get(sid, session["generation"])
-                token = _CURRENT.set((self, generation, charge))
+                run_device_phase = _DEVICE_PHASE.get()
+                generation = self.generations.get(sid, session["generation"]) if run_device_phase is None else None
+                token = _CURRENT.set((self, generation, charge, False))
                 try:
+                    def compute_on_device(compute):
+                        def bound_compute():
+                            with (self.generations.execution(), torch.inference_mode(),
+                                  self.hooks.scope(sid, attempt, op, request.get("offer_id"))):
+                                self.manager.check_request_authority(hold)
+                                generation = self.generations.get(sid, session["generation"])
+                                device_token = _CURRENT.set((self, generation, charge, self.yield_track and op == "track"))
+                                try:
+                                    return compute()
+                                finally:
+                                    _CURRENT.reset(device_token)
+                        return run_device_phase(bound_compute)
+
                     def record_copy(stage, size, source, destination):
                         self.hooks.event("copy", {"stage": stage, "bytes": int(size),
                             "source": source, "destination": destination})
@@ -868,6 +925,7 @@ class DjinnWorker:
                             hold, terminal, sid, trans["transition_id"]),
                         restore_recorded_devices=True,
                         compact_host_staging=self.compact_host_staging,
+                        run_device_phase=compute_on_device if run_device_phase is not None else None,
                         staging_observer=getattr(self.hooks, "staging_time", None),
                         copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
                 finally:

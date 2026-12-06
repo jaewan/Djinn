@@ -17,6 +17,7 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from djinn.backend.runtime.host_memory import HostMemoryBudget, get_host_memory_budget
+from djinn.server.completion_safe_launch import await_uninterruptibly
 from djinn.server.gpu_reservation import GpuReservationRejected, get_gpu_reservation_controller
 from djinn.server.host_swap_pool_v2 import get_swap_pool
 from experiments.llama_phase_placement.qualify import GIB, MIB, SNAPSHOT
@@ -75,12 +76,18 @@ class Block:
         self.llama_ref = json.loads(args.llama_oracle.read_text())["oracle_sha256"]
 
     @asynccontextmanager
-    async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB, compact_host_staging=False):
+    async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB, compact_host_staging=False,
+                    phased_sam=False, yield_track=False, resident_cache=False):
         trace = []
         hooks = Capture()
         controller = get_gpu_reservation_controller()
+        def sample_memory(phase):
+            if resident_cache and phase in {"decode", "sam_edit", "sam_track"}:
+                return dict(**memory(), flush_ns=0)
+            return settle()
+
         owner = DeviceOwner(controller, self.host, lambda event, **row: trace.append(
-            dict(event=event, ns=monotonic_ns(), **row)), memory=settle)
+            dict(event=event, ns=monotonic_ns(), **row)), memory=sample_memory)
         pin_pool = self.pin.reserve("kv-pool", "kv_pinned_capacity", GIB)
         trial = Trial(arm, self, owner, hooks, trace)
         try:
@@ -92,7 +99,8 @@ class Block:
                 await trial.llama.seed()
             if sam:
                 adapter = SamAdapter if arm == "djinn" else NativeSamAdapter
-                options = {"compact_host_staging": compact_host_staging} if arm == "djinn" else {}
+                options = (dict(compact_host_staging=compact_host_staging, phased_sam=phased_sam,
+                                yield_track=yield_track) if arm == "djinn" else {})
                 with self.host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
                     trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks,
                                         incarnation=trial.incarnation, **options)
@@ -159,6 +167,26 @@ class Trial:
             self.verify, name, reply, logits, start, offered_ns, begin, sent))
         return reply["status"] == "ok"
 
+    async def submit_with_resident_offer(self, offer, other, start, committed, scheduled):
+        first = asyncio.create_task(self.submit(offer.name, start, offer.ready_ns))
+        try:
+            delay = max(0, start + other.ready_ns - monotonic_ns()) / 1e9
+            done, _ = await asyncio.wait({first}, timeout=delay)
+            if not done:
+                # Overlap is only for a ready, resident offer. Dispatch still
+                # revalidates capacity and authority at each actual device cut.
+                cut = self.cut(start, committed)
+                if cut.resident and cut.free >= max(other.demand, cut.grants + other.growth):
+                    scheduled.add(other.name)
+                    if await self.submit(other.name, start, other.ready_ns):
+                        committed.add(other.name)
+            return await asyncio.shield(first)
+        finally:
+            if not first.done():
+                await await_uninterruptibly(asyncio.gather(first, return_exceptions=True), reraise_deferred=False)
+            elif not first.cancelled():
+                first.exception()
+
     def verify(self, name, reply, logits, start, offered, begun, sent):
         import base64
 
@@ -194,7 +222,8 @@ class Trial:
     async def timing(self, pattern, config):
         self.prediction = config["predictions"][self.arm]
         deadlines = config["deadlines_ns"]
-        deadline_notice = config.get("execution_profile", {}).get("deadline_notice", False)
+        profile = config.get("execution_profile", {})
+        deadline_notice = profile.get("deadline_notice", False)
         offers = tuple(Offer(name, pattern["sam_ns"] if name != "decode" else pattern["llama_ns"],
                             (pattern["sam_ns"] if name != "decode" else pattern["llama_ns"]) + deadlines[name],
                             self.prediction[name],
@@ -256,7 +285,15 @@ class Trial:
                 await asyncio.sleep(max(0, min(future) - (monotonic_ns() - start)) / 1e9)
                 continue
             scheduled.add(offer.name)
-            if await self.submit(offer.name, start, offer.ready_ns):
+            other = None
+            if self.arm == "djinn" and profile.get("phased_sam", False):
+                if offer.name != "decode" and "decode" not in scheduled:
+                    other = offers_by_name["decode"]
+                elif offer.name == "decode" and "edit" not in scheduled and profile.get("overlap_sam_prep", False):
+                    other = offers_by_name["edit"]
+            ok = (await self.submit(offer.name, start, offer.ready_ns) if other is None
+                  else await self.submit_with_resident_offer(offer, other, start, committed, scheduled))
+            if ok:
                 committed.add(offer.name)
 
         received = await self.receipts()
@@ -332,7 +369,10 @@ async def run(args):
         arm, rule = mode.split("-")
         for name, pattern in config["patterns"].items():
             async with block.trial(arm, workspace=workspace,
-                                   compact_host_staging=profile.get("compact_host_staging", False)) as trial:
+                                   compact_host_staging=profile.get("compact_host_staging", False),
+                                   phased_sam=profile.get("phased_sam", False),
+                                   yield_track=profile.get("yield_track", False),
+                                   resident_cache=profile.get("resident_cache", False)) as trial:
                 trial.joint = rule == "joint"
                 result = await trial.timing(pattern, config)
             results.append(dict(arm=mode, pattern=name, **result))

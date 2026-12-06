@@ -635,11 +635,11 @@ def _collect_tensor_storage_graph(
     return storage_entries, storage_sources, tensor_entries, payload_size
 
 
-def _stage_and_digest_storages(
+def _stage_storages(
     storage_entries: Sequence[dict], storage_sources: Sequence[torch.Tensor],
     payload_size: int, *, dedicated: bool = False,
-) -> tuple[memoryview, list[str]]:
-    """Stage storage bytes once and return their canonical SHA-256 digests."""
+) -> memoryview:
+    """Copy complete storages into host memory before inspecting their bytes."""
     if dedicated:
         charge_continuation_staging(payload_size)
         assembled = torch.empty(payload_size, dtype=torch.uint8, device="cpu")
@@ -669,12 +669,14 @@ def _stage_and_digest_storages(
         else:
             for start, size, source in device_group:
                 assembled[start : start + size].copy_(source)
-    buffer = memoryview(assembled.numpy())
-    digests = _digest_ranges(
+    return memoryview(assembled.numpy())
+
+
+def _digest_staged_storages(buffer, storage_entries):
+    return _digest_ranges(
         buffer, [(int(entry["offset"]), int(entry["nbytes"]))
                  for entry in storage_entries],
     )
-    return buffer, digests
 
 
 def digest_tensor_storages(
@@ -692,9 +694,8 @@ def digest_tensor_storages(
     storage_entries, sources, tensor_entries, payload_size = (
         _collect_tensor_storage_graph(tensors)
     )
-    _buffer, digests = _stage_and_digest_storages(
-        storage_entries, sources, payload_size,
-    )
+    buffer = _stage_storages(storage_entries, sources, payload_size)
+    digests = _digest_staged_storages(buffer, storage_entries)
     by_storage = {
         str(entry["storage_id"]): digest
         for entry, digest in zip(storage_entries, digests)
@@ -710,6 +711,18 @@ def digest_tensor_storages(
     return digest_by_name, storage_by_name, payload_size
 
 
+@dataclass
+class _StagedContinuation:
+    storages: list[dict]
+    tensors: list[dict]
+    payload: memoryview
+
+
+def _stage_continuation(tensors, *, dedicated):
+    storages, sources, views, size = _collect_tensor_storage_graph(tensors)
+    return _StagedContinuation(storages, views, _stage_storages(storages, sources, size, dedicated=dedicated))
+
+
 def _build_with_header(
     *,
     session_id: str,
@@ -721,6 +734,7 @@ def _build_with_header(
     unknown: Sequence[str] = (),
     produced_by: Optional[str] = None,
     temporary_payload: bool = False,
+    staged: Optional[_StagedContinuation] = None,
 ) -> ContinuationBundle:
     """Capture named tensors and metadata as an immutable continuation bundle.
 
@@ -735,19 +749,10 @@ def _build_with_header(
         raise InvalidContinuationBundle("continuation_id is required")
     if isinstance(version, bool) or not isinstance(version, int) or version < 0:
         raise InvalidContinuationBundle("version must be a non-negative integer")
-    storage_entries, storage_sources, tensor_entries, payload_size = (
-        _collect_tensor_storage_graph(tensors)
-    )
-
-    # One host buffer. Device storages are concatenated on the device first and
-    # cross the bus in a single transfer, because the cost here is *launches*,
-    # not bandwidth: 146 per-storage copies measured 1.919 ms against 0.475 for
-    # one cat plus one transfer, and 1.614 for a device staging buffer filled
-    # storage-by-storage -- which is the control showing the launches are the
-    # cost. Storages stay distinct allocations; only the transfer is batched.
-    buffer, digests = _stage_and_digest_storages(
-        storage_entries, storage_sources, payload_size, dedicated=temporary_payload,
-    )
+    if staged is None:
+        staged = _stage_continuation(tensors, dedicated=temporary_payload)
+    storage_entries, tensor_entries, buffer = staged.storages, staged.tensors, staged.payload
+    digests = _digest_staged_storages(buffer, storage_entries)
     for entry, value in zip(storage_entries, digests):
         entry["sha256"] = value
     # `bytes(memoryview)` copies once, which is required: the bundle owns its
@@ -759,10 +764,10 @@ def _build_with_header(
         # synchronous CAS before the staging buffer can be reused.
         payload = buffer
     else:
-        charge_continuation_staging(payload_size)
+        charge_continuation_staging(len(buffer))
         payload = bytes(buffer)
 
-    encoded_metadata = _encode_metadata(metadata, frozenset(tensors), "$")
+    encoded_metadata = _encode_metadata(metadata, frozenset(entry["name"] for entry in tensor_entries), "$")
     generators = tuple(str(item) for item in generators_consumed)
     unknown_items = tuple(str(item) for item in unknown)
     header = _canonical_header(
@@ -807,7 +812,7 @@ def build_continuation(**kwargs) -> ContinuationBundle:
     of mutable dicts, so a cache could go stale, and a post-build mutation that
     `validate_continuation` catches today would instead be silently dropped.
     """
-    return _build_with_header(temporary_payload=False, **kwargs)[0]
+    return _build_with_header(temporary_payload=False, staged=None, **kwargs)[0]
 
 
 # --------------------------------------------------------------- validate

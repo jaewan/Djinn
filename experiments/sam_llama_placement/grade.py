@@ -24,24 +24,36 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check_actions(actions, initial_allocated=None):
+def check_actions(actions, initial_allocated=None, *, allow_host_publication=False):
     outstanding = None
     publications = set()
+    fenced = set()
     last_allocated = initial_allocated
+    def authority_key(event):
+        return tuple(event["authority"][field]
+                     for field in ("incarnation", "session", "epoch", "version", "attempt"))
+
     for event in actions:
         kind = event["event"]
         if kind == "dispatch":
             require(outstanding is None, "concurrent device dispatch")
             outstanding = (event["phase"], event["authority"])
-        elif kind == "publication":
+        elif kind in {"publication", "host_publication"}:
             authority = event["authority"]
-            require(outstanding == (event["phase"], authority), "publication without admitted action")
+            if kind == "host_publication":
+                require(allow_host_publication and event["phase"] in {"sam_edit", "sam_track"}
+                        and (event["phase"], authority_key(event)) in fenced,
+                        "host publication without successful device settlement")
+            else:
+                require(outstanding == (event["phase"], authority), "publication without admitted action")
             key = tuple(authority[name] for name in ("incarnation", "session", "epoch", "attempt"))
             require(key not in publications, "duplicate publication")
             publications.add(key)
         elif kind == "settled":
             if event["launched"]:
                 require(outstanding == (event["phase"], event["authority"]), "settled a different action")
+                if event.get("host_commit_ready") is True and event["error"] is None:
+                    fenced.add((event["phase"], authority_key(event)))
             else:
                 require(outstanding is None, "refusal occurred during another action")
             outstanding = None
@@ -62,7 +74,7 @@ def check_handoff(path, sam_references, llama_oracle):
     receipt = read(path)
     actions = rows(path.with_suffix(".actions.jsonl"))
     sam = rows(path.with_suffix(".sam.jsonl"))
-    check_actions(actions)
+    check_actions(actions, allow_host_publication=receipt.get("phased_sam", False))
     require(actions[-1]["event"] == "teardown" and actions[-1]["host"]["reserved_bytes"] == 0,
             "host charges remain at teardown")
     require(receipt["ooms"] == 0 and receipt["peak_reserved"] <= receipt["cap_bytes"], "allocator exceeded cap")
@@ -121,7 +133,8 @@ OFFERS = ("edit", "track", "decode")
 def grade_trial(trial, pattern, config, sam, llama, cap):
     require(set(trial["offers"]) == set(OFFERS), "missing or extra offered work")
     require(trial["peak_reserved"] <= int(cap * (1 << 30)), "allocator exceeded cap")
-    publications = check_actions(trial["actions"], trial["initial_memory"]["allocated"])
+    phased_sam = config.get("execution_profile", {}).get("phased_sam", False) and trial["arm"].startswith("djinn-")
+    publications = check_actions(trial["actions"], trial["initial_memory"]["allocated"], allow_host_publication=phased_sam)
     commits = Counter(row["attempt"] for row in trial["commits"] if row["attempt"] in {"track", "edit"})
     require(all(count == 1 for count in commits.values()), "duplicate native or Djinn SAM commit")
     refs = {"edit": [sam["edit_2_preview"]],
@@ -141,7 +154,7 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
             continue
         require(offer_ns <= reply["dispatched_ns"] <= reply["sent_ns"] <= reply["received_ns"],
                 "reply timing violates the offer or completion order")
-        proof = [row for row in trial["actions"] if row["event"] == "publication"
+        proof = [row for row in trial["actions"] if row["event"] in {"publication", "host_publication"}
                  and row["authority"]["attempt"] == name]
         require(len(proof) == 1 and proof[0]["version"] == reply["revision"], "delivered result lacks one exact commit")
         authority = proof[0]["authority"]
