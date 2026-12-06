@@ -63,6 +63,26 @@ def _shared_pool(model):
         return pool
 
 
+_SIDE = {}
+
+
+def _capture_stream(model, static_ids, stream):
+    """A per-device capture stream, warmed once so cuBLAS has a workspace for it."""
+    device = static_ids.device
+    with _LOCK:
+        side = _SIDE.get(device)
+        if side is not None:
+            return side
+        side = torch.cuda.Stream(device=device)
+    side.wait_stream(stream)
+    with torch.cuda.stream(side):
+        model(input_ids=static_ids, use_cache=False)   # warm-up, outside any capture
+    stream.wait_stream(side)
+    with _LOCK:
+        _SIDE[device] = side
+    return side
+
+
 def enabled() -> bool:
     return os.environ.get("DJINN_GRAPH_REPLAY") == "1"
 
@@ -290,17 +310,25 @@ def _capture(model, ids, session, key, entry, stream):
             handles.append(module.register_forward_hook(hook))
         graph = torch.cuda.CUDAGraph()
         pool = _shared_pool(model)
+        # Capture on a private side stream, never on the exec stream. Other
+        # threads keep using the exec stream during a capture: the event loop
+        # frees the previous response's pinned buffer after the GPU guard is
+        # released, and the host allocator then records an event on the stream
+        # the D2H used. Recorded on a capturing stream, that event joins the
+        # capture instead of being recorded, and the allocator's next query of
+        # it fails ("invalid argument") on a later D2H.
         # The raw capture API: torch.cuda.graph() would also run gc.collect(),
         # a device synchronize and empty_cache() on every capture (~90 ms here).
-        # The capture stream is the request's exec stream, which already ran
-        # this key eagerly, so cuBLAS workspaces for it exist.
+        side = _capture_stream(model, static_ids, stream)
         try:
-            with torch.cuda.stream(stream):
+            side.wait_stream(stream)
+            with torch.cuda.stream(side):
                 graph.capture_begin(pool=pool, capture_error_mode="thread_local")
                 try:
                     output = model(input_ids=static_ids, use_cache=False)
                 finally:
                     graph.capture_end()
+            stream.wait_stream(side)
         except Exception:
             entry.failed = True
             raise
