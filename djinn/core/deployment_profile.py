@@ -56,6 +56,20 @@ _PROFILE_ENV = (
 )
 
 
+_PROFILE_ENV_KEYS = tuple(os.environ.encodekey(k) for k in _PROFILE_ENV)
+_ENCODED = {}
+
+
+def _encoded(configuration):
+    """os.environ's stored form of a configuration tuple (None stays None)."""
+    value = _ENCODED.get(configuration)
+    if value is None:
+        value = tuple(None if v is None else os.environ.encodevalue(v) for v in configuration)
+        if len(_ENCODED) < 64:
+            _ENCODED[configuration] = value
+    return value
+
+
 class ProfileConfigurationChanged(ValueError):
     code = "PROFILE_CONFIGURATION_CHANGED"
 
@@ -83,8 +97,19 @@ class DeploymentProfile:
         return self.configuration[_PROFILE_ENV.index(V1_ACTIVATION_ENV)] == "1"
 
     def check_configuration(self, environ=None):
-        env = os.environ if environ is None else environ
-        if self.name != "compatibility" and self.configuration != tuple(env.get(k) for k in _PROFILE_ENV):
+        if self.name == "compatibility":
+            return
+        if environ is None:
+            # Runs on every request. Read os.environ's backing store directly:
+            # the same values os.environ.get returns, without a key encode and
+            # value decode per setting.
+            data = getattr(os.environ, "_data", None)
+            if type(data) is dict:
+                if tuple(data.get(k) for k in _PROFILE_ENV_KEYS) != _encoded(self.configuration):
+                    raise ProfileConfigurationChanged("deployment profile configuration changed after startup")
+                return
+            environ = os.environ
+        if self.configuration != tuple(environ.get(k) for k in _PROFILE_ENV):
             raise ProfileConfigurationChanged("deployment profile configuration changed after startup")
 
     def activation_handle_control(self, opcode):

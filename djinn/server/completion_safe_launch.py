@@ -502,6 +502,29 @@ on the asyncio loop and its completion is also joined before cancellation.
     return result
 
 
+class LaunchThreadStateChanged(RuntimeError):
+    """A launched callback left a different torch default on the launch thread."""
+
+
+def _restore_plain_cpu_default(expected):
+    """Verify the launch thread still has a plain CPU default; restore and refuse if not."""
+    from torch.overrides import _get_current_function_mode_stack
+    if not _get_current_function_mode_stack() and torch.get_default_device() == expected:
+        return
+    torch.set_default_device(None)
+    # torch 2.8 leaves device_context=None behind, which get_default_device()
+    # then dereferences; the thread-local's absence is the pristine state.
+    context = getattr(torch, "_GLOBAL_DEVICE_CONTEXT", None)
+    if context is not None and hasattr(context, "device_context"):
+        del context.device_context
+    from torch.overrides import _pop_mode
+    while _get_current_function_mode_stack():
+        _pop_mode()
+    raise LaunchThreadStateChanged(
+        "LAUNCH_THREAD_STATE_CHANGED: the model callback changed the thread's default "
+        "device or left a torch function mode; restored and refused")
+
+
 @dataclass(frozen=True)
 class _TorchThreadState:
     grad: bool
@@ -545,13 +568,23 @@ class _TorchThreadState:
             # General model callbacks retain the original full restoration.
             from torch.overrides import _get_current_function_mode_stack
             plain_cpu = (
-                cpu_default_is_immutable
-                and self.default_device.type == "cpu"
+                self.default_device.type == "cpu"
                 and self.default_device.index is None
                 and not _get_current_function_mode_stack()
                 and torch.get_default_device() == self.default_device
             )
-            if not plain_cpu:
+            # A DeviceContext mode puts every torch call of the forward through
+            # Python dispatch (about 2.4 ms on a GPT-2 small forward). With a
+            # plain CPU default already in force on this thread there is nothing
+            # to propagate; only restoration after a callback that changes the
+            # thread default remains. Callers with the explicit immutable
+            # contract skip the check; otherwise it is verified on exit and a
+            # changed thread default fails the launch after being restored
+            # (DJINN_LAUNCH_DEVICE_MODE=1 restores the always-install policy).
+            if plain_cpu and os.environ.get("DJINN_LAUNCH_DEVICE_MODE", "0") != "1":
+                if not cpu_default_is_immutable:
+                    stack.callback(_restore_plain_cpu_default, self.default_device)
+            else:
                 stack.enter_context(torch.device(self.default_device))
             stack.enter_context(torch.inference_mode(self.inference))
             stack.enter_context(torch.set_grad_enabled(self.grad))

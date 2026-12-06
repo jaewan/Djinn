@@ -33,7 +33,14 @@ def test_opt_in_cpu_elides_only_redundant_device_context():
     assert not _get_current_function_mode_stack()
 
 
-def test_default_behavior_still_installs_device_context():
+def test_plain_cpu_default_installs_no_device_context_unless_requested(monkeypatch):
+    # A plain CPU default needs no per-op DeviceContext; restoration is
+    # verified on exit instead (test_launch_thread_device_state.py).
+    with state().activate(None):
+        assert len(devices()) == 0
+        assert torch.empty(0).device == torch.device('cpu')
+    assert not _get_current_function_mode_stack()
+    monkeypatch.setenv('DJINN_LAUNCH_DEVICE_MODE', '1')
     with state().activate(None):
         assert len(devices()) == 1
         assert torch.empty(0).device == torch.device('cpu')
@@ -113,7 +120,8 @@ async def test_completion_wrapper_forwards_opt_in_without_changing_join(monkeypa
             lambda: (len(devices()), str(torch.empty(0).device)),
             lambda: joins.append(True), cpu_default_is_immutable=opt_in,
         )
-    assert result == (0 if opt_in else 1, 'cpu')
+    # Neither path installs a per-op DeviceContext over a plain CPU default.
+    assert result == (0, 'cpu')
     assert joins == [True]
 
 
