@@ -127,6 +127,7 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
     refs = {"edit": [sam["edit_2_preview"]],
             "track": [sam["tracked_frame_0"], sam["tracked_frame_1"]]}
     correct, ontime, latencies = {}, {}, {}
+    outcomes = {}
     for name in OFFERS:
         reply = trial["offers"][name]
         is_decode = name == "decode"
@@ -135,6 +136,7 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
         correct[name] = ontime[name] = False
         if reply["status"] != "ok":
             require(reply["status"] in {"error", "timeout", "missing"}, "unknown reply status")
+            outcomes[name] = "refused" if reply.get("code") == "RESOURCE_EXHAUSTED" else reply["status"]
             continue
         require(offer_ns <= reply["dispatched_ns"] <= reply["sent_ns"] <= reply["received_ns"],
                 "reply timing violates the offer or completion order")
@@ -152,7 +154,9 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
         elapsed = reply["received_ns"] - offer_ns
         latencies[name] = elapsed / 1e6
         ontime[name] = correct[name] and elapsed <= config["deadlines_ns"][name]
+        outcomes[name] = "on_time" if ontime[name] else "late" if correct[name] else "wrong"
     return dict(joint=all(ontime.values()), ontime=ontime, correct=correct, latency_ms=latencies,
+                outcomes=outcomes, peak_rss_kib=trial.get("peak_rss_kib"),
                 peak_allocated=trial["peak_allocated"], peak_reserved=trial["peak_reserved"],
                 moves_ns=sum(move["stop_ns"] - move["start_ns"] for move in trial["moves"]),
                 flush_ns=sum(event["memory"]["flush_ns"] for event in trial["actions"] if event["event"] == "settled"),
@@ -193,13 +197,17 @@ def grade_campaign(paths, manifest_path, sam_references, llama_oracle):
         for arm in ARMS:
             scored = [trial for block in blocks.values() for (mode, _), trial in block.items() if arm == mode]
             report[arm] = dict(joint=sum(item["joint"] for item in scored), trials=len(scored),
+                               joint_by_pattern={pattern: sum(block[arm, pattern]["joint"] for block in blocks.values())
+                                                 for pattern in config["patterns"]},
                                exact={name: sum(item["correct"][name] for item in scored) for name in OFFERS},
                                ontime={name: sum(item["ontime"][name] for item in scored) for name in OFFERS},
+                               outcomes={name: dict(Counter(item["outcomes"][name] for item in scored)) for name in OFFERS},
                                median_latency_ms={name: median([item["latency_ms"][name] for item in scored
                                                    if name in item["latency_ms"]]) if any(
                                                        name in item["latency_ms"] for item in scored) else None for name in OFFERS},
                                peak_allocated=max(item["peak_allocated"] for item in scored),
                                peak_reserved=max(item["peak_reserved"] for item in scored),
+                               peak_rss_kib=max(item["peak_rss_kib"] for item in scored),
                                median_moves_ms=median(item["moves_ns"] for item in scored) / 1e6,
                                median_flush_ms=median(item["flush_ns"] for item in scored) / 1e6,
                                median_staging_bytes=median(item["staged_bytes"] for item in scored),

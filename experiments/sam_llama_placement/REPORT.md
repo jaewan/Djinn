@@ -1,0 +1,130 @@
+# SAM–Llama placement on one A40
+
+At 16.5 GiB, the GPU reservation controller refused the exact Llama
+512→513-token decode while SAM was resident. Retiring SAM’s physical
+predictor returned 300,836,352 allocated bytes. The same reservation then
+admitted the decode, which matched the isolated full-logit digest. SAM
+restored its original logical generation, advanced the original session
+through correction and tracking, and replayed the exact terminal reply.
+Llama’s 513-token KV stayed live throughout SAM’s restoration and inference.
+The release and replay are recorded in the independent qualification.
+[Graded handoff receipts](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/handoff/graded-receipts.json)
+
+## Qualification
+
+| Allocator cap | Result |
+| --- | --- |
+| 16.0 GiB | SAM setup reservation refused before launch |
+| 16.25 GiB | Decode refused with SAM resident and remained 16.5 MiB short after release |
+| 16.5 GiB | Resident decode refused. Release, exact decode, SAM restore and exact tracking passed |
+| 16.75, 17.0 and 19.5 GiB | Resident decode passed |
+
+The interrupted restore issued a CUDA weight copy, retired the partial
+predictor after completion, and recovered without advancing the SAM revision
+early. The already-issued KV grant prevented SAM restore until the separate
+grant test finished. The A→B→A control preserved both SAM logical bindings and
+matched the distinct weight references. The original Llama witness credited
+zero bytes while a borrower still held the backing.
+
+## Comparison
+
+The mixed campaign uses 16.5 GiB and 19.5 GiB. Each fresh process block runs
+four arrival patterns under four arm combinations in counterbalanced order.
+Deadlines are 394.1 ms for the SAM edit, 865.0 ms for SAM tracking including
+the edit prerequisite, and 76.6 ms for the Llama decode. Each deadline is
+1.25 times the slower arm’s isolated p95. A CPU verification thread checks
+the common client receipt path. Joint completion requires all three exact
+on-time replies. Whole process blocks are the unit of paired resampling.
+
+The separate native resident control used an 11 MiB measured workspace
+allowance plus the full replacement KV. It produced the same full-logit
+digest at both caps with SAM resident. The tight-cap receipt took 95.0 ms.
+This identifies forecast-driven pressure in the original retained-decode
+refusal.
+
+The grader verified all 1,920 replies against isolation across 40 matched
+blocks. It counted 852 late replies as misses.
+
+| Allocator cap | Djinn local | Djinn joint | Native local | Native joint |
+| --- | ---: | ---: | ---: | ---: |
+| 16.5 GiB | 0/80 | 0/80 | 0/80 | 0/80 |
+| 19.5 GiB | 56/80 | 50/80 | 75/80 | 75/80 |
+
+The paired difference at 16.5 GiB was zero in both comparisons, with 95%
+intervals of [0, 0]. At 19.5 GiB, Djinn joint finished 7.5 percentage
+points below Djinn local (95% interval −13.75 to 0) and 31.25 points below
+equal-information native joint (95% interval −41.25 to −21.25). Both
+caps fell short of the required 10-point gain with a paired interval
+excluding zero.
+
+At 19.5 GiB, simultaneous arrivals accounted for five of the six fewer
+Djinn joint completions. Early return accounted for the sixth. The
+useful-notice and no-notice counts were equal across the two Djinn arms.
+
+| Cap | Arm | Edit / track / decode median (ms) | Peak allocated / reserved (GiB) | Placement / staging CPU median (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 16.5 GiB | Djinn local | 972.3 / 1386.4 / 188.1 | 15.64 / 15.69 | 852.2 / 277.3 |
+| 16.5 GiB | Djinn joint | 870.0 / 1402.5 / 260.1 | 15.64 / 15.69 | 884.6 / 266.7 |
+| 16.5 GiB | Native local | 809.5 / 1001.8 / 211.9 | 15.64 / 15.69 | 899.6 / 0.3 |
+| 16.5 GiB | Native joint | 714.1 / 889.2 / 259.2 | 15.64 / 15.69 | 824.4 / 0.3 |
+| 19.5 GiB | Djinn local | 297.3 / 648.6 / 63.3 | 15.64 / 15.67 | 0.0 / 303.7 |
+| 19.5 GiB | Djinn joint | 328.5 / 694.1 / 63.2 | 15.64 / 15.69 | 0.0 / 356.3 |
+| 19.5 GiB | Native local | 51.6 / 148.7 / 58.6 | 15.64 / 15.69 | 0.0 / 0.3 |
+| 19.5 GiB | Native joint | 48.3 / 145.4 / 57.1 | 15.64 / 15.69 | 0.0 / 0.2 |
+
+Peak process RSS was 19.09 GiB. Placement time includes transfers, rebuilds
+and fences. The staging measurements count the launch thread’s CPU time.
+The score includes per-arm cache flush time and staging bytes.
+[Independent campaign score](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/campaign/final/summary.json)
+
+Against exhaustive enumeration of the same cost model, the tight-cap
+online Djinn joint rule missed one modeled on-time offer per block for
+simultaneous and useful-notice arrivals and two per block for no-notice
+and early-return arrivals. At 19.5 GiB it missed one per early-return block.
+
+## Implementation scope
+
+Both Djinn adapters run actions through the same event-loop device owner,
+GPU serialization guard, reservation controller, and completion-safe launch.
+Each binds the worker incarnation, session, epoch, attempt and content
+version before dispatch. SAM uses the existing registered transition and
+continuation compare-and-swap with immutable replay. Llama uses the existing
+KV lease manager and completed-state publication. The Llama ownership witness
+also exercises the production owned-phase transfer and swap-pool paths.
+
+SAM-specific placement retains pinned weights and canonical position grids
+under their original logical scope and restores one physical predictor.
+The Djinn Llama adapter reuses the eager witness and adds versioned decode
+publication. The shared device owner is 110 lines, the SAM predictor
+placement module is 195 lines, and the Djinn Llama adapter is 130 lines.
+The informed native arm uses direct SAM snapshots with exact
+backing copies and eager Llama KV. Both arms enforce a 4 GiB managed host
+budget, 2 GiB pinned allowance and 1 GiB KV pool limit. The budget and process
+RSS are recorded separately. Results cover these adapters, complete
+serialized actions and the frozen one-A40 arrivals.
+
+## Reproduction and evidence
+
+- Approved start `c91ae9ddb2047fcfe69f4926642447ecd6e01562`
+- Bounded lifecycle `11a42fe`
+- Common dispatch `4b95dba`
+- Forced A40 handoff `fb49fab`
+- Matched campaign and policy `76488c5` and `29501bf`
+
+The final regression run passed 251 CPU tests with four skips. All six
+selected CUDA regressions passed.
+
+From the study worktree, rerun the matched comparison into a new directory.
+
+```sh
+bash experiments/sam_llama_placement/run_campaign.sh \
+  '/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/baseline' \
+  '/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/handoff' \
+  "$(mktemp -d)/campaign"
+```
+
+Baseline inputs, versions and raw receipts are at `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/baseline`.
+Physical handoff receipts are at `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/handoff`. The frozen timing manifest and
+matched process receipts are at `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/campaign/final`.
+The CLI in [grade.py](grade.py) grades both the physical gate and timed
+campaign from frozen reference digests.

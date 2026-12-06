@@ -61,3 +61,31 @@ SAM setup. The 16.75, 17 and 19.5 GiB runs admitted the resident decode.
 
 Raw logs and the independently graded qualification are under `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/handoff`.
 The next gate is the bounded chooser and its matched comparison with native.
+
+## Timed comparison
+
+The chooser passed the no-notice, late-notice, early-return, headroom, holder
+and aging comparisons against the finite trace model. The independent grader
+rejects missing offers, duplicate commits and premature physical release and
+counts altered or late replies as misses. Both smoke blocks delivered every
+reply exactly. The frozen runner source is `29501bf`. Calibration, the
+manifest and the matched blocks are under `/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/campaign/final`.
+The native resident control used an 11 MiB workspace allowance and published
+the exact decode at both caps while SAM stayed resident.
+
+All 40 matched process blocks completed. The grader verified all 1,920
+replies and recorded 852 exact late replies. The 16.5 GiB arms each
+delivered 0/80 joint completions. At 19.5 GiB, Djinn joint delivered 50/80,
+Djinn local delivered 56/80, and each native arm delivered 75/80.
+The extra CPU regressions passed with 251 passes and four skips. All six
+selected CUDA regressions passed.
+
+Run the independent timed grader from the study worktree.
+
+```sh
+PYTHONPATH="$PWD" ../.venv-a40-py311/bin/python -B -m experiments.sam_llama_placement.grade \
+  --manifest '/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/campaign/final/manifest.json' \
+  --sam-oracle '/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/baseline/baseline-images/oracle.json' \
+  --llama-oracle '/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/baseline/llama-19.5.json' \
+  '/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/campaign/final'/block-*.json
+```
