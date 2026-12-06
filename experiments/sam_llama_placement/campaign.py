@@ -75,7 +75,7 @@ class Block:
         self.llama_ref = json.loads(args.llama_oracle.read_text())["oracle_sha256"]
 
     @asynccontextmanager
-    async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB):
+    async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB, compact_host_staging=False):
         trace = []
         hooks = Capture()
         controller = get_gpu_reservation_controller()
@@ -92,8 +92,10 @@ class Block:
                 await trial.llama.seed()
             if sam:
                 adapter = SamAdapter if arm == "djinn" else NativeSamAdapter
+                options = {"compact_host_staging": compact_host_staging} if arm == "djinn" else {}
                 with self.host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
-                    trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks, incarnation=trial.incarnation)
+                    trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks,
+                                        incarnation=trial.incarnation, **options)
                 trial.sid = trial.sam.issue_session_id()
                 assert (await trial.sam.call(trial.sid, "open", "open", 0, {"video": "alice"}))["status"] == "ok"
                 check_sam_reply(await trial.sam.call(trial.sid, "initial", "edit", 0, ALICE_INITIAL),
@@ -192,6 +194,7 @@ class Trial:
     async def timing(self, pattern, config):
         self.prediction = config["predictions"][self.arm]
         deadlines = config["deadlines_ns"]
+        deadline_notice = config.get("execution_profile", {}).get("deadline_notice", False)
         offers = tuple(Offer(name, pattern["sam_ns"] if name != "decode" else pattern["llama_ns"],
                             (pattern["sam_ns"] if name != "decode" else pattern["llama_ns"]) + deadlines[name],
                             self.prediction[name],
@@ -216,12 +219,15 @@ class Trial:
             remaining = [offer for offer in offers if offer.name not in scheduled]
             notice = not notice_used and pattern["notice_ns"] <= cut.now_ns
             upcoming = offers_by_name["decode"] if self.joint and "decode" not in scheduled else None
-            plan = choose(cut, remaining, joint=self.joint, notice=notice, upcoming_decode=upcoming)
+            plan = choose(cut, remaining, joint=self.joint, notice=notice, upcoming_decode=upcoming,
+                          deadline_notice=deadline_notice)
             ready = [offer for offer in remaining if offer.ready_ns <= cut.now_ns and offer.requires <= committed]
             if notice:
                 notice_used = True
                 if (not self.joint and not ready and upcoming is None and cut.resident
-                        and cut.reclaimable and cut.free < self.llama.workspace + self.llama.next_bytes):
+                        and cut.reclaimable and cut.free < self.llama.workspace + self.llama.next_bytes
+                        and (not deadline_notice or
+                             cut.free + cut.reclaimable >= self.llama.workspace + self.llama.next_bytes)):
                     plan = replace(plan, steps=("release",))
             if plan.steps:
                 action = plan.steps[0]
@@ -271,7 +277,7 @@ async def calibrate(block, repetitions):
     for arm in ("djinn", "native"):
         measured = {key: [] for key in (*OFFERS, "edit_compute", "track_compute", "release", "restore")}
         for _ in range(repetitions):
-            async with block.trial(arm, llama=False) as trial:
+            async with block.trial(arm, llama=False, compact_host_staging=True) as trial:
                 for move in ("release", "restore"):
                     before = monotonic_ns()
                     await trial.move(move)
@@ -316,12 +322,17 @@ async def run(args):
             return dict(offers=await trial.receipts(), actions=trial.trace, workspace=config["native_workspace"])
     if args.cap not in config["caps"]:
         raise ValueError("mixed timing cap was not frozen")
+    profile = config.get("execution_profile", {})
+    workspace = profile.get("decode_workspace_bytes", 768 * MIB)
+    if type(workspace) is not int or not 0 < workspace <= 768 * MIB:
+        raise ValueError("invalid workspace allowance in frozen decode profile")
     results = []
     order = ORDERS[args.block % len(ORDERS)]
     for mode in order:
         arm, rule = mode.split("-")
         for name, pattern in config["patterns"].items():
-            async with block.trial(arm) as trial:
+            async with block.trial(arm, workspace=workspace,
+                                   compact_host_staging=profile.get("compact_host_staging", False)) as trial:
                 trial.joint = rule == "joint"
                 result = await trial.timing(pattern, config)
             results.append(dict(arm=mode, pattern=name, **result))

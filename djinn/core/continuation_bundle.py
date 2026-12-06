@@ -301,7 +301,7 @@ class ContinuationBundle:
     metadata: dict
     generators_consumed: tuple[str, ...]
     unknown: tuple[str, ...]
-    payload: bytes
+    payload: bytes | memoryview
     digest: str
     # v3 (DDR-2): the transition digest that produced this continuation, or None
     # for a seeded one. Recorded and exposed; enforcement is the caller's, via an
@@ -637,10 +637,14 @@ def _collect_tensor_storage_graph(
 
 def _stage_and_digest_storages(
     storage_entries: Sequence[dict], storage_sources: Sequence[torch.Tensor],
-    payload_size: int,
+    payload_size: int, *, dedicated: bool = False,
 ) -> tuple[memoryview, list[str]]:
     """Stage storage bytes once and return their canonical SHA-256 digests."""
-    assembled = _pinned_staging(payload_size)
+    if dedicated:
+        charge_continuation_staging(payload_size)
+        assembled = torch.empty(payload_size, dtype=torch.uint8, device="cpu")
+    else:
+        assembled = _pinned_staging(payload_size)
     device_group: list[tuple[int, int, torch.Tensor]] = []
     device_seen: Optional[torch.device] = None
     for entry, source in zip(storage_entries, storage_sources):
@@ -716,6 +720,7 @@ def _build_with_header(
     generators_consumed: Sequence[str] = (),
     unknown: Sequence[str] = (),
     produced_by: Optional[str] = None,
+    temporary_payload: bool = False,
 ) -> ContinuationBundle:
     """Capture named tensors and metadata as an immutable continuation bundle.
 
@@ -741,7 +746,7 @@ def _build_with_header(
     # storage-by-storage -- which is the control showing the launches are the
     # cost. Storages stay distinct allocations; only the transfer is batched.
     buffer, digests = _stage_and_digest_storages(
-        storage_entries, storage_sources, payload_size,
+        storage_entries, storage_sources, payload_size, dedicated=temporary_payload,
     )
     for entry, value in zip(storage_entries, digests):
         entry["sha256"] = value
@@ -749,8 +754,13 @@ def _build_with_header(
     # payload and the staging buffer is reused on the next boundary. What is
     # NOT required is the second copy `.tobytes()` used to make -- it produced
     # an intermediate that was immediately copied again downstream.
-    charge_continuation_staging(payload_size)
-    payload = bytes(buffer)
+    if temporary_payload:
+        # The registered CPU-store caller clones this staging buffer in its
+        # synchronous CAS before the staging buffer can be reused.
+        payload = buffer
+    else:
+        charge_continuation_staging(payload_size)
+        payload = bytes(buffer)
 
     encoded_metadata = _encode_metadata(metadata, frozenset(tensors), "$")
     generators = tuple(str(item) for item in generators_consumed)
@@ -797,7 +807,7 @@ def build_continuation(**kwargs) -> ContinuationBundle:
     of mutable dicts, so a cache could go stale, and a post-build mutation that
     `validate_continuation` catches today would instead be silently dropped.
     """
-    return _build_with_header(**kwargs)[0]
+    return _build_with_header(temporary_payload=False, **kwargs)[0]
 
 
 # --------------------------------------------------------------- validate
@@ -809,9 +819,16 @@ def validate_continuation(bundle: ContinuationBundle) -> None:
     Every check here runs before any allocation, so a refusal changes nothing
     (INV-7).
     """
+    _validate_continuation(bundle)
+
+
+def _validate_continuation(bundle: ContinuationBundle, *, borrowed_payload: bool = False) -> None:
     if bundle.schema not in {CONTINUATION_SCHEMA, *_LEGACY_CONTINUATION_SCHEMAS}:
         raise InvalidContinuationBundle(f"unsupported schema {bundle.schema!r}")
-    if not isinstance(bundle.payload, bytes):
+    if not isinstance(bundle.payload, bytes) and not (
+        borrowed_payload and isinstance(bundle.payload, memoryview) and bundle.payload.readonly
+        and bundle.payload.c_contiguous and bundle.payload.ndim == 1 and bundle.payload.format == "B"
+    ):
         raise InvalidContinuationBundle("payload must be bytes")
     if bundle.produced_by is not None and (
             not isinstance(bundle.produced_by, str) or not bundle.produced_by):
@@ -900,7 +917,7 @@ def validate_continuation(bundle: ContinuationBundle) -> None:
             raise InvalidContinuationBundle(
                 f"storage {storage_id} byte range is not canonical and contiguous"
             )
-        raw = bundle.payload[offset : offset + nbytes]
+        raw = payload_view[offset : offset + nbytes]
         if len(raw) != nbytes:
             raise InvalidContinuationBundle(f"storage {storage_id} payload is truncated")
         # Load-bearing: the whole-bundle digest covers the header only, so this
@@ -1046,6 +1063,8 @@ def _rebuild(
     device: torch.device | str | None,
     allow_device_flattening: bool,
     require_finite_tensors: bool,
+    *,
+    borrowed_host_payload: torch.Tensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], Any]:
     classes = {str(entry["device_class"]) for entry in bundle.storages}
     if device is None:
@@ -1069,11 +1088,14 @@ def _rebuild(
     # allocation -- merging them would change the storage topology the
     # continuation identity binds -- but it is filled device-to-device from the
     # staged buffer rather than by its own transfer across the bus.
-    charge_continuation_staging(len(bundle.payload) + sum(
+    charge_continuation_staging((len(bundle.payload) if borrowed_host_payload is None else 0) + sum(
         int(entry["nbytes"]) for entry in bundle.storages
         if placement[entry["storage_id"]].type == "cpu"))
-    host = torch.frombuffer(bytearray(bundle.payload), dtype=torch.uint8) \
-        if bundle.payload else torch.empty(0, dtype=torch.uint8)
+    if borrowed_host_payload is not None:
+        host = borrowed_host_payload
+    else:
+        host = (torch.frombuffer(bytearray(bundle.payload), dtype=torch.uint8)
+                if bundle.payload else torch.empty(0, dtype=torch.uint8))
     staged: dict[torch.device, torch.Tensor] = {}
     for where in set(placement.values()):
         if where.type == "cpu" or host.numel() == 0:

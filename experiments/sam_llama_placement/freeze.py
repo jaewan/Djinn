@@ -49,6 +49,8 @@ def main():
     result = dict(schema="sam-llama-placement/1", caps=[handoff["cap_bytes"] / (1 << 30),
                   roomy["cap_bytes"] / (1 << 30)], deadlines_ns=deadlines, predictions=predictions,
                   patterns=patterns, blocks_per_cap=20, native_workspace=calibration["native_workspace"],
+                  execution_profile={"decode_workspace_bytes": calibration["native_workspace"],
+                                     "compact_host_staging": True, "deadline_notice": True},
                   release_bytes=handoff["physical_release_bytes"],
                   baseline=baseline, inputs={key: sha256(data).hexdigest() for key, data in raw.items()},
                   source=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())

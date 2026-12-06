@@ -203,12 +203,14 @@ def test_transition_executes_and_publishes(store, registry, spec):
     assert torch.equal(restored["right"], torch.ones(4))
 
 
-def test_alias_partition_survives_a_published_transition(store, registry, spec):
+@pytest.mark.parametrize("compact", [False, True])
+def test_alias_partition_survives_a_published_transition(store, registry, spec, compact):
     """The point of the representation: aliasing survives the store round trip."""
     bundle = _aliased_bundle()
     state_ids, versions = _seed(store, bundle)
     execute_registered_transition(
-        store=store, registry=registry, request=_request(spec, state_ids, versions)
+        store=store, registry=registry, request=_request(spec, state_ids, versions),
+        compact_host_staging=compact,
     )
     after = _read_bundle(store, state_ids)
     restored, _ = restore_continuation(after)
@@ -239,7 +241,8 @@ def test_identical_resubmission_replays_without_recomputing(store, registry, spe
 # ------------------------------------------------------------------ F5 (INV-1)
 
 
-def test_f5_two_writers_from_one_base_version_have_one_winner(store, registry, spec):
+@pytest.mark.parametrize("compact", [False, True])
+def test_f5_two_writers_from_one_base_version_have_one_winner(store, registry, spec, compact):
     bundle = _aliased_bundle()
     state_ids, versions = _seed(store, bundle)
 
@@ -256,6 +259,7 @@ def test_f5_two_writers_from_one_base_version_have_one_winner(store, registry, s
                 request=_request(
                     spec, state_ids, versions, transition_id=f"t-{tag}", delta=delta
                 ),
+                compact_host_staging=compact,
             )
         except StateVersionConflict as exc:
             errors.append(exc)
@@ -301,7 +305,8 @@ def test_f5_the_loser_can_retry_from_the_new_version(store, registry, spec):
 # ------------------------------------------------------------------ F9 (INV-7)
 
 
-def test_f9_failure_between_staging_and_publication_changes_nothing(store, registry, spec):
+@pytest.mark.parametrize("compact", [False, True])
+def test_f9_failure_between_staging_and_publication_changes_nothing(store, registry, spec, compact):
     """Models worker death at the publication point."""
     bundle = _aliased_bundle()
     state_ids, versions = _seed(store, bundle)
@@ -319,6 +324,7 @@ def test_f9_failure_between_staging_and_publication_changes_nothing(store, regis
             registry=registry,
             request=_request(spec, state_ids, versions),
             publication_guard=exploding_guard,
+            compact_host_staging=compact,
         )
 
     for state_id in state_ids.values():
@@ -326,6 +332,29 @@ def test_f9_failure_between_staging_and_publication_changes_nothing(store, regis
         assert version == 0, "no version may advance when publication fails"
     after = _read_bundle(store, state_ids)
     assert after.digest == before.digest, "no partial publication"
+
+
+def test_compact_staging_publishes_the_same_wire_bytes_and_replays(registry, spec):
+    outcomes = []
+    for compact in (False, True):
+        store = PersistentStateStore(device="cpu")
+        states, versions = _seed(store, _aliased_bundle())
+        request = _request(spec, states, versions)
+        stages = {}
+        first = execute_registered_transition(
+            store=store, registry=registry, request=request, compact_host_staging=compact,
+            copy_observer=lambda stage, size, *_: stages.__setitem__(stage, stages.get(stage, 0) + size),
+        )
+        replay = execute_registered_transition(
+            store=store, registry=registry, request=request, compact_host_staging=compact,
+        )
+        assert replay["replayed"] and replay["versions"] == first["versions"]
+        outcomes.append((split_continuation(_read_bundle(store, states)), stages))
+    (original, original_stages), (optimized, optimized_stages) = outcomes
+    assert original == optimized
+    for stage in ("restore_host_bytearray", "build_immutable_payload"):
+        assert original_stages[stage] and stage not in optimized_stages
+    assert optimized_stages["state_bytearray"] < original_stages["state_bytearray"]
 
 
 def test_f9_a_failing_transition_body_changes_nothing(store, registry):

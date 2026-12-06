@@ -107,12 +107,14 @@ def test_mixed_sam_bounded_session_slots_and_close_replay(worker_factory):
     assert worker.handle(opening)["code"] == "unknown_session"
 
 
-def test_mixed_sam_quota_failure_preserves_version_and_charges_alias(worker_factory, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True])
+def test_mixed_sam_quota_failure_preserves_version_and_charges_alias(worker_factory, monkeypatch, compact):
     from djinn.backend.runtime.host_memory import HostMemoryBudget, HostMemoryRejected
     from djinn.server.registered_transition import PAYLOAD_STATE_KEY
 
     budget = HostMemoryBudget(0)
-    worker = worker_factory("djinn", host_continuations=True, host_budget=budget, session_limit=64)
+    worker = worker_factory("djinn", host_continuations=True, host_budget=budget, session_limit=64,
+                            compact_host_staging=compact)
     sid = worker.issue_session_id()
     opening = dict(request("open", "open", {"video": "alice"}), session_id=sid)
     assert worker.handle(opening)["code"] == "HOST_PAYLOAD_LIMIT"
@@ -158,7 +160,8 @@ def test_mixed_sam_quota_failure_preserves_version_and_charges_alias(worker_fact
 
 
 @pytest.mark.asyncio
-async def test_mixed_dispatch_joins_cancelled_offer_and_fences_revoked_publication(worker_factory, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True])
+async def test_mixed_dispatch_joins_cancelled_offer_and_fences_revoked_publication(worker_factory, monkeypatch, compact):
     import asyncio
     from djinn.backend.runtime.host_memory import HostMemoryBudget
     from djinn.server import gpu_serialization
@@ -171,7 +174,7 @@ async def test_mixed_dispatch_joins_cancelled_offer_and_fences_revoked_publicati
     events = []
     owner = DeviceOwner(GpuReservationController(), budget, lambda event, **data: events.append((event, data)))
     worker = worker_factory("djinn", caller_owned_dispatch=True, session_limit=64,
-                            host_continuations=True, host_budget=budget)
+                            host_continuations=True, host_budget=budget, compact_host_staging=compact)
     sid = worker.issue_session_id()
 
     async def validate():

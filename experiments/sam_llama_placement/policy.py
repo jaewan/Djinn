@@ -82,7 +82,7 @@ def simulate(cut, ordered, *, notice_ns=None):
     return Decision(tuple(steps), on_time, moved, first) if first is not None else Decision()
 
 
-def choose(cut, offers, *, joint, notice=False, upcoming_decode=None):
+def choose(cut, offers, *, joint, notice=False, upcoming_decode=None, deadline_notice=True):
     available = tuple(offer for offer in offers if offer.authorized and offer.ready_ns <= cut.now_ns)
     feasible = [simulate(cut, order) for order in permutations(available)]
     feasible = [plan for plan in feasible if plan.first_offer is not None]
@@ -92,7 +92,8 @@ def choose(cut, offers, *, joint, notice=False, upcoming_decode=None):
         # only joint callers supply a separate decode readiness notice.
         if notice and upcoming_decode is not None and upcoming_decode.authorized:
             trial = simulate(cut, (upcoming_decode,), notice_ns=cut.now_ns)
-            if trial.steps[:1] == ("release",) and cut.now_ns < upcoming_decode.ready_ns:
+            if (trial.steps[:1] == ("release",) and cut.now_ns < upcoming_decode.ready_ns
+                    and (trial.on_time or not deadline_notice)):
                 return replace(trial, steps=("release",))
         return Decision()
 

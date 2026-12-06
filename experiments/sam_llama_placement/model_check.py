@@ -5,7 +5,7 @@ from dataclasses import replace
 from experiments.sam_llama_placement.policy import Cut, Offer, choose, optimum
 
 
-def replay(cut, offers, *, joint, notice_ns):
+def replay(cut, offers, *, joint, notice_ns, deadline_notice=True):
     pending = {offer.name: offer for offer in offers}
     moves = 0
     on_time = 0
@@ -14,11 +14,12 @@ def replay(cut, offers, *, joint, notice_ns):
         notice = not notice_used and notice_ns <= cut.now_ns
         decode = pending.get("decode")
         plan = choose(cut, pending.values(), joint=joint, notice=notice,
-                      upcoming_decode=decode if joint else None)
+                      upcoming_decode=decode if joint else None, deadline_notice=deadline_notice)
         if notice:
             notice_used = True
             if (not joint and not plan.steps and decode is not None and cut.resident
-                    and cut.reclaimable and cut.free < decode.demand):
+                    and cut.reclaimable and cut.free < decode.demand
+                    and (not deadline_notice or cut.free + cut.reclaimable >= decode.demand)):
                 plan = replace(plan, steps=("release",))
         if not plan.steps:
             future = [offer.ready_ns for offer in pending.values() if offer.ready_ns > cut.now_ns]
@@ -52,7 +53,9 @@ def compare(trial, pattern, config):
     mib = 1 << 20
     prediction = trial["offer_duration_predictions"]
     offers = []
-    for name, demand in (("edit", 480 * mib), ("track", 480 * mib), ("decode", 832 * mib + 128 * 1024)):
+    profile = config.get("execution_profile", {})
+    decode_bytes = profile.get("decode_workspace_bytes", 768 * mib) + 64 * mib + 128 * 1024
+    for name, demand in (("edit", 480 * mib), ("track", 480 * mib), ("decode", decode_bytes)):
         decode = name == "decode"
         ready = pattern["llama_ns" if decode else "sam_ns"]
         offers.append(Offer(name, ready, ready + config["deadlines_ns"][name], prediction[name], demand,
@@ -64,6 +67,7 @@ def compare(trial, pattern, config):
     cut = Cut(0, free, True, config["release_bytes"], 320 * mib,
               prediction["release"], prediction["restore"])
     exhaustive = optimum(cut, offers, notice_ns=pattern["notice_ns"])
-    online = replay(cut, offers, joint=trial["arm"].endswith("-joint"), notice_ns=pattern["notice_ns"])
+    online = replay(cut, offers, joint=trial["arm"].endswith("-joint"), notice_ns=pattern["notice_ns"],
+                    deadline_notice=profile.get("deadline_notice", False))
     return {"online_on_time": online, "exhaustive_on_time": exhaustive.on_time,
             "exhaustive_order": exhaustive.steps, "missed_modeled_offers": max(0, exhaustive.on_time - online)}

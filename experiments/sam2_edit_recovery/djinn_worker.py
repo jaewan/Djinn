@@ -327,7 +327,7 @@ class DjinnWorker:
                  terminal_reply_bytes=256 * 1024 * 1024, terminal_reply_entries=4096,
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
                  clock=time.monotonic, caller_owned_dispatch=False,
-                 generation_factory=PredictorGenerations):
+                 generation_factory=PredictorGenerations, compact_host_staging=False):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = generation_factory(predictor, positions, device)
@@ -339,6 +339,7 @@ class DjinnWorker:
         self.terminal_replay = TerminalReplay(terminal_reply_bytes, terminal_reply_entries,
                                               terminal_reply_window, host_budget=host_budget, clock=clock)
         self.host_budget = host_budget
+        self.compact_host_staging = compact_host_staging
         self.session_limit = session_limit
         self._clock = clock
         self._close_window = terminal_reply_window
@@ -866,6 +867,7 @@ class DjinnWorker:
                         publication_guard=lambda: self._mutation_publication(
                             hold, terminal, sid, trans["transition_id"]),
                         restore_recorded_devices=True,
+                        compact_host_staging=self.compact_host_staging,
                         staging_observer=getattr(self.hooks, "staging_time", None),
                         copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
                 finally:

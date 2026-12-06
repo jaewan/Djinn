@@ -24,6 +24,10 @@ def test_joint_choice_and_notice_match_finite_exhaustive_oracle():
     assert not choose(replace(cut, release_authorized=False), (), joint=True,
                       notice=True, upcoming_decode=future).steps
     assert not choose(replace(cut, free=20), (), joint=True, notice=True, upcoming_decode=future).steps
+    too_slow = replace(cut, release_ns=20)
+    assert not choose(too_slow, (), joint=True, notice=True, upcoming_decode=future).steps
+    assert choose(too_slow, (), joint=True, notice=True, upcoming_decode=future,
+                  deadline_notice=False).steps == ("release",)
     late = choose(replace(cut, now_ns=5), (future,), joint=True, notice=True, upcoming_decode=future)
     assert late.steps == ("release", "decode") and late.on_time == 0
 

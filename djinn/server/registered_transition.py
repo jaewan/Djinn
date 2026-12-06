@@ -54,8 +54,9 @@ from djinn.core.continuation_bundle import (
     _digest,
     _pinned_staging,
     _build_with_header,
+    _rebuild,
+    _validate_continuation,
     build_continuation,
-    materialize_continuation,
     restore_continuation,
     validate_continuation,
 )
@@ -158,6 +159,10 @@ def check_manifest_bounds(manifest: bytes) -> None:
 
 def join_continuation(manifest: bytes, payload: bytes) -> ContinuationBundle:
     """Rebuild and validate a bundle from its manifest and payload bytes."""
+    return _join_continuation(manifest, payload)
+
+
+def _join_continuation(manifest, payload, *, borrowed_payload=False):
     check_manifest_bounds(manifest)
     try:
         fields = json.loads(manifest.decode("utf-8"))
@@ -191,7 +196,7 @@ def join_continuation(manifest: bytes, payload: bytes) -> ContinuationBundle:
     # mechanism but the only one: the recomputed whole-bundle digest covers the
     # manifest alone, so this `validate_continuation` call is what binds these
     # payload bytes to this manifest and must never become conditional.
-    validate_continuation(bundle)
+    _validate_continuation(bundle, borrowed_payload=borrowed_payload)
     return bundle
 
 
@@ -307,8 +312,10 @@ def execute_registered_transition(
     restore_recorded_devices: bool = False,
     copy_observer: Optional[Callable[[str, int, str, str], None]] = None,
     staging_observer: Optional[Callable[[int], None]] = None,
+    compact_host_staging: bool = False,
 ) -> dict[str, Any]:
     """Admit, execute once from a consistent snapshot, and publish atomically."""
+    compact_host_staging = compact_host_staging and store.device.type == "cpu"
     session_id = request.get("session_id")
     transition_id = request.get("transition_id")
     continuation_id = request.get("continuation_id")
@@ -370,16 +377,21 @@ def execute_registered_transition(
     ) as borrowed:
         staging_started = thread_time_ns() if staging_observer is not None else 0
         manifest = _state_tensor_to_bytes(borrowed[state_ids[MANIFEST_STATE_KEY]])
-        payload = _state_tensor_to_bytes(borrowed[state_ids[PAYLOAD_STATE_KEY]])
+        borrowed_payload = borrowed[state_ids[PAYLOAD_STATE_KEY]]
+        if compact_host_staging and (borrowed_payload.dtype != torch.uint8
+                                     or borrowed_payload.ndim != 1 or not borrowed_payload.is_contiguous()
+                                     or borrowed_payload.device.type != "cpu"):
+            raise InvalidContinuationBundle("CPU continuation payload must be a contiguous byte vector")
+        payload = (memoryview(borrowed_payload.detach().numpy()).toreadonly()
+                   if compact_host_staging else _state_tensor_to_bytes(borrowed_payload))
         if copy_observer is not None:
             for key, value in ((MANIFEST_STATE_KEY, manifest), (PAYLOAD_STATE_KEY, payload)):
                 source = borrowed[state_ids[key]].device.type
-                # `_state_tensor_to_bytes` always builds immutable host bytes;
-                # CUDA storage additionally requires the device-to-host copy.
-                copy_observer("state_bytes", len(value), "cpu", "cpu")
+                if key != PAYLOAD_STATE_KEY or not compact_host_staging:
+                    copy_observer("state_bytes", len(value), "cpu", "cpu")
                 if source != "cpu":
                     copy_observer("state_to_host", len(value), source, "cpu")
-        bundle = join_continuation(manifest, payload)
+        bundle = _join_continuation(manifest, payload, borrowed_payload=compact_host_staging)
         # The bundle carries its own declared identity; nothing previously
         # compared it to the request, so a continuation belonging to another
         # session executed happily under this one (Section 9 blocker 2).
@@ -413,13 +425,15 @@ def execute_registered_transition(
                     f"{bundle.produced_by[:16]}... but the request requires "
                     f"{str(expected_producer)[:16]}...")
 
-        tensors, metadata = materialize_continuation(
-            bundle, device=None if restore_recorded_devices else store.device)
+        device = None if restore_recorded_devices else store.device
+        tensors, metadata = _rebuild(bundle, device, False, False,
+                                     borrowed_host_payload=borrowed_payload if compact_host_staging else None)
         if copy_observer is not None:
             payload_bytes = len(bundle.payload)
             # _rebuild constructs a host bytearray and fills independent tensor
             # storages. On CUDA it also stages the entire payload to the device.
-            copy_observer("restore_host_bytearray", payload_bytes, "cpu", "cpu")
+            if not compact_host_staging:
+                copy_observer("restore_host_bytearray", payload_bytes, "cpu", "cpu")
             storage_destinations = [
                 (entry["device_class"] if restore_recorded_devices else store.device.type,
                  int(entry["nbytes"])) for entry in bundle.storages
@@ -457,6 +471,7 @@ def execute_registered_transition(
         metadata=result.get("metadata"),
         version=bundle.version + 1,
         produced_by=spec.digest,
+        temporary_payload=compact_host_staging,
     )
     if copy_observer is not None:
         # _stage_and_digest_storages copies every unique storage to the host
@@ -469,12 +484,18 @@ def execute_registered_transition(
                 device_entries[i]["offset"] + device_entries[i]["nbytes"] == device_entries[i + 1]["offset"]
                 for i in range(len(device_entries) - 1))):
             copy_observer("build_device_concat", sum(int(entry["nbytes"]) for entry in device_entries), "cuda", "cuda")
-        copy_observer("build_immutable_payload", len(next_bundle.payload), "cpu", "cpu")
-    next_values = continuation_state_values(
-        next_bundle, device=store.device, manifest=next_manifest
-    )
+        if not compact_host_staging:
+            copy_observer("build_immutable_payload", len(next_bundle.payload), "cpu", "cpu")
+    if compact_host_staging:
+        next_values = {
+            MANIFEST_STATE_KEY: _bytes_to_state_tensor(next_manifest, store.device),
+            PAYLOAD_STATE_KEY: (torch.frombuffer(next_bundle.payload, dtype=torch.uint8)
+                                if next_bundle.payload else torch.empty(0, dtype=torch.uint8, device=store.device)),
+        }
+    else:
+        next_values = continuation_state_values(next_bundle, device=store.device, manifest=next_manifest)
     if copy_observer is not None:
-        value_bytes = len(next_manifest) + len(next_bundle.payload)
+        value_bytes = len(next_manifest) + (0 if compact_host_staging else len(next_bundle.payload))
         copy_observer("state_bytearray", value_bytes, "cpu", "cpu")
         if store.device.type != "cpu":
             copy_observer("state_to_store_device", value_bytes, "cpu", store.device.type)

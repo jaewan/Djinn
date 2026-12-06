@@ -73,7 +73,8 @@ def memory():
 
 
 class SamAdapter:
-    def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION):
+    def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
+                 compact_host_staging=False):
         self.owner = owner
         self.hooks = hooks
         predictor, positions = load_sam(CHECKPOINT)
@@ -87,7 +88,7 @@ class SamAdapter:
             incarnation=incarnation, reply_budget=32 * MIB, hooks=hooks, device="cuda:0",
             offload_video_to_cpu=False, offload_state_to_cpu=False, positions=positions,
             host_continuations=True, host_budget=host, session_limit=64, caller_owned_dispatch=True,
-            generation_factory=generation,
+            generation_factory=generation, compact_host_staging=compact_host_staging,
         )
         self.slot = self.worker.generations
 
@@ -221,7 +222,7 @@ async def run_case(args, cap, record, settle, host, pinned):
         await llama.seed()
         settle()
         with host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
-            sam = SamAdapter(owner, host, pinned, args.inputs, hooks)
+            sam = SamAdapter(owner, host, pinned, args.inputs, hooks, compact_host_staging=args.compact_host_staging)
         sid = sam.worker.issue_session_id()
         scope_a = sam.slot.current.scope
         await sam.call(sid, "open", "open", 0, {"video": "alice"})
@@ -345,6 +346,7 @@ if __name__ == "__main__":
     parser.add_argument("--images", type=Path, required=True)
     parser.add_argument("--llama-oracle", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--compact-host-staging", action="store_true")
     args = parser.parse_args()
     if args.output.exists() or args.output.with_suffix(".actions.jsonl").exists():
         parser.error("use a fresh evidence file")
