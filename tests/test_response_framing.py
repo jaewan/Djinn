@@ -342,12 +342,13 @@ def server_fixture(monkeypatch, body, *, keep_alive=False):
 @pytest.mark.parametrize("size", [47, 1024 * 1024, 1024 * 1024 + 1])
 async def test_server_preserves_small_writes_large_views_and_legacy_connection_policy(monkeypatch, size):
     body = b"x" * size
+    monkeypatch.setenv("DJINN_MODEL_KEEP_ALIVE", "0")
     server, request, lifecycle, kind = server_fixture(monkeypatch, body, keep_alive=True)
     writer = Writer()
     reader = Reader(request + request)
     await server._handle_connection(reader, writer)
     assert lifecycle == ["acquire", "execute", "release"]
-    assert reader.position == len(request)  # Legacy EXECUTE_MODEL never opts into reuse.
+    assert reader.position == len(request)  # With keep-alive off, EXECUTE_MODEL never reuses.
     assert writer.is_closing() and writer.wait_closed_calls == 1
     assert writer.transport.delivered == bytes([kind]) + size.to_bytes(8, "big") + body
     if size <= framing.RESPONSE_CHUNK_BYTES:
@@ -359,6 +360,22 @@ async def test_server_preserves_small_writes_large_views_and_legacy_connection_p
         assert [len(data) for data in writer.writes] == [9, framing.RESPONSE_CHUNK_BYTES, 1]
         assert all(data.obj is body for data in writer.writes[1:])
         assert writer.drains == len(writer.writes) + 3  # Helper plus connection-finally.
+
+
+@pytest.mark.asyncio
+async def test_server_serves_consecutive_model_requests_on_one_connection(monkeypatch):
+    body = b"x" * 47
+    monkeypatch.delenv("DJINN_MODEL_KEEP_ALIVE", raising=False)
+    server, request, lifecycle, kind = server_fixture(monkeypatch, body)
+    writer = Writer()
+    reader = Reader(request + request)
+    await server._handle_connection(reader, writer)
+    # Each complete exchange leaves a message boundary; a clean EOF ends the loop.
+    assert lifecycle == ["acquire", "execute", "release"] * 2
+    assert reader.position == 2 * len(request)
+    frame = bytes([kind]) + len(body).to_bytes(8, "big") + body
+    assert writer.transport.delivered == frame + frame
+    assert writer.is_closing() and writer.wait_closed_calls == 1
 
 
 @pytest.mark.asyncio

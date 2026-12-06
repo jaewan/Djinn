@@ -28,6 +28,10 @@ async def test_plain_executions_launch_off_loop_without_the_ring_profile(guard, 
     assert launches.offloop_enabled()
     async with serialization.gpu_execution_guard():
         assert launches.offloop_launch_requested(_Model(), {"input_ids": 1}, return_lazy=False) is True
+        # Activation directives qualify by default; the sub-flag restores inline.
+        assert launches.offloop_launch_requested(_Model(), {"_activation_directives": {}}, return_lazy=False) is True
+        monkeypatch.setenv("DJINN_LAUNCH_THREAD_ACTIVATIONS", "0")
+        assert launches.offloop_launch_requested(_Model(), {"_activation_directives": {}}, return_lazy=False) is False
         # Outside the qualified subset: stay inline, never refused.
         for inputs, lazy in (({"_activation_directives": {}}, False), ({"_continuation": {}}, False),
                              ({}, True), ({"_generation_params": {"generation_projection": "x"}}, False)):

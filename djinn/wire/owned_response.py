@@ -1,8 +1,14 @@
 """Receive wire-v2 model results directly into final owning CPU tensors.
 
-One request per raw asyncio socket, one overall deadline, synchronous socket
-close on every exit. No StreamReader body, tensor-payload slice or owning decode
-copy is created. A partially filled tensor never escapes this operation.
+One request at a time per raw asyncio socket, one overall deadline,
+synchronous socket close on every failure. No StreamReader body,
+tensor-payload slice or owning decode copy is created. A partially filled
+tensor never escapes this operation.
+
+A socket is reused for a later request only after a complete successful
+exchange with a worker that advertised ``connection_reusable``, and only if
+it shows neither EOF nor unexpected bytes when taken. Reuse never resends a
+request: a failure on a reused socket fails the call like any other.
 """
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 import socket
 import struct
 import time
@@ -180,10 +187,15 @@ async def exchange_owned_model(loop, sock, request, *, hash_frame=False, on_requ
     The caller enforces the overall deadline, and discards the socket on any
     failure. A lost reply never authorizes resending the request.
     """
-    await loop.sock_sendall(sock, b'\x06' + len(request).to_bytes(8, 'big'))
-    view = memoryview(request)
-    for offset in range(0, len(view), IO_CHUNK_BYTES):
-        await loop.sock_sendall(sock, view[offset:offset + IO_CHUNK_BYTES])
+    header = b'\x06' + len(request).to_bytes(8, 'big')
+    if len(request) <= 64 * 1024:
+        # One send for a small request: the same bytes, one syscall and loop turn.
+        await loop.sock_sendall(sock, header + request)
+    else:
+        await loop.sock_sendall(sock, header)
+        view = memoryview(request)
+        for offset in range(0, len(view), IO_CHUNK_BYTES):
+            await loop.sock_sendall(sock, view[offset:offset + IO_CHUNK_BYTES])
     if on_request_sent is not None:
         on_request_sent()
     header = bytearray(9)
@@ -197,6 +209,55 @@ async def exchange_owned_model(loop, sock, request, *, hash_frame=False, on_requ
     error = bytearray(length)
     await receive_into(loop, sock, error)
     return kind, bytes(error)
+
+
+_IDLE: dict = {}
+_IDLE_PER_ADDRESS = 4
+
+
+def _reuse_enabled():
+    return os.environ.get('DJINN_MODEL_CONNECTION_REUSE', '1') == '1'
+
+
+def _take_idle(loop, key):
+    """An idle socket for this loop and address that is still quiet, or None."""
+    sockets = _IDLE.get((id(loop), key))
+    while sockets:
+        sock, owner = sockets.pop()
+        if owner is not loop:
+            sock.close()
+            continue
+        try:
+            data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        except (BlockingIOError, InterruptedError):
+            return sock          # open and silent: usable
+        except OSError:
+            sock.close()
+            continue
+        # EOF (worker closed) or bytes nobody asked for: never reuse.
+        sock.close()
+    return None
+
+
+def _return_idle(loop, key, sock):
+    for pool_key, pooled in list(_IDLE.items()):
+        if pooled and pooled[0][1].is_closed():
+            for stale, _ in pooled:
+                stale.close()
+            del _IDLE[pool_key]
+    sockets = _IDLE.setdefault((id(loop), key), [])
+    if len(sockets) >= _IDLE_PER_ADDRESS or loop.is_closed():
+        sock.close()
+        return
+    sockets.append((sock, loop))
+
+
+def close_idle_connections():
+    """Close every pooled model connection (tests, shutdown)."""
+    for sockets in _IDLE.values():
+        for sock, _ in sockets:
+            sock.close()
+    _IDLE.clear()
 
 
 async def request_owned_model(server_address, request, *, timeout=None, hash_frame=False, on_request_sent=None):
@@ -217,18 +278,31 @@ async def request_owned_model(server_address, request, *, timeout=None, hash_fra
     if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('model RPC timeout must be finite and positive')
     loop = asyncio.get_running_loop()
-    sock = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_STREAM)
+    key = (host, port)
+    reuse = _reuse_enabled()
+    sock = _take_idle(loop, key) if reuse else None
+    reused = sock is not None
+    keep = False
+    if sock is None:
+        sock = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
-        sock.setblocking(False)
-        # Match asyncio's TCP transport for the short request/header fragments.
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if not reused:
+            sock.setblocking(False)
+            # Match asyncio's TCP transport for the short request/header fragments.
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         async with asyncio.timeout(timeout):
             started = time.perf_counter()
-            await loop.sock_connect(sock, (host, port))
+            if not reused:
+                await loop.sock_connect(sock, (host, port))
             kind, value = await exchange_owned_model(
                 loop, sock, request, hash_frame=hash_frame, on_request_sent=on_request_sent)
             if isinstance(value, OwnedModelResponse):
                 value.timings_ms['request_through_return_ms'] = (time.perf_counter() - started) * 1000
+                value.timings_ms['connection_reused'] = reused
+                keep = reuse and kind == 6 and value.metrics.get('connection_reusable') is True
             return kind, value
     finally:
-        sock.close()
+        if keep:
+            _return_idle(loop, key, sock)
+        else:
+            sock.close()

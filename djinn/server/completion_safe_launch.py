@@ -262,7 +262,16 @@ def offloop_launch_requested(model, inputs, *, return_lazy) -> bool:
             raise RuntimeError("OFFLOOP_GPU_GUARD_REQUIRED: caller task must own GPU guard")
         assert_gpu_completion_known()
         projection = (inputs.get("_generation_params") or {}).get("generation_projection", "full")
-        return not (return_lazy or inputs.get("_activation_directives") is not None
+        # Activation directives qualify (DJINN_LAUNCH_THREAD_ACTIVATIONS=1, the
+        # default under the launch thread): their hooks are installed and removed
+        # inside the launch function, the module-owner table and the state store
+        # are thread-locked, request authority rides the copied context, and this
+        # task keeps the GPU guard until the worker has joined, so no other
+        # forward or hook owner can interleave. Session close waits on the
+        # off-loop request scope. Continuations stay inline.
+        directives_ok = os.environ.get("DJINN_LAUNCH_THREAD_ACTIVATIONS", "1") == "1"
+        return not (return_lazy
+                    or (inputs.get("_activation_directives") is not None and not directives_ok)
                     or inputs.get("_continuation") is not None or projection != "full")
     allowed = {name.strip() for name in os.environ.get(
         "DJINN_RING_TURNOVER_ALLOWED_MODELS", "").split(",") if name.strip()}

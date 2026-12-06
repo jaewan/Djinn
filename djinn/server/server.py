@@ -2245,13 +2245,25 @@ class DjinnServer:
 
         try:
             from .transport.protocol import MessageType
+            idle_seconds = float(os.environ.get('DJINN_CONNECTION_IDLE_SECONDS', '300'))
+            served = 0
             while True:
                 try:
-                    first_byte = await reader.readexactly(1)
+                    if served:
+                        # A kept-alive connection between requests holds no
+                        # request state; bound how long it may sit idle.
+                        try:
+                            async with asyncio.timeout(idle_seconds):
+                                first_byte = await reader.readexactly(1)
+                        except TimeoutError:
+                            break
+                    else:
+                        first_byte = await reader.readexactly(1)
                 except asyncio.IncompleteReadError as exc:
                     if not exc.partial:
                         break
                     raise
+                served += 1
                 msg_type_value = struct.unpack('B', first_byte)[0]
 
                 logger.info(
@@ -2911,6 +2923,12 @@ class DjinnServer:
                         metrics['error_reason'] = response['reason']
                     if response.get('epoch') is not None:
                         metrics['epoch'] = response['epoch']
+                    if os.environ.get('DJINN_MODEL_KEEP_ALIVE', '1') == '1':
+                        # Capability, not a request: this worker keeps the
+                        # connection open after a complete EXECUTE_MODEL frame,
+                        # so the client may reuse it. Older workers omit it and
+                        # their clients keep one connection per request.
+                        metrics['connection_reusable'] = True
                     status = response.get('status', 'success')
                     response_bytes = request.get('_model_step_segments')
                     if response_bytes is None:
@@ -3005,6 +3023,15 @@ class DjinnServer:
                 # option for arbitrary handlers. State-program invocations are
                 # replay-safe by invocation ID; legacy RPCs retain the original
                 # one-request-per-connection boundary.
+                if (msg_type == MessageType.EXECUTE_MODEL
+                        and os.environ.get('DJINN_MODEL_KEEP_ALIVE', '1') == '1'):
+                    # A complete EXECUTE_MODEL frame leaves the stream at a
+                    # message boundary, so the connection may carry the next
+                    # request. The client never resends on it: a reused
+                    # connection is only a transport, not a retry channel, and
+                    # any failure (here or at the client) discards it. A client
+                    # that closes after one exchange ends the loop at a clean EOF.
+                    return True
                 return bool(
                     request.get("_keep_alive", False)
                     and msg_type in (
