@@ -298,3 +298,80 @@ flock /tmp/djinn-resource-locks/host-performance.lock flock /tmp/djinn-resource-
     --llama-oracle "$baseline/llama-19.5.json" --cap 19.5 --block 0 \
     --manifest "$manifest" --output "$(mktemp -d)/block-0-19.5.json"
 ```
+
+## Shared phase contract and follow-up measurements
+
+The shared owner joins each phase's device fence inside its admission guard.
+An operation retains its private continuation across yields and authorizes
+publication only after a final fenced phase. SAM's replay-only entry requires
+a real committed receipt. A miss returns a typed refusal without a fresh
+edit or a version advance. Llama continues to use its existing KV
+publication and the owner's fence. Phase readiness and verifier enqueue,
+start and finish now have separate timestamps.
+
+The ResNet-18 AdaBN qualification used the production Tensor Process
+runtime and the same phase owner as phased SAM. Each update remained one
+atomic phase. Both CPU and A40 matched isolated native on 60 batch
+normalization buffers per session. Stale versions refused. A cancelled
+caller joined its admitted operation and recovered the exact committed
+reply on retry. A close waited for a live holder before the inventory
+dropped 118,160 bytes of mutable backing. The other session kept the same
+shared weight storage. This qualifies a third adapter for phase ownership.
+Its schedule was separate from the mixed SAM–Llama campaign.
+[AdaBN qualification](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract/adabn-cancel-a40.json)
+
+At 16.5 GiB, eleven independently backed copies of a valid 512-token Llama
+prefix added 704 MiB of live device allocations. With the 11 MiB calibrated
+workspace, the resident decode refused in both arms. The recorded shortfalls
+were 59.5 MiB in native and 39.5 MiB in Djinn. Fenced SAM retirement admitted
+the identical demand. Exact decode and SAM restoration, edit and track
+followed. A twelfth prefix refused its allocation during setup. The cohort
+provides controlled physical pressure with calibrated foreground demand.
+[Pressure qualification](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract/calibrated-pressure-11.json)
+
+Giving both adapters 343 ms of notice made an actionable scheduling choice
+under that pressure. After-offer release completed the verified decode in
+236.2 ms for native and 197.7 ms for Djinn. Advance release delivered in
+44.7 ms and 50.5 ms, respectively, inside the 78 ms decode deadline. SAM
+resumed exactly in every case. This diagnostic ran one workflow per arm and
+release timing and checked the decode deadline. It establishes the value of
+the choice for both adapters under this controlled pressure.
+[Release timing](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract/pressure-release-timing.json)
+
+At 16.5 GiB, the resident factorial independently varied phased execution
+and whether routine actions retained the allocator cache. Each setting
+had two fresh process blocks with frozen arrivals and deadlines.
+
+| Phased execution | Retain allocator cache | Djinn local | Djinn joint | Native joint |
+| --- | --- | ---: | ---: | ---: |
+| No | No | 2/8 | 2/8 | 7/8 |
+| No | Yes | 4/8 | 3/8 | 7/8 |
+| Yes | No | 3/8 | 0/8 | 7/8 |
+| Yes | Yes | 6/8 | 5/8 | 7/8 |
+
+With both enabled, phased Djinn joint early-return decode spent a median
+19.6 ms waiting for the verification worker and 0.017 ms verifying in this
+factorial. A separate two-pair diagnostic ran the bounded decode verifier
+inline for both arms. Its Djinn joint median verifier queue delay fell
+from 17.77 to 0.010 ms, and early-return decode fell from 97.5 to 79.9 ms.
+Djinn joint completed 4/8 workflows with threaded verification and 6/8
+inline. The inline option uses the same digest and sequence-length
+checks. SAM's mask verification stays on the worker. Counts are
+exploratory.
+[Factorial run and receipts](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract/factorial) · [Verifier comparison](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract/verifier/comparison.json)
+
+The measured resident oracle enumerates legal orders of the observed device
+phases, retains measured prerequisite delays and client delivery costs,
+and may wait for future inputs. With fixed observed costs, it found zero
+additional fully on-time workflows in the independent early-return probes
+at both caps and in the verifier diagnostic. At 16.5 GiB it could add
+individual on-time replies in some trials. This analysis covers the observed
+phase graph and is separate from the pressure diagnostic.
+[Measured phase oracle](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract/oracle/phase-optimum.json)
+
+Across the factorial, verifier and resident oracle campaigns the independent
+grader checked all 672 timed replies as exact. The focused CPU regression
+passed 276 tests with eight skips. Phased A40 handoff also passed the issued
+grant and interrupted restore controls. The evidence directory includes
+frozen manifests, source commits, raw receipts and the run scripts.
+[Evidence and reproduction](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract)
