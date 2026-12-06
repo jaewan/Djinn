@@ -159,6 +159,7 @@ class DeviceOwner:
     async def run(self, action):
         if asyncio.get_running_loop() is not self.loop:
             raise RuntimeError("mixed placement dispatch belongs to one event loop")
+        assert_gpu_completion_known()
         admitted = asyncio.Event()
         self.record("ready", phase=action.phase, authority=asdict(action.authority))
         task = asyncio.create_task(self._run_guarded(action, admitted))
