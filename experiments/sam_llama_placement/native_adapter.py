@@ -31,6 +31,8 @@ class NativeStudyWorker(NativeWorker):
         self._replies = TerminalReplay(256 * MIB, 4096, 60, host_budget=host)
         self._ticket = None
         self._pending_receipt = None
+        self.private_resident_snapshot = False
+        self.private_snapshot_bytes = 0
 
     def _fence_publication(self):
         try:
@@ -41,7 +43,12 @@ class NativeStudyWorker(NativeWorker):
     def _stage(self, state):
         observe = getattr(self.hooks, "staging_time", None)
         started = thread_time_ns() if observe else 0
-        staged = super()._stage(state)
+        if self.private_resident_snapshot:
+            staged, moved = _move_backings(state, lambda tensor: tensor.device)
+            self.private_snapshot_bytes += moved
+            self.hooks.event("copy", {"stage": "same_device_private_snapshot", "bytes": moved})
+        else:
+            staged = super()._stage(state)
         if observe:
             observe(thread_time_ns() - started)
         return staged

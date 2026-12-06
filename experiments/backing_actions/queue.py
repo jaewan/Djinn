@@ -21,6 +21,7 @@ class Offer:
     run: Callable[[], Awaitable[dict]]
     after: frozenset[str] = frozenset()
     announced_ns: int | None = None
+    yieldable: bool = False
 
 
 def choose_moves(candidates, shortfall, host_free, reuse, *, service_slack, advance=False):
@@ -49,13 +50,15 @@ def choose_moves(candidates, shortfall, host_free, reuse, *, service_slack, adva
 
 
 class Queue:
-    def __init__(self, placement, *, mode, margin, headroom=None):
+    def __init__(self, placement, *, mode, margin, headroom=None, trim_cache=None, interleave=False):
         if mode not in {"joint", "local"}:
             raise ValueError(f"unknown scheduling mode {mode!r}")
         self.placement = placement
         self.mode = mode
         self.margin = margin
         self.headroom = headroom or (lambda: 0)
+        self.trim_cache = trim_cache
+        self.interleave = interleave
         self.events = []
 
     def _free(self):
@@ -63,6 +66,13 @@ class Queue:
 
     async def _capacity(self, offer, pending, shortfall, *, advance=False):
         target = self._free() + shortfall
+        if shortfall > 0 and self.trim_cache is not None:
+            started = monotonic_ns()
+            trim = await self.trim_cache(target + self.margin)
+            if trim is not None:
+                self.events.append(dict(event="cache_trim", offer=offer.key, advance=advance,
+                                        ns=started, duration_ns=monotonic_ns() - started, **trim))
+            shortfall = target - self._free()
         tried = set()
         for _ in range(len(self.placement.providers)):
             if shortfall <= 0:
@@ -122,6 +132,41 @@ class Queue:
                 raise
             return await offer.run()
 
+    async def _deliver(self, offer, pending, *, resident_only=False):
+        dispatch = monotonic_ns() - self.origin
+        try:
+            reply = await offer.run() if resident_only else await self._execute(offer, pending)
+        except GpuReservationRejected as error:
+            reply = error.response()
+        except StaleBacking:
+            reply = {"status": "stale_backing"}
+        return dict(reply, dispatch_ns=dispatch, delivered_ns=monotonic_ns() - self.origin,
+                    offered_ns=offer.ready_ns, deadline_ns=offer.deadline_ns)
+
+    async def _dispatch(self, offer, pending, committed, results):
+        if not self.interleave or not offer.yieldable:
+            return await self._deliver(offer, pending)
+        # The simulator wakes at the independent input's arrival. It never
+        # admits the request early or reclaims state from an active operation.
+        other = min((item for item in pending if item is not offer and item.after <= committed
+                     and item.deadline_ns < offer.deadline_ns and not item.needs & offer.needs),
+                    key=lambda item: item.ready_ns, default=None)
+        if other is None:
+            return await self._deliver(offer, pending)
+        async with asyncio.TaskGroup() as work:
+            primary = work.create_task(self._deliver(offer, pending))
+            wait = max(0, self.origin + other.ready_ns - monotonic_ns()) / 1e9
+            await asyncio.wait({primary}, timeout=wait)
+            if (not primary.done() and self._free() >= other.demand + self.headroom()
+                    and all(self.placement.backing(key).placement == "gpu" for key in other.needs)):
+                self.events.append(dict(event="interleave", offer=other.key, primary=offer.key, ns=monotonic_ns()))
+                result = await self._deliver(other, pending, resident_only=True)
+                results[other.key] = result
+                pending.remove(other)
+                if result["status"] == "ok":
+                    committed.add(other.key)
+        return primary.result()
+
     async def run(self, offers, hooks=()):
         origin = self.origin = monotonic_ns()
         pending = list(offers)
@@ -143,16 +188,7 @@ class Queue:
                     return due, item.ready_ns, item.key
 
                 offer = min(ready, key=priority)
-                dispatch = monotonic_ns() - origin
-                try:
-                    reply = await self._execute(offer, pending)
-                except GpuReservationRejected as error:
-                    reply = error.response()
-                except StaleBacking:
-                    reply = {"status": "stale_backing"}
-                delivered = monotonic_ns() - origin
-                results[offer.key] = dict(reply, dispatch_ns=dispatch, delivered_ns=delivered,
-                                          offered_ns=offer.ready_ns, deadline_ns=offer.deadline_ns)
+                reply = results[offer.key] = await self._dispatch(offer, pending, committed, results)
                 pending.remove(offer)
                 if reply["status"] == "ok":
                     committed.add(offer.key)

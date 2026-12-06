@@ -156,6 +156,19 @@ class DeviceOwner:
 
         return await run_completion_safe(launch, synchronize, cuda_device=cuda_device)
 
+    async def trim_cache(self, target_free):
+        """Return unused allocator segments at a serialized device cut."""
+        async with gpu_execution_guard(phase="allocator_trim"):
+            assert_gpu_completion_known()
+            device = torch.device("cuda:0")
+            before, _ = torch.cuda.mem_get_info(device)
+            unused = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+            if before >= target_free or before + unused < target_free:
+                return None
+            await self.fence(torch.cuda.empty_cache, device)
+            after, _ = torch.cuda.mem_get_info(device)
+            return dict(before=before, after=after, unused=unused, target=target_free)
+
     async def run(self, action):
         if asyncio.get_running_loop() is not self.loop:
             raise RuntimeError("mixed placement dispatch belongs to one event loop")

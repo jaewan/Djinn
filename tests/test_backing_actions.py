@@ -86,3 +86,57 @@ def test_bounded_plan_combines_distinct_backings():
     right = Move(replace(source, key="frames"), "absent", 5, 90, 0, 0, None)
     assert not choose_moves([left, alternate], 75, 100, [], service_slack=20)
     assert choose_moves([left, alternate, right], 75, 100, [], service_slack=20) == (left, right)
+
+
+@pytest.mark.parametrize("driver_delta", [0, 40])
+def test_allocator_trim_only_replaces_donor_with_observed_headroom(driver_delta):
+    sample = {"allocated": 100, "driver_free": 10}
+    provider = Donor("maps", 50, 50, sample)
+    placement = Placement(sample.copy, lambda: 0)
+    placement.enroll(provider)
+
+    async def trim(target):
+        before = sample["driver_free"]
+        sample["driver_free"] += driver_delta
+        return dict(before=before, after=sample["driver_free"], unused=40, target=target)
+
+    queue = Queue(placement, mode="local", margin=0, trim_cache=trim)
+
+    async def execute():
+        queue.origin = monotonic_ns()
+        offer = Offer("decode", 0, 10**10, 0, 50, frozenset(), None)
+        assert await queue._capacity(offer, [offer], 40)
+        assert queue.events[0]["event"] == "cache_trim"
+        assert provider.calls == int(driver_delta == 0)
+        assert sample["driver_free"] >= 50
+
+    asyncio.run(execute())
+
+
+def test_resident_urgent_offer_can_finish_at_a_primary_cut():
+    sample = {"allocated": 100, "driver_free": 50}
+    placement = Placement(sample.copy, lambda: 0)
+    queue = Queue(placement, mode="joint", margin=0, interleave=True)
+    order = []
+
+    async def execute():
+        release = asyncio.Event()
+
+        async def primary():
+            order.append("primary-start")
+            await asyncio.wait_for(release.wait(), timeout=1)
+            order.append("primary-end")
+            return {"status": "ok"}
+
+        async def urgent():
+            order.append("urgent-end")
+            release.set()
+            return {"status": "ok"}
+
+        offers = [Offer("primary", 0, 10**9, 0, 10, frozenset(), primary, yieldable=True),
+                  Offer("urgent", 15_000_000, 5 * 10**8, 0, 10, frozenset(), urgent)]
+        results = await queue.run(offers)
+        assert order == ["primary-start", "urgent-end", "primary-end"]
+        assert results["urgent"]["dispatch_ns"] >= offers[1].ready_ns
+
+    asyncio.run(execute())

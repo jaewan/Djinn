@@ -6,7 +6,7 @@ cd "$folder/../.."
 mode=${1:?choose study, qualify, or handoff}
 shift
 case "$mode" in
-    study|qualify|handoff) ;;
+    study|qualify|handoff|profile_gap) ;;
     *) exit 2 ;;
 esac
 

@@ -94,6 +94,15 @@ def inspect(result, manifest, pattern, expected):
         if source["placement"] == "gpu":
             moves.setdefault(source["key"], []).append(receipt)
     for decision in result["decisions"]:
+        if decision["event"] == "cache_trim":
+            check(decision["before"] < decision["target"] <= decision["before"] + decision["unused"],
+                  "allocator trim exceeded its admissible opportunity")
+            continue
+        if decision["event"] == "interleave":
+            offer = outcomes[decision["offer"]]
+            check(origin + offer["offered_ns"] <= decision["ns"] <= origin + offer["dispatch_ns"],
+                  "interleaved request admitted before arrival")
+            continue
         offer = outcomes[decision["offer"]]
         if decision["advance"]:
             notice = pattern.get("notices_ms", {}).get(decision["offer"])

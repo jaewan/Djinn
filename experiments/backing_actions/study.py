@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
@@ -132,7 +133,7 @@ def gallery_oracle(encoder, inputs):
     return result
 
 
-def make_offers(trial, gallery, frame, config, pattern):
+def make_offers(trial, gallery, frame, config, pattern, *, coalesce=False, track_workspace=SAM_WORKSPACE):
     async def sam_edit():
         offset = len(trial.hooks.logits)
         result = await trial.sam.call(trial.sid, "edit", "edit", trial.revision, ALICE_CORRECTION)
@@ -142,7 +143,8 @@ def make_offers(trial, gallery, frame, config, pattern):
 
     async def sam_track():
         offset = len(trial.hooks.logits)
-        result = await trial.sam.call(trial.sid, "track", "track", trial.revision, {"start_frame": 0})
+        result = await trial.sam.call(trial.sid, "track", "track", trial.revision, {"start_frame": 0},
+                                      yield_needed=(lambda: False) if coalesce else None)
         if result["status"] == "ok":
             trial.revision = result["revision"]
         return dict(result, logit_hashes=trial.hooks.logits[offset:])
@@ -158,11 +160,12 @@ def make_offers(trial, gallery, frame, config, pattern):
             notice = pattern.get("decode_notice_ms", notice)
         return Offer(name, ready, ready + config["deadline_ms"][name] * 1_000_000,
                      config["estimate_ms"][name] * 1_000_000, demand, frozenset(needs), run,
-                     frozenset(after), notice * 1_000_000 if notice is not None else None)
+                     frozenset(after), notice * 1_000_000 if notice is not None else None,
+                     yieldable=name == "track")
 
     values = [
         offer("edit", SAM_WORKSPACE, (frame.key,), (), sam_edit),
-        offer("track", SAM_WORKSPACE, (frame.key,), ("edit",), sam_track),
+        offer("track", track_workspace, (frame.key,), ("edit",), sam_track),
         offer("decode", trial.llama.workspace + trial.llama.next_bytes, (), (), llama),
     ]
     for name, sid, region, exemplar in QUERIES:
@@ -189,11 +192,18 @@ def proof(name, reply):
     return {key: reply[key] for key in ("sha256", "top")}
 
 
-async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm):
+async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *,
+                       options=None, timed=nullcontext):
     adapter, mode = arm.split("-")
+    options = options or {}
     async with block.trial(adapter, workspace=11 * MIB, compact_host_staging=True, phased_sam=True,
                            yield_track=True, resident_cache=True, yield_frame_features=True,
                            frame_references=True, feature_cache_mode="resident") as trial:
+        if options.get("private_snapshot"):
+            trial.sam.worker.private_resident_snapshot = True
+        phase_workspaces = options.get("phase_workspaces", ())
+        if phase_workspaces:
+            trial.sam.track_phase_workspaces = phase_workspaces
         frame = SamBacking(trial)
         gallery = Gallery(encoder, inputs, trial.owner, block.host,
                           {key: value * 1_000_000 for key, value in config["gallery_move_ms"].items()},
@@ -208,8 +218,11 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm):
             placement = Placement(memory, lambda: block.host.limit_bytes - block.host.snapshot()["reserved_bytes"])
             placement.enroll(frame)
             placement.enroll(gallery)
-            queue = Queue(placement, mode=mode, margin=controller.safety_margin_bytes)
-            offers = make_offers(trial, gallery, frame, config, pattern)
+            queue = Queue(placement, mode=mode, margin=controller.safety_margin_bytes,
+                          trim_cache=trial.owner.trim_cache if options.get("trim") else None,
+                          interleave=options.get("interleave", False))
+            offers = make_offers(trial, gallery, frame, config, pattern, coalesce=options.get("coalesce", False),
+                                 track_workspace=phase_workspaces[0] if phase_workspaces else SAM_WORKSPACE)
             torch.cuda.reset_peak_memory_stats()
             first = len(trial.trace)
             departures = []
@@ -220,7 +233,8 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm):
                 departures.append({"ns": monotonic_ns(), "before": before, "after": memory()})
 
             depart = ((pattern["departure_ms"] * 1_000_000, depart_cohort),) if pattern.get("departure_ms") else ()
-            results = await queue.run(offers, depart)
+            with timed():
+                results = await queue.run(offers, depart)
             delivered = {}
             for offer in offers:
                 value = results.get(offer.key, {"status": "missing"})
@@ -233,15 +247,19 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm):
             return dict(initial=initial, origin_ns=queue.origin, peak_allocated=torch.cuda.max_memory_allocated(),
                         peak_reserved=torch.cuda.max_memory_reserved(), outcomes=delivered, departures=departures,
                         decisions=queue.events, placement=placement.receipts, actions=trial.trace[first:],
-                        gallery_bytes=gallery.bytes, prefixes=pattern["prefixes"])
+                        gallery_bytes=gallery.bytes, prefixes=pattern["prefixes"],
+                        private_snapshot_bytes=trial.sam.worker.private_snapshot_bytes
+                        if options.get("private_snapshot") else 0)
         finally:
             if completion_cleanup_allowed():
                 await cohort.depart()
                 gallery.close()
 
 
-async def run(args):
+async def run(args, *, variants=None, timed=None, instrument=None):
     configure(int(args.cap * GIB))
+    if instrument:
+        instrument()
     config = json.loads(args.manifest.read_text())
     if "corpus_sha256" in config:
         assert sha256(args.corpus.read_bytes()).hexdigest() == config["corpus_sha256"]
@@ -256,33 +274,34 @@ async def run(args):
         assert expected == config["gallery_oracle"]
     settle()
     block = Block(args)
-    selected = [pattern for name, pattern in config["patterns"].items() if not args.pattern or args.pattern == name]
-    count = max(pattern["prefixes"] for pattern in selected)
+    selected = {name: pattern for name, pattern in config["patterns"].items()
+                if not args.pattern or args.pattern == name}
+    count = max(pattern["prefixes"] for pattern in selected.values())
     assert len(tokenizer) >= count and len(config["prefix_tokens"]) >= count
     prefixes = build_prefixes(block.model, tokenizer, config["prefix_tokens"][:count])
     settle()
     async with block.trial("native", sam=False, workspace=11 * MIB) as warm:
         identity = Authority(warm.incarnation, "llama", 1, 1, "decode")
         assert (await warm.llama.decode(identity)).reply["logit_sha256"] == block.llama_ref
-    arms = (args.arm,) if args.arm else ORDERS[args.block % len(ORDERS)]
+    arms = tuple(variants) if variants else (args.arm,) if args.arm else ORDERS[args.block % len(ORDERS)]
     results = {}
-    for arm in arms:
-        results[arm] = {}
-        for name, pattern in config["patterns"].items():
-            if args.pattern and name != args.pattern:
-                continue
-            result = await test_pattern(block, encoder, raw, prefixes, config, pattern, arm)
-            results[arm][name] = result
+    for label in arms:
+        results[label] = {}
+        arm, options = variants[label] if variants else (label, None)
+        for name, pattern in selected.items():
+            result = await test_pattern(block, encoder, raw, prefixes, config, pattern, arm,
+                                        options=options, timed=(lambda: timed(label, name)) if timed else nullcontext)
+            results[label][name] = result
             with args.output.with_suffix(".jsonl").open("a") as stream:
-                stream.write(json.dumps({"arm": arm, "pattern": name, "result": result}) + "\n")
+                stream.write(json.dumps({"arm": label, "pattern": name, "result": result}) + "\n")
     return {"cap": args.cap, "block": args.block, "arms": arms, "gallery_frames": names, "gallery_oracle": expected,
             "gpu": torch.cuda.get_device_name(), "software": {"torch": torch.__version__, "cuda": torch.version.cuda,
             "allocator": os.environ.get("PYTORCH_CUDA_ALLOC_CONF")},
             "manifest_sha256": sha256(args.manifest.read_bytes()).hexdigest(), "results": results}
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(parser=None):
+    parser = parser or argparse.ArgumentParser(description=__doc__)
     for name in ("manifest", "gallery", "weights", "corpus", "inputs", "sam-oracle", "llama-oracle", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--cap", type=float, required=True)

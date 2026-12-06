@@ -89,6 +89,7 @@ class SamAdapter:
         if feature_cache_mode != "inline" and not phased_sam:
             raise ValueError("backbone cache requires the shared phase owner")
         self.phased_sam = phased_sam
+        self.track_phase_workspaces = ()
         self._sam_lock = asyncio.Lock()
         predictor, positions = load_sam(CHECKPOINT)
 
@@ -168,8 +169,10 @@ class SamAdapter:
             operation = self.owner.operation(identity, self.worker.device)
             started = False
             cancelled = False
+            phase_index = 0
 
             async def device_phase(compute):
+                nonlocal phase_index
                 def launch():
                     nonlocal started
                     started = True
@@ -181,9 +184,12 @@ class SamAdapter:
                         raise RuntimeError("SAM offer cancelled before device dispatch")
                     await validate()
 
+                claims = self.track_phase_workspaces if op == "track" else ()
+                workspace = claims[phase_index] if phase_index < len(claims) else SAM_WORKSPACE
                 progress = await operation.run(
-                    Phase(f"sam_{op}", validate_phase, self.placement, SAM_WORKSPACE,
+                    Phase(f"sam_{op}", validate_phase, self.placement, workspace,
                           growth=self._frame_growth(sid)), launch)
+                phase_index += 1
                 return progress.complete, progress.value
 
             def run_device_phase(compute):
