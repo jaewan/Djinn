@@ -1080,7 +1080,7 @@ class DjinnWorker:
             snapshot.release_replaced(candidate)
             self.hooks.event("resident_publication", {"session": sid, "attempt": hold.request_id,
                 "epoch": hold.epoch, "version": candidate.version, "host_checkpoint": candidate.checkpoint is not None,
-                "cuda_bytes": candidate.cuda_bytes})
+                "cuda_bytes": candidate.cuda_bytes, "cpu_bytes": candidate.cpu_bytes})
             return result
         finally:
             if completion_cleanup_allowed():

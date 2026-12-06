@@ -37,6 +37,13 @@ class _Session:
     receipts: dict
 
 
+def _copy_reply(value):
+    result = dict(value, outputs=dict(value["outputs"]))
+    if "server_resource_receipt" in value:
+        result["server_resource_receipt"] = dict(value["server_resource_receipt"])
+    return result
+
+
 class ResidentContinuations:
     """The owner supplies fenced private candidates and a session publication guard."""
 
@@ -66,7 +73,7 @@ class ResidentContinuations:
                 return None
             if saved.digest != digest:
                 raise StateTransitionCollision("resident attempt was reused with different bytes")
-            return dict(saved.value, outputs=dict(saved.value["outputs"]), replayed=True)
+            return dict(_copy_reply(saved.value), replayed=True)
 
     def publish(self, session, expected, candidate, attempt, digest, value, lease, retain_terminal):
         """Called inside the authority guard. A CAS also binds the immutable reply."""
@@ -76,7 +83,7 @@ class ResidentContinuations:
                 raise StateVersionConflict("resident continuation changed before publication")
             if attempt in row.receipts:
                 raise StateTransitionCollision("resident attempt already published")
-            saved = _Reply(digest, dict(value, outputs=dict(value["outputs"])), lease)
+            saved = _Reply(digest, _copy_reply(value), lease)
             new = _Session(candidate, {**row.receipts, attempt: saved})
             retain_terminal(lambda: self._sessions.__setitem__(session, new))
 

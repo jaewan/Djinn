@@ -356,14 +356,38 @@ async def test_resident_portable_export_refuses_and_local_move_preserves_version
     assert parked.version == 1 and parked.tensors is None
     assert parked.checkpoint is original.checkpoint
     assert (await adapter.call(sid, "track", "track", 1, TRACK))["code"] == "continuation_parked"
+    assert (await adapter.call(sid, "observe", "observe", 1, {}))["code"] == "continuation_parked"
     assert budget.snapshot()["reserved_bytes"] == charged
 
     await move(restore=True)
     restored = image_values(worker, sid, 3.)
     assert restored.version == 1 and restored.checkpoint is parked.checkpoint
     assert budget.snapshot()["reserved_bytes"] == charged
+    observation = await adapter.call(sid, "observe", "observe", 1, {})
+    assert observation["status"] == "ok" and observation["revision"] == 1
+    assert image_values(worker, sid, 3.) is restored
     assert (await adapter.call(sid, "track", "track", 1, TRACK))["revision"] == 2
     image_values(worker, sid, 7.)
+
+
+def test_resident_replay_metadata_cannot_be_mutated_by_telemetry_or_a_caller():
+    from djinn.server.resident_transition import ResidentContinuations, ResidentVersion
+
+    class Manager:
+        def register_cleanup_callback(self, callback):
+            pass
+
+    store = ResidentContinuations(Manager())
+    first = ResidentVersion(0, {}, {}, 0)
+    store.seed("session", first)
+    value = {"outputs": {"reply_json": b"exact"}, "server_resource_receipt": {"host_checkpoint": True}}
+    store.publish("session", first, ResidentVersion(1, {}, {}, 0), "edit", "digest", value, None,
+                  lambda install: install())
+    value["server_resource_receipt"]["host_checkpoint"] = False
+    replay = store.replay("session", "edit", "digest")
+    assert replay["server_resource_receipt"]["host_checkpoint"] is True
+    replay["server_resource_receipt"]["host_checkpoint"] = False
+    assert store.replay("session", "edit", "digest")["server_resource_receipt"]["host_checkpoint"] is True
 
 
 @pytest.mark.asyncio
