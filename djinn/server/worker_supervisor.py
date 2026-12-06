@@ -168,6 +168,10 @@ class WorkerSupervisor:
                 "GENIE_METRICS_PORT": str(self.internal_port + 2),
                 "GENIE_DATA_BIND_HOST": "127.0.0.1",
                 **self.child_environment,
+                # The supervisor closes every client connection after one
+                # reply, so its private worker must neither keep EXECUTE_MODEL
+                # connections open nor advertise connection reuse to clients.
+                "DJINN_MODEL_KEEP_ALIVE": "0",
             },
         )
         generation = WorkerGeneration(

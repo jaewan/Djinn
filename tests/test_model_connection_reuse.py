@@ -108,3 +108,29 @@ async def test_failed_exchange_never_returns_socket_to_pool(monkeypatch):
         owned_response.close_idle_connections()
         server.close()
         await server.wait_closed()
+
+
+def test_supervised_worker_never_advertises_reuse(monkeypatch):
+    """A supervisor closes client connections after one reply; its worker must not invite reuse."""
+    import subprocess
+    from djinn.server import worker_supervisor
+    captured = {}
+
+    class Stop(Exception):
+        pass
+
+    def popen(command, **kwargs):
+        captured.update(kwargs["env"])
+        raise Stop
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    supervisor = object.__new__(worker_supervisor.WorkerSupervisor)
+    supervisor.child_command = ["true"]
+    supervisor.child_arguments = []
+    supervisor.internal_port = 1
+    supervisor.child_environment = {"DJINN_MODEL_KEEP_ALIVE": "1"}
+    supervisor._generation_counter = 0
+    supervisor._closed = False
+    with pytest.raises(Stop):
+        asyncio.run(supervisor._start_generation_locked())
+    assert captured["DJINN_MODEL_KEEP_ALIVE"] == "0"
