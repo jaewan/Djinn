@@ -249,6 +249,7 @@ class RemoteTensorSession:
         self.execution_device = opened["execution_device"]
         self.region_schema = opened.get("region_schema")
         self.observe_schema = opened.get("observe_schema")
+        self.observe_input_schema = opened.get("observe_input_schema")
         self.phase_retain_schema = opened.get("phase_retain_schema")
         ttl = opened.get("lease_timeout_seconds")
         if (opened.get("renewal_schema") != RENEWAL_SCHEMA or type(ttl) not in (int, float)

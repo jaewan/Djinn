@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import hmac
 from collections import deque
+from itertools import chain
 import os
 import secrets
 import sys
@@ -24,7 +25,7 @@ from torch.utils import _pytree as pytree
 from djinn.core.remote_tensor_contract import SCHEMA, OUTCOME_SCHEMA, RENEWAL_SCHEMA, SHARED_CAPABILITY_SCHEMA, MAX_BYTES, MAX_HANDLES, MAX_REGION_CACHE_BYTES, SUPPORTED_DTYPES, decode_tree, resolve_remote_operator, validate_remote_upload, validate_shared_capability
 from djinn.core.remote_tensor_contract import CLOSE_SCHEMA, PHASE_RETAIN_SCHEMA, configured_region_temporary_bytes, validate_region_temporary_bytes
 from djinn.core.operator_semantics import schema_argument_values as _schema_argument_values
-from djinn.core.remote_tensor_region import REGION_SCHEMA, OBSERVE_SCHEMA, REGION_BUDGET_SCHEMA
+from djinn.core.remote_tensor_region import REGION_SCHEMA, OBSERVE_SCHEMA, OBSERVE_INPUT_SCHEMA, REGION_BUDGET_SCHEMA
 from .remote_tensor_transaction import PreparedTensorOperation, StaticTensorMetadata, prepare_publication, install_publication
 from .remote_region_cache import RegionMetadataCache
 from .gpu_serialization import gpu_execution_guard
@@ -53,6 +54,25 @@ class TensorSession:
     region_temporary_bytes: int = 0
 
 
+def _backing_sizes(values, *, backing=None, resident_only=False):
+    """Census live tensors with one storage lookup per distinct tensor object."""
+    if backing is None:
+        backing = {}
+    seen = set()
+    for value in values:
+        identity = id(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if resident_only and value.device.type == "meta":
+            continue
+        storage = value.untyped_storage()
+        token = storage._cdata
+        if token not in backing:
+            backing[token] = storage.nbytes()
+    return backing
+
+
 def _retire_completed_private(prepared, record, candidate, *, op, failed, retain_phase):
     """Drop duplicate private bindings; installed tables remain authoritative."""
     if prepared is not None:
@@ -73,7 +93,7 @@ def _retire_completed_private(prepared, record, candidate, *, op, failed, retain
         prepared.operation = None
         if hasattr(prepared, "shared_get"):
             prepared.shared_get = None
-    if op == "observe_many":
+    if op == "observe_many" or getattr(prepared, "observation_rows", False):
         rows = candidate[0] if type(candidate) is tuple else candidate
         if type(rows) is list:
             for row in rows:
@@ -286,6 +306,16 @@ class _OutputAdmission:
                 raise RuntimeError("output admission release exceeds ownership")
             self._outstanding_bytes -= nbytes
             self._wake_head()
+
+        try:
+            on_owner_loop = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            on_owner_loop = False
+        if on_owner_loop:
+            # Finish a release on the request loop before it can send a refusal
+            # or admit another request using the updated host budget.
+            reconcile()
+            return
 
         # Accounting transfer/release has already succeeded. A closing loop is
         # observational and must not turn that completed transfer into failure.
@@ -607,18 +637,22 @@ class RemoteTensorRuntime:
         """Admission-only physical union; never build diagnostic inventories."""
         with self.lock:
             backing = self.residency.resident_backings()
+            if not self.shared:
+                # With private bindings, a direct storage scan avoids tracking
+                # tensor objects solely to deduplicate the shared owners.
+                for record in self.sessions.values():
+                    for _, value in record.handles.values():
+                        if value.device.type != "meta":
+                            storage = value.untyped_storage()
+                            backing[storage._cdata] = storage.nbytes()
+                return sum(backing.values())
             # A partially published immutable upload can be rooted here before
-            # any session handle exists. This is the same backing union, not a
-            # second entitlement; session/store representatives deduplicate.
-            for value, _owners in self.shared.values():
-                if value.device.type != "meta":
-                    storage = value.untyped_storage()
-                    backing[storage._cdata] = storage.nbytes()
-            for record in self.sessions.values():
-                for _, value in record.handles.values():
-                    if value.device.type != "meta":
-                        storage = value.untyped_storage()
-                        backing[storage._cdata] = storage.nbytes()
+            # any session handle exists. Attached handles may also reference
+            # that exact tensor. Distinct views still deduplicate by storage.
+            values = chain((value for value, _ in self.shared.values()),
+                           (value for record in self.sessions.values()
+                            for _, value in record.handles.values()))
+            _backing_sizes(values, backing=backing, resident_only=True)
             return sum(backing.values())
 
     def stats(self):
@@ -972,8 +1006,7 @@ class RemoteTensorRuntime:
 
     def _retained_budget(self, handles):
         """Check the full proposed public backing at the publication boundary."""
-        backing = {t.untyped_storage()._cdata: t.untyped_storage().nbytes()
-                   for _, t in handles.values()}
+        backing = _backing_sizes(value for _, value in handles.values())
         if sum(backing.values()) > self.max_bytes or len(handles) > self.max_handles:
             raise MemoryError("remote tensor session quota")
 
@@ -1000,21 +1033,21 @@ class RemoteTensorRuntime:
             retained_bytes = public_bytes + extra
             owned_handles = workspace.owned_handles
         else:
-            own = {t.untyped_storage()._cdata: t.untyped_storage().nbytes() for _, t in record.handles.values()}
-            original = getattr(record, "group_original", {})
-            retained = dict(original)
-            retained.update(own)
+            own = _backing_sizes(value for _, value in record.handles.values())
             if in_group:
+                original = record.group_original
                 originals = record.group_original_handles
                 original_objects = {id(record.handles[h][1]) for h in originals}
                 private_objects = {id(t) for h, (_, t) in record.handles.items()
                                    if h not in originals} - original_objects
                 owned_handles = len(originals) + len(private_objects)
+                extra = sum(n for key, n in own.items() if key not in original)
+                public_bytes = sum(original.values())
+                retained_bytes = sum(own.values()) + sum(n for key, n in original.items() if key not in own)
             else:
                 owned_handles = len(record.handles)
-            extra = sum(n for key, n in own.items() if key not in original) if in_group else 0
-            public_bytes = sum((original if in_group else own).values())
-            retained_bytes = sum(retained.values())
+                extra = 0
+                public_bytes = retained_bytes = sum(own.values())
         if region_temporary and record.region_temporary_bytes:
             # Only server-admitted read-only regions enter this branch. Public
             # backing retains its entitlement; live private overlap is bounded
@@ -1049,7 +1082,8 @@ class RemoteTensorRuntime:
         output_plan = None
         output_base = None
         output_signature = None
-        validated_upload = None
+        certified_inputs = live_region_descriptors = None
+        validated_upload = observe_input = None
         output_transferred = False
         terminal_park_reserved_bytes = 0
         phase_handle = None
@@ -1158,6 +1192,7 @@ class RemoteTensorRuntime:
                 payload_copies * payload_bytes + 2 * metadata_bytes
                 + min(RESPONSE_MAX_QUEUED_BYTES, payload_bytes + metadata_bytes)
                 + plan["terminal_bytes"]
+                + (len(observe_input.data) if observe_input is not None else 0)
             )
             admission_started_ns = time.perf_counter_ns() if profile is not None else 0
             remaining = hold.deadline_monotonic - time.monotonic()
@@ -1240,9 +1275,14 @@ class RemoteTensorRuntime:
                 # These local facts never replace current ownership checks.
                 raw, shape, dtype, shared_key = validate_remote_upload(request, self.max_bytes)
                 validated_upload = (raw, tuple(shape), dtype, shared_key)
+            if "input_override" in request or "input_data" in request:
+                from .remote_tensor_groups import parse_observation_input
+                observe_input = parse_observation_input(self, request)
             if op in ("materialize", "observe", "observe_many", "phase"):
                 if op != "materialize":
-                    from .remote_tensor_groups import metadata_record, plan_output
+                    from .remote_tensor_groups import (
+                        certified_observation_inputs, metadata_record, plan_output, region_input_descriptors,
+                    )
                 with self.manager.lock, self.lock:
                     check_pending()
                     if record.lease is not hold.lease:
@@ -1254,10 +1294,21 @@ class RemoteTensorRuntime:
                         from .remote_tensor_groups import validate_output_metadata
                         validate_output_metadata(self, request, output_plan)
                     else:
-                        output_signature = geometry_signature(record)
-                        meta_record = metadata_record(record)
+                        certified_inputs = certified_observation_inputs(self, record, request)
+                        if observe_input is not None:
+                            if certified_inputs is None:
+                                raise ValueError("observation input requires certified input geometry")
+                            observe_input.check_bindings(certified_inputs[2])
+                        if certified_inputs is None:
+                            output_signature = geometry_signature(record)
+                            meta_record = metadata_record(record)
+                        else:
+                            output_signature = certified_inputs[2]
+                            meta_record = None
                 if op != "materialize":
-                    output_plan = await asyncio.to_thread(plan_output, self, meta_record, request)
+                    output_plan = await asyncio.to_thread(
+                        plan_output, self, meta_record, request, certified_inputs=certified_inputs,
+                    )
                 terminal_park_reserved_bytes = output_plan["terminal_bytes"]
                 output_lease = await reserve_output(output_plan)
             guard_started_ns = time.perf_counter_ns() if profile is not None else 0
@@ -1273,10 +1324,17 @@ class RemoteTensorRuntime:
                         check_pending()
                         if op != "open" and record.lease is not hold.lease:
                             raise ValueError("remote tensor incarnation changed")
-                        if output_plan is not None and (
-                                record.versions is not output_base
-                                or geometry_signature(record) != output_signature):
-                            raise ValueError("remote tensor output base changed during admission")
+                        if output_plan is not None:
+                            if certified_inputs is not None:
+                                try:
+                                    live_region_descriptors = region_input_descriptors(record, output_signature)
+                                except KeyError:
+                                    raise ValueError("remote tensor output base changed during admission") from None
+                                live_signature = live_region_descriptors
+                            else:
+                                live_signature = geometry_signature(record)
+                            if record.versions is not output_base or live_signature != output_signature:
+                                raise ValueError("remote tensor output base changed during admission")
                         hold.grant_started()
                     with self._request_observation_lock:
                         self.request_phases[hold.request_id] = "executing"
@@ -1289,10 +1347,12 @@ class RemoteTensorRuntime:
                         work_completion_known = True
 
                     placement = None
+                    transient_handle = observe_input.handle if observe_input is not None else None
                     if op in ("park", "restore") or (
                         self.residency.has_retained_backing()
                         and op in ("execute", "upload", "materialize", "group", "phase", "observe", "observe_many")
-                        and self.residency.needs_restore(record, request, validated_upload=validated_upload)
+                        and self.residency.needs_restore(record, request, validated_upload=validated_upload,
+                                                         transient_input_handle=transient_handle)
                     ):
                         if record.lease is not hold.lease:
                             raise ValueError("remote tensor incarnation changed")
@@ -1304,9 +1364,11 @@ class RemoteTensorRuntime:
                             try:
                                 work_completion_known = False
                                 placement = await run_completion_safe(
-                                    lambda: self.residency.prepare(record, request, validated_upload=validated_upload),
+                                    lambda: self.residency.prepare(record, request, validated_upload=validated_upload,
+                                                                   transient_input_handle=transient_handle),
                                     fence,
                                     cuda_device=self.device if self.device.type == "cuda" else None,
+                                    dedicated_cuda_executor=True,
                                 )
                             finally:
                                 try:
@@ -1339,6 +1401,7 @@ class RemoteTensorRuntime:
                                 execution_device=str(self.device),
                                 region_schema=REGION_SCHEMA,
                                 observe_schema=OBSERVE_SCHEMA,
+                                observe_input_schema=(OBSERVE_INPUT_SCHEMA if self.region_executor == "fx" else None),
                                 max_bytes=self.max_bytes,
                                 region_budget_schema=REGION_BUDGET_SCHEMA,
                                 region_temporary_bytes=record.region_temporary_bytes,
@@ -1390,9 +1453,19 @@ class RemoteTensorRuntime:
 
                             if op == "phase":
                                 phase_handle = validate_phase_request(self, record, request)
-                            prepared = (prepare_observe_many(self, record, request)
+                            # Placement can replace a TensorImpl. Rebind after
+                            # any restore using the current physical tensors.
+                            checked_executable = (certified_inputs[0]
+                                                  if placement is None and certified_inputs is not None else None)
+                            prepared = (prepare_observe_many(
+                                            self, record, request, checked_executable=checked_executable)
                                         if op == "observe_many"
-                                        else prepare_group(self, record, request))
+                                        else prepare_group(
+                                            self, record, request,
+                                            checked_executable=checked_executable,
+                                            observe_input=observe_input,
+                                            observation_geometry=(output_plan["geometry"][0]
+                                                                  if op == "observe" else None)))
                             operation = prepared.operation
                             allocation_bytes = prepared.allocation_bytes
                         elif op in ("upload", "execute"):
@@ -1458,9 +1531,8 @@ class RemoteTensorRuntime:
                             # compute and D2H can share one terminal join; geometry
                             # validation does not require device completion.
                             private = tensor_operation()
-                            names = request["region"]["exports"] if op == "observe" else None
-                            rows = ([[private.handles[h][1] for h in names]]
-                                    if names is not None else private)
+                            rows = (private if prepared.observation_rows else
+                                    [[private.handles[h][1] for h in request["region"]["exports"]]])
                             payload_bytes = sum(value.numel() * value.element_size()
                                                 for row in rows for value in row)
                             hint = request.get("materialize_bytes")
@@ -1495,7 +1567,7 @@ class RemoteTensorRuntime:
                         work_completion_known = False
                         candidate = await run_completion_safe(
                             operation, join, cuda_device=self.device if self.device.type == "cuda" else None,
-                            cpu_default_is_immutable=True,
+                            cpu_default_is_immutable=True, dedicated_cuda_executor=True,
                         )
                         if profile is not None:
                             profile["worker_operation_ms"] = (
@@ -1552,8 +1624,11 @@ class RemoteTensorRuntime:
                                 raise ValueError("region base changed before observation")
                             response = dict(region_schema=REGION_SCHEMA, observe_schema=OBSERVE_SCHEMA,
                                             observations=descriptions, data=_materialized_wire_data(snapshot))
-                            if hasattr(candidate, "group_region_plan_key"):
-                                response["region_plan_key"] = candidate.group_region_plan_key
+                            if observe_input is not None:
+                                response["observe_input_schema"] = OBSERVE_INPUT_SCHEMA
+                            key = prepared.region_plan_key or getattr(candidate, "group_region_plan_key", None)
+                            if key is not None:
+                                response["region_plan_key"] = key
                             commit_state = "committed"
                             response = outcome(response)
                             response["_remote_tensor_output_lease"] = output_lease
@@ -1645,7 +1720,7 @@ class RemoteTensorRuntime:
                         candidate = await run_completion_safe(
                             lambda: _materialized_cpu_snapshot(value), fence,
                             cuda_device=self.device if self.device.type == "cuda" else None,
-                            cpu_default_is_immutable=True,
+                            cpu_default_is_immutable=True, dedicated_cuda_executor=True,
                         )
                         if profile is not None:
                             profile["worker_d2h_ms"] = (
@@ -1672,6 +1747,7 @@ class RemoteTensorRuntime:
                                     ),
                                     fence,
                                     cuda_device=self.device if self.device.type == "cuda" else None,
+                                    dedicated_cuda_executor=True,
                                 )
                             finally:
                                 try:

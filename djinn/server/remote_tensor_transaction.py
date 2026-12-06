@@ -52,6 +52,7 @@ class PreparedTensorGroup:
     # An alias to the shadow already owned by operation's closure, so a joined
     # abort can drop unpublished bindings even when operation did not return.
     private_record: object | None = None
+    observation_rows: bool = False
 
 
 @dataclass(frozen=True)

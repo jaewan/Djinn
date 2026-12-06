@@ -17,7 +17,7 @@ from djinn.core.remote_tensor_contract import (
     MAX_REGION_INVOCATIONS,
     normalize_remote_group_nodes, REMOTE_CALL_POLICY,
 )
-from djinn.core.remote_tensor_region import REGION_SCHEMA, OBSERVE_SCHEMA, framework_abi_version, input_signature, rewrite_references as _rewrite
+from djinn.core.remote_tensor_region import REGION_SCHEMA, OBSERVE_SCHEMA, OBSERVE_INPUT_SCHEMA, framework_abi_version, input_signature, rewrite_references as _rewrite
 from .remote_tensor_group import RemoteTensorGroup
 from .remote_tensor_v2 import RemoteTensorV2, RemoteTensorV2Error
 
@@ -160,6 +160,13 @@ class RemoteTensorPlan:
         """Execute and return owned CPU snapshots without publishing handles."""
         return self._invoke(session, inputs, observe=True)
 
+    def observe_with_input(self, session, input_index, value, *inputs):
+        """Use request-owned CPU data for the binding at input_index in a cached observation.
+
+        Repeated occurrences of that same managed handle use the same data.
+        """
+        return self._invoke(session, inputs, observe=True, input_override=(input_index, value))
+
     def observe_many(self, session, input_sets):
         """Observe up to eight bindings under one execution/completion scope.
 
@@ -256,7 +263,7 @@ class RemoteTensorPlan:
                 session._ambiguous = True
                 raise
 
-    def _invoke(self, session, inputs, *, observe):
+    def _invoke(self, session, inputs, *, observe, input_override=None):
         with session._lock:
             spec = self._spec
             exports = self._exports
@@ -272,6 +279,23 @@ class RemoteTensorPlan:
             bindings = dict(zip(spec["inputs"], handles))
             wrappers = dict(zip(spec["inputs"], inputs))
             extra = {}
+            if input_override is not None:
+                index, value = input_override
+                if (getattr(session, "observe_input_schema", None) != OBSERVE_INPUT_SCHEMA
+                        or cached_region_key is None):
+                    raise RemoteTensorV2Error("observation input requires a cached capable worker")
+                if type(index) is not int or not 0 <= index < len(handles):
+                    raise RemoteTensorV2Error("invalid observation input index")
+                handle = handles[index]
+                descriptor = session._views[handle]
+                if (type(value) is not torch.Tensor or value.device.type != "cpu" or value.requires_grad
+                        or not value.is_contiguous() or tuple(value.shape) != tuple(descriptor["shape"])
+                        or str(value.dtype) != descriptor["dtype"]
+                        or not 0 < value.numel() * value.element_size() <= session.max_bytes):
+                    raise RemoteTensorV2Error("observation input requires matching contiguous no-grad CPU data")
+                extra.update(input_override=dict(schema=OBSERVE_INPUT_SCHEMA, handle=handle,
+                                                 shape=list(value.shape), dtype=str(value.dtype)),
+                             input_data=value.numpy().tobytes())
             if observe:
                 if session.observe_schema != OBSERVE_SCHEMA:
                     raise RemoteTensorV2Error("worker does not support region observation")
@@ -330,6 +354,8 @@ class RemoteTensorPlan:
                 if observe:
                     if (reply.get("observe_schema") != OBSERVE_SCHEMA
                             or reply.get("region_schema") != REGION_SCHEMA
+                            or (input_override is not None
+                                and reply.get("observe_input_schema") != OBSERVE_INPUT_SCHEMA)
                             or type(reply.get("observations")) is not dict
                             or set(reply["observations"]) != {bindings.get(h, h) for h, _ in exports}
                             or len(reply["data"]) != nbytes):

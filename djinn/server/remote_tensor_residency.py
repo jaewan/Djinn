@@ -105,7 +105,7 @@ class RemoteTensorResidency:
             if not owners:
                 runtime._remove_shared(storage)
 
-    def dependency_storages(self, record, request, *, validated_upload=None):
+    def dependency_storages(self, record, request, *, validated_upload=None, transient_input_handle=None):
         """Resolve external storage dependencies before any placement mutation.
 
         Group temporaries may reference only earlier outputs; their inputs have
@@ -158,7 +158,8 @@ class RemoteTensorResidency:
                 if type(region) is not dict or type(region.get("inputs")) is not list:
                     raise ValueError("invalid cached region dependencies")
                 for handle in region["inputs"]:
-                    reference(handle)
+                    if transient_input_handle is None or handle != transient_input_handle:
+                        reference(handle)
             else:
                 from .remote_tensor_groups import validate_group_request
                 def group_inputs(node, earlier_outputs):
@@ -175,11 +176,12 @@ class RemoteTensorResidency:
                 dependencies.add(shared_key)
         return dependencies
 
-    def needs_restore(self, record, request, *, validated_upload=None):
+    def needs_restore(self, record, request, *, validated_upload=None, transient_input_handle=None):
         """Restore only referenced backing, not unrelated parked session state."""
         with self.runtime.lock:
             return any(storage in self.parked or self.store.has_retained_backing(storage) for storage in
-                       self.dependency_storages(record, request, validated_upload=validated_upload))
+                       self.dependency_storages(record, request, validated_upload=validated_upload,
+                                                transient_input_handle=transient_input_handle))
 
     def terminal_park_plan(self, record, *, handles=None):
         """Snapshot exact resident backing this owner's terminal park can move."""
@@ -214,11 +216,12 @@ class RemoteTensorResidency:
         return frozenset(plan)
 
     def prepare(self, record, request, *, reserved_state_ids=(), reservation_lease=None,
-                validated_upload=None):
+                validated_upload=None, transient_input_handle=None):
         with self.runtime.lock:
             op = request["op"]
             if op != "park":
-                storages = self.dependency_storages(record, request, validated_upload=validated_upload)
+                storages = self.dependency_storages(record, request, validated_upload=validated_upload,
+                                                    transient_input_handle=transient_input_handle)
                 record.idle = False
                 for storage in sorted(storages):
                     self.restore(storage)

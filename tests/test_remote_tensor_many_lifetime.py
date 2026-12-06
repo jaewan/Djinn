@@ -2,6 +2,7 @@
 
 import asyncio
 import concurrent.futures
+from dataclasses import replace
 import gc
 import threading
 import weakref
@@ -25,6 +26,257 @@ def _certify(worker, session, elements=16):
     key = session._region_plan_keys[plan._local_plan_key]
     executable = worker.runtime.region_plan_cache.get(key).executable
     return value, plan, executable
+
+
+@pytest.mark.parametrize("certify_with", ["observe", "run"])
+def test_certified_geometry_skips_meta_replay_for_hot_observations(worker, monkeypatch, certify_with):
+    from djinn.server import remote_tensor_groups as groups
+
+    worker.runtime.region_executor = "fx"
+    with RemoteTensorSession(worker.address) as session:
+        value = session.tensor(torch.arange(8.))
+        rebound = session.tensor(torch.arange(8.) + 20)
+        plan = RemoteTensorPlan.capture(
+            session, lambda item: ((item + 1).view(2, 4), item.to(torch.int64)), value,
+        )
+        getattr(plan, certify_with)(session, value)
+        key = session._region_plan_keys[plan._local_plan_key]
+        executable = worker.runtime.region_plan_cache.get(key).executable
+        assert executable.observation_geometry == (((2, 4), "torch.float32"), ((8,), "torch.int64"))
+
+        def unexpected_planning(*args, **kwargs):
+            pytest.fail("cached observation reconstructed meta tensors, guards or a publication table")
+
+        monkeypatch.setattr(groups._MetadataInterpreter, "run", unexpected_planning)
+        monkeypatch.setattr(groups, "metadata_record", unexpected_planning)
+        monkeypatch.setattr(groups, "prepare_publication", unexpected_planning)
+        monkeypatch.setattr(groups, "_region_input_signature", unexpected_planning)
+        left, right = plan.observe(session, rebound)
+        assert torch.equal(left, torch.arange(21., 29.).view(2, 4))
+        assert torch.equal(right, torch.arange(20, 28))
+        rows = plan.observe_many(session, [(value,), (rebound,)])
+        for expected, (left, right) in zip((torch.arange(8.), torch.arange(20., 28.)), rows, strict=True):
+            assert torch.equal(left, (expected + 1).view(2, 4))
+            assert torch.equal(right, expected.to(torch.int64))
+
+
+def test_certified_geometry_rejects_changed_input_aliases_before_launch(worker, monkeypatch):
+    worker.runtime.region_executor = "fx"
+    with RemoteTensorSession(worker.address) as session:
+        value, unrelated = [session.tensor(torch.arange(8.)) for _ in range(2)]
+        plan = RemoteTensorPlan.capture(session, lambda left, right: left + right, value, value)
+        plan.observe(session, value, value)
+        call = session._call
+
+        def rebind(op, **fields):
+            if op == "observe_many":
+                fields["invocations"] = [[value.handle_id, unrelated.handle_id]]
+            return call(op, **fields)
+
+        before = worker.runtime.executions
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "_call", rebind)
+            with pytest.raises(RemoteTensorV2Error, match="region invocation guards changed"):
+                plan.observe_many(session, [(value, value)])
+        assert worker.runtime.executions == before
+        assert torch.equal(plan.observe_many(session, [(value, value)])[0], torch.arange(8.) * 2)
+
+
+def test_certified_observe_checks_wire_guard_types_before_output_admission(worker, monkeypatch):
+    with RemoteTensorSession(worker.address) as session:
+        value, plan, _ = _certify(worker, session)
+        call = session._call
+        launches = worker.runtime.executions
+
+        def change_wire_guard(op, **fields):
+            if op == "observe":
+                region = fields["region"]
+                guard, = region["guards"]
+                region["guards"] = [dict(guard, shape=[16.0])]
+            return call(op, **fields)
+
+        async def unexpected_admission(*args, **kwargs):
+            pytest.fail("uncertified wire guards reached host output admission")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(session, "_call", change_wire_guard)
+            patch.setattr(worker.runtime.output_admission, "reserve", unexpected_admission)
+            with pytest.raises(RemoteTensorV2Error, match="region executable guards changed"):
+                plan.observe(session, value)
+        assert worker.runtime.executions == launches
+        assert torch.equal(plan.observe(session, value), (torch.arange(16.) + 1) * 2)
+
+
+def test_cached_observe_with_input_keeps_original_binding_and_versions(worker):
+    worker.runtime.region_executor = "fx"
+    with RemoteTensorSession(worker.address) as session:
+        original = torch.arange(8.)
+        value = session.tensor(original)
+        plan = RemoteTensorPlan.capture(session, lambda left, right: left + right, value, value)
+        with pytest.raises(RemoteTensorV2Error, match="cached capable worker"):
+            plan.observe_with_input(session, 0, original + 1, value, value)
+        assert torch.equal(plan.observe(session, value, value), original * 2)
+        record = worker.runtime.sessions[session.session_id]
+        versions, handles = record.versions, record.handles
+        for replacement in (original + 4, original - 7):
+            assert torch.equal(plan.observe_with_input(session, 1, replacement, value, value), replacement * 2)
+            assert record.versions is versions and record.handles is handles
+        assert torch.equal(value.materialize(), original)
+        assert session.stats()["handles"] == 1
+
+
+def test_cached_observe_with_input_rejects_a_distinct_bound_alias(worker):
+    worker.runtime.region_executor = "fx"
+    with RemoteTensorSession(worker.address) as session:
+        original = torch.arange(8.)
+        value = session.tensor(original)
+        alias = value.view(2, 4)
+        plan = RemoteTensorPlan.capture(session, lambda a, b: a.view(2, 4) + b, value, alias)
+        plan.observe(session, value, alias)
+        launches = worker.runtime.executions
+        with pytest.raises(RemoteTensorV2Error, match="aliases another bound handle"):
+            plan.observe_with_input(session, 0, original + 1, value, alias)
+        assert worker.runtime.executions == launches
+        assert torch.equal(plan.observe(session, value, alias), original.view(2, 4) * 2)
+
+
+def test_cached_observe_with_input_charges_staging_backing(worker):
+    worker.runtime.region_executor = "fx"
+    with RemoteTensorSession(worker.address) as session:
+        value, plan, executable = _certify(worker, session)
+        runtime = worker.runtime
+        limit = runtime.worker_capacity_bytes
+        runtime.worker_capacity_bytes = runtime.resident_bytes() + executable.allocation_upper_bound_bytes
+        try:
+            plan.observe(session, value)
+            launches = runtime.executions
+            with pytest.raises(RemoteTensorV2Error, match="worker quota"):
+                plan.observe_with_input(session, 0, torch.ones(16), value)
+            assert runtime.executions == launches
+        finally:
+            runtime.worker_capacity_bytes = limit
+        assert torch.equal(plan.observe_with_input(session, 0, torch.ones(16), value),
+                           torch.full((16,), 4.))
+
+
+def test_cached_observe_with_input_leaves_unused_template_parked(worker):
+    worker.runtime.region_executor = "fx"
+    with RemoteTensorSession(worker.address) as session:
+        value, plan, _ = _certify(worker, session)
+        session.park()
+        stats = session.stats()
+        assert stats["parked_tensor_bytes"] == 64
+        assert torch.equal(plan.observe_with_input(session, 0, torch.ones(16), value),
+                           torch.full((16,), 4.))
+        assert session.stats()["parked_tensor_bytes"] == 64
+        assert torch.equal(value.materialize(), torch.arange(16.))
+
+
+def test_cached_observe_with_input_holds_staging_through_the_fence(worker, monkeypatch):
+    from djinn.server import remote_tensor_runtime
+    from djinn.server.remote_region_executor import RegionExecutable
+
+    worker.runtime.region_executor = "fx"
+    with RemoteTensorSession(worker.address) as session:
+        value, plan, _ = _certify(worker, session)
+        launch = RegionExecutable.__call__
+        joined = remote_tensor_runtime.run_completion_safe
+        staged = []
+
+        def watch(executable, inputs):
+            staged.append(weakref.ref(inputs[0]))
+            return launch(executable, inputs)
+
+        async def check_fence(operation, synchronize, **kwargs):
+            def fence():
+                assert staged[0]() is not None
+                synchronize()
+            return await joined(operation, fence, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RegionExecutable, "__call__", watch)
+            patch.setattr(remote_tensor_runtime, "run_completion_safe", check_fence)
+            assert torch.equal(plan.observe_with_input(session, 0, torch.ones(16), value),
+                               torch.full((16,), 4.))
+        assert len(staged) == 1 and staged[0]() is None
+
+
+def test_certified_geometry_rechecks_bound_handle_after_output_wait(worker, monkeypatch):
+    with RemoteTensorSession(worker.address) as session:
+        value, plan, _ = _certify(worker, session)
+        runtime = worker.runtime
+        record = runtime.sessions[session.session_id]
+        admitted = runtime.output_admission.reserve
+        storage_id, original = record.handles[value.handle_id]
+        launches = runtime.executions
+        reservations = []
+
+        async def change_binding(*args, **kwargs):
+            lease = await admitted(*args, **kwargs)
+            reservations.append(lease)
+            # Keep the version table and backing constant. The geometry of
+            # this binding still changes while output custody is being acquired.
+            with runtime.lock:
+                record.handles[value.handle_id] = (storage_id, original.view(4, 4))
+            return lease
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime.output_admission, "reserve", change_binding)
+            with pytest.raises(RemoteTensorV2Error, match="output base changed during admission"):
+                plan.observe_many(session, [(value,)])
+        assert runtime.executions == launches
+        rejected, = reservations
+        assert not rejected._finalizer.alive
+        with runtime.lock:
+            record.handles[value.handle_id] = (storage_id, original)
+        assert torch.equal(plan.observe_many(session, [(value,)])[0], (torch.arange(16.) + 1) * 2)
+
+
+def test_cached_plan_without_geometry_certificate_uses_meta_fallback(worker, monkeypatch):
+    from djinn.server.remote_tensor_groups import _MetadataInterpreter
+
+    with RemoteTensorSession(worker.address) as session:
+        value, plan, executable = _certify(worker, session)
+        key = session._region_plan_keys[plan._local_plan_key]
+        cache = worker.runtime.region_plan_cache
+        with cache.lock:
+            entry, charge = cache.entries[key]
+            cache.entries[key] = (replace(entry, executable=replace(executable, observation_geometry=None)),
+                                  charge)
+        original = _MetadataInterpreter.run
+        invocations = []
+
+        def traced(interpreter, *args, **kwargs):
+            invocations.append(interpreter.module)
+            return original(interpreter, *args, **kwargs)
+
+        monkeypatch.setattr(_MetadataInterpreter, "run", traced)
+        values = plan.observe_many(session, [(value,)] * 2)
+        assert invocations == [executable.module] * 2
+        assert all(torch.equal(actual, (torch.arange(16.) + 1) * 2) for actual in values)
+
+
+def test_certified_geometry_is_rechecked_before_snapshot(worker, monkeypatch):
+    from djinn.server import remote_tensor_runtime
+
+    with RemoteTensorSession(worker.address) as session:
+        value, plan, executable = _certify(worker, session)
+        forward = executable.module.forward
+
+        def different_geometry(*args):
+            out, = forward(*args)
+            return (out.view(4, 4),)
+
+        def unexpected_snapshot(*args):
+            pytest.fail("a response whose geometry changed reached the snapshot boundary")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(executable.module, "forward", different_geometry)
+            patch.setattr(remote_tensor_runtime, "_pack_cpu_snapshots", unexpected_snapshot)
+            with pytest.raises(RemoteTensorV2Error, match="output metadata changed after admission"):
+                plan.observe_many(session, [(value,)])
+        assert worker.runtime.output_admission._outstanding_bytes == 0
+        assert torch.equal(plan.observe_many(session, [(value,)])[0], (torch.arange(16.) + 1) * 2)
 
 
 def test_many_cancelled_launch_joins_before_releasing_custody(

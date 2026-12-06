@@ -111,7 +111,7 @@ def _cancelled_route(worker, monkeypatch, route, *, cuda=False):
         plan = RemoteTensorPlan.capture(session, lambda z: z + 1, x)
         plan.observe(session, x)
     worker.runtime.worker_capacity_bytes = 96
-    owned = owned_thread.run_owned_thread
+    owned = owned_thread.run_owned_thread_in
     completion = runtime.run_completion_safe
     handler = worker.transport.server._handle_remote_tensor
 
@@ -139,8 +139,8 @@ def _cancelled_route(worker, monkeypatch, route, *, cuda=False):
         refs.extend(weakref.ref(t) for t in tensors
                     if t.untyped_storage()._cdata not in original_tokens)
 
-    async def retain_outcome(function, *args, **kwargs):
-        outcome, cancellation = await owned(function, *args, **kwargs)
+    async def retain_outcome(executor, function, *args, **kwargs):
+        outcome, cancellation = await owned(executor, function, *args, **kwargs)
         if target(outcome.value):
             watch(outcome.value)
             held.append(outcome)
@@ -208,7 +208,7 @@ def _cancelled_route(worker, monkeypatch, route, *, cuda=False):
     gc.disable()
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(owned_thread, "run_owned_thread", retain_outcome)
+            patch.setattr(owned_thread, "run_owned_thread_in", retain_outcome)
             patch.setattr(worker.transport.server, "_handle_remote_tensor", track)
             if cuda:
                 patch.setattr(runtime, "run_completion_safe", pending_completion)

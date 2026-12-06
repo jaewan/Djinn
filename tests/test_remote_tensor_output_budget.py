@@ -30,7 +30,7 @@ async def test_weighted_output_admission_waits_fifo_for_releasable_capacity():
     ))
     await asyncio.sleep(0)
     assert not second_task.done() and not third_task.done()
-    first.release()
+    await asyncio.to_thread(first.release)
     second = await asyncio.wait_for(second_task, 1)
     assert not third_task.done()
     second.release()
@@ -82,9 +82,10 @@ async def test_output_reservation_transfers_terminal_park_bytes_without_accounti
     output.transfer_pending_to_quota(quota, 4)
     assert budget.snapshot()['reserved_bytes'] == 10
     assert budget.snapshot()['categories']['parked']['quota_reserved_bytes'] == 4
+    assert admission._outstanding_bytes == 6
     output.release()
-    await asyncio.sleep(0)
     assert budget.snapshot()['reserved_bytes'] == 4
+    assert admission._outstanding_bytes == 0
     quota.release(4)
     assert budget.snapshot()['reserved_bytes'] == 0
 

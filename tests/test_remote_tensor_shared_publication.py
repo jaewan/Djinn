@@ -168,3 +168,33 @@ def test_shared_only_census_counts_and_deduplicates_with_session_alias(worker):
         assert runtime.resident_bytes() == 32
     finally:
         runtime.sessions.pop("synthetic")
+
+
+def test_resident_census_reuses_exact_objects_without_merging_stale_backing(worker, monkeypatch):
+    runtime = worker.runtime
+    key = "shared:overlap"
+    shared = torch.ones(8)
+    alias = shared.view(4, 2)
+    stale = shared.clone()
+    parked = torch.empty(128, device="meta")
+    # A failed placement can leave two physical allocations under the same
+    # logical storage ID. Exact objects and views of one allocation still dedup.
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "shared", {key: (shared, set())})
+        patch.setattr(runtime, "sessions", {
+            "first": TensorSession(SimpleNamespace(), handles={"attached": (key, shared),
+                                                               "alias": (key, alias)}),
+            "second": TensorSession(SimpleNamespace(), handles={"attached": (key, shared),
+                                                                "stale": (key, stale),
+                                                                "parked": ("parked", parked)}),
+        })
+        storage_reads = []
+        untyped_storage = torch.Tensor.untyped_storage
+
+        def counted(value):
+            storage_reads.append(id(value))
+            return untyped_storage(value)
+
+        patch.setattr(torch.Tensor, "untyped_storage", counted)
+        assert runtime.resident_bytes() == 64
+        assert sorted(storage_reads) == sorted(map(id, (shared, alias, stale)))

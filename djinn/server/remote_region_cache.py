@@ -84,6 +84,10 @@ class RegionMetadataCache:
         charge = len(key.encode()) + ir_bytes + 512 * len(metadata)
         if executable is not None:
             charge += 65536 + 512 * executable.graph_nodes
+            charge += getattr(executable, "input_guard_charge_bytes", 0)
+            geometry = getattr(executable, "observation_geometry", None)
+            if geometry is not None:
+                charge += len(json.dumps(geometry).encode())
         if not self.enabled or len(key) > 65536 or charge > self.max_bytes:
             return False
         entry = RegionCacheEntry(tuple(metadata), ir_bytes, executable)

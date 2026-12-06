@@ -8,6 +8,7 @@ unknown completion cannot authorize releasing/reusing the affected storage.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
 import logging
@@ -36,6 +37,10 @@ _fault_lock = threading.Lock()
 _completion_fault = None
 _quarantine = []
 _overdue_fences = []
+# A worker process already serializes GPU ownership. Give opt-in CUDA launches
+# one stable submission thread independent of metadata and transport work in
+# the loop's default pool. The executor starts its thread on first use.
+_cuda_submission_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="djinn-cuda-submission")
 
 
 _WATCHDOG_DEFAULT_SECONDS = 300.0
@@ -643,7 +648,7 @@ async def join_inline_launch_error(error, synchronize, *, cuda_device=None):
 
 async def run_completion_safe(
     launch: Callable, synchronize: Callable, *, cuda_device=None,
-    cpu_default_is_immutable=False,
+    cpu_default_is_immutable=False, dedicated_cuda_executor=False,
 ):
     """Launch and join its terminal fence despite repeated caller cancellation.
 
@@ -654,6 +659,8 @@ are outside this selected profile. The CUDA compute stream belongs to launch.
 ``cpu_default_is_immutable`` is a route contract, not a general speed switch:
 the callable must not change the persistent PyTorch default device. Only the
 bounded native-tensor route opts in; other callers retain full device scoping.
+``dedicated_cuda_executor`` routes CUDA work through the worker's submission
+thread. The caller task continues to own the guard, context and terminal join.
 """
     from .gpu_serialization import gpu_guard_owned_by_current_task
     if not gpu_guard_owned_by_current_task():
@@ -698,8 +705,11 @@ bounded native-tensor route opts in; other callers retain full device scoping.
                 _quarantine.append((launch, synchronize, outcome, state))
         return outcome
 
-    from .owned_thread import run_owned_thread
-    outcome, cancellation = await run_owned_thread(worker)
+    from .owned_thread import run_owned_thread, run_owned_thread_in
+    if dedicated_cuda_executor and cuda_device is not None:
+        outcome, cancellation = await run_owned_thread_in(_cuda_submission_executor, worker)
+    else:
+        outcome, cancellation = await run_owned_thread(worker)
     if outcome.completion_error is not None:
         error = GpuCompletionUnknown(
             "terminal synchronization failed", launch_error=outcome.launch_error,

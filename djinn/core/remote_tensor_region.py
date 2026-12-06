@@ -4,6 +4,7 @@ import torch
 
 REGION_SCHEMA = "djinn.remote-region/1"
 OBSERVE_SCHEMA = "djinn.remote-region-observe/1"
+OBSERVE_INPUT_SCHEMA = "djinn.remote-region-observe-input/1"
 REGION_BUDGET_SCHEMA = "djinn.remote-region-budget/1"
 
 

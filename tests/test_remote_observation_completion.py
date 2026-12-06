@@ -27,9 +27,8 @@ def test_observation_has_one_join_with_private_outputs_retained(worker, monkeypa
                 result = operation()
                 # Outcome keeps the private candidate and owned CPU snapshot.
                 private, snapshot, descriptions = result
-                tensors = ([v for row in private for v in row] if many else
-                           [tensor for handle, (_, tensor) in private.handles.items()
-                            if handle != value.handle_id])
+                assert type(private) is list
+                tensors = [tensor for row in private for tensor in row]
                 outcomes.append(([weakref.ref(v) for v in tensors], snapshot))
                 return result
 
@@ -81,12 +80,13 @@ def test_failed_snapshot_joins_and_keeps_original_handles(worker, monkeypatch, m
         assert torch.equal(value.materialize(), torch.arange(16.))
 
 
-@pytest.mark.parametrize("many", [False, True])
+@pytest.mark.parametrize("route", ["single", "many", "transient"])
 @pytest.mark.parametrize("partial_pack", [False, True])
-def test_failed_final_fence_quarantines_private_observation(worker, monkeypatch, many, partial_pack):
+def test_failed_final_fence_quarantines_private_observation(worker, monkeypatch, route, partial_pack):
     import gc
     import djinn.server.remote_tensor_runtime as runtime
     import djinn.server.completion_safe_launch as completion
+    from djinn.server.remote_region_executor import RegionExecutable
     worker.runtime.region_executor = "fx"
     session = RemoteTensorSession(worker.address)
     try:
@@ -94,7 +94,12 @@ def test_failed_final_fence_quarantines_private_observation(worker, monkeypatch,
         plan = RemoteTensorPlan.capture(session, lambda x: x + 1, value)
         plan.observe(session, value)
         original = runtime.run_completion_safe
+        execute = RegionExecutable.__call__
         refs = []
+
+        def watch_staging(executable, inputs):
+            refs.append(weakref.ref(inputs[0]))
+            return execute(executable, inputs)
 
         def incomplete_pack(rows):
             snapshot = torch.empty_like(rows[0][0], device="cpu")
@@ -107,8 +112,8 @@ def test_failed_final_fence_quarantines_private_observation(worker, monkeypatch,
             def launch():
                 result = operation()
                 private = result[0]
-                tensors = ([v for row in private for v in row] if many else
-                           [t for h, (_, t) in private.handles.items() if h != value.handle_id])
+                assert type(private) is list
+                tensors = [tensor for row in private for tensor in row]
                 refs.extend(weakref.ref(t) for t in tensors)
                 refs.append(weakref.ref(result[1]))
                 return result
@@ -123,11 +128,15 @@ def test_failed_final_fence_quarantines_private_observation(worker, monkeypatch,
             patch.setattr(completion, "_completion_fault", None)
             patch.setattr(completion, "_quarantine", [])
             patch.setattr(runtime, "run_completion_safe", broken_fence)
+            if route == "transient":
+                patch.setattr(RegionExecutable, "__call__", watch_staging)
             if partial_pack:
                 patch.setattr(runtime, "_pack_cpu_snapshots", incomplete_pack)
             with pytest.raises(RemoteTensorV2Error, match="synchronization"):
-                if many:
+                if route == "many":
                     plan.observe_many(session, [(value,)] * 2)
+                elif route == "transient":
+                    plan.observe_with_input(session, 0, torch.ones(16), value)
                 else:
                     plan.observe(session, value)
             gc.collect()

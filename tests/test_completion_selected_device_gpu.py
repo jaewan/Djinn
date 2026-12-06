@@ -1,8 +1,11 @@
 """Hardware controls for off-thread selected-stream and CPU isolation."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 
 import pytest
 import torch
@@ -15,7 +18,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA hard
 
 
 @pytest.mark.asyncio
-async def test_nondefault_selected_stream_orders_producer_and_worker(monkeypatch):
+@pytest.mark.parametrize('dedicated', [False, True])
+async def test_nondefault_selected_stream_orders_producer_and_worker(monkeypatch, dedicated):
     monkeypatch.setattr(gpu_serialization, '_lock', None)
     monkeypatch.setattr(gpu_serialization, '_owner_task', None)
     monkeypatch.setenv('DJINN_SERIALIZE_GPU_EXECUTION', '1')
@@ -33,9 +37,47 @@ async def test_nondefault_selected_stream_orders_producer_and_worker(monkeypatch
 
         async with gpu_serialization.gpu_execution_guard():
             result = await completion.run_completion_safe(
-                launch, lambda: torch.cuda.synchronize(device), cuda_device=device)
+                launch, lambda: torch.cuda.synchronize(device), cuda_device=device,
+                dedicated_cuda_executor=dedicated)
     assert observed == [stream]
     assert torch.equal(result.cpu(), torch.full((1024,), 42.0))
+
+
+@pytest.mark.asyncio
+async def test_dedicated_cuda_submission_progresses_with_default_executor_occupied(monkeypatch):
+    monkeypatch.setattr(gpu_serialization, '_lock', None)
+    monkeypatch.setattr(gpu_serialization, '_owner_task', None)
+    monkeypatch.setenv('DJINN_SERIALIZE_GPU_EXECUTION', '1')
+    loop = asyncio.get_running_loop()
+    occupied = asyncio.Event()
+    release = threading.Event()
+    device = torch.device('cuda:0')
+    thread_ids = []
+
+    def block_default():
+        loop.call_soon_threadsafe(occupied.set)
+        release.wait(10)
+
+    def launch():
+        thread_ids.append(threading.get_ident())
+        return torch.ones(4, device=device)
+
+    with ThreadPoolExecutor(max_workers=1) as default:
+        loop.set_default_executor(default)
+        blocker = loop.run_in_executor(None, block_default)
+        try:
+            await asyncio.wait_for(occupied.wait(), timeout=5)
+            for _ in range(2):
+                async with gpu_serialization.gpu_execution_guard():
+                    result = await completion.run_completion_safe(
+                        launch, lambda: torch.cuda.synchronize(device), cuda_device=device,
+                        dedicated_cuda_executor=True)
+                assert not blocker.done()
+                assert torch.equal(result.cpu(), torch.ones(4))
+        finally:
+            release.set()
+            await blocker
+    assert len(set(thread_ids)) == 1
 
 
 def test_cpu_completion_on_gpu_visible_host_does_not_initialize_cuda():

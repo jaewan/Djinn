@@ -1,6 +1,6 @@
 """Ordered groups reuse eager validation/staging and publish only after one join."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from contextlib import nullcontext
 import json
 import math
@@ -11,10 +11,10 @@ from torch.utils import _pytree as pytree
 from djinn.core.remote_tensor_contract import (
     MAX_GROUP_OPS, MAX_REGION_OPS, MAX_REGION_SYMBOLS,
     MAX_REGION_INVOCATIONS, OUTCOME_SCHEMA, PHASE_RETAIN_SCHEMA, SUPPORTED_DTYPES,
-    decode_tree, resolve_remote_operator, response_max_bytes, validate_phase_options,
+    decode_tree, resolve_remote_operator, response_max_bytes, validate_phase_options, validate_remote_upload,
     normalize_remote_group_nodes, REMOTE_CALL_POLICY,
 )
-from djinn.core.remote_tensor_region import REGION_SCHEMA, OBSERVE_SCHEMA, input_signature
+from djinn.core.remote_tensor_region import REGION_SCHEMA, OBSERVE_SCHEMA, OBSERVE_INPUT_SCHEMA, input_signature
 from .remote_tensor_transaction import (
     TensorPublication, PreparedTensorGroup, PreparedTensorOperation,
     prepare_publication, install_publication, TransactionWorkspace,
@@ -22,6 +22,43 @@ from .remote_tensor_transaction import (
 from .gpu_reservation import device_allocation_preflight, get_gpu_reservation_controller
 from .remote_region_cache import region_key
 from .remote_region_executor import build_region_executable, validate_region_read_only
+
+
+@dataclass(frozen=True)
+class TransientObservationInput:
+    handle: str
+    data: bytes
+    shape: tuple
+    dtype: torch.dtype
+
+    def check_bindings(self, descriptors):
+        info = descriptors.get(self.handle)
+        stride = []
+        running = 1
+        for size in reversed(self.shape):
+            stride.append(running)
+            running *= size
+        if (info is None or info["shape"] != self.shape or info["dtype"] != str(self.dtype)
+                or info["stride"] != tuple(reversed(stride)) or info["storage_offset"] != 0
+                or info["storage_bytes"] != len(self.data)):
+            raise ValueError("observation input requires matching contiguous full backing")
+        if any(h != self.handle and other["storage_id"] == info["storage_id"]
+               for h, other in descriptors.items()):
+            raise ValueError("observation input aliases another bound handle")
+
+
+def parse_observation_input(runtime, request):
+    if "input_override" not in request and "input_data" not in request:
+        return None
+    value = request.get("input_override")
+    if (request.get("op") != "observe" or request.get("region_plan_key") is None
+            or runtime.region_executor != "fx" or type(value) is not dict
+            or set(value) != {"schema", "handle", "shape", "dtype"}
+            or value["schema"] != OBSERVE_INPUT_SCHEMA or type(value["handle"]) is not str):
+        raise ValueError("observation input requires a cached functional observation")
+    data, shape, dtype, _ = validate_remote_upload(
+        dict(data=request.get("input_data"), shape=value["shape"], dtype=value["dtype"]), runtime.max_bytes)
+    return TransientObservationInput(value["handle"], data, tuple(shape), dtype)
 
 
 def output_geometry(value):
@@ -104,6 +141,8 @@ def validate_output_metadata(runtime, request, plan):
                 offset += nbytes
             rows.append(descriptions)
         response.update(region_schema=REGION_SCHEMA, observe_schema=OBSERVE_SCHEMA)
+        if "input_override" in request:
+            response["observe_input_schema"] = OBSERVE_INPUT_SCHEMA
         if op == "observe_many":
             response["invocation_observations"] = rows
         else:
@@ -159,14 +198,79 @@ class _MetadataInterpreter(torch.fx.Interpreter):
         return result
 
 
-def plan_output(runtime, record, request):
+def region_input_descriptors(record, handles):
+    """Copy only the geometry needed for binding, with no live tensor owners."""
+    descriptors = {}
+    for handle in handles:
+        storage, value = record.handles[handle]
+        descriptors[handle] = dict(
+            handle=handle, storage_id=storage, shape=tuple(value.shape),
+            stride=tuple(value.stride()), storage_offset=value.storage_offset(),
+            storage_bytes=value.untyped_storage().nbytes(), dtype=str(value.dtype),
+        )
+    return descriptors
+
+
+def _region_input_signature(record, handles, descriptors=None):
+    if descriptors is None:
+        descriptors = region_input_descriptors(record, dict.fromkeys(handles))
+    return input_signature(descriptors[handle] for handle in handles)
+
+
+def _observation_executable(runtime, request):
+    key = request.get("region_plan_key")
+    if type(key) is not str or len(key) != 71 or not key.startswith("sha256:"):
+        raise ValueError("invalid region executable reference")
+    # Admission observes immutable code without recording another cache hit or
+    # changing LRU order. The live binding later uses the normal cache lookup.
+    cache = runtime.region_plan_cache
+    with cache.lock:
+        entry = cache.entries.get(key) if cache.enabled else None
+        cached = entry[0] if entry is not None else None
+    if (cached is None or cached.executable is None
+            or getattr(cached, "call_policy", None) != REMOTE_CALL_POLICY
+            or getattr(cached.executable, "call_policy", None) != REMOTE_CALL_POLICY):
+        raise ValueError("region executable cache miss")
+    return cached.executable
+
+
+def _observation_bindings(record, request, executable):
+    if request["op"] == "observe_many":
+        bindings = request.get("invocations")
+    else:
+        region = request.get("region")
+        bindings = [region.get("inputs")] if type(region) is dict else None
+    if type(bindings) is not list or not 1 <= len(bindings) <= MAX_REGION_INVOCATIONS:
+        raise ValueError("invalid bounded region invocation request")
+    for handles in bindings:
+        if (type(handles) is not list or len(handles) != executable.input_count
+                or any(type(h) is not str or h not in record.handles for h in handles)):
+            raise ValueError("invalid region invocation inputs")
+    return bindings
+
+
+def certified_observation_inputs(runtime, record, request):
+    """Take a metadata-only binding snapshot under the caller's runtime lock."""
+    if request["op"] not in ("observe", "observe_many") or request.get("region_plan_key") is None:
+        return None
+    executable = _observation_executable(runtime, request)
+    if executable.observation_geometry is None:
+        return None
+    bindings = _observation_bindings(record, request, executable)
+    descriptors = region_input_descriptors(record, dict.fromkeys(h for row in bindings for h in row))
+    return executable, tuple(tuple(row) for row in bindings), descriptors
+
+
+def plan_output(runtime, record, request, *, certified_inputs=None):
     """Certify output bytes/counts on meta tensors before any placement/launch.
 
-    ``record`` is a private geometry-only snapshot. Dynamic ownership and
-    versions are checked again by the caller after its capacity wait.
+    Cold or uncertified routes use a private meta record. Certified routes
+    need only their immutable code and the invocation's geometry descriptors.
+    The caller rechecks live authority and versions after capacity admission.
     """
     op = request["op"]
     rows = None
+    geometry = None
     terminal_bytes = 0
     terminal, retire = phase_options(request) if op == "phase" else (None, False)
     if op == "materialize":
@@ -175,30 +279,29 @@ def plan_output(runtime, record, request):
             raise ValueError("stale or foreign tensor handle")
         rows = [[record.handles[handle][1]]]
     elif op in ("observe", "observe_many") and request.get("region_plan_key") is not None:
-        key = request["region_plan_key"]
-        # Planning observes immutable code without recording another execution
-        # cache hit or changing its LRU policy. Actual binding uses get() later.
-        cache = runtime.region_plan_cache
-        with cache.lock:
-            entry = cache.entries.get(key) if cache.enabled else None
-            cached = entry[0] if entry is not None else None
-        if (cached is None or cached.executable is None
-                or getattr(cached, "call_policy", None) != REMOTE_CALL_POLICY
-                or getattr(cached.executable, "call_policy", None) != REMOTE_CALL_POLICY):
-            raise ValueError("region executable cache miss")
-        executable = cached.executable
-        bindings = (request.get("invocations") if op == "observe_many"
-                    else [request.get("region", {}).get("inputs")])
-        if (type(bindings) is not list or not bindings
-                or len(bindings) > MAX_REGION_INVOCATIONS):
-            raise ValueError("invalid bounded region invocation request")
-        rows = []
-        for handles in bindings:
-            if (type(handles) is not list or len(handles) != executable.input_count
-                    or any(type(h) is not str or h not in record.handles for h in handles)):
-                raise ValueError("invalid region invocation inputs")
-            rows.append(_MetadataInterpreter(executable.module).run(
-                *[record.handles[h][1] for h in handles]))
+        if certified_inputs is None:
+            executable = _observation_executable(runtime, request)
+            bindings = _observation_bindings(record, request, executable)
+        else:
+            executable, bindings, input_descriptors = certified_inputs
+        certified = executable.observation_geometry
+        if certified is None:
+            rows = [_MetadataInterpreter(executable.module).run(
+                *[record.handles[h][1] for h in handles]) for handles in bindings]
+        else:
+            if certified_inputs is None:
+                input_descriptors = region_input_descriptors(
+                    record, dict.fromkeys(h for row in bindings for h in row))
+            for handles in bindings:
+                if not executable.matches_input_guards(handles, input_descriptors):
+                    raise ValueError("region invocation guards changed" if op == "observe_many"
+                                     else "region executable guards changed")
+            if (op == "observe" and certified_inputs is not None
+                    and json.dumps(request["region"].get("guards"), sort_keys=True, separators=(",", ":"))
+                    != executable.guards_json):
+                raise ValueError("region executable guards changed")
+            geometry = (certified,) * len(bindings)
+            payload_bytes = executable.observation_bytes * len(bindings)
     else:
         nodes = validate_group_request(runtime, record, request)
         originals = set(record.handles)
@@ -262,8 +365,9 @@ def plan_output(runtime, record, request):
                     or any(type(h) is not str or h not in record.handles for h in exports)):
                 raise ValueError("invalid region exports")
             rows = [[record.handles[h][1] for h in exports]]
-    geometry = tuple(tuple(output_geometry(value) for value in row) for row in rows)
-    payload_bytes = sum(value.numel() * value.element_size() for row in rows for value in row)
+    if geometry is None:
+        geometry = tuple(tuple(output_geometry(value) for value in row) for row in rows)
+        payload_bytes = sum(value.numel() * value.element_size() for row in rows for value in row)
     if not 0 < payload_bytes <= runtime.max_bytes:
         raise ValueError("invalid remote tensor output bound")
     hint = request.get("materialize_bytes")
@@ -273,8 +377,7 @@ def plan_output(runtime, record, request):
                              else "remote tensor output size mismatch")
     # Charge descriptor strings, shapes, versions and terminal placement per
     # certified output, including many tiny outputs with large shape metadata.
-    descriptors = sum(512 + 64 * len(value.shape)
-                      for row in rows for value in row)
+    descriptors = sum(512 + 64 * len(shape) for row in geometry for shape, _ in row)
     names = request.get("region", {}).get("exports", ())
     descriptor_names = sum(6 * len(name) for name in names if type(name) is str)
     phase_metadata = 0
@@ -353,7 +456,7 @@ def plan_output(runtime, record, request):
     return plan
 
 
-def prepare_observe_many(runtime, record, request):
+def prepare_observe_many(runtime, record, request, *, checked_executable=None):
     """Bind one certified functional executable to several current input sets.
 
     The operation remains one request, custody hold, GPU exclusion interval and
@@ -374,55 +477,72 @@ def prepare_observe_many(runtime, record, request):
     if cached is None or cached.executable is None:
         raise ValueError("region executable cache miss")
     executable = cached.executable
-    expected_guards = executable.guards_json
-    bindings = []
-    for handles in invocations:
-        if (type(handles) is not list or len(handles) != executable.input_count
-                or any(type(handle) is not str or handle not in record.handles
-                       for handle in handles)):
-            raise ValueError("invalid region invocation inputs")
-        if any(value.device.type != runtime.device.type
-               or (runtime.device.index is not None and value.device.index != runtime.device.index)
-               for value in (record.handles[handle][1] for handle in handles)):
-            raise ValueError("region execution input is on the wrong device")
-        guards = input_signature([
-            runtime.descriptor(handle, record.handles[handle], record.versions)
-            for handle in handles
-        ])
-        if json.dumps(guards, sort_keys=True, separators=(",", ":")) != expected_guards:
-            raise ValueError("region invocation guards changed")
-        bindings.append(tuple(handles))
+    if getattr(cached, "call_policy", None) != REMOTE_CALL_POLICY:
+        raise ValueError("region executable cache miss")
+    invocations = _observation_bindings(record, request, executable)
+    handles_to_check = dict.fromkeys(h for row in invocations for h in row)
+    if any(value.device.type != runtime.device.type
+           or (runtime.device.index is not None and value.device.index != runtime.device.index)
+           for value in (record.handles[h][1] for h in handles_to_check)):
+        raise ValueError("region execution input is on the wrong device")
+    # The caller may reuse checks against identical live descriptors while
+    # holding the guard. A cache replacement or a restore needs fresh checks.
+    if executable is not checked_executable:
+        input_descriptors = region_input_descriptors(record, handles_to_check)
+        for handles in invocations:
+            if not executable.matches_input_guards(handles, input_descriptors):
+                raise ValueError("region invocation guards changed")
+    bindings = tuple(tuple(handles) for handles in invocations)
     total_output_bytes = executable.observation_bytes * len(bindings)
     hint = request.get("materialize_bytes")
     if (type(hint) is not int or hint != total_output_bytes
             or not 0 < total_output_bytes <= runtime.max_bytes):
         raise ValueError("invalid region invocation output bound")
+    return _prepare_fx_observation(runtime, record, executable, key, bindings)
+
+
+def _prepare_fx_observation(runtime, record, executable, key, bindings, *, output_handles=0,
+                            observe_input=None):
     # Views retain their whole backing, which can far exceed the logical bytes
     # sent to the client. Certification deduplicates exported aliases and excludes
     # input backing already owned by the session. The current invocation's peak
     # includes its own exports, so only earlier results add to this peak.
+    allocation_bytes = executable.allocation_upper_bound_bytes
+    if observe_input is not None:
+        allocation_bytes += len(observe_input.data)
     runtime._budget(
         record,
-        executable.allocation_upper_bound_bytes
-        + (len(bindings) - 1) * executable.retained_output_backing_bytes,
-        0,
+        allocation_bytes + (len(bindings) - 1) * executable.retained_output_backing_bytes,
+        output_handles,
         region_temporary=True,
     )
 
+    # The operation's closure roots the staging backing until the same
+    # terminal fence (or quarantine) that protects all result rows.
+    staged_input = None
+
     def operation():
+        nonlocal staged_input
         rows = []
         for handles in bindings:
             with device_allocation_preflight(
-                    runtime.device, executable.allocation_upper_bound_bytes,
+                    runtime.device, allocation_bytes,
                     phase="remote_tensor_region_many"):
-                rows.append(executable([
-                    record.handles[handle][1] for handle in handles
-                ]))
+                if observe_input is None:
+                    inputs = [record.handles[handle][1] for handle in handles]
+                else:
+                    staged_input = torch.frombuffer(bytearray(observe_input.data), dtype=observe_input.dtype)
+                    staged_input = staged_input.reshape(observe_input.shape)
+                    if runtime.device.type != "cpu":
+                        staged_input = staged_input.to(runtime.device)
+                    inputs = [staged_input if handle == observe_input.handle else record.handles[handle][1]
+                              for handle in handles]
+                rows.append(executable(inputs))
             runtime.executions += executable.operation_count
         return rows
 
     return PreparedTensorGroup(
-        operation, record.versions, region_plan_key=key,
+        operation, record.versions, region_plan_key=key, observation_rows=True,
     )
 
 
@@ -464,7 +584,8 @@ def validate_group_request(runtime, record, request, inspect_inputs=None):
     return nodes
 
 
-def prepare_group(runtime, record, request):
+def prepare_group(runtime, record, request, *, observation_geometry=None,
+                  checked_executable=None, observe_input=None):
     requested_key = request.get("region_plan_key")
     if requested_key is not None:
         if (type(requested_key) is not str or len(requested_key) != 71
@@ -499,18 +620,19 @@ def prepare_group(runtime, record, request):
             raise ValueError("invalid region inputs")
         if any(value.device.type != runtime.device.type
                or (runtime.device.index is not None and value.device.index != runtime.device.index)
-               for value in (record.handles[handle][1] for handle in inputs)):
+               for value in (record.handles[handle][1] for handle in inputs
+                             if observe_input is None or handle != observe_input.handle)):
             raise ValueError("region execution input is on the wrong device")
-        signature = input_signature([
-            runtime.descriptor(h, record.handles[h], record.versions) for h in inputs])
-        if region["guards"] != signature:
-            raise ValueError("region input metadata or alias topology mismatch")
+        if checked_executable is None or cached is None or cached.executable is not checked_executable:
+            signature = _region_input_signature(record, inputs)
+            if region["guards"] != signature:
+                raise ValueError("region input metadata or alias topology mismatch")
         raw_exports = region["exports"]
         if requested_key is not None:
             executable = cached.executable
             if executable.input_count != len(inputs):
                 raise ValueError("region executable input count mismatch")
-            if executable.guards_json != json.dumps(
+            if executable is not checked_executable and executable.guards_json != json.dumps(
                     region["guards"], sort_keys=True, separators=(",", ":")):
                 raise ValueError("region executable guards changed")
             if (type(raw_exports) is not list
@@ -529,6 +651,16 @@ def prepare_group(runtime, record, request):
                       or not actual.startswith("group:") or len(actual) > 80
                       or actual in record.handles):
                     raise ValueError("invalid cached result export")
+            if request["op"] == "observe":
+                if observe_input is not None:
+                    if executable.observation_geometry is None:
+                        raise ValueError("observation input requires a certified executable")
+                    if executable is not checked_executable:
+                        observe_input.check_bindings(region_input_descriptors(record, dict.fromkeys(inputs)))
+                return _prepare_fx_observation(
+                    runtime, record, executable, requested_key, (tuple(inputs),),
+                    output_handles=executable.handle_upper_bound, observe_input=observe_input,
+                )
         else:
             available = set(inputs)
             for index, node in enumerate(nodes):
@@ -690,10 +822,15 @@ def prepare_group(runtime, record, request):
             executable = None
             if runtime.region_executor == "fx":
                 try:
+                    outputs = tuple(shadow.handles[handle][1] for handle in region["exports"])
+                    geometry = tuple(output_geometry(value) for value in outputs)
+                    # The cold observe already has a metadata-only admission
+                    # plan. Keep a certificate only when execution agrees.
+                    if observation_geometry is not None and geometry != observation_geometry:
+                        geometry = None
                     output_backing = {
-                        shadow.handles[handle][1].untyped_storage()._cdata:
-                        shadow.handles[handle][1].untyped_storage().nbytes()
-                        for handle in region["exports"]
+                        value.untyped_storage()._cdata: value.untyped_storage().nbytes()
+                        for value in outputs
                     }
                     executable = build_region_executable(
                         nodes, region, metadata,
@@ -702,11 +839,9 @@ def prepare_group(runtime, record, request):
                             size for physical, size in output_backing.items()
                             if physical not in shadow.group_original
                         ),
-                        observation_bytes=sum(
-                            shadow.handles[handle][1].numel()
-                            * shadow.handles[handle][1].element_size()
-                            for handle in region["exports"]
-                        ),
+                        observation_bytes=sum(value.numel() * value.element_size()
+                                              for value in outputs),
+                        observation_geometry=geometry if geometry else None,
                     )
                 except (ValueError, RuntimeError, TypeError):
                     # Unsupported blocks retain the exact interpreted path.
