@@ -43,6 +43,7 @@ that bound what this can express.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import uuid
 from contextlib import contextmanager
@@ -121,6 +122,44 @@ def _config_dict(module: Any) -> Dict[str, Any]:
     return {}
 
 
+_HF_TO_DICT: Any = None
+
+
+def _layer_count_source(module: Any) -> Dict[str, Any]:
+    """A mapping whose ``_LAYER_COUNT_KEYS`` values equal ``_config_dict(module)``'s.
+
+    ``PretrainedConfig.to_dict()`` deep-copies the whole config (tens of
+    microseconds per forward for GPT-2) only for the caller to read one integer.
+    For an unmodified ``PretrainedConfig.to_dict`` the layer-count keys come
+    straight from the instance ``__dict__``: the deep copy of an int is the
+    same int, and none of these keys is removed, renamed or converted by
+    ``to_dict``. So read them there. Any other config shape -- a dict, a
+    subclass overriding ``to_dict``, an instance-level ``to_dict`` -- takes the
+    general path unchanged. The live config is read on every call, so later
+    mutation is still seen.
+    """
+    global _HF_TO_DICT
+    config = getattr(module, "config", None)
+    if config is not None and not isinstance(config, dict):
+        hf_to_dict = _HF_TO_DICT
+        if hf_to_dict is None:
+            # Only a config whose class came from transformers can take the
+            # fast path, so never import transformers just to find out.
+            configuration_utils = sys.modules.get("transformers.configuration_utils")
+            base = getattr(configuration_utils, "PretrainedConfig", None)
+            hf_to_dict = getattr(base, "to_dict", None)
+            if hf_to_dict is not None:
+                _HF_TO_DICT = hf_to_dict
+        cls = type(config)
+        if hf_to_dict is not None and getattr(cls, "to_dict", None) is hf_to_dict:
+            attributes = getattr(config, "__dict__", None)
+            attribute_map = getattr(cls, "attribute_map", None)
+            if (isinstance(attributes, dict) and "to_dict" not in attributes
+                    and isinstance(attribute_map, dict) and "to_dict" not in attribute_map):
+                return attributes
+    return _config_dict(module)
+
+
 def _validate_against_ghost(ghost: Any, module: str) -> None:
     """Check a path against everything a ghost actually knows.
 
@@ -130,7 +169,7 @@ def _validate_against_ghost(ghost: Any, module: str) -> None:
     down is the layer count, which catches the common mistake -- an out-of-range
     layer index -- at the call site instead of one round trip later.
     """
-    config = _config_dict(ghost)
+    config = _layer_count_source(ghost)
     layer_count = None
     for key in _LAYER_COUNT_KEYS:
         value = config.get(key)

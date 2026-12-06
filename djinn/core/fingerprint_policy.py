@@ -97,7 +97,14 @@ class FingerprintPolicy:
         if isinstance(ghost, dict) and ghost.get('ghost') is True:
             # Explicit ghosts are metadata-only. Do not even ask for a state
             # dictionary; client boundaries deliberately forbid that operation.
-            return (arch_hash, repr(ghost), ())
+            #
+            # The fence covers exactly the ghost inputs compute_fingerprint
+            # reads for this branch: arch_hash (passed in) and the pinned
+            # revision. Hashing repr() of the whole metadata dict -- which
+            # carries the model config twice -- cost ~25 us per forward and
+            # could only force recomputation of an identical result, because
+            # no other metadata field reaches the fingerprint or its metadata.
+            return (arch_hash, 'ghost', repr(ghost.get('revision')), ())
         entries = []
         for name, value in sorted(model.state_dict(keep_vars=True).items()):
             if not torch.is_tensor(value):

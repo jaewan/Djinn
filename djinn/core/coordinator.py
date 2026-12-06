@@ -3034,7 +3034,7 @@ class DjinnCoordinator:
         Returns:
             Output tensor
         """
-        logger.info(f"Executing model {fingerprint[:8]} on remote server...")
+        logger.info("Executing model %s on remote server...", fingerprint[:8])
         
         from djinn.wire.transport.protocol import MessageType
         from ..core.secure_serializer import SecureSerializer
@@ -3114,7 +3114,7 @@ class DjinnCoordinator:
                 serialized = _serialize_request()
 
             # Send with EXECUTE_MODEL message type
-            logger.debug(f"Sending EXECUTE_MODEL request to {server_address}")
+            logger.debug("Sending EXECUTE_MODEL request to %s", server_address)
             response_msg_type, response_data = await self._send_tcp_request(
                 server_address,
                 MessageType.EXECUTE_MODEL,

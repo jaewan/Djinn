@@ -24,6 +24,12 @@ from typing import Dict, Any, Tuple, Optional, List
 from dataclasses import dataclass
 import logging
 
+# Bound once at import (dtype_registry depends only on numpy/torch). A relative
+# import inside _serialize_tensor re-ran the import machinery for every tensor.
+# Calls still go through the module attribute, so patching
+# djinn.core.dtype_registry.tensor_to_bytes keeps working.
+from . import dtype_registry as _dtype_registry
+
 logger = logging.getLogger(__name__)
 
 # Protocol constants
@@ -582,9 +588,10 @@ class ModelExecutionSerializer:
     @staticmethod
     def _assemble_message(message: SerializedMessage) -> bytes:
         """Assemble message components into final binary blob."""
-        result = bytearray()
-        result.extend(message.header)
-        result.extend(message.metadata)
+        # One join builds the final bytes directly; growing a bytearray and
+        # then copying it with bytes() produced the same bytes with an extra
+        # full-message copy.
+        parts = [message.header, message.metadata]
 
         # Add tensor data with framing: [key_len][key][data_len][data].
         # Prefer the keys carried on the message; fall back to parsing them out of
@@ -596,26 +603,24 @@ class ModelExecutionSerializer:
         for key, tensor_bytes in zip(tensor_keys, message.tensor_data):
             # Frame: [key_len][key][data_len][data]
             key_bytes = key.encode('utf-8')
-            result.extend(struct.pack('>I', len(key_bytes)))  # key_len (4 bytes)
-            result.extend(key_bytes)                          # key
-            result.extend(struct.pack('>Q', len(tensor_bytes)))  # data_len (8 bytes)
-            result.extend(tensor_bytes)                       # data
+            parts.append(struct.pack('>I', len(key_bytes)))  # key_len (4 bytes)
+            parts.append(key_bytes)                          # key
+            parts.append(struct.pack('>Q', len(tensor_bytes)))  # data_len (8 bytes)
+            parts.append(tensor_bytes)                       # data
 
-        return bytes(result)
+        return b''.join(parts)
 
     @staticmethod
     def _serialize_tensor(tensor: torch.Tensor) -> bytes:
         """Serialize tensor to numpy bytes (bf16-safe; single source of truth
         in djinn.core.dtype_registry)."""
-        from .dtype_registry import tensor_to_bytes
-        return tensor_to_bytes(tensor)
+        return _dtype_registry.tensor_to_bytes(tensor)
 
     @staticmethod
     def _deserialize_tensor(data: bytes, shape: tuple, dtype_str: str) -> torch.Tensor:
         """Deserialize tensor from numpy bytes with known shape and dtype
         (bf16-safe, fails closed on unknown dtypes; via dtype_registry)."""
-        from .dtype_registry import tensor_from_bytes
-        return tensor_from_bytes(data, shape, dtype_str)
+        return _dtype_registry.tensor_from_bytes(data, shape, dtype_str)
 
     @staticmethod
     def serialize_execute_batch(batch_requests: List[Dict]) -> bytes:

@@ -11,10 +11,12 @@ Instead of downloading model weights to the client, we:
 from dataclasses import dataclass
 from functools import wraps
 import importlib
+import importlib.util
 import inspect
 import json
 import logging
 import os
+import sys
 import threading
 from collections.abc import Mapping
 from typing import Any, Optional
@@ -96,6 +98,30 @@ def _restore_structured_output(result: Any, metrics: Any) -> Any:
     return restored
 
 
+_ABSOLUTE_NAMES: dict = {}
+
+
+def _lazy_module(name: str):
+    """Return the module ``name`` (relative to this package), importing on demand.
+
+    These imports stay deferred to first use, as before, but a function-level
+    relative ``from ... import`` re-resolved the package name through the
+    import machinery on every forward (~4.5 us for the five below). The
+    resolved absolute name is remembered; the module itself is still looked up
+    in ``sys.modules`` on every call, exactly as an import statement would, and
+    attributes are read from it at call time, so patching a function on its
+    module keeps working.
+    """
+    absolute = _ABSOLUTE_NAMES.get(name)
+    if absolute is None:
+        absolute = importlib.util.resolve_name(name, __package__)
+        _ABSOLUTE_NAMES[name] = absolute
+    module = sys.modules.get(absolute)
+    if module is None:
+        module = importlib.import_module(absolute)
+    return module
+
+
 class DjinnModelWrapper(nn.Module):
     """
     Wraps a metadata-only ghost model.
@@ -158,32 +184,21 @@ class DjinnModelWrapper(nn.Module):
         # Any djinn.capture_activation / djinn.patch_activation context enclosing
         # this call. These are directives about the forward pass, not inputs to
         # it, so they travel in the request metadata rather than in inputs_dict.
-        from .activation_patch import (
-            DIRECTIVES_HINT_KEY,
-            pending_directives,
-            pending_values,
-            settle_captures,
-            settle_returned_values,
-            verify_patch_reads,
-        )
-        from .response_contract import (
-            CONTRACT_HINT_KEY,
-            requested_reduction,
-            verify_response,
-        )
+        activation_patch = _lazy_module(".activation_patch")
+        response_contract = _lazy_module(".response_contract")
 
-        directives = pending_directives()
+        directives = activation_patch.pending_directives()
         # Any enclosing djinn.last_token_logits(). Captured before the call so the
         # response is checked against what this forward actually asked for.
-        reduction = requested_reduction()
+        reduction = response_contract.requested_reduction()
 
         hints = {}
         if directives:
-            hints[DIRECTIVES_HINT_KEY] = directives
+            hints[activation_patch.DIRECTIVES_HINT_KEY] = directives
             # Inline patch sources ride as extra request tensors (D6b).
-            inputs_dict.update(pending_values())
+            inputs_dict.update(activation_patch.pending_values())
         if reduction:
-            hints[CONTRACT_HINT_KEY] = reduction
+            hints[response_contract.CONTRACT_HINT_KEY] = reduction
 
         # Natural-path per-session KV: when this forward runs inside a stateful
         # djinn.session (session_id set) and the caller did not pin an execution
@@ -193,9 +208,7 @@ class DjinnModelWrapper(nn.Module):
         # a multi-token input_ids is prefill; a single new token is decode.
         # Gated on session_id so stateless forwards are unaffected.
         try:
-            from ...core.semantic_hints import get_current_hints
-
-            _ctx = get_current_hints()
+            _ctx = _lazy_module("...core.semantic_hints").get_current_hints()
             # V1 accepts hooks on ordinary forwards or explicit probes. An
             # inferred KV commit cannot publish the result of an intervention.
             if (_ctx is not None and _ctx.session_id and _ctx.phase is None
@@ -216,9 +229,7 @@ class DjinnModelWrapper(nn.Module):
         async def execute_remote():
             # Construct the manager on the bridge loop as well.  This keeps its
             # asyncio primitives and all subsequent operations on one owner.
-            from ...core.enhanced_model_manager import get_model_manager
-
-            manager = get_model_manager()
+            manager = _lazy_module("...core.enhanced_model_manager").get_model_manager()
             return await manager.execute_model(
                 self.model,
                 inputs_dict,
@@ -227,23 +238,22 @@ class DjinnModelWrapper(nn.Module):
                 return_metrics=True,
             )
 
-        from ...backend.runtime.blocking_async_bridge import (
-            run_coroutine_blocking,
-        )
+        run_coroutine_blocking = _lazy_module(
+            "...backend.runtime.blocking_async_bridge").run_coroutine_blocking
 
         result, metrics = run_coroutine_blocking(execute_remote())
         # Verify the response contract before anything reads the payload: a
         # silently unreduced (or unrequested-reduced) result changes what
         # outputs.logits means, and every check downstream would inherit that.
-        verify_response(metrics, reduction)
+        response_contract.verify_response(metrics, reduction)
         if directives:
-            verify_patch_reads(directives, metrics)
+            activation_patch.verify_patch_reads(directives, metrics)
             # Turn the worker's capture reports into handles before returning, so
             # capture.handle is usable as soon as the forward call returns.
-            settle_captures(metrics)
+            activation_patch.settle_captures(metrics)
             # Returned capture values (D6a) are split off before the output is
             # restored, so the caller sees the model output as usual.
-            result = settle_returned_values(result, metrics)
+            result = activation_patch.settle_returned_values(result, metrics)
         return _restore_structured_output(result, metrics)
 
     def generate(self, *args, **kwargs):

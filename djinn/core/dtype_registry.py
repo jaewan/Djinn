@@ -50,6 +50,10 @@ _STR_TO_TORCH_DTYPE = {
 # Dtypes with no numpy equivalent: serialized bit-preserving via uint16.
 BIT_PRESERVE_DTYPES = {torch.bfloat16}
 
+# torch.empty as PyTorch defines it, independent of whether Djinn's factory
+# interceptor has since replaced the torch.empty attribute with its wrapper.
+_native_empty = torch._C._VariableFunctions.empty
+
 
 class UnsupportedDtypeError(ValueError):
     """Raised when a dtype cannot be (de)serialized safely."""
@@ -114,7 +118,18 @@ def allocate_tensor_buffer(shape, dtype) -> tuple[torch.Tensor, memoryview]:
     torch_dtype = resolve_torch_dtype(dtype)
     if torch_dtype is None:
         raise UnsupportedDtypeError(f'Unsupported tensor dtype: {dtype!r}')
-    tensor = torch.empty(tuple(shape), dtype=torch_dtype, device='cpu')
+    shape = tuple(shape)
+    # The native factory: this buffer must be a concrete CPU tensor, never a
+    # client-side LazyTensor, so Djinn's torch.* factory wrapper has nothing
+    # to decide here (it costs ~2 us per call on the receive path).
+    tensor = _native_empty(shape, dtype=torch_dtype, device='cpu')
+    if torch_dtype in TORCH_TO_NUMPY_DTYPE and 0 not in shape:
+        # A fresh tensor is C-contiguous, so its numpy view casts straight to a
+        # flat writable byte view of the same storage; this skips the reshape
+        # and uint8 re-view (~3 us). memoryview refuses that cast when a
+        # dimension is zero, and bf16 has no numpy dtype: both keep the
+        # general form below.
+        return tensor, memoryview(tensor.numpy()).cast('B')
     return tensor, memoryview(tensor.reshape(-1).view(torch.uint8).numpy()).cast('B')
 
 
