@@ -48,6 +48,37 @@ async def test_decode_retries_same_identity_after_frame_park(can_reclaim):
         assert error.value is refusal and len(calls) == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("final_fits", [False, True])
+async def test_decode_rechecks_capacity_and_bounds_staged_reclaim(final_fits):
+    shortfalls = []
+    attempts = []
+    trial = campaign.Trial("djinn", None, None, None, [])
+    trial.sid, trial.revision = "sam", 3
+
+    async def decode(authority):
+        attempts.append(authority)
+        if len(attempts) == 3 and final_fits:
+            return "decoded"
+        free = 24 if len(attempts) == 1 else 29
+        raise GpuReservationRejected(phase="decode", required_bytes=20, free_bytes=free, safety_margin_bytes=12)
+
+    async def park(sid, revision, shortfall):
+        assert (sid, revision) == ("sam", 3)
+        shortfalls.append(shortfall)
+        return 16 if len(shortfalls) == 1 else 24
+
+    trial.sam = SimpleNamespace(park_frames=park)
+    trial.llama = SimpleNamespace(decode=decode)
+    if final_fits:
+        assert await trial.decode() == "decoded"
+    else:
+        with pytest.raises(GpuReservationRejected):
+            await trial.decode()
+    assert shortfalls == [8, 3]
+    assert attempts == [Authority(trial.incarnation, "llama", 1, 1, "decode")] * 3
+
+
 @pytest.mark.parametrize("arm", ["djinn", "native"])
 @pytest.mark.asyncio
 async def test_duplicate_decode_replays_after_dispatch_without_reservation(arm, monkeypatch):

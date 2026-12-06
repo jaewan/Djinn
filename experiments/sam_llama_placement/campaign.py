@@ -165,16 +165,18 @@ class Trial:
 
     async def decode(self):
         authority = Authority(self.incarnation, "llama", 1, 1, "decode")
-        try:
-            return await self.llama.decode(authority)
-        except GpuReservationRejected as error:
-            shortfall = error.required_bytes + error.safety_margin_bytes - error.free_bytes
-            if (self.arm != "djinn" or self.sam is None or error.phase != "decode"
-                    or error.reason != "physical_hbm_reservation"
-                    or not await self.sam.park_frames(self.sid, self.revision, shortfall)):
-                raise
-        # The original request has no publication. Recheck actual capacity
-        # and execute the same identity after the fenced frame-only park.
+        # Reclaim can retire the derived features and then the normalized
+        # frames. The allocator can keep a segment after the first retirement,
+        # so each attempt rechecks real headroom and keeps the original identity.
+        for _ in range(2):
+            try:
+                return await self.llama.decode(authority)
+            except GpuReservationRejected as error:
+                shortfall = error.required_bytes + error.safety_margin_bytes - error.free_bytes
+                if (self.arm != "djinn" or self.sam is None or error.phase != "decode"
+                        or error.reason != "physical_hbm_reservation"
+                        or not await self.sam.park_frames(self.sid, self.revision, shortfall)):
+                    raise
         return await self.llama.decode(authority)
 
     async def submit(self, name, start, offered_ns):
