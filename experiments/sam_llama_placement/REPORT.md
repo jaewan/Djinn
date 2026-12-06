@@ -375,3 +375,59 @@ passed 276 tests with eight skips. Phased A40 handoff also passed the issued
 grant and interrupted restore controls. The evidence directory includes
 frozen manifests, source commits, raw receipts and the run scripts.
 [Evidence and reproduction](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/phase-contract)
+
+## GPU-resident normalized frames
+
+The opt-in SAM path stores one 24 MiB normalized frame tensor per live
+session. The committed continuation names that session's backing and
+predictor generation. Every mutation uses a private device copy and
+verifies the original frame bits before publication. The continuation
+retains the remaining state on host. The frame store shares the request
+lease and host budget. It parks to pageable memory and restores the
+backing on use under a fresh GPU reservation. [Frame ownership](../sam2_edit_recovery/frame_references.py)
+
+The main A40 comparison freezes arrivals, deadlines, workspace, phase
+cuts, verification, allocator cache policy, and native execution. It
+changes only whether Djinn's SAM continuation inlines the frames. Each
+configuration runs four fresh counterbalanced process blocks per cap.
+The resident comparison ran at `f682297`. The follow-up `461eae7` adds
+frame-only reclaim and has a separate fresh resident smoke block at each
+cap. [Frozen runner](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/run.sh)
+
+| Cap | Djinn inline joint | Djinn frame-reference joint | Native joint, each profile | Djinn edit / track median, inline → frame references | Matched native edit / track median |
+| --- | ---: | ---: | ---: | --- | --- |
+| 16.5 GiB | 10/16 | 15/16 | 15/16 | 172.1 / 427.0 → 99.7 / 266.1 ms | 44.3 / 129.3 ms |
+| 19.5 GiB | 10/16 | 15/16 | 15/16 | 172.9 / 419.4 → 99.4 / 268.6 ms | 42.6 / 130.2 ms |
+
+The independent grader verified all 768 timed replies. No timed placements
+moved. Both caps gained 31.25 percentage points over inline Djinn. The
+exploratory four-block paired bootstrap interval was +12.5 to +50
+points at each cap. The paired interval versus native spanned −18.75
+to +18.75 points at each cap. Both candidate and native missed one
+decode deadline per cap. Native's median SAM latency stayed roughly
+half of Djinn's. Instrumented continuation traffic across edit and track
+fell from 163.25 to 67.25 MiB per workflow. Peak GPU reservation grew
+from 15.72 GiB to 15.74 and 15.76 GiB. [Matched results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/comparison.json)
+
+At 16.5 GiB with 704 MiB of live prefix copies, retiring the predictor
+and parking its frame backing freed 326,002,176 allocated bytes. The
+same exact decode admitted after the original refusal. The resume and
+replay checks used the same SAM version after the test dropped the prefix
+cohort. The independent grader passed distinct-generation A→B→A,
+interrupted-restore, and issued-grant controls. [Physical pressure](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/pressure-frames.json) · [Graded controls](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/graded-handoffs.json)
+
+In a separate boundary check, ten live prefixes plus 16 or 32 MiB
+admitted the decode with inline frames. The extra resident frame copy
+caused a refusal in both loads. The follow-up parks that frame backing
+at a fenced idle boundary, rechecks allocator headroom, and retries
+the same decode identity. In both cases it reclaimed 24 MiB in 5–6 ms,
+left the predictor resident, and published the exact 513-token turn.
+SAM later reloaded its frames and matched the exact correction, track,
+and replay. The normal chooser also used frame-only parking in one
+controlled useful-notice workflow. All three replies were exact and the
+decode took 115 ms against a 78 ms deadline. [Boundary control](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/near-pressure.json) · [Frame-only recovery](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/near-pressure-frame-reclaim.json) · [Chooser trace](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/pressure-frame-policy-separated-cleanup.json)
+
+The final source passed 243 CPU tests with two skips. The frame store and
+CUDA lifetime qualification passed 13 GPU tests. The final two resident
+smoke blocks delivered all 96 exact replies and eight of eight Djinn
+joint workflows on time. [CPU results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/final-source-cpu.log) · [CUDA results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/cuda-qualification.log) · [Final smoke](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/final-smoke/summary.json)
