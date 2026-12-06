@@ -175,7 +175,7 @@ def sam_transition(*, tensors, metadata, inputs):
     """Registered implementation: runs against a private restored snapshot."""
     worker, generation, reply_limit, yield_track = _CURRENT.get()
     steps = _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_track)
-    if yield_track:
+    if yield_track is not None:
         return steps
     try:
         next(steps)
@@ -211,7 +211,7 @@ def _sam_transition(worker, generation, reply_limit, metadata, inputs, yield_tra
             if len(ids) != 1:
                 raise ValueError("SAM returned an unexpected object set")
             frames.append(_mask(worker.hooks, frame, ids[0], logits[0, 0], "tracked"))
-            if yield_track:
+            if yield_track is not None and yield_track():
                 yield
         reply = {"status": "ok", "revision": revision, "frames": frames}
     else:
@@ -490,7 +490,7 @@ class DjinnWorker:
         reply.pop("_request_id", None)
         return reply
 
-    async def dispatch(self, request, *, run_device_phase=None):
+    async def dispatch(self, request, *, run_device_phase=None, yield_needed=None):
         """Run the registered transition inside the caller's GPU reservation."""
         if not self.caller_owned_dispatch:
             raise RuntimeError("SAM dispatch requires a caller-owned device loop")
@@ -498,7 +498,7 @@ class DjinnWorker:
             if (request.get("op") not in {"edit", "track"} or not self.compact_host_staging
                     or self.store.device.type != "cpu" or gpu_guard_owned_by_current_task()):
                 raise RuntimeError("SAM phase dispatch requires an unguarded CPU-backed mutation")
-            token = _DEVICE_PHASE.set(run_device_phase)
+            token = _DEVICE_PHASE.set((run_device_phase, yield_needed))
             try:
                 return await self._framed_dispatch(request)
             finally:
@@ -898,9 +898,13 @@ class DjinnWorker:
                 reserved = True
                 self.hooks.event("budget_reserved", {"bytes": charge, "spent": session["spent"]})
                 self.hooks.event("reservation", {"bytes": charge, "spent": session["spent"]})
-                run_device_phase = _DEVICE_PHASE.get()
+                phases = _DEVICE_PHASE.get()
+                run_device_phase = phases[0] if phases else None
+                yield_needed = None
+                if phases and self.yield_track and op == "track":
+                    yield_needed = phases[1] if phases[1] is not None else lambda: True
                 generation = self.generations.get(sid, session["generation"]) if run_device_phase is None else None
-                token = _CURRENT.set((self, generation, charge, False))
+                token = _CURRENT.set((self, generation, charge, None))
                 try:
                     def compute_on_device(compute):
                         def bound_compute():
@@ -908,7 +912,7 @@ class DjinnWorker:
                                   self.hooks.scope(sid, attempt, op, request.get("offer_id"))):
                                 self.manager.check_request_authority(hold)
                                 generation = self.generations.get(sid, session["generation"])
-                                device_token = _CURRENT.set((self, generation, charge, self.yield_track and op == "track"))
+                                device_token = _CURRENT.set((self, generation, charge, yield_needed))
                                 try:
                                     return compute()
                                 finally:

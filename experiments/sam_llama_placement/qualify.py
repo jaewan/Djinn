@@ -126,13 +126,13 @@ class SamAdapter:
                 raise RuntimeError("SAM placement authority changed")
             self.slot.get(sid, scope, activate=False)
 
-    async def call(self, sid, attempt, op, revision, payload, *, replay=False):
+    async def call(self, sid, attempt, op, revision, payload, *, replay=False, yield_needed=None):
         if not self.phased_sam:
-            return await self._call(sid, attempt, op, revision, payload, replay=replay)
+            return await self._call(sid, attempt, op, revision, payload, replay=replay, yield_needed=None)
         async with self._sam_lock:
-            return await self._call(sid, attempt, op, revision, payload, replay=replay)
+            return await self._call(sid, attempt, op, revision, payload, replay=replay, yield_needed=yield_needed)
 
-    async def _call(self, sid, attempt, op, revision, payload, *, replay):
+    async def _call(self, sid, attempt, op, revision, payload, *, replay, yield_needed):
         identity = Authority(self.worker.incarnation, sid, 1, revision, attempt)
         envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=1, base_revision=revision,
                         worker_incarnation=self.worker.incarnation, payload=payload, offer_id=attempt,
@@ -180,7 +180,7 @@ class SamAdapter:
                 return result
 
             async def host_transition():
-                reply = await self.worker.dispatch(envelope, run_device_phase=run_device_phase)
+                reply = await self.worker.dispatch(envelope, run_device_phase=run_device_phase, yield_needed=yield_needed)
                 if completed and reply["status"] == "ok":
                     self.owner.record("host_publication", phase=f"sam_{op}", authority=asdict(identity),
                                       version=reply["revision"])

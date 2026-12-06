@@ -247,9 +247,10 @@ async def test_mixed_owner_retains_charge_when_fence_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("revoke", [False, True])
-async def test_tracking_yield_keeps_private_state_until_publication(worker_factory, monkeypatch, revoke):
+@pytest.mark.parametrize(("revoke", "track_phases"), [(False, 3), (False, 2), (True, 1)])
+async def test_tracking_yield_keeps_private_state_until_publication(worker_factory, monkeypatch, revoke, track_phases):
     import asyncio
+    from threading import Event
     from djinn.backend.runtime.host_memory import HostMemoryBudget
     from djinn.server import gpu_serialization
     from djinn.server.gpu_reservation import GpuReservationController
@@ -279,6 +280,7 @@ async def test_tracking_yield_keeps_private_state_until_publication(worker_facto
 
     cut = asyncio.Event()
     resume = asyncio.Event()
+    decode_finished = Event()
     run = owner.run
 
     async def stop_at_first_frame(action):
@@ -290,7 +292,10 @@ async def test_tracking_yield_keeps_private_state_until_publication(worker_facto
         return result
 
     monkeypatch.setattr(owner, "run", stop_at_first_frame)
-    pending = asyncio.create_task(sam.call(sid, "track", "track", 1, {"start_frame": 0}))
+    pending = asyncio.create_task(sam.call(
+        sid, "track", "track", 1, {"start_frame": 0},
+        yield_needed=(lambda: not decode_finished.is_set()) if track_phases == 2 else None,
+    ))
     try:
         await asyncio.wait_for(cut.wait(), 5)
         assert worker._current_revision(sid, worker.sessions[sid]) == 1
@@ -304,11 +309,14 @@ async def test_tracking_yield_keeps_private_state_until_publication(worker_facto
         decoded = await owner.run(Action("decode", Authority("worker", "llama", 1, 1, "decode"),
                                          validate, execute, lambda: "gpu"))
         assert decoded.reply == "served"
+        decode_finished.set()
         if revoke:
             assert worker.handle(dict(request("revoke", "track", {}), session_id=sid))["session_epoch"] == 2
     finally:
         resume.set()
         reply = await asyncio.wait_for(pending, 5)
+    assert sum(event == "settled" and row["phase"] == "sam_track" and row["launched"]
+               for event, row in events) == track_phases
     if revoke:
         assert reply["code"] == "stale_owner"
         assert worker._current_revision(sid, worker.sessions[sid]) == 1

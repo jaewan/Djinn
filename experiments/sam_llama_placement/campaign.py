@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import resource
+from threading import Event
 from time import monotonic_ns
 from uuid import uuid4
 
@@ -126,6 +127,8 @@ class Trial:
         self.sam = self.llama = None
         self.revision = 0
         self.client_tasks = {}
+        self.decode_finished = Event()
+        self.skip_idle_yields = False
         self.physical_release = 0
         self.incarnation = uuid4().hex
 
@@ -156,11 +159,17 @@ class Trial:
                 reply = (await self.llama.decode(Authority(self.incarnation, "llama", 1, 1, "decode"))).reply
             else:
                 payload = ALICE_CORRECTION if name == "edit" else {"start_frame": 0}
-                reply = await self.sam.call(self.sid, name, name, self.revision, payload)
+                def pending_decode():
+                    return not self.decode_finished.is_set()
+
+                reply = await self.sam.call(self.sid, name, name, self.revision, payload,
+                                            yield_needed=pending_decode if self.skip_idle_yields else None)
                 if reply["status"] == "ok":
                     self.revision = reply["revision"]
         except GpuReservationRejected as error:
             reply = error.response()
+        if name == "decode":
+            self.decode_finished.set()
         logits = self.hooks.logits[first_logit:]
         sent = monotonic_ns() - start
         self.client_tasks[name] = asyncio.create_task(asyncio.to_thread(
@@ -223,6 +232,7 @@ class Trial:
         self.prediction = config["predictions"][self.arm]
         deadlines = config["deadlines_ns"]
         profile = config.get("execution_profile", {})
+        self.skip_idle_yields = profile.get("skip_idle_yields", False)
         deadline_notice = profile.get("deadline_notice", False)
         offers = tuple(Offer(name, pattern["sam_ns"] if name != "decode" else pattern["llama_ns"],
                             (pattern["sam_ns"] if name != "decode" else pattern["llama_ns"]) + deadlines[name],
