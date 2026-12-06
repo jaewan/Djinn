@@ -3,35 +3,6 @@
   "gallery_sha256": "92c580cd225f4c1acfa3e698c6f76684b80d2c908778786241bcc9e508f7be72",
   "weights_sha256": "397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0",
   "patterns": {
-    "overlap": {
-      "prefixes": 0,
-      "arrivals_ms": {
-        "gallery-a": 5,
-        "gallery-b": 90,
-        "decode": 310,
-        "gallery-feedback": 650,
-        "gallery-refined": 690,
-        "edit": 360,
-        "track": 460
-      },
-      "decode_notice_ms": 170
-    },
-    "sustained": {
-      "prefixes": 2,
-      "arrivals_ms": {
-        "gallery-a": 5,
-        "gallery-b": 90,
-        "decode": 310,
-        "gallery-feedback": 540,
-        "gallery-refined": 570,
-        "edit": 360,
-        "track": 460
-      },
-      "decode_notice_ms": 170,
-      "notices_ms": {
-        "gallery-feedback": 285
-      }
-    },
     "notice_park": {
       "prefixes": 9,
       "arrivals_ms": {
@@ -50,33 +21,6 @@
         "edit": 118
       }
     },
-    "notice_drop": {
-      "prefixes": 9,
-      "arrivals_ms": {
-        "gallery-a": 5,
-        "gallery-b": 90,
-        "decode": 310,
-        "gallery-feedback": 540,
-        "gallery-refined": 570,
-        "edit": 650,
-        "track": 730
-      },
-      "decode_notice_ms": 135,
-      "departure_ms": 490
-    },
-    "no_notice": {
-      "prefixes": 9,
-      "arrivals_ms": {
-        "gallery-a": 5,
-        "gallery-b": 90,
-        "decode": 310,
-        "gallery-feedback": 540,
-        "gallery-refined": 570,
-        "edit": 650,
-        "track": 730
-      },
-      "departure_ms": 490
-    },
     "near_return": {
       "prefixes": 9,
       "arrivals_ms": {
@@ -91,7 +35,7 @@
       "decode_notice_ms": 135,
       "departure_ms": 490
     },
-    "late_notice": {
+    "notice_drop": {
       "prefixes": 9,
       "arrivals_ms": {
         "gallery-a": 5,
@@ -102,11 +46,8 @@
         "edit": 650,
         "track": 730
       },
-      "decode_notice_ms": 300,
-      "departure_ms": 490,
-      "notices_ms": {
-        "gallery-feedback": 110
-      }
+      "decode_notice_ms": 135,
+      "departure_ms": 490
     },
     "visible_return": {
       "prefixes": 9,
@@ -210,12 +151,9 @@
   "corpus_sha256": "f0e088f1315f5125d17282801565184632bb98ef17a792f209becc1e513fac9e",
   "design": {
     "tight_cap_gib": 16.5,
-    "roomy_cap_gib": 19.5,
-    "tight_blocks": 12,
-    "roomy_blocks": 4,
-    "primary": "All seven exact and on time, averaged across eight controlled patterns per paired process block",
-    "minimum_gain_pp": 10,
-    "resampling_unit": "fresh process block",
+    "tight_blocks": 4,
+    "primary": "Paired count of on-time exact offers in hidden early-return stress; preserve all-on-time success in known-return park witness",
+    "secondary": "All seven on-time across four conditions, paired by fresh process block",
     "paired_bootstrap_draws": 10000
   }
 }

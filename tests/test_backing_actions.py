@@ -86,3 +86,21 @@ def test_bounded_plan_combines_distinct_backings():
     right = Move(replace(source, key="frames"), "absent", 5, 90, 0, 0, None)
     assert not choose_moves([left, alternate], 75, 100, [], service_slack=20)
     assert choose_moves([left, alternate, right], 75, 100, [], service_slack=20) == (left, right)
+
+
+def test_utility_defers_a_speculation_that_saves_no_predicted_deadline():
+    ms = 1_000_000
+    sample = {"allocated": 100, "driver_free": 10}
+    provider = Donor("maps", 50, 50, sample)
+    placement = Placement(sample.copy, lambda: 0)
+    placement.enroll(provider)
+    queue = Queue(placement, mode="utility", margin=0)
+
+    async def execute():
+        queue.origin = monotonic_ns()
+        donor_read = Offer("read", 50 * ms, 110 * ms, 10 * ms, 0, frozenset({"maps"}), None)
+        consumer = Offer("decode", 100 * ms, 180 * ms, 60 * ms, 40, frozenset(), None, announced_ns=0)
+        assert not await queue._capacity(consumer, [consumer, donor_read], 30, advance=True)
+        assert queue.events[0]["event"] == "defer" and provider.calls == 0
+
+    asyncio.run(execute())

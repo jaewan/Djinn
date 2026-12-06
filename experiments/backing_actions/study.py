@@ -18,9 +18,13 @@ from experiments.backing_actions.contract import Backing, Move, Placement, Stale
 from experiments.backing_actions.gallery import BATCH, Gallery, digest, gallery_inputs, load_encoder
 from experiments.backing_actions.queue import Offer, Queue
 from experiments.llama_phase_placement.qualify import GIB, MIB, SNAPSHOT
-from experiments.sam_llama_placement.campaign import ARMS, ORDERS, Block, settle
+from experiments.sam_llama_placement.campaign import Block, settle
 from experiments.sam_llama_placement.device_owner import Action, ActionResult, Authority
 from experiments.sam_llama_placement.qualify import ALICE_CORRECTION, SAM_RESTORE_HOST, SAM_WORKSPACE, configure, memory
+
+ARMS = ("djinn-utility", "native-joint", "djinn-joint", "native-utility")
+ORDERS = tuple(tuple(ARMS[(offset + position) % len(ARMS)] for position in (0, 1, 3, 2))
+               for offset in range(len(ARMS)))
 
 
 class SamBacking:

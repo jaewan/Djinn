@@ -9,7 +9,7 @@ import random
 from statistics import mean, median
 
 
-ARMS = ("djinn-local", "native-joint", "djinn-joint", "native-local")
+ARMS = ("djinn-utility", "native-joint", "djinn-joint", "native-utility")
 VERSIONS = {"edit": 2, "track": 3, "decode": 2, "gallery-a": 0, "gallery-b": 0,
             "gallery-feedback": 1, "gallery-refined": 1}
 WRITES = {"edit", "track", "decode", "gallery-feedback"}
@@ -94,6 +94,8 @@ def inspect(result, manifest, pattern, expected):
         if source["placement"] == "gpu":
             moves.setdefault(source["key"], []).append(receipt)
     for decision in result["decisions"]:
+        if decision["event"] == "defer":
+            continue
         offer = outcomes[decision["offer"]]
         if decision["advance"]:
             notice = pattern.get("notices_ms", {}).get(decision["offer"])
@@ -134,8 +136,8 @@ def aggregate(rows, patterns):
                           "offers_on_time": {key: sum(timely[key] for timely, _ in data) for key in VERSIONS},
                           "median_ms": {key: median([lat[key] for _, lat in data if key in lat])
                                         if any(key in lat for _, lat in data) else None for key in VERSIONS}}
-        for lhs, rhs in (("djinn-joint", "djinn-local"), ("native-joint", "native-local"),
-                         ("djinn-joint", "native-joint")):
+        for lhs, rhs in (("djinn-utility", "djinn-joint"), ("native-utility", "native-joint"),
+                         ("djinn-utility", "native-utility")):
             table[f"{lhs}_vs_{rhs}"] = paired([rate([block[lhs][name] for name in names]) -
                                               rate([block[rhs][name] for name in names]) for block in rows])
         tables[group] = table
@@ -167,7 +169,7 @@ def grade(manifest_path, sam_oracle, llama_oracle, files):
 
 def require_campaign_size(manifest, files):
     design = manifest["design"]
-    expected = {design[f"{side}_cap_gib"]: set(range(design[f"{side}_blocks"])) for side in ("tight", "roomy")}
+    expected = {design["tight_cap_gib"]: set(range(design["tight_blocks"]))}
     observed = {}
     for file in files:
         with file.open() as stream:

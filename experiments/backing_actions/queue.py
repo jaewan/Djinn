@@ -23,6 +23,13 @@ class Offer:
     announced_ns: int | None = None
 
 
+def predicted_misses(moves, reuse, service_slack):
+    restores = {move.source.key: move.recover_ns for move in moves}
+    return int(sum(move.cost_ns for move in moves) > service_slack) + sum(
+        sum(restores.get(key, 0) for key in other.needs) > slack for other, slack in reuse
+    )
+
+
 def choose_moves(candidates, shortfall, host_free, reuse, *, service_slack, advance=False):
     """Choose a bounded, non-overlapping set. Actual admission rechecks memory."""
     ordered = sorted(candidates, key=lambda move: (move.cost_ns, move.source.key, move.destination))
@@ -37,10 +44,7 @@ def choose_moves(candidates, shortfall, host_free, reuse, *, service_slack, adva
             cost = sum(move.cost_ns for move in subset)
             if advance and cost > service_slack:
                 continue
-            restores = {move.source.key: move.recover_ns for move in subset}
-            misses = int(cost > service_slack) + sum(
-                sum(restores.get(key, 0) for key in other.needs) > slack for other, slack in reuse
-            )
+            misses = predicted_misses(subset, reuse, service_slack)
             recovery = sum(move.recover_ns for move in subset if any(move.source.key in other.needs for other, _ in reuse))
             result = (misses, cost + recovery, n, sum(move.estimated_return for move in subset))
             if best is None or result < best[0]:
@@ -50,7 +54,7 @@ def choose_moves(candidates, shortfall, host_free, reuse, *, service_slack, adva
 
 class Queue:
     def __init__(self, placement, *, mode, margin, headroom=None):
-        if mode not in {"joint", "local"}:
+        if mode not in {"joint", "local", "utility"}:
             raise ValueError(f"unknown scheduling mode {mode!r}")
         self.placement = placement
         self.mode = mode
@@ -77,10 +81,11 @@ class Queue:
             earlier_use = {key for other in visible if other.ready_ns < offer.ready_ns for key in other.needs}
             free = self._free()
             donors = [move for move in self.placement.moves() if move.estimated_return and
-                      move.gpu_bytes <= free and move.source.key not in offer.needs | tried and
-                      (not advance or move.source.key not in earlier_use)]
+                      move.gpu_bytes <= free and move.source.key not in offer.needs | tried]
+            available = [move for move in donors if not advance or move.source.key not in earlier_use]
             service_slack = offer.deadline_ns - now - offer.duration_ns
-            plan = choose_moves(donors, shortfall, self.placement.available_host(), reuse,
+            host_free = self.placement.available_host()
+            plan = choose_moves(available, shortfall, host_free, reuse,
                                 service_slack=service_slack, advance=advance)
             if not plan:
                 return False
@@ -90,6 +95,17 @@ class Queue:
                 # A speculative move with known collateral damage can be
                 # reconsidered at dispatch using the then-current state.
                 return False
+            if advance and self.mode == "utility":
+                dispatch = max(now, offer.ready_ns)
+                remaining = [(other, max(0, other.deadline_ns - max(other.ready_ns, dispatch) - other.duration_ns))
+                             for other in visible if max(other.ready_ns, now) + other.duration_ns > dispatch]
+                wait_slack = offer.deadline_ns - dispatch - offer.duration_ns
+                wait_plan = choose_moves(donors, shortfall, host_free, remaining, service_slack=wait_slack)
+                wait_misses = predicted_misses(wait_plan, remaining, wait_slack) if wait_plan else 1
+                if predicted_misses(plan, reuse, service_slack) >= wait_misses:
+                    self.events.append({"event": "defer", "offer": offer.key, "ns": monotonic_ns(),
+                                        "wait_misses": wait_misses})
+                    return False
             move = plan[0]
             tried.add(move.source.key)
             self.events.append({"event": "reclaim", "offer": offer.key, "key": move.source.key,
@@ -139,7 +155,7 @@ class Queue:
             ready = [offer for offer in eligible if offer.ready_ns <= now]
             if ready:
                 def priority(item):
-                    due = item.deadline_ns - (item.duration_ns if self.mode == "joint" else 0)
+                    due = item.deadline_ns - (item.duration_ns if self.mode != "local" else 0)
                     return due, item.ready_ns, item.key
 
                 offer = min(ready, key=priority)
@@ -162,7 +178,7 @@ class Queue:
             wake = min(offer.ready_ns for offer in eligible)
             notices = [offer for offer in eligible if offer.announced_ns is not None
                        and offer.key not in tried_notices]
-            if self.mode == "joint" and notices:
+            if self.mode != "local" and notices:
                 known = [offer for offer in notices if offer.announced_ns <= now]
                 if known:
                     next_offer = min(known, key=lambda offer: offer.ready_ns)
