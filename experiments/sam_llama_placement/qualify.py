@@ -75,6 +75,8 @@ def memory():
 
 
 class SamAdapter:
+    track_phase_workspaces: tuple[int, ...] = ()
+
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
                  compact_host_staging=False, phased_sam=False, yield_track=False, yield_frame_features=False,
                  frame_references=False, feature_cache_mode="inline"):
@@ -89,7 +91,6 @@ class SamAdapter:
         if feature_cache_mode != "inline" and not phased_sam:
             raise ValueError("backbone cache requires the shared phase owner")
         self.phased_sam = phased_sam
-        self.track_phase_workspaces = ()
         self._sam_lock = asyncio.Lock()
         predictor, positions = load_sam(CHECKPOINT)
 
