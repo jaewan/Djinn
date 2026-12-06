@@ -19,7 +19,7 @@ class _Manager:
 
 @pytest.fixture
 def manager(monkeypatch):
-    monkeypatch.delenv("DJINN_CLIENT_INLINE_LOOP", raising=False)
+    monkeypatch.setenv("DJINN_CLIENT_INLINE_LOOP", "1")
     m = _Manager()
     monkeypatch.setattr(enhanced_model_manager, "_global_manager", m)
     return m
@@ -37,7 +37,7 @@ def test_everything_else_uses_the_bridge(manager, monkeypatch, change):
     elif change == "no_coordinator":
         manager.coordinator = None
     elif change == "disabled":
-        monkeypatch.setenv("DJINN_CLIENT_INLINE_LOOP", "0")
+        monkeypatch.delenv("DJINN_CLIENT_INLINE_LOOP")
     else:
         hints = {"session_id": "s", "epoch": 0, "execution_phase": "prefill"}
     assert not mli._inline_eligible(object(), None, hints)

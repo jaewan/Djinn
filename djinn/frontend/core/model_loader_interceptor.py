@@ -117,7 +117,9 @@ def _inline_eligible(model, model_id, hints) -> bool:
     private per-thread loop. Everything else (registration, connection setup,
     model-step sessions, lease renewal) stays on the bridge.
     """
-    if os.environ.get("DJINN_CLIENT_INLINE_LOOP", "1") == "0":
+    # Opt-in: the single-owner contract (every coordinator operation on the
+    # bridge thread, test_asplos_m0_wrapper_invocation) is the default.
+    if os.environ.get("DJINN_CLIENT_INLINE_LOOP") != "1":
         return False
     if getattr(_INLINE, "driving", False):
         return False
