@@ -46,12 +46,9 @@ def test_closed_track_recovers_same_reply_with_no_generation(worker_factory, mon
     assert worker.handle(request("track", "unknown", {"start_frame": 0}, revision=1))["code"] == "session_closed"
 
 
-def test_close_ignores_full_terminal_quota_and_cannot_extend_window(worker_factory, monkeypatch):
-    import terminal_replay
-
+def test_close_ignores_full_terminal_quota_and_cannot_extend_window(worker_factory):
     now = 10.0
-    monkeypatch.setattr(terminal_replay, "monotonic", lambda: now)
-    worker = worker_factory("djinn", TrackingPredictor())
+    worker = worker_factory("djinn", TrackingPredictor(), clock=lambda: now)
     worker.terminal_replay.max_entries = 1
     assert worker.handle(request("open", "open", {"video": "alice"}))["status"] == "ok"
     edit = request("edit", "edit", EDIT)
