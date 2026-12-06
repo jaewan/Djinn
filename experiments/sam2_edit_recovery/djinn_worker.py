@@ -14,11 +14,13 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import replace
 import hashlib
 import json
 import math
 import threading
 import time
+from types import GeneratorType
 import uuid
 import weakref
 
@@ -30,9 +32,10 @@ from djinn.core.continuation_bundle import (
     TensorRef, build_continuation, continuation_host_staging, materialize_continuation,
 )
 from djinn.core.secure_serializer import SecureSerializer
-from djinn.core.transition_registry import TransitionRegistry, canonical_request_digest
+from djinn.core.transition_registry import TransitionRegistry, admit_transition, canonical_request_digest, validate_values
 from djinn.server.completion_safe_launch import (
-    GpuCompletionUnknown, completion_cleanup_allowed, mark_gpu_completion_unknown, run_completion_safe,
+    GpuCompletionUnknown, completion_cleanup_allowed, mark_gpu_completion_unknown, quarantine_if_completion_unknown,
+    run_completion_safe,
 )
 from djinn.server.gpu_reservation import GpuReservationRejected
 from djinn.server.flow_control import FlowController
@@ -45,6 +48,7 @@ from djinn.server.registered_transition import (
     MANIFEST_STATE_KEY, PAYLOAD_STATE_KEY, _state_tensor_to_bytes,
     execute_registered_transition, join_continuation, seed_continuation,
 )
+from djinn.server.resident_transition import ResidentContinuations, ResidentVersion
 from djinn.server.server import DjinnServer
 from djinn.server.session_manager import SessionManager, SessionState
 from djinn.wire.transport.protocol import MessageType
@@ -53,6 +57,7 @@ from frame_references import FRAME_REFERENCE, FrameReferences
 from harness_support import InjectedFault
 from predictor_generations import GenerationError, PredictorGenerations
 from model_positions import PositionSchemaError, project_cached_positions
+from native_worker import _move_backings
 from terminal_replay import TerminalReplay
 
 
@@ -151,6 +156,35 @@ def _unpack(metadata, positions=None):
             raise PositionSchemaError("SAM position generation unavailable")
         return project_cached_positions(visit(metadata["sam_state"]), positions, restore=True)
     return visit(metadata["sam_state"])
+
+
+def _bind_resident_metadata(value, tensors):
+    if isinstance(value, TensorRef):
+        return tensors[value.name]
+    if isinstance(value, dict):
+        return {key: _bind_resident_metadata(child, tensors) for key, child in value.items()}
+    if isinstance(value, list):
+        return [_bind_resident_metadata(child, tensors) for child in value]
+    return value
+
+
+def _resident_bytes(tensors):
+    unique = {}
+    for value in tensors.values():
+        if value.layout != torch.strided or value.is_quantized or value.device.type not in ("cpu", "cuda"):
+            raise ValueError("resident continuation needs dense CPU or CUDA storage")
+        storage = value.untyped_storage()
+        pointer, size = storage.data_ptr(), storage.nbytes()
+        if size:
+            unique[storage._cdata] = (str(value.device), pointer, pointer + size)
+    sizes = {"cpu": 0, "cuda": 0}
+    prior_device, stop = None, 0
+    for device, begin, end in sorted(unique.values()):
+        if device == prior_device and begin < stop:
+            raise ValueError("resident continuation has distinct overlapping storage handles")
+        prior_device, stop = device, end
+        sizes[torch.device(device).type] += end - begin
+    return sizes
 
 
 def _mask(hooks, frame, object_id, logits, phase):
@@ -295,12 +329,15 @@ class _MeasuredStore(PersistentStateStore):
         self.session_lock = session_lock
         self.generations = generations
         self.hooks = hooks
+        self.resident = None
         super().__init__(*args, **kwargs)
         self._resident_cpu_quota = (self._host_budget.quota_account(
             "sam-continuations", "sam_cpu_continuations") if charge_cpu else None)
 
     @contextmanager
     def _portable_source(self, session_id):
+        if self.resident is not None:
+            raise Refusal("portable_export_unsupported", "resident state supports guarded local placement")
         # Refuse immediately even while a position-bound edit is paused.
         self.generations.require_portable(session_id)
         with self.session_lock(session_id):
@@ -358,7 +395,8 @@ class DjinnWorker:
                  terminal_reply_window=60.0, host_budget=None, session_limit=None,
                  clock=time.monotonic, caller_owned_dispatch=False,
                  generation_factory=PredictorGenerations, compact_host_staging=False, yield_track=False,
-                 yield_frame_features=False, frame_references=False, feature_cache_mode="inline"):
+                 yield_frame_features=False, frame_references=False, feature_cache_mode="inline",
+                 resident_mode=None, direct_dispatch=False):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = generation_factory(predictor, positions, device)
@@ -380,10 +418,20 @@ class DjinnWorker:
         self._issued = {}
         self.manager = SessionManager(vmu=None, heartbeat_timeout_secs=None,
                                       monitor_interval_secs=3600)
+        if resident_mode not in (None, "resident", "checkpoint"):
+            raise ValueError("unknown SAM continuation residency mode")
+        if resident_mode and (not caller_owned_dispatch or session_limit is None or host_budget is None
+                              or not host_continuations or not compact_host_staging):
+            raise ValueError("resident SAM requires bounded caller-owned phased execution")
+        self.resident_mode = resident_mode
+        self.resident = ResidentContinuations(self.manager) if resident_mode else None
+        self._resident_open_lock = threading.Lock()
+        self.direct_dispatch = direct_dispatch
         self.store = _MeasuredStore(device="cpu" if host_continuations else self.device, hooks=hooks, generations=self.generations,
                                     session_lock=self._lock_for, session_manager=self.manager,
                                     host_budget=host_budget, charge_cpu=host_continuations and host_budget is not None,
                                     max_receipt_bytes=256 * 1024 * 1024)
+        self.store.resident = self.resident
         if frame_references and (not host_continuations or not caller_owned_dispatch or session_limit is None
                                  or self.device.type != "cuda" or not self.generations.single_slot):
             raise ValueError("frame references require bounded, caller-owned CUDA SAM with host continuations")
@@ -551,6 +599,7 @@ class DjinnWorker:
             raise RuntimeError("SAM dispatch requires a caller-owned device loop")
         if replay_only and (run_device_phase is not None or request.get("op") not in {"edit", "track"}):
             raise ValueError("SAM replay-only dispatch requires an edit or track receipt")
+        deliver = self._dispatch_registered if self.direct_dispatch else self._framed_dispatch
         if run_device_phase is not None:
             if (request.get("op") not in {"edit", "track"} or not self.compact_host_staging
                     or self.store.device.type != "cpu" or gpu_guard_owned_by_current_task()
@@ -558,14 +607,14 @@ class DjinnWorker:
                 raise RuntimeError("SAM phase dispatch requires an unguarded CPU-backed mutation")
             token = _DEVICE_PHASE.set((run_device_phase, yield_needed, require_phase_completion))
             try:
-                return await self._framed_dispatch(request)
+                return await deliver(request)
             finally:
                 _DEVICE_PHASE.reset(token)
         if not gpu_guard_owned_by_current_task():
             raise RuntimeError("caller-owned SAM dispatch requires its device guard")
         token = _REPLAY_ONLY.set(replay_only)
         try:
-            return await self._framed_dispatch(request)
+            return await deliver(request)
         finally:
             _REPLAY_ONLY.reset(token)
 
@@ -654,7 +703,8 @@ class DjinnWorker:
                     raise Refusal("invalid_request", "unknown operation")
                 with self._lock_for(sid):
                     if op == "open":
-                        return self._open(request, sid, epoch)
+                        with self._resident_open_lock if self.resident is not None else nullcontext():
+                            return self._open(request, sid, epoch)
                     with self.lock:
                         session = self.sessions.get(sid)
                     if session is None:
@@ -754,6 +804,9 @@ class DjinnWorker:
             raise Refusal("invalid_request", "session id already exists")
         if request["base_revision"] != 0 or set(payload) - {"video", "reply_budget"}:
             raise Refusal("invalid_request", "invalid open payload")
+        with self.lock:
+            if self.resident is not None and any(not session["closed"] for session in self.sessions.values()):
+                raise Refusal("session_capacity", "resident mode uses one live SAM session per device owner")
         video = payload.get("video")
         if video not in self.videos:
             raise Refusal("invalid_request", "unknown video")
@@ -765,6 +818,8 @@ class DjinnWorker:
         self._discard_unpublished_open(sid)
         hold = None
         published = False
+        resident = None
+        resident_seeded = False
         try:
             generation = (self.generations.pin_open(sid, required_scope=required_scope)
                           if required_scope is not None else self.generations.pin_open(sid))
@@ -782,14 +837,22 @@ class DjinnWorker:
                     raise ValueError("the frozen protocol requires exactly two frames")
                 height, width = int(state["video_height"]), int(state["video_width"])
                 tensors, metadata = self._project_state(state, generation.positions, hold, seed=True)
-                bundle = build_continuation(session_id=sid, continuation_id="sam2-state",
-                                            tensors=tensors, metadata=metadata)
-                self.hooks.event("copy", {"stage": "open_build_payload", "bytes": len(bundle.payload),
-                                          "source": "state_devices", "destination": "cpu"})
-                self._fence_publication()
-                state_ids, _ = seed_continuation(self.store, session_id=sid,
-                                                  bundle=bundle, prefix=f"sam2:{sid}")
+                if self.resident is not None:
+                    resident = self._resident_candidate(0, tensors, metadata)
+                    state_ids = {"resident": f"sam2:{sid}:resident"}
+                    self._fence_publication()
+                else:
+                    bundle = build_continuation(session_id=sid, continuation_id="sam2-state",
+                                                tensors=tensors, metadata=metadata)
+                    self.hooks.event("copy", {"stage": "open_build_payload", "bytes": len(bundle.payload),
+                                              "source": "state_devices", "destination": "cpu"})
+                    self._fence_publication()
+                    state_ids, _ = seed_continuation(self.store, session_id=sid,
+                                                      bundle=bundle, prefix=f"sam2:{sid}")
                 with self.manager.request_publication_guard(hold):
+                    if resident is not None:
+                        self.resident.seed(sid, resident)
+                        resident_seeded = True
                     reply = {"status": "ok", "revision": 0, "session_epoch": epoch}
                     session = {"epoch": epoch, "generation": generation.scope, "state_ids": state_ids, "budget": budget,
                                "spent": 0, "height": height, "width": width,
@@ -810,7 +873,11 @@ class DjinnWorker:
                 if hold is not None:
                     self._release(sid, request["attempt"], hold)
                 if not published:
+                    if resident is not None and not resident_seeded:
+                        resident.release_replaced()
                     self._discard_unpublished_open(sid)
+            else:
+                quarantine_if_completion_unknown(resident)
 
     def _discard_unpublished_open(self, sid):
         # The application lock excludes a second open. No request for this
@@ -852,6 +919,8 @@ class DjinnWorker:
             inputs=req["inputs"], generators_consumed=self.spec.generators_consumed)
 
     def _current_revision(self, sid, session):
+        if self.resident is not None:
+            return self.resident.current(sid).version
         entries = [self.store._require(state_id, sid) for state_id in session["state_ids"].values()]
         versions = {int(entry.version) for entry in entries}
         if len(versions) != 1:
@@ -910,6 +979,166 @@ class DjinnWorker:
             reply = self.store.committed_reply(sid, transition_id)
             self.terminal_replay.commit(terminal, reply)
 
+    def _replay_mutation(self, sid, transition_id, digest):
+        if self.resident is not None:
+            return self.resident.replay(sid, transition_id, digest)
+        return self.store.replay_transition_receipt(session_id=sid, transition_id=transition_id,
+                                                    transition_digest=digest)
+
+    def _resident_checkpoint(self, backing):
+        if backing.checkpoint is not None:
+            return backing
+        lease = self.host_budget.reserve("sam-resident", "resident_host_checkpoint", backing.cuda_bytes)
+        try:
+            origins = {}
+            host, copied = _move_backings(backing.tensors, lambda t: "cpu" if t.is_cuda else None, origins)
+            if copied != backing.cuda_bytes:
+                raise RuntimeError("resident checkpoint byte accounting changed")
+            self.hooks.event("copy", {"stage": "resident_checkpoint", "bytes": copied,
+                                      "source": "cuda", "destination": "cpu"})
+            return replace(backing, checkpoint=(host, origins), checkpoint_lease=lease)
+        except BaseException:
+            if not quarantine_if_completion_unknown(lease):
+                lease.release()
+            raise
+
+    def _resident_candidate(self, revision, tensors, metadata):
+        sizes = _resident_bytes(tensors)
+        charge = self.host_budget.reserve("sam-resident", "resident_host_tensors", sizes["cpu"])
+        candidate = ResidentVersion(revision, tensors, metadata, sizes["cuda"], sizes["cpu"], host_lease=charge)
+        try:
+            return self._resident_checkpoint(candidate) if self.resident_mode == "checkpoint" else candidate
+        except BaseException:
+            if not quarantine_if_completion_unknown(candidate):
+                candidate.release_replaced()
+            raise
+
+    def _resident_private(self, snapshot, staging):
+        if snapshot.tensors is None:
+            raise Refusal("continuation_parked", "restore the committed resident backing before execution")
+        if snapshot.cpu_bytes:
+            staging.append(self.host_budget.reserve("sam-resident", "resident_private_cpu_clone", snapshot.cpu_bytes))
+        tensors, copied = _move_backings(snapshot.tensors, lambda tensor: tensor.device)
+        self.hooks.event("copy", {"stage": "resident_private_clone", "bytes": copied,
+                                  "source": "state_devices", "destination": "state_devices"})
+        return _bind_resident_metadata(snapshot.metadata, tensors)
+
+    def _execute_resident(self, sid, hold, terminal, request, digest, run_phase, require_completion):
+        admitted = admit_transition(self.registry, request)
+        snapshot = self.resident.current(sid)
+        revision = admitted.inputs["base_revision"]
+        if snapshot.version != revision:
+            raise StateVersionConflict("resident revision changed before execution")
+        prepared = []
+        staging = []
+        reply_lease = None
+        published = False
+
+        def compute():
+            self.manager.check_request_authority(hold)
+            if self.resident.current(sid) is not snapshot:
+                raise StateVersionConflict("resident snapshot changed before execution")
+            result = admitted.spec.implementation(tensors=None, metadata=self._resident_private(snapshot, staging),
+                                                  inputs=admitted.inputs)
+            if isinstance(result, GeneratorType):
+                result = yield from result
+            candidate = self._resident_candidate(revision + 1, result["tensors"], result["metadata"])
+            prepared.append(candidate)
+            return result["outputs"]
+
+        steps = compute()
+
+        def advance():
+            try:
+                next(steps)
+                return False, None
+            except StopIteration as finished:
+                return True, finished.value
+
+        try:
+            done, outputs = run_phase(advance)
+            while not done:
+                done, outputs = run_phase(advance)
+            require_completion()
+            validate_values(outputs, admitted.spec.output_schema, label="outputs")
+            reply = outputs["reply_json"]
+            if len(reply) > terminal.charge:
+                raise RuntimeError("resident reply exceeds its reservation")
+            reply_lease = self.host_budget.reserve("sam-resident", "resident_live_replies", terminal.charge)
+            candidate = prepared[0]
+            result = {"continuation_version": candidate.version, "replayed": False,
+                      "outputs": outputs, "server_resource_receipt": {
+                          "device_type": self.device.type, "resident_cuda_bytes": candidate.cuda_bytes,
+                          "host_checkpoint": candidate.checkpoint is not None,
+                          "tensor_count": len(candidate.tensors),
+                      }}
+            with self.manager.request_publication_guard(hold):
+                self.resident.publish(sid, snapshot, candidate, request["transition_id"], digest, result,
+                                      reply_lease, lambda install: self.terminal_replay.commit_and_publish(
+                                          terminal, reply, install))
+                published = True
+            snapshot.release_replaced(candidate)
+            self.hooks.event("resident_publication", {"session": sid, "attempt": hold.request_id,
+                "epoch": hold.epoch, "version": candidate.version, "host_checkpoint": candidate.checkpoint is not None,
+                "cuda_bytes": candidate.cuda_bytes})
+            return result
+        finally:
+            if completion_cleanup_allowed():
+                steps.close()
+                for charge in staging:
+                    charge.release()
+                if not published:
+                    if reply_lease is not None:
+                        reply_lease.release()
+                    for candidate in prepared:
+                        candidate.release_replaced()
+            else:
+                quarantine_if_completion_unknown((steps, prepared, snapshot, staging))
+
+    def relocate_resident(self, sid, revision, *, restore):
+        """One local placement action, invoked inside the admitting device owner."""
+        if self.resident is None:
+            return
+        with self._lock_for(sid):
+            with self.lock:
+                epoch = self.sessions[sid]["epoch"]
+            hold = self._hold(sid, epoch, f"placement-{uuid.uuid4().hex}")
+            source = None
+            staged = None
+            committed = False
+            try:
+                source = self.resident.current(sid)
+                if source.version != revision:
+                    raise StateVersionConflict("resident placement revision changed")
+                if restore:
+                    if source.tensors is not None:
+                        return
+                    host, origins = source.checkpoint
+                    tensors, copied = _move_backings(host, lambda tensor: origins.get(tensor.untyped_storage()._cdata))
+                    if copied != source.cuda_bytes:
+                        raise RuntimeError("resident restore byte accounting changed")
+                    self.hooks.event("copy", {"stage": "resident_restore", "bytes": copied,
+                                              "source": "cpu", "destination": "cuda"})
+                    staged = replace(source, tensors=tensors)
+                    if self.resident_mode == "resident":
+                        staged = replace(staged, checkpoint=None, checkpoint_lease=None)
+                else:
+                    if source.tensors is None:
+                        return
+                    staged = replace(self._resident_checkpoint(source), tensors=None)
+                self._fence_publication()
+                with self.manager.request_publication_guard(hold):
+                    self.resident.relocate(sid, source, staged)
+                    committed = True
+                source.release_replaced(staged)
+            finally:
+                if completion_cleanup_allowed():
+                    if staged is not None and not committed:
+                        staged.release_replaced(source)
+                    self._release(sid, hold.request_id, hold)
+                else:
+                    quarantine_if_completion_unknown((staged, source, hold))
+
     def _mutate(self, request, sid, epoch, session):
         payload, op, attempt = request["payload"], request["op"], request["attempt"]
         replay_only = _REPLAY_ONLY.get()
@@ -945,8 +1174,7 @@ class DjinnWorker:
                 # Receipt lookup and its right to answer are linearized against
                 # epoch advancement, not merely checked before taking a hold.
                 with self.manager.request_publication_guard(hold):
-                    prior = self.store.replay_transition_receipt(session_id=sid,
-                        transition_id=trans["transition_id"], transition_digest=digest)
+                    prior = self._replay_mutation(sid, trans["transition_id"], digest)
                     if prior is not None:
                         self.hooks.event("replay", {"revision": prior["continuation_version"]})
                         return json.loads(prior["outputs"]["reply_json"])
@@ -995,16 +1223,21 @@ class DjinnWorker:
                         self.hooks.event("copy", {"stage": stage, "bytes": int(size),
                             "source": source, "destination": destination})
                     self.hooks.event("execution_start", {"base_revision": request["base_revision"]})
-                    result = execute_registered_transition(
-                        store=self.store, registry=self.registry, request=trans,
-                        publication_guard=lambda: self._mutation_publication(
-                            hold, terminal, sid, trans["transition_id"]),
-                        restore_recorded_devices=True,
-                        compact_host_staging=self.compact_host_staging,
-                        run_device_phase=compute_on_device if run_device_phase is not None else None,
-                        cpu_only_phase_cleanup=run_device_phase is not None,
-                        staging_observer=getattr(self.hooks, "staging_time", None),
-                        copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
+                    if self.resident is not None:
+                        if run_device_phase is None:
+                            raise RuntimeError("resident mutations require the phased device owner")
+                        result = self._execute_resident(sid, hold, terminal, trans, digest, compute_on_device, phases[2])
+                    else:
+                        result = execute_registered_transition(
+                            store=self.store, registry=self.registry, request=trans,
+                            publication_guard=lambda: self._mutation_publication(
+                                hold, terminal, sid, trans["transition_id"]),
+                            restore_recorded_devices=True,
+                            compact_host_staging=self.compact_host_staging,
+                            run_device_phase=compute_on_device if run_device_phase is not None else None,
+                            cpu_only_phase_cleanup=run_device_phase is not None,
+                            staging_observer=getattr(self.hooks, "staging_time", None),
+                            copy_observer=record_copy if getattr(self.hooks, "enabled", True) else None)
                 finally:
                     _CURRENT.reset(token)
             committed = True
@@ -1020,8 +1253,7 @@ class DjinnWorker:
                 if reserved and not committed:
                     # A callback failure after CAS must not refund a committed reply.
                     try:
-                        committed = self.store.replay_transition_receipt(session_id=sid,
-                            transition_id=trans["transition_id"], transition_digest=digest) is not None
+                        committed = self._replay_mutation(sid, trans["transition_id"], digest) is not None
                     except Exception:
                         committed = False
                     if not committed:
@@ -1030,20 +1262,25 @@ class DjinnWorker:
     def _observe(self, sid, epoch, session):
         attempt = f"observe-{uuid.uuid4().hex}"
         hold = self._hold(sid, epoch, attempt)
+        staging = []
+        state = metadata = None
         try:
             with self.store.request_scope(hold):
                 revision = self._current_revision(sid, session)
-                state_ids = session["state_ids"]
-                versions = {value: revision for value in state_ids.values()}
-                with self.store.borrow_many_for_execution(session_id=sid, expected_versions=versions) as borrowed:
-                    manifest = _state_tensor_to_bytes(borrowed[state_ids[MANIFEST_STATE_KEY]])
-                    payload = _state_tensor_to_bytes(borrowed[state_ids[PAYLOAD_STATE_KEY]])
-                    bundle = join_continuation(manifest, payload)
-                    _, metadata = materialize_continuation(bundle, device=None)
+                if self.resident is not None:
+                    metadata = self._resident_private(self.resident.current(sid), staging)
+                else:
+                    state_ids = session["state_ids"]
+                    versions = {value: revision for value in state_ids.values()}
+                    with self.store.borrow_many_for_execution(session_id=sid, expected_versions=versions) as borrowed:
+                        manifest = _state_tensor_to_bytes(borrowed[state_ids[MANIFEST_STATE_KEY]])
+                        payload = _state_tensor_to_bytes(borrowed[state_ids[PAYLOAD_STATE_KEY]])
+                        bundle = join_continuation(manifest, payload)
+                        _, metadata = materialize_continuation(bundle, device=None)
+                    self.hooks.event("copy", {"stage": "observe_snapshot", "bytes": len(payload),
+                                              "source": self.store.device.type, "destination": "cpu"})
                 generation = self.generations.get(sid, session["generation"])
                 state = self._restore_state(metadata, generation.positions, hold)
-                self.hooks.event("copy", {"stage": "observe_snapshot", "bytes": len(payload),
-                                          "source": self.store.device.type, "destination": "cpu"})
                 if not state["obj_ids"]:
                     raise Refusal("invalid_request", "no object has been edited", revision=revision)
                 frames = []
@@ -1054,7 +1291,17 @@ class DjinnWorker:
                 self.manager.check_request_authority(hold)
                 return {"status": "ok", "revision": revision, "frames": frames}
         finally:
-            self._release(sid, attempt, hold)
+            try:
+                if staging and completion_cleanup_allowed():
+                    self._fence_publication()
+            finally:
+                if completion_cleanup_allowed():
+                    state = metadata = None
+                    for charge in staging:
+                        charge.release()
+                    self._release(sid, attempt, hold)
+                else:
+                    quarantine_if_completion_unknown((state, metadata, staging, hold))
 
     def _close(self, request, sid, epoch, session):
         identity = (epoch, request["attempt"], request["base_revision"], request["payload_digest"])

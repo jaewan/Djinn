@@ -163,9 +163,15 @@ def make_offers(trial, gallery, frame, config, pattern, *, coalesce=False, track
                      frozenset(after), notice * 1_000_000 if notice is not None else None,
                      yieldable=name == "track")
 
+    def sam_demand(workspace):
+        if getattr(trial.sam.worker, "resident", None) is None:
+            return workspace
+        return lambda: (workspace + trial.sam.worker.resident.current(trial.sid).cuda_bytes
+                        + trial.sam._frame_growth(trial.sid))
+
     values = [
-        offer("edit", SAM_WORKSPACE, (frame.key,), (), sam_edit),
-        offer("track", track_workspace, (frame.key,), ("edit",), sam_track),
+        offer("edit", sam_demand(SAM_WORKSPACE), (frame.key,), (), sam_edit),
+        offer("track", sam_demand(track_workspace), (frame.key,), ("edit",), sam_track),
         offer("decode", trial.llama.workspace + trial.llama.next_bytes, (), (), llama),
     ]
     for name, sid, region, exemplar in QUERIES:
@@ -198,12 +204,15 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *
     options = options or {}
     async with block.trial(adapter, workspace=11 * MIB, compact_host_staging=True, phased_sam=True,
                            yield_track=True, resident_cache=True, yield_frame_features=True,
-                           frame_references=True, feature_cache_mode="resident") as trial:
+                           frame_references=True, feature_cache_mode="resident",
+                           resident_mode=options.get("resident_mode"), direct_dispatch=options.get("direct", False)) as trial:
         if options.get("private_snapshot"):
             trial.sam.worker.private_resident_snapshot = True
         phase_workspaces = options.get("phase_workspaces", ())
         if phase_workspaces:
             trial.sam.track_phase_workspaces = phase_workspaces
+        if options.get("phase_handoff_ms"):
+            trial.sam.phase_handoff_seconds = options["phase_handoff_ms"] / 1_000
         frame = SamBacking(trial)
         gallery = Gallery(encoder, inputs, trial.owner, block.host,
                           {key: value * 1_000_000 for key, value in config["gallery_move_ms"].items()},
@@ -225,6 +234,7 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *
                                  track_workspace=phase_workspaces[0] if phase_workspaces else SAM_WORKSPACE)
             torch.cuda.reset_peak_memory_stats()
             first = len(trial.trace)
+            first_resident = len(trial.hooks.resident_publications)
             departures = []
 
             async def depart_cohort():
@@ -248,6 +258,9 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *
                         peak_reserved=torch.cuda.max_memory_reserved(), outcomes=delivered, departures=departures,
                         decisions=queue.events, placement=placement.receipts, actions=trial.trace[first:],
                         gallery_bytes=gallery.bytes, prefixes=pattern["prefixes"],
+                        acknowledgement=options.get("resident_mode") or
+                        ("native_resident" if adapter == "native" else "portable"),
+                        resident_publications=trial.hooks.resident_publications[first_resident:],
                         private_snapshot_bytes=trial.sam.worker.private_snapshot_bytes
                         if options.get("private_snapshot") else 0)
         finally:

@@ -76,10 +76,11 @@ def memory():
 
 class SamAdapter:
     track_phase_workspaces: tuple[int, ...] = ()
+    phase_handoff_seconds = 0.0
 
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
                  compact_host_staging=False, phased_sam=False, yield_track=False, yield_frame_features=False,
-                 frame_references=False, feature_cache_mode="inline"):
+                 frame_references=False, feature_cache_mode="inline", resident_mode=None, direct_dispatch=False):
         self.owner = owner
         self.hooks = hooks
         if phased_sam and not compact_host_staging:
@@ -90,6 +91,8 @@ class SamAdapter:
             raise ValueError("SAM frame-feature yields require tracking checkpoints")
         if feature_cache_mode != "inline" and not phased_sam:
             raise ValueError("backbone cache requires the shared phase owner")
+        if resident_mode and not phased_sam:
+            raise ValueError("resident continuations require phased SAM")
         self.phased_sam = phased_sam
         self._sam_lock = asyncio.Lock()
         predictor, positions = load_sam(CHECKPOINT)
@@ -108,6 +111,7 @@ class SamAdapter:
             yield_frame_features=yield_frame_features,
             frame_references=frame_references,
             feature_cache_mode=feature_cache_mode,
+            resident_mode=resident_mode, direct_dispatch=direct_dispatch,
         )
         self.slot = self.worker.generations
 
@@ -124,10 +128,20 @@ class SamAdapter:
         return await self.worker.dispatch(envelope, replay_only=replay_only)
 
     def restore_demand(self):
+        resident = getattr(self.worker, "resident", None)
+        if resident is not None and resident.parked():
+            sid, = [sid for sid, session in self.worker.sessions.items()
+                    if not session["closed"] and resident.current(sid).tensors is None]
+            weights = 0 if self.slot.placement().startswith("gpu:") else SAM_RESTORE_GPU
+            return weights + resident.current(sid).cuda_bytes
         return SAM_RESTORE_GPU
 
     def placement(self):
-        return self.slot.placement()
+        location = self.slot.placement()
+        resident = getattr(self.worker, "resident", None)
+        if location.startswith("gpu:") and resident is not None and resident.parked():
+            return "partial-snapshot"
+        return location
 
     def _frame_growth(self, sid):
         return self.worker.frames.parked_bytes(sid) if self.worker.frames is not None else 0
@@ -153,6 +167,15 @@ class SamAdapter:
         envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=1, base_revision=revision,
                         worker_incarnation=self.worker.incarnation, payload=payload, offer_id=attempt,
                         payload_digest=sha256(canonical(payload)).hexdigest())
+        observe_clone = 0
+        resident = getattr(self.worker, "resident", None)
+        if op == "observe" and resident is not None:
+            session = self.worker.sessions.get(sid)
+            if session is not None and not session["closed"]:
+                snapshot = resident.current(sid)
+                if snapshot.tensors is None:
+                    return {"status": "error", "code": "continuation_parked"}
+                observe_clone = snapshot.cuda_bytes
 
         async def validate():
             if op in ("edit", "track") and not replay:
@@ -164,7 +187,8 @@ class SamAdapter:
 
         async def execute():
             reply = await self._dispatch(envelope, replay_only=replay)
-            return ActionResult(reply, reply["revision"] if reply["status"] == "ok" and not replay else None)
+            publishes = reply["status"] == "ok" and not replay and op != "observe"
+            return ActionResult(reply, reply["revision"] if publishes else None)
 
         if self.phased_sam and op in {"edit", "track"} and not replay:
             operation = self.owner.operation(identity, self.worker.device)
@@ -187,10 +211,17 @@ class SamAdapter:
 
                 claims = self.track_phase_workspaces if op == "track" else ()
                 workspace = claims[phase_index] if phase_index < len(claims) else SAM_WORKSPACE
+                resident = getattr(self.worker, "resident", None)
+                if resident is not None and phase_index == 0:
+                    workspace += resident.current(sid).cuda_bytes
                 progress = await operation.run(
                     Phase(f"sam_{op}", validate_phase, self.placement, workspace,
                           growth=self._frame_growth(sid)), launch)
                 phase_index += 1
+                if not progress.complete and self.phase_handoff_seconds:
+                    # Leave the owner idle briefly so a newly ready independent
+                    # offer can acquire it before this operation queues its next phase.
+                    await asyncio.sleep(self.phase_handoff_seconds)
                 return progress.complete, progress.value
 
             def run_device_phase(compute):
@@ -219,7 +250,7 @@ class SamAdapter:
         if not replay and op != "close" and getattr(self.worker, "frames", None) is not None:
             growth = FRAME_BYTES if op == "open" else self._frame_growth(sid)
         action = Action(f"sam_{op}", identity, validate, execute, self.placement,
-                        workspace=0 if replay or op == "close" else SAM_WORKSPACE, growth=growth)
+                        workspace=0 if replay or op == "close" else SAM_WORKSPACE + observe_clone, growth=growth)
         return (await self.owner.run(action)).reply
 
     async def move(self, sid, revision, op, *, interrupt=False):
@@ -270,12 +301,14 @@ class SamAdapter:
             await self._validate_session(sid, revision, scope)
 
         def release():
-            if self.worker.frames is None:
+            if self.worker.frames is None and self.worker.resident is None:
                 return self.slot.evict()
             before = torch.cuda.memory_allocated(self.worker.device)
+            self.worker.relocate_resident(sid, revision, restore=False)
             if self.worker.features is not None:
                 self.worker.features.drop_all()
-            self.worker.frames.park_all()
+            if self.worker.frames is not None:
+                self.worker.frames.park_all()
             self.slot.evict()
             if self.slot.placement() != "host":
                 return 0
@@ -285,9 +318,13 @@ class SamAdapter:
             if op == "release":
                 released = await run_completion_safe(release, torch.cuda.synchronize, cuda_device="cuda:0")
                 return ActionResult(released_bytes=released)
+            def restore():
+                if self.worker.resident is None or not self.slot.placement().startswith("gpu:"):
+                    self.slot.restore(sid, scope, interrupt=interrupt)
+                self.worker.relocate_resident(sid, revision, restore=True)
+
             try:
-                await run_completion_safe(lambda: self.slot.restore(sid, scope, interrupt=interrupt),
-                                          torch.cuda.synchronize, cuda_device="cuda:0")
+                await run_completion_safe(restore, torch.cuda.synchronize, cuda_device="cuda:0")
             except RuntimeError as error:
                 if not interrupt or not completion_cleanup_allowed(error) or str(error) != "injected partial SAM restore":
                     raise
@@ -296,7 +333,7 @@ class SamAdapter:
             return ActionResult()
 
         return await self.owner.run(Action(f"sam_{op}", identity, validate, execute, self.slot.placement,
-                                           growth=SAM_RESTORE_GPU if op == "restore" else 0,
+                                           growth=self.restore_demand() if op == "restore" else 0,
                                            host=SAM_RESTORE_HOST if op == "restore" else 0,
                                            protects_all_grants=True))
 

@@ -28,12 +28,28 @@ VARIANTS = {
     "coalesced-urgent": ("djinn-joint", {"trim": True, "coalesce": True, "interleave": True}),
     "native-private": ("native-joint", {"private_snapshot": True}),
     "phased-budget": ("djinn-joint", {"trim": True, "interleave": True, "phase_workspaces": PHASE_CLAIMS}),
+    "portable-framed": ("djinn-joint", {"trim": True, "coalesce": True}),
+    "portable-direct": ("djinn-joint", {"trim": True, "coalesce": True, "direct": True}),
+    "resident-framed": ("djinn-joint", {"trim": True, "coalesce": True, "resident_mode": "resident"}),
+    "resident-direct": ("djinn-joint", {"trim": True, "coalesce": True, "resident_mode": "resident", "direct": True}),
+    "checkpoint-direct": ("djinn-joint", {"trim": True, "coalesce": True, "resident_mode": "checkpoint",
+                                          "direct": True}),
+    "portable-budget-direct": ("djinn-joint", {"trim": True, "interleave": True, "phase_workspaces": PHASE_CLAIMS,
+                                               "direct": True}),
+    "resident-budget-direct": ("djinn-joint", {"trim": True, "interleave": True, "phase_workspaces": PHASE_CLAIMS,
+                                               "resident_mode": "resident", "direct": True}),
+    "resident-budget-grace": ("djinn-joint", {"trim": True, "interleave": True, "phase_workspaces": PHASE_CLAIMS,
+                                              "resident_mode": "resident", "direct": True, "phase_handoff_ms": 2}),
 }
 SUITES = {
     "gap": ("native", "current", "trim", "coalesce", "combined", "native-trim"),
     "urgency": ("native-urgent", "phased-urgent", "coalesced-urgent"),
     "residency": ("native", "native-private", "combined"),
     "budget": ("native-urgent", "phased-urgent", "coalesced-urgent", "phased-budget"),
+    "transaction": ("native-trim", "portable-framed", "portable-direct", "resident-framed", "resident-direct",
+                    "checkpoint-direct"),
+    "transaction-urgency": ("native-urgent", "portable-budget-direct", "resident-budget-direct", "resident-direct"),
+    "phase-grace": ("native-urgent", "portable-budget-direct", "resident-budget-direct", "resident-budget-grace"),
 }
 
 
@@ -71,11 +87,14 @@ class Profile:
                 self.rows.append(dict(label=label, trial=active, start_ns=start, end_ns=monotonic_ns(),
                                       cpu_ns=thread_time_ns() - cpu, thread=get_native_id()))
 
-        setattr(owner, name, measured)
+        descriptor = vars(owner).get(name)
+        setattr(owner, name, staticmethod(measured) if isinstance(descriptor, staticmethod) else measured)
 
     def install(self):
+        from djinn.core.secure_serializer import SecureSerializer
         from djinn.server import registered_transition as registered
         from djinn.server.persistent_state_store import PersistentStateStore
+        from djinn.server.resident_transition import ResidentContinuations
         from experiments.sam_llama_placement.campaign import Capture
         from experiments.sam_llama_placement.device_owner import DeviceOwner
         from experiments.sam_llama_placement.native_adapter import NativeStudyWorker
@@ -95,6 +114,11 @@ class Profile:
             (SAM2VideoPredictor, "_get_image_feature", "SAM backbone"),
             (SAM2VideoPredictor, "_run_single_frame_inference", "SAM frame inference"),
             (Capture, "capture", "full logits receipt"),
+            (djinn_worker.DjinnWorker, "_resident_private", "resident private clone"),
+            (djinn_worker.DjinnWorker, "_resident_checkpoint", "resident host checkpoint"),
+            (ResidentContinuations, "publish", "resident atomic publication"),
+            (SecureSerializer, "serialize_response", "reply frame serialization"),
+            (SecureSerializer, "deserialize_response", "reply frame deserialization"),
         ):
             self.wrap(owner, name, label)
 
@@ -151,12 +175,17 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--cuda-profile", action="store_true")
     parser.add_argument("--phase-memory", action="store_true", help="reset allocator peaks per serial device action")
+    parser.add_argument("--resident-handoff", action="store_true", help="qualify resident local placement and replay")
     args = study.parse_args(parser)
     if args.cuda_profile and (not args.variant or not args.pattern):
         parser.error("capture one variant and one pattern at a time")
     if args.phase_memory and (not args.variant or not args.pattern or args.suite != "gap"
                               or VARIANTS[args.variant][1].get("interleave")):
         parser.error("phase memory measurement requires one serial variant and pattern")
+    if args.resident_handoff:
+        from experiments.backing_actions.resident_handoff import run as run_handoff
+    else:
+        run_handoff = run
     with args.output.open("x") as stream:
-        json.dump(asyncio.run(run(args)), stream, indent=2)
+        json.dump(asyncio.run(run_handoff(args)), stream, indent=2)
         stream.write("\n")

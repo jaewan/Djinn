@@ -61,11 +61,20 @@ class TerminalReplay:
             return ticket
 
     def commit(self, ticket, reply):
+        self.commit_and_publish(ticket, reply, lambda: None)
+
+    def commit_and_publish(self, ticket, reply, install):
+        """Publish a prepared row under the same lock that releases terminal replay."""
         with self._lock:
             # The transition verifies this bound before publishing its CAS.
             assert isinstance(reply, bytes) and len(reply) <= ticket.charge
             assert self._entries[ticket.key] is ticket and ticket.reply is None
             self._expiry.append((self._clock() + self.window_seconds, ticket))
+            try:
+                install()
+            except BaseException:
+                self._expiry.pop()
+                raise
             ticket.reply = reply
 
     def abort(self, ticket):

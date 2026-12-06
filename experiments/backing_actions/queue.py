@@ -16,7 +16,7 @@ class Offer:
     ready_ns: int
     deadline_ns: int
     duration_ns: int
-    demand: int
+    demand: int | Callable[[], int]
     needs: frozenset[str]
     run: Callable[[], Awaitable[dict]]
     after: frozenset[str] = frozenset()
@@ -63,6 +63,10 @@ class Queue:
 
     def _free(self):
         return self.placement.sample()["driver_free"] - self.margin
+
+    @staticmethod
+    def _demand(offer):
+        return offer.demand() if callable(offer.demand) else offer.demand
 
     async def _capacity(self, offer, pending, shortfall, *, advance=False):
         target = self._free() + shortfall
@@ -123,7 +127,7 @@ class Queue:
             move = min(moves, key=lambda item: item.cost_ns)
             await self._capacity(offer, pending, move.gpu_bytes + self.headroom() - self._free())
             await self.placement.apply(move)
-        await self._capacity(offer, pending, offer.demand + self.headroom() - self._free())
+        await self._capacity(offer, pending, self._demand(offer) + self.headroom() - self._free())
         try:
             return await offer.run()
         except GpuReservationRejected as error:
@@ -157,7 +161,7 @@ class Queue:
             primary = work.create_task(self._deliver(offer, pending))
             wait = max(0, self.origin + other.ready_ns - monotonic_ns()) / 1e9
             await asyncio.wait({primary}, timeout=wait)
-            if (not primary.done() and self._free() >= other.demand + self.headroom()
+            if (not primary.done() and self._free() >= self._demand(other) + self.headroom()
                     and all(self.placement.backing(key).placement == "gpu" for key in other.needs)):
                 self.events.append(dict(event="interleave", offer=other.key, primary=offer.key, ns=monotonic_ns()))
                 result = await self._deliver(other, pending, resident_only=True)
@@ -203,7 +207,7 @@ class Queue:
                 if known:
                     next_offer = min(known, key=lambda offer: offer.ready_ns)
                     tried_notices.add(next_offer.key)
-                    deficit = next_offer.demand + self.headroom() - self._free()
+                    deficit = self._demand(next_offer) + self.headroom() - self._free()
                     if deficit > 0:
                         await self._capacity(next_offer, pending, deficit, advance=True)
                     continue

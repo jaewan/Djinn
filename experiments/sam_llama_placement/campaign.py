@@ -46,6 +46,7 @@ class Capture(Hooks):
         self.staging_cpu_ns = 0
         self.continuation_transfer_bytes = {"upload": 0, "download": 0}
         self.feature_cache_events = {}
+        self.resident_publications = []
 
     def staging_time(self, elapsed):
         self.staging_cpu_ns += elapsed
@@ -55,6 +56,8 @@ class Capture(Hooks):
             self.logits.append(data["logit_sha256"])
         elif name == "commit":
             self.commits.append(dict(self.local.identity, revision=data["revision"]))
+        elif name == "resident_publication":
+            self.resident_publications.append(dict(data, ns=monotonic_ns()))
         elif name == "copy":
             self.staging_bytes += data.get("bytes", data.get("serialized_bytes", 0))
             if data.get("stage") == "restore_device_staging":
@@ -87,7 +90,7 @@ class Block:
     @asynccontextmanager
     async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB, compact_host_staging=False,
                     phased_sam=False, yield_track=False, resident_cache=False, yield_frame_features=False,
-                    frame_references=False, feature_cache_mode="inline"):
+                    frame_references=False, feature_cache_mode="inline", resident_mode=None, direct_dispatch=False):
         trace = []
         hooks = Capture()
         controller = get_gpu_reservation_controller()
@@ -112,7 +115,8 @@ class Block:
                 options = (dict(compact_host_staging=compact_host_staging, phased_sam=phased_sam,
                                 yield_track=yield_track, yield_frame_features=yield_frame_features,
                                 frame_references=frame_references,
-                                feature_cache_mode=feature_cache_mode) if arm == "djinn" else {})
+                                feature_cache_mode=feature_cache_mode, resident_mode=resident_mode,
+                                direct_dispatch=direct_dispatch) if arm == "djinn" else {})
                 with self.host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
                     trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks,
                                         incarnation=trial.incarnation, **options)
