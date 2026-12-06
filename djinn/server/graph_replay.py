@@ -233,9 +233,19 @@ def run(model, gpu_inputs, session, key_entry, stream):
     return entry.output_type(logits=entry.static_logits)
 
 
+_CUDART = None
+
+
 def _check(stream, where):
+    global _CUDART
+    if _CUDART is None:
+        import ctypes
+        import glob
+        lib = glob.glob(os.path.join(os.path.dirname(torch.__file__), "..", "nvidia",
+                                     "cuda_runtime", "lib", "libcudart.so.*"))
+        _CUDART = ctypes.CDLL(lib[0]) if lib else ctypes.CDLL("libcudart.so")
     torch.cuda.synchronize()
-    error = torch.cuda.cudart().cudaGetLastError()
+    error = _CUDART.cudaGetLastError()
     if int(error) != 0:
         raise RuntimeError(f"graph replay: pending CUDA error {error} detected at {where}")
 
