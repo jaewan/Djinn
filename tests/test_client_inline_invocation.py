@@ -37,7 +37,7 @@ def test_everything_else_uses_the_bridge(manager, monkeypatch, change):
     elif change == "no_coordinator":
         manager.coordinator = None
     elif change == "disabled":
-        monkeypatch.delenv("DJINN_CLIENT_INLINE_LOOP")
+        monkeypatch.setenv("DJINN_CLIENT_INLINE_LOOP", "0")
     else:
         hints = {"session_id": "s", "epoch": 0, "execution_phase": "prefill"}
     assert not mli._inline_eligible(object(), None, hints)

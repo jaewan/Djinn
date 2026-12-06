@@ -13,10 +13,13 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
 
-def _run_client_subprocess(code: str) -> subprocess.CompletedProcess[str]:
+
+def _run_client_subprocess(code: str, inline: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = ""
+    env["DJINN_CLIENT_INLINE_LOOP"] = inline
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(code)],
         capture_output=True,
@@ -26,8 +29,16 @@ def _run_client_subprocess(code: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_ordinary_wrapper_invocation_is_running_loop_safe_and_metadata_only():
-    """An ordinary model call must await remote execution without local weights."""
+@pytest.mark.parametrize("inline", ["1", "0"], ids=["inline-default", "bridge-only"])
+def test_ordinary_wrapper_invocation_is_running_loop_safe_and_metadata_only(inline):
+    """An ordinary model call must await remote execution without local weights.
+
+    Ownership contract (decided 6 Dec 2026): registration, connection setup,
+    lease renewal and model-step sessions run on the bridge thread. A hot-path
+    invocation of an already registered model runs on the caller's thread on a
+    private per-thread loop (DJINN_CLIENT_INLINE_LOOP, default on). With
+    DJINN_CLIENT_INLINE_LOOP=0 every coordinator operation is on the bridge.
+    """
 
     code = r"""
         import asyncio
@@ -166,6 +177,7 @@ def test_ordinary_wrapper_invocation_is_running_loop_safe_and_metadata_only():
                 }
                 return result, {"source": "offline-coordinator"}
 
+        INLINE = __import__("os").environ["DJINN_CLIENT_INLINE_LOOP"] != "0"
         coordinator_module.set_coordinator(OfflineCoordinator())
         manager_module._global_manager = None
         application_thread_id = threading.get_ident()
@@ -240,8 +252,14 @@ def test_ordinary_wrapper_invocation_is_running_loop_safe_and_metadata_only():
             "execute",
             "execute",
         ]
-        assert {event[-1] for event in events} == {events[0][-1]}
         assert events[0][-1] != application_thread_id
+        if INLINE:
+            # The first call registers the model, so it runs on the bridge;
+            # the second call, of a registered model, runs inline.
+            assert events[1][-1] == events[0][-1]
+            assert events[2][-1] == application_thread_id
+        else:
+            assert {event[-1] for event in events} == {events[0][-1]}
         assert len(fingerprints) == 1
         assert registered[fingerprints[0]]["model"] is model.model
         assert registered[fingerprints[0]]["ghost_metadata"]["ghost"] is True
@@ -263,7 +281,7 @@ def test_ordinary_wrapper_invocation_is_running_loop_safe_and_metadata_only():
         assert server_modules == []
     """
 
-    completed = _run_client_subprocess(code)
+    completed = _run_client_subprocess(code, inline)
 
     print(completed.stdout, end="")
 
