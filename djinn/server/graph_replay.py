@@ -178,6 +178,11 @@ def observe(model, key_entry):
             handle.remove()
 
 
+def captured(key_entry) -> bool:
+    _, entry = key_entry
+    return entry.graph is not None and not entry.failed
+
+
 def ready_for_graph(key_entry) -> bool:
     _, entry = key_entry
     return entry.shapes is not None and not entry.failed

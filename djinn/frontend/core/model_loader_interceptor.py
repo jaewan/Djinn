@@ -102,16 +102,59 @@ _ABSOLUTE_NAMES: dict = {}
 
 
 _INLINE = threading.local()
+_STEP_PHASES = frozenset({'prefill', 'decode', 'llm_prefill', 'llm_decode'})
+
+
+def _inline_eligible(model, model_id, hints) -> bool:
+    """Whether this invocation may run on the caller's thread (the hot path only).
+
+    The blocking bridge hands every call to a dedicated loop thread and back.
+    On an idle client CPU those two wake-ups, plus running the SDK on a core
+    that has dropped its clock, cost about 1.5 ms per call. The hot path - an
+    already registered model, a connected coordinator, no session model-step
+    client - touches no manager asyncio lock and no loop-bound state except
+    the owned-response connection pool, which is keyed per loop. It runs on a
+    private per-thread loop. Everything else (registration, connection setup,
+    model-step sessions, lease renewal) stays on the bridge.
+    """
+    if os.environ.get("DJINN_CLIENT_INLINE_LOOP", "1") == "0":
+        return False
+    if getattr(_INLINE, "driving", False):
+        return False
+    manager_module = sys.modules.get(__package__.rsplit(".", 2)[0] + ".core.enhanced_model_manager")
+    manager = getattr(manager_module, "_global_manager", None) if manager_module else None
+    if manager is None or getattr(manager, "coordinator", None) is None:
+        return False
+    try:
+        fingerprint, _ = manager._compute_fingerprint(model, model_id=model_id)
+    except Exception:
+        return False
+    if fingerprint not in manager.registered_models:
+        return False
+    merged = {}
+    try:
+        context = _lazy_module("...core.semantic_hints").get_hints_dict()
+    except Exception:
+        return False
+    if context:
+        merged.update(context)
+    if hints:
+        merged.update(hints)
+    epoch = merged.get("epoch")
+    if (merged.get("session_id") and type(epoch) is int and epoch >= 0
+            and merged.get("execution_phase") in _STEP_PHASES):
+        return False   # a model-step session client may be needed: bridge
+    return True
 
 
 def _run_inline(coroutine):
-    """Experiment: drive the model invocation on the caller's thread.
+    """Drive one model invocation on a private loop owned by the calling thread.
 
-    Uses a private loop per calling thread, so there is no hand-off to the
-    bridge thread and no wake-up back. The application's running loop on this
-    thread (e.g. an IPython kernel's) is set aside for the duration, which is
-    no different from what the blocking bridge call already does: that thread
-    is blocked either way.
+    The application's running loop on this thread (an IPython kernel's, for
+    instance) is set aside for the duration and restored after. That loop
+    could not run meanwhile under the bridge either: its thread is blocked.
+    On any exception, including KeyboardInterrupt, the private loop's tasks
+    are cancelled and drained so nothing half-done resumes on a later call.
     """
     import asyncio
     loop = getattr(_INLINE, "loop", None)
@@ -119,9 +162,21 @@ def _run_inline(coroutine):
         loop = _INLINE.loop = asyncio.new_event_loop()
     outer = asyncio.events._get_running_loop()
     asyncio.events._set_running_loop(None)
+    _INLINE.driving = True
     try:
         return loop.run_until_complete(coroutine)
+    except BaseException:
+        pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            try:
+                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            except BaseException:
+                pass
+        raise
     finally:
+        _INLINE.driving = False
         asyncio.events._set_running_loop(outer)
 
 
@@ -265,7 +320,7 @@ class DjinnModelWrapper(nn.Module):
         run_coroutine_blocking = _lazy_module(
             "...backend.runtime.blocking_async_bridge").run_coroutine_blocking
 
-        if os.environ.get("DJINN_CLIENT_INLINE_LOOP") == "1":
+        if _inline_eligible(self.model, self.model_id, hints):
             result, metrics = _run_inline(execute_remote())
         else:
             result, metrics = run_coroutine_blocking(execute_remote())

@@ -113,6 +113,26 @@ def _resolve_eos_ids(model, generation_params: Optional[Dict[str, Any]] = None) 
     return [int(i) for i in ids if i is not None]
 
 
+async def _poll_completion(event, loop, *, budget_s=0.02):
+    """Wait for a short, known-duration GPU tail without a thread hop.
+
+    Yields to the loop between queries, so other requests keep being read and
+    decoded. Past the budget, falls back to a blocking wait off the loop. A
+    cancellation joins the event first: the caller's guard must not be
+    released while the device is still executing this request.
+    """
+    deadline = time.monotonic() + budget_s
+    try:
+        while not event.query():
+            if time.monotonic() > deadline:
+                await loop.run_in_executor(None, event.synchronize)
+                return
+            await asyncio.sleep(0)
+    except BaseException:
+        event.synchronize()
+        raise
+
+
 @torch.no_grad()
 def run_generation_loop(model, gpu_inputs: Dict[str, Any],
                         generation_params: Dict[str, Any]) -> Dict[str, Any]:
@@ -633,12 +653,20 @@ class HybridExecutor:
                                     owner_deadline=opening_handoff_deadline)
                     forward_model = window.forward
             graph_key = None
+            graph_inline = False
             if graph_replay and activation_directives and window is None and cuda_device is not None:
                 from . import graph_replay as _graph_replay
                 if _graph_replay.enabled():
                     graph_key = _graph_replay.plan(
                         gpu_model, prepared_inputs, gpu_inputs, activation_directives,
                         compact_last_logits=compact_last_logits, compact_choice_ids=compact_choice_ids)
+            # A captured graph launches in about 0.2 ms of host time, so the
+            # launch thread's hand-off and fence wake-up cost more than the GIL
+            # time they free. Launch on the loop and poll the completion event.
+            graph_inline = (graph_key is not None and _graph_replay.captured(graph_key)
+                            and os.environ.get('DJINN_GRAPH_INLINE_LAUNCH', '1') == '1')
+            if graph_inline:
+                offloop_launch = False
             prefill_timeline = None
             if (opening_timeline_path and cuda_device is not None
                     and not activation_directives and continuation_request is None
@@ -812,6 +840,10 @@ class HybridExecutor:
                 with window.open() if window else contextlib.nullcontext():
                     await run_completion_safe(launch, complete, cuda_device=cuda_device,
                                               cpu_default_is_immutable=plain_default)
+            elif graph_inline:
+                launch()
+                if event is not None:
+                    await _poll_completion(event, loop)
             else:
                 launch()
                 if event and not event.query():
