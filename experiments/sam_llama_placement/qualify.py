@@ -77,10 +77,12 @@ def memory():
 class SamAdapter:
     track_phase_workspaces: tuple[int, ...] = ()
     phase_handoff_seconds = 0.0
+    epoch = 1
 
     def __init__(self, owner, host, pinned, inputs, hooks, *, incarnation=INCARNATION,
                  compact_host_staging=False, phased_sam=False, yield_track=False, yield_frame_features=False,
-                 frame_references=False, feature_cache_mode="inline", resident_mode=None, direct_dispatch=False):
+                 frame_references=False, feature_cache_mode="inline", resident_mode=None, direct_dispatch=False,
+                 structured_replies=False, resident_session_limit=1):
         self.owner = owner
         self.hooks = hooks
         if phased_sam and not compact_host_staging:
@@ -112,6 +114,8 @@ class SamAdapter:
             frame_references=frame_references,
             feature_cache_mode=feature_cache_mode,
             resident_mode=resident_mode, direct_dispatch=direct_dispatch,
+            structured_replies=structured_replies,
+            resident_session_limit=resident_session_limit,
         )
         self.slot = self.worker.generations
 
@@ -129,7 +133,7 @@ class SamAdapter:
 
     def restore_demand(self):
         resident = getattr(self.worker, "resident", None)
-        if resident is not None and resident.parked():
+        if resident is not None and self.worker.resident_session_limit == 1 and resident.parked():
             sid, = [sid for sid, session in self.worker.sessions.items()
                     if not session["closed"] and resident.current(sid).tensors is None]
             weights = 0 if self.slot.placement().startswith("gpu:") else SAM_RESTORE_GPU
@@ -139,7 +143,8 @@ class SamAdapter:
     def placement(self):
         location = self.slot.placement()
         resident = getattr(self.worker, "resident", None)
-        if location.startswith("gpu:") and resident is not None and resident.parked():
+        if (location.startswith("gpu:") and resident is not None
+                and self.worker.resident_session_limit == 1 and resident.parked()):
             return "partial-snapshot"
         return location
 
@@ -149,7 +154,7 @@ class SamAdapter:
     async def _validate_session(self, sid, revision, scope):
         with self.worker.lock:
             session = self.worker.sessions.get(sid)
-            if (session is None or session["closed"] or session["epoch"] != 1
+            if (session is None or session["closed"] or session["epoch"] != self.epoch
                     or session["generation"] != scope or self.worker._current_revision(sid, session) != revision):
                 raise RuntimeError("SAM placement authority changed")
             self.slot.get(sid, scope, activate=False)
@@ -163,8 +168,8 @@ class SamAdapter:
     async def _call(self, sid, attempt, op, revision, payload, *, replay, yield_needed):
         if replay and op not in {"edit", "track"}:
             raise ValueError("SAM replay-only dispatch requires an edit or track receipt")
-        identity = Authority(self.worker.incarnation, sid, 1, revision, attempt)
-        envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=1, base_revision=revision,
+        identity = Authority(self.worker.incarnation, sid, self.epoch, revision, attempt)
+        envelope = dict(op=op, attempt=attempt, session_id=sid, session_epoch=self.epoch, base_revision=revision,
                         worker_incarnation=self.worker.incarnation, payload=payload, offer_id=attempt,
                         payload_digest=sha256(canonical(payload)).hexdigest())
         observe_clone = 0
@@ -269,7 +274,7 @@ class SamAdapter:
             return 0
         async with self._sam_lock:
             scope = self.scope(sid)
-            identity = Authority(self.worker.incarnation, sid, 1, revision, "park-frames")
+            identity = Authority(self.worker.incarnation, sid, self.epoch, revision, "park-frames")
 
             async def validate():
                 await self._validate_session(sid, revision, scope)
@@ -295,10 +300,12 @@ class SamAdapter:
 
     async def _move(self, sid, revision, op, *, interrupt):
         scope = self.scope(sid)
-        identity = Authority(self.worker.incarnation, sid, 1, revision, op + ("-interrupt" if interrupt else ""))
+        identity = Authority(self.worker.incarnation, sid, self.epoch, revision, op + ("-interrupt" if interrupt else ""))
 
         async def validate():
             await self._validate_session(sid, revision, scope)
+            if self.worker.resident is not None and self.worker.resident_session_limit > 1:
+                raise ValueError("shared predictor placement requires single-session mode")
 
         def release():
             if self.worker.frames is None and self.worker.resident is None:
@@ -336,6 +343,28 @@ class SamAdapter:
                                            growth=self.restore_demand() if op == "restore" else 0,
                                            host=SAM_RESTORE_HOST if op == "restore" else 0,
                                            protects_all_grants=True))
+
+    async def move_continuation(self, sid, revision, *, restore):
+        """Move one resident graph while the predictor remains available."""
+        async with self._sam_lock:
+            scope = self.scope(sid)
+            resident = self.worker.resident
+            if resident is None or not self.slot.placement().startswith("gpu:"):
+                raise ValueError("graph placement needs the resident predictor")
+            action = "restore" if restore else "park"
+            identity = Authority(self.worker.incarnation, sid, self.epoch, revision, f"continuation-{action}")
+
+            async def validate():
+                await self._validate_session(sid, revision, scope)
+
+            async def execute():
+                await self.owner.fence(lambda: self.worker.relocate_resident(sid, revision, restore=restore),
+                                       self.worker.device)
+                return ActionResult()
+
+            await self.owner.run(Action(f"sam_continuation_{action}", identity, validate, execute, self.placement,
+                                        growth=resident.current(sid).cuda_bytes if restore else 0,
+                                        protects_all_grants=True))
 
 
 def check_sam_reply(reply, references):

@@ -63,7 +63,7 @@ def make_resident(monkeypatch, tmp_path):
 
     workers = []
 
-    def create(mode="resident", *, direct=False):
+    def create(mode="resident", *, direct=False, structured=False):
         budget = HostMemoryBudget(1 << 20)
         events = []
         predictor = AliasedPredictor()
@@ -72,7 +72,8 @@ def make_resident(monkeypatch, tmp_path):
                              device="cpu", offload_video_to_cpu=False, offload_state_to_cpu=False,
                              host_continuations=True, host_budget=budget, session_limit=64,
                              caller_owned_dispatch=True, compact_host_staging=True,
-                             resident_mode=mode, yield_track=True, direct_dispatch=direct)
+                             resident_mode=mode, yield_track=True, direct_dispatch=direct,
+                             structured_replies=structured)
         owner = DeviceOwner(GpuReservationController(), budget,
                             lambda event, **row: events.append((event, row)))
         adapter = object.__new__(SamAdapter)
@@ -388,6 +389,50 @@ def test_resident_replay_metadata_cannot_be_mutated_by_telemetry_or_a_caller():
     assert replay["server_resource_receipt"]["host_checkpoint"] is True
     replay["server_resource_receipt"]["host_checkpoint"] = False
     assert store.replay("session", "edit", "digest")["server_resource_receipt"]["host_checkpoint"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["resident", "checkpoint"])
+async def test_structured_masks_keep_exact_terminal_replay_and_charge(make_resident, mode):
+    from djinn_worker import canonical
+    from sam_reply import SamReply
+
+    adapter, predictor, _, _ = make_resident(mode, direct=True, structured=True)
+    sid = await open_and_edit(adapter)
+    answer = await adapter.call(sid, "track", "track", 1, TRACK)
+    assert answer["status"] == "ok" and answer["revision"] == 2
+    original = canonical(answer)
+    ticket = adapter.worker.terminal_replay.lookup((sid, 1, "track"))
+    assert isinstance(ticket.reply, SamReply) and ticket.reply.wire_bytes == len(original)
+    answer["frames"][0]["shape"][0] = 999
+    answer["frames"][1]["mask_b64"] = ""
+    assert canonical(await adapter.call(sid, "track", "track", 1, TRACK, replay=True)) == original
+    assert (await adapter.call(sid, "close", "close", 2, {}))["status"] == "ok"
+    assert canonical(await adapter.call(sid, "track", "track", 1, TRACK, replay=True)) == original
+    assert predictor.track_runs == 1
+
+
+def test_offline_checkpoint_digest_and_no_clobber(make_resident, tmp_path):
+    from djinn.core.continuation_bundle import TensorRef, build_continuation, materialize_continuation
+    from experiments.backing_actions.restart_checkpoint import _write, read
+
+    value = torch.arange(5, dtype=torch.int32)
+    bundle = build_continuation(session_id="sample", continuation_id="sam2-restart", version=1,
+                                tensors={"value": value, "view": value[1:]}, metadata={"view": TensorRef("view")})
+    path = tmp_path / "checkpoint"
+    saved = _write(path, bundle)
+    with pytest.raises(FileExistsError):
+        _write(path, bundle)
+    with path.open("rb") as stream:
+        loaded = read(stream, saved["sha256"], saved["bytes"])
+    tensors, metadata = materialize_continuation(loaded, device="cpu")
+    assert tensors["value"].untyped_storage()._cdata == metadata["view"].untyped_storage()._cdata
+    assert torch.equal(value[1:], metadata["view"])
+    body = bytearray(path.read_bytes())
+    body[-1] ^= 1
+    path.write_bytes(body)
+    with path.open("rb") as stream, pytest.raises(ValueError, match="digest mismatch"):
+        read(stream, saved["sha256"], saved["bytes"])
 
 
 @pytest.mark.asyncio

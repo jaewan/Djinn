@@ -205,7 +205,8 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *
     async with block.trial(adapter, workspace=11 * MIB, compact_host_staging=True, phased_sam=True,
                            yield_track=True, resident_cache=True, yield_frame_features=True,
                            frame_references=True, feature_cache_mode="resident",
-                           resident_mode=options.get("resident_mode"), direct_dispatch=options.get("direct", False)) as trial:
+                           resident_mode=options.get("resident_mode"), direct_dispatch=options.get("direct", False),
+                           structured_replies=options.get("structured", False)) as trial:
         if options.get("private_snapshot"):
             trial.sam.worker.private_resident_snapshot = True
         phase_workspaces = options.get("phase_workspaces", ())

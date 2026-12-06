@@ -118,7 +118,7 @@ async def run(args):
             async with block.trial("djinn", llama=False, workspace=11 * MIB, compact_host_staging=True,
                                    phased_sam=True, yield_track=True, resident_cache=True,
                                    yield_frame_features=True, frame_references=True, feature_cache_mode="resident",
-                                   resident_mode=mode, direct_dispatch=True) as trial:
+                                   resident_mode=mode, direct_dispatch=True, structured_replies=True) as trial:
                 results[f"{mode}-{int(move)}"] = await qualify(trial, move=move)
         assert results[f"{mode}-0"]["track"] == results[f"{mode}-1"]["track"]
         assert results[f"{mode}-0"]["logits"] == results[f"{mode}-1"]["logits"]

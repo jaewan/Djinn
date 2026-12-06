@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from math import isfinite
 from threading import Lock
 from time import monotonic
+from sam_reply import SamReply
 
 
 @dataclass
@@ -12,7 +13,7 @@ class ReplyReservation:
     key: tuple[str, int, str]
     binding: tuple[str, int, str]
     charge: int
-    reply: bytes | None = None
+    reply: bytes | SamReply | None = None
     host_lease: object = None
 
 
@@ -67,7 +68,9 @@ class TerminalReplay:
         """Publish a prepared row under the same lock that releases terminal replay."""
         with self._lock:
             # The transition verifies this bound before publishing its CAS.
-            assert isinstance(reply, bytes) and len(reply) <= ticket.charge
+            size = reply.wire_bytes if isinstance(reply, SamReply) else len(reply) if isinstance(reply, bytes) else -1
+            if not 0 <= size <= ticket.charge:
+                raise ValueError("terminal reply exceeds its reservation or has an invalid type")
             assert self._entries[ticket.key] is ticket and ticket.reply is None
             self._expiry.append((self._clock() + self.window_seconds, ticket))
             try:

@@ -40,6 +40,12 @@ VARIANTS = {
                                                "resident_mode": "resident", "direct": True}),
     "resident-budget-grace": ("djinn-joint", {"trim": True, "interleave": True, "phase_workspaces": PHASE_CLAIMS,
                                               "resident_mode": "resident", "direct": True, "phase_handoff_ms": 2}),
+    "resident-structured": ("djinn-joint", {"trim": True, "coalesce": True, "resident_mode": "resident",
+                                            "direct": True, "structured": True}),
+    "checkpoint-structured": ("djinn-joint", {"trim": True, "coalesce": True, "resident_mode": "checkpoint",
+                                              "direct": True, "structured": True}),
+    "resident-budget-structured": ("djinn-joint", {"trim": True, "interleave": True, "phase_workspaces": PHASE_CLAIMS,
+                                                   "resident_mode": "resident", "direct": True, "structured": True}),
 }
 SUITES = {
     "gap": ("native", "current", "trim", "coalesce", "combined", "native-trim"),
@@ -50,6 +56,9 @@ SUITES = {
                     "checkpoint-direct"),
     "transaction-urgency": ("native-urgent", "portable-budget-direct", "resident-budget-direct", "resident-direct"),
     "phase-grace": ("native-urgent", "portable-budget-direct", "resident-budget-direct", "resident-budget-grace"),
+    "reply-tail": ("native-trim", "resident-direct", "resident-structured",
+                   "checkpoint-direct", "checkpoint-structured"),
+    "reply-urgency": ("native-urgent", "resident-budget-direct", "resident-budget-structured", "resident-structured"),
 }
 
 
@@ -108,6 +117,8 @@ class Profile:
             (registered, "_build_with_header", "continuation manifest and digest"),
             (PersistentStateStore, "compare_and_swap_many", "continuation CAS"),
             (djinn_worker, "_mask", "Djinn reply construction"),
+            (djinn_worker, "canonical", "SAM JSON encoding"),
+            (djinn_worker, "_response_dict", "SAM response reconstruction"),
             (NativeStudyWorker, "_mask", "native reply construction"),
             (NativeStudyWorker, "_stage", "native snapshot staging"),
             (NativeStudyWorker, "_execute_mutation", "native mutation"),
@@ -176,14 +187,24 @@ if __name__ == "__main__":
     parser.add_argument("--cuda-profile", action="store_true")
     parser.add_argument("--phase-memory", action="store_true", help="reset allocator peaks per serial device action")
     parser.add_argument("--resident-handoff", action="store_true", help="qualify resident local placement and replay")
+    parser.add_argument("--restart-action", choices=("export", "restore"))
+    parser.add_argument("--checkpoint", type=study.Path)
+    parser.add_argument("--checkpoint-sha256")
+    parser.add_argument("--multi-sam", action="store_true", help="qualify two resident SAM sessions on one predictor")
     args = study.parse_args(parser)
     if args.cuda_profile and (not args.variant or not args.pattern):
         parser.error("capture one variant and one pattern at a time")
     if args.phase_memory and (not args.variant or not args.pattern or args.suite != "gap"
                               or VARIANTS[args.variant][1].get("interleave")):
         parser.error("phase memory measurement requires one serial variant and pattern")
-    if args.resident_handoff:
+    if args.restart_action:
+        if args.checkpoint is None or (args.restart_action == "restore" and not args.checkpoint_sha256):
+            parser.error("restart needs --checkpoint, and restore also needs --checkpoint-sha256")
+        from experiments.backing_actions.restart_probe import run as run_handoff
+    elif args.resident_handoff:
         from experiments.backing_actions.resident_handoff import run as run_handoff
+    elif args.multi_sam:
+        from experiments.backing_actions.multi_sam import run as run_handoff
     else:
         run_handoff = run
     with args.output.open("x") as stream:

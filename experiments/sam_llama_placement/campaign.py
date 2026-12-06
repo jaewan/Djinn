@@ -90,7 +90,8 @@ class Block:
     @asynccontextmanager
     async def trial(self, arm, *, sam=True, llama=True, workspace=768 * MIB, compact_host_staging=False,
                     phased_sam=False, yield_track=False, resident_cache=False, yield_frame_features=False,
-                    frame_references=False, feature_cache_mode="inline", resident_mode=None, direct_dispatch=False):
+                    frame_references=False, feature_cache_mode="inline", resident_mode=None, direct_dispatch=False,
+                    structured_replies=False, seed_sam=True, resident_session_limit=1):
         trace = []
         hooks = Capture()
         controller = get_gpu_reservation_controller()
@@ -116,15 +117,18 @@ class Block:
                                 yield_track=yield_track, yield_frame_features=yield_frame_features,
                                 frame_references=frame_references,
                                 feature_cache_mode=feature_cache_mode, resident_mode=resident_mode,
-                                direct_dispatch=direct_dispatch) if arm == "djinn" else {})
+                                direct_dispatch=direct_dispatch,
+                                structured_replies=structured_replies,
+                                resident_session_limit=resident_session_limit) if arm == "djinn" else {})
                 with self.host.reserve("sam-load", "sam_load_staging", SAM_RESTORE_HOST):
                     trial.sam = adapter(owner, self.host, self.pin, self.args.inputs, hooks,
                                         incarnation=trial.incarnation, **options)
                 trial.sid = trial.sam.issue_session_id()
-                assert (await trial.sam.call(trial.sid, "open", "open", 0, {"video": "alice"}))["status"] == "ok"
-                check_sam_reply(await trial.sam.call(trial.sid, "initial", "edit", 0, ALICE_INITIAL),
-                                [self.sam_ref["edit_1_preview"]])
-                trial.revision = 1
+                if seed_sam:
+                    assert (await trial.sam.call(trial.sid, "open", "open", 0, {"video": "alice"}))["status"] == "ok"
+                    check_sam_reply(await trial.sam.call(trial.sid, "initial", "edit", 0, ALICE_INITIAL),
+                                    [self.sam_ref["edit_1_preview"]])
+                    trial.revision = 1
             settle()
             yield trial
         finally:

@@ -59,6 +59,7 @@ from predictor_generations import GenerationError, PredictorGenerations
 from model_positions import PositionSchemaError, project_cached_positions
 from native_worker import _move_backings
 from terminal_replay import TerminalReplay
+from sam_reply import REPLY_SCHEMA, SamReply
 
 
 _CURRENT = ContextVar("sam2_djinn_transition_worker")
@@ -76,6 +77,10 @@ class Refusal(Exception):
 def canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       allow_nan=False).encode("utf-8")
+
+
+def _response_dict(value):
+    return value.as_dict() if isinstance(value, SamReply) else json.loads(value)
 
 
 def _pack(root, positions=None):
@@ -268,6 +273,11 @@ def _sam_transition(worker, generation, hold, reply_limit, metadata, inputs, yie
         # executes on CUDA when its committed checkpoint lives in host RAM.
         torch.cuda.current_stream(worker.device).synchronize()
     next_tensors, next_metadata = worker._project_state(state, generation.positions, hold)
+    if worker.structured_replies:
+        tracking = operation == "track"
+        return {"tensors": next_tensors, "metadata": next_metadata,
+                "outputs": {"revision": revision, "tracking": tracking,
+                            "frames": frames if tracking else [displayed]}}
     response = canonical(reply)
     if len(response) > reply_limit:
         raise RuntimeError("serialized reply exceeded reserved budget")
@@ -396,7 +406,7 @@ class DjinnWorker:
                  clock=time.monotonic, caller_owned_dispatch=False,
                  generation_factory=PredictorGenerations, compact_host_staging=False, yield_track=False,
                  yield_frame_features=False, frame_references=False, feature_cache_mode="inline",
-                 resident_mode=None, direct_dispatch=False):
+                 resident_mode=None, direct_dispatch=False, structured_replies=False, resident_session_limit=1):
         if session_limit is not None and (type(session_limit) is not int or session_limit <= 0):
             raise ValueError("session limit must be a positive integer")
         self.generations = generation_factory(predictor, positions, device)
@@ -423,10 +433,16 @@ class DjinnWorker:
         if resident_mode and (not caller_owned_dispatch or session_limit is None or host_budget is None
                               or not host_continuations or not compact_host_staging):
             raise ValueError("resident SAM requires bounded caller-owned phased execution")
+        if type(resident_session_limit) is not int or not 1 <= resident_session_limit <= (session_limit or 1):
+            raise ValueError("resident session limit must fit the worker's lifecycle limit")
         self.resident_mode = resident_mode
         self.resident = ResidentContinuations(self.manager) if resident_mode else None
         self._resident_open_lock = threading.Lock()
+        self.resident_session_limit = resident_session_limit
         self.direct_dispatch = direct_dispatch
+        if structured_replies and not (direct_dispatch and resident_mode):
+            raise ValueError("structured SAM replies require resident trusted direct dispatch")
+        self.structured_replies = structured_replies
         self.store = _MeasuredStore(device="cpu" if host_continuations else self.device, hooks=hooks, generations=self.generations,
                                     session_lock=self._lock_for, session_manager=self.manager,
                                     host_budget=host_budget, charge_cpu=host_continuations and host_budget is not None,
@@ -446,7 +462,7 @@ class DjinnWorker:
             input_schema={"operation": "str", "payload_json": "str",
                           "payload_digest": "str", "worker_incarnation": "str",
                           "session_epoch": "int", "base_revision": "int"},
-            output_schema={"reply_json": "bytes"},
+            output_schema=REPLY_SCHEMA if structured_replies else {"reply_json": "bytes"},
             binds={"model": "SAM2.1-hiera-tiny-pinned-2b90b9f5"})
         self.sessions = {}  # only lifecycle, limits and Djinn state IDs, never SAM state
         self.locks = {}
@@ -805,8 +821,9 @@ class DjinnWorker:
         if request["base_revision"] != 0 or set(payload) - {"video", "reply_budget"}:
             raise Refusal("invalid_request", "invalid open payload")
         with self.lock:
-            if self.resident is not None and any(not session["closed"] for session in self.sessions.values()):
-                raise Refusal("session_capacity", "resident mode uses one live SAM session per device owner")
+            if (self.resident is not None and
+                    sum(not session["closed"] for session in self.sessions.values()) >= self.resident_session_limit):
+                raise Refusal("session_capacity", "resident SAM session limit reached")
         video = payload.get("video")
         if video not in self.videos:
             raise Refusal("invalid_request", "unknown video")
@@ -960,7 +977,7 @@ class DjinnWorker:
             if receipt is not None:
                 if receipt.binding != (request["op"], request["base_revision"], request["payload_digest"]):
                     raise Refusal("attempt_conflict", "attempt identity was reused with different input")
-                reply = json.loads(receipt.reply)
+                reply = _response_dict(receipt.reply)
                 self.hooks.event("replay", {"revision": reply["revision"], "terminal": True})
                 return reply
         raise Refusal("session_closed", "session is closed")
@@ -1061,13 +1078,14 @@ class DjinnWorker:
                 done, outputs = run_phase(advance)
             require_completion()
             validate_values(outputs, admitted.spec.output_schema, label="outputs")
-            reply = outputs["reply_json"]
-            if len(reply) > terminal.charge:
+            reply = SamReply.freeze(outputs) if self.structured_replies else outputs["reply_json"]
+            size = reply.wire_bytes if self.structured_replies else len(reply)
+            if size > terminal.charge:
                 raise RuntimeError("resident reply exceeds its reservation")
             reply_lease = self.host_budget.reserve("sam-resident", "resident_live_replies", terminal.charge)
             candidate = prepared[0]
             result = {"continuation_version": candidate.version, "replayed": False,
-                      "outputs": outputs, "server_resource_receipt": {
+                      "outputs": {"reply_json": reply}, "server_resource_receipt": {
                           "device_type": self.device.type, "resident_cuda_bytes": candidate.cuda_bytes,
                           "host_checkpoint": candidate.checkpoint is not None,
                           "tensor_count": len(candidate.tensors),
@@ -1177,7 +1195,7 @@ class DjinnWorker:
                     prior = self._replay_mutation(sid, trans["transition_id"], digest)
                     if prior is not None:
                         self.hooks.event("replay", {"revision": prior["continuation_version"]})
-                        return json.loads(prior["outputs"]["reply_json"])
+                        return _response_dict(prior["outputs"]["reply_json"])
                     if replay_only:
                         raise Refusal("replay_miss", "no committed receipt for this attempt")
                     if request["base_revision"] != self._current_revision(sid, session):
@@ -1244,7 +1262,7 @@ class DjinnWorker:
             self.hooks.event("commit", {"revision": result["continuation_version"],
                                            "replayed": result["replayed"], "receipt_budget_bytes": charge,
                                            "resource_receipt": result["server_resource_receipt"]})
-            return json.loads(result["outputs"]["reply_json"])
+            return _response_dict(result["outputs"]["reply_json"])
         finally:
             if completion_cleanup_allowed():
                 if terminal is not None:

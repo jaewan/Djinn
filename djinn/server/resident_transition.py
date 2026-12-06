@@ -66,6 +66,11 @@ class ResidentContinuations:
         with self._lock:
             return any(row.backing.tensors is None for row in self._sessions.values())
 
+    def history(self, session):
+        """Copy retained results for a guarded, offline checkpoint."""
+        with self._lock:
+            return {attempt: _copy_reply(reply.value) for attempt, reply in self._sessions[session].receipts.items()}
+
     def replay(self, session, attempt, digest):
         with self._lock:
             saved = self._sessions[session].receipts.get(attempt)
