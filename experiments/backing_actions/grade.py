@@ -165,13 +165,27 @@ def grade(manifest_path, sam_oracle, llama_oracle, files):
     return {cap: aggregate(list(rows.values()), manifest["patterns"]) for cap, rows in caps.items()}
 
 
+def require_campaign_size(manifest, files):
+    design = manifest["design"]
+    expected = {design[f"{side}_cap_gib"]: set(range(design[f"{side}_blocks"])) for side in ("tight", "roomy")}
+    observed = {}
+    for file in files:
+        with file.open() as stream:
+            entry = json.load(stream)
+        observed.setdefault(entry["cap"], set()).add(entry["block"])
+    check(observed == expected, "campaign does not match the frozen set of process blocks")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--sam-oracle", type=Path, required=True)
     parser.add_argument("--llama-oracle", type=Path, required=True)
+    parser.add_argument("--partial", action="store_true", help="allow grading completed blocks during data collection")
     parser.add_argument("blocks", nargs="+", type=Path)
     args = parser.parse_args()
+    if not args.partial:
+        require_campaign_size(json.loads(args.manifest.read_text()), args.blocks)
     print(json.dumps(grade(args.manifest, args.sam_oracle, args.llama_oracle, args.blocks), indent=2))
 
 
