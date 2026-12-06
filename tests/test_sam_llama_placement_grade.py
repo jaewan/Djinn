@@ -71,6 +71,17 @@ def test_grader_rejects_duplicate_commits_and_early_release_credit():
         check_actions(events, initial_allocated=5)
     events[-1]["placement"] = "host"
     assert not check_actions(events, initial_allocated=5)
+    for event in events:
+        event["phase"] = "sam_park_frames"
+    with pytest.raises(ValueError, match="premature"):
+        check_actions(events, initial_allocated=5, allow_frame_park=True)
+    events[-1]["placement"] = "gpu:original"
+    with pytest.raises(ValueError, match="premature"):
+        check_actions(events, initial_allocated=5)
+    assert not check_actions(events, initial_allocated=5, allow_frame_park=True)
+    events[-1]["released_bytes"] = 4
+    with pytest.raises(ValueError, match="premature"):
+        check_actions(events, initial_allocated=5, allow_frame_park=True)
     repeated = publication("edit", "one", 2) * 2
     with pytest.raises(ValueError, match="duplicate"):
         check_actions(repeated)

@@ -118,13 +118,20 @@ class FrameReferences:
     def parked_bytes(self, sid):
         return self.store.get_parked_size_bytes(sid)
 
+    def resident_bytes(self, sid):
+        return self.store.session_stats(sid)["resident_bytes"]
+
+    def park(self, sid):
+        result = self.store.park_session(sid)
+        if result["moved_bytes"]:
+            self._copy("frame_reference_park", "cuda", "cpu", result["moved_bytes"])
+        return result
+
     def park_all(self):
         # The caller holds the SAM operation lock and the device guard. Park
         # every session attached to the physical slot before retiring it.
         for entry in self.store.inventory():
-            result = self.store.park_session(entry["session_id"])
-            if result["moved_bytes"]:
-                self._copy("frame_reference_park", "cuda", "cpu", result["moved_bytes"])
+            result = self.park(entry["session_id"])
             if result["failed_states"]:
                 raise RuntimeError(f"could not park SAM frames: {result['failures']}")
 

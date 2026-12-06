@@ -219,6 +219,32 @@ class SamAdapter:
         async with self._sam_lock:
             return await self._move(sid, revision, op, interrupt=interrupt)
 
+    async def park_frames(self, sid, revision, shortfall):
+        frames = self.worker.frames
+        if frames is None or self._sam_lock.locked() or not 0 < shortfall <= frames.resident_bytes(sid):
+            return 0
+        async with self._sam_lock:
+            scope = self.scope(sid)
+            identity = Authority(self.worker.incarnation, sid, 1, revision, "park-frames")
+
+            async def validate():
+                await self._validate_session(sid, revision, scope)
+
+            def park():
+                if not self.placement().startswith("gpu:"):
+                    return 0
+                before = torch.cuda.memory_allocated(self.worker.device)
+                result = frames.park(sid)
+                retired = max(0, before - torch.cuda.memory_allocated(self.worker.device))
+                return min(retired, result["moved_bytes"])
+
+            async def execute():
+                released = await self.owner.fence(park, self.worker.device)
+                return ActionResult(released_bytes=released)
+
+            result = await self.owner.run(Action("sam_park_frames", identity, validate, execute, self.placement))
+            return result.released_bytes
+
     async def _move(self, sid, revision, op, *, interrupt):
         scope = self.scope(sid)
         identity = Authority(self.worker.incarnation, sid, 1, revision, op + ("-interrupt" if interrupt else ""))

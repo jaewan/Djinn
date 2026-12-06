@@ -45,8 +45,9 @@ async def hold_prefix_copies(trial, count):
     return retained, before, after
 
 
-async def resume_sam(block, trial):
-    await trial.move("restore")
+async def resume_sam(block, trial, *, restore=True):
+    if restore:
+        await trial.move("restore")
     edit = await trial.sam.call(trial.sid, "edit", "edit", 1, ALICE_CORRECTION)
     if edit["status"] == "ok":
         trial.revision = edit["revision"]

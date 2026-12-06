@@ -159,12 +159,26 @@ class Trial:
         result = await self.sam.move(self.sid, self.revision, name)
         return result.released_bytes
 
+    async def decode(self):
+        authority = Authority(self.incarnation, "llama", 1, 1, "decode")
+        try:
+            return await self.llama.decode(authority)
+        except GpuReservationRejected as error:
+            shortfall = error.required_bytes + error.safety_margin_bytes - error.free_bytes
+            if (self.arm != "djinn" or self.sam is None or error.phase != "decode"
+                    or error.reason != "physical_hbm_reservation"
+                    or not await self.sam.park_frames(self.sid, self.revision, shortfall)):
+                raise
+        # The original request has no publication. Recheck actual capacity
+        # and execute the same identity after the fenced frame-only park.
+        return await self.llama.decode(authority)
+
     async def submit(self, name, start, offered_ns):
         begin = monotonic_ns() - start
         first_logit = len(self.hooks.logits)
         try:
             if name == "decode":
-                reply = (await self.llama.decode(Authority(self.incarnation, "llama", 1, 1, "decode"))).reply
+                reply = (await self.decode()).reply
             else:
                 payload = ALICE_CORRECTION if name == "edit" else {"start_frame": 0}
                 def pending_decode():
@@ -297,6 +311,15 @@ class Trial:
                         raise RuntimeError("placement decisions failed to make progress")
                     begun = monotonic_ns() - start
                     try:
+                        if action == "release" and self.arm == "djinn":
+                            decode = offers_by_name["decode"]
+                            shortfall = max(decode.demand, cut.grants + decode.growth) - cut.free
+                            released = await self.sam.park_frames(self.sid, self.revision, shortfall)
+                            if released:
+                                self.physical_release += released
+                                moves.append(dict(action="park_frames", start_ns=begun,
+                                                  stop_ns=monotonic_ns() - start))
+                                continue
                         self.physical_release += await self.move(action)
                     except GpuReservationRejected:
                         break

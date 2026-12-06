@@ -6,7 +6,8 @@ import pytest
 
 from djinn.backend.runtime.host_memory import HostMemoryBudget
 from djinn.server import gpu_serialization
-from experiments.sam_llama_placement import llama_adapter, native_adapter, qualify
+from djinn.server.gpu_reservation import GpuReservationRejected
+from experiments.sam_llama_placement import campaign, llama_adapter, native_adapter, qualify
 from experiments.sam_llama_placement.device_owner import Authority, DeviceOwner
 
 
@@ -15,6 +16,36 @@ from experiments.sam_llama_placement.device_owner import Authority, DeviceOwner
 async def test_unknown_move_is_rejected_before_reservation(adapter):
     with pytest.raises(ValueError, match="unsupported SAM placement action"):
         await object.__new__(adapter).move("sam", 1, "restroe")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_reclaim", [False, True])
+async def test_decode_retries_same_identity_after_frame_park(can_reclaim):
+    calls = []
+    refusal = GpuReservationRejected(phase="decode", required_bytes=20, free_bytes=24, safety_margin_bytes=12)
+    trial = campaign.Trial("djinn", None, None, None, [])
+    trial.sid, trial.revision = "sam", 3
+
+    async def decode(authority):
+        calls.append(authority)
+        if len(calls) == 1:
+            raise refusal
+        return "decoded"
+
+    async def park(sid, revision, shortfall):
+        assert calls == [Authority(trial.incarnation, "llama", 1, 1, "decode")]
+        assert (sid, revision, shortfall) == ("sam", 3, 8)
+        return 8 if can_reclaim else 0
+
+    trial.sam = SimpleNamespace(park_frames=park)
+    trial.llama = SimpleNamespace(decode=decode)
+    if can_reclaim:
+        assert await trial.decode() == "decoded"
+        assert len(calls) == 2 and calls[0] == calls[1]
+    else:
+        with pytest.raises(GpuReservationRejected) as error:
+            await trial.decode()
+        assert error.value is refusal and len(calls) == 1
 
 
 @pytest.mark.parametrize("arm", ["djinn", "native"])
