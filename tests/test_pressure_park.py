@@ -16,6 +16,13 @@ def _rejection():
     return GpuReservationRejected(phase="prefill", required_bytes=10, free_bytes=1, safety_margin_bytes=0)
 
 
+
+@pytest.fixture(autouse=True)
+def _immediate_idle_park(monkeypatch):
+    """These tests drive the idle-park pass logic step by step; production
+    coalesces kicks for DJINN_IDLE_PARK_COALESCE_MS before a pass starts."""
+    monkeypatch.setenv("DJINN_IDLE_PARK_COALESCE_MS", "0")
+
 def _use_wall_clock(caches):
     """Exercise the last_access fallback with the ages set by a parking test."""
     for session in caches._sessions.values():
@@ -1696,3 +1703,21 @@ async def test_shutdown_during_the_wait_returns_server_draining(monkeypatch, mod
         park.release()
     finally:
         harness.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_idle_park_kicks_coalesce_before_the_pass(monkeypatch):
+    """A kick starts the pass only after the coalescing delay; later kicks join it."""
+    import asyncio as _asyncio
+    from djinn.server.server import DjinnServer
+    monkeypatch.setenv("DJINN_IDLE_PARK_COALESCE_MS", "30")
+    server = object.__new__(DjinnServer)
+    seen = []
+    monkeypatch.setattr(DjinnServer, "_idle_park_free_bytes", lambda self: seen.append("read") or None)
+    server._kick_idle_park()
+    first = server._idle_park_task
+    await _asyncio.sleep(0.005)
+    server._kick_idle_park()
+    assert server._idle_park_task is first and seen == []
+    await first
+    assert seen == ["read"]

@@ -8390,6 +8390,14 @@ class DjinnServer:
         backoff = self.__dict__.setdefault('_idle_park_backoff', {})     # sid -> retry-after time
         manager = get_session_manager()
         from .completion_safe_launch import GpuCompletionUnknown, assert_gpu_completion_known
+        # Coalesce kicks: the pass reads driver free memory (about 0.5 ms of
+        # loop time), and a kick lands before the response is encoded and
+        # written. Victims must be idle for DJINN_IDLE_PARK_MIN_IDLE_MS (100 ms),
+        # so starting a few ms later changes no parking decision; it moves the
+        # pass off the reply path, and kicks arriving meanwhile join this pass.
+        coalesce = float(os.environ.get('DJINN_IDLE_PARK_COALESCE_MS', '20')) / 1000.0
+        if coalesce > 0:
+            await asyncio.sleep(coalesce)
         try:
             while getattr(self, '_idle_park_dirty', False) and not getattr(self, '_v1_stopping', False):
                 self._cancel_idle_park_wakeup()
