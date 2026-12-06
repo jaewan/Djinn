@@ -431,3 +431,58 @@ The final source passed 243 CPU tests with two skips. The frame store and
 CUDA lifetime qualification passed 13 GPU tests. The final two resident
 smoke blocks delivered all 96 exact replies and eight of eight Djinn
 joint workflows on time. [CPU results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/final-source-cpu.log) · [CUDA results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/cuda-qualification.log) · [Final smoke](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/resident-frame-references/final-smoke/summary.json)
+
+## Disposable SAM backbone cache
+
+The opt-in `feature_cache_mode=resident` keeps the pinned predictor's one-frame
+feature pyramid in a private 16 MiB CUDA cache. The committed version names
+its session, predictor scope, frame, and cache token. A hit reconstructs
+the expected views and position grids around private GPU copies. A missing
+or retired token causes the predictor to re-encode from its validated
+normalized frames. The cache token of an aborted candidate cannot be used
+as a hit by the prior committed version. The `discard` control always takes
+the recomputation path. [Cache and schema guards](../sam2_edit_recovery/backbone_cache.py)
+
+Across one warm profiled workflow per mode, inline and resident each
+ran the backbone encoder once. Discard ran it three times. Summed CUDA
+kernel activity was 94.8, 94.2, and 159.6 ms, respectively. Resident and
+discard removed 64 MiB of continuation traffic across both PCIe directions.
+These activity sums characterize the mechanism in these traces. [CUDA activity and encoder calls](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/profile/summary.json)
+
+Each inline and resident configuration used four fresh matched process
+blocks per cap at `91ceb7a`, with the same normalized frame references,
+phase settings, deadlines, arrivals, and native implementation.
+
+| Cap | Inline Djinn joint | Resident-backbone Djinn joint | Native joint, each configuration | Djinn median edit / track, inline → resident | Matched native median edit / track |
+| --- | ---: | ---: | ---: | --- | --- |
+| 16.5 GiB | 13/16 | 15/16 | 15/16 | 98.3 / 264.3 → 59.1 / 183.1 ms | 39.8 / 128.8 ms |
+| 19.5 GiB | 15/16 | 15/16 | 15/16 | 92.8 / 255.6 → 67.3 / 191.3 ms | 45.7 / 133.4 ms |
+
+The independent grader verified all 864 replies across the paired
+comparison and the one-block-per-cap discard control. Recorded
+continuation traffic fell from 67.25 to 3.25 MiB per workflow. The
+resident Djinn joint arm hit the feature cache twice per workflow and
+made no timed placement moves. Each resident and native joint arm
+missed one decode deadline per cap. The exploratory paired bootstrap
+interval for the tight-cap gain over inline was 0 to +25 points. The
+resident profiles both peaked at 15.76 GiB reserved. [Paired results](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/comparison.json) · [Frozen runner](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/run.sh)
+
+Near the 16.5 GiB limit, two controlled loads admitted the identical
+decode after dropping only the 16 MiB feature backing. At the third load,
+dropping those features left driver headroom unchanged. The bounded
+recovery rechecked admission, parked 24 MiB of frames, and then completed
+the same decode with the predictor still resident. Subsequent SAM
+correction, tracking, and replay matched the references. At the original
+704 MiB pressure witness, the feature cache had to be dropped before the
+full prefix cohort could fit. Full predictor release then admitted the
+exact decode, and the SAM session resumed after the cohort departed.
+[Boundary receipts](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/near-pressure-staged.json) · [704 MiB pressure receipt](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/full-pressure.json)
+
+The normal joint chooser also used both reclaim stages in one controlled
+notice workflow. It kept the predictor resident and all three replies
+matched isolation. Decode took 129 ms against the 78 ms deadline in
+that workflow. The staged-reclaim source `fb795a4` passed 245 CPU tests
+with three skips and two fresh resident smoke blocks with all 96 replies
+exact. The selected CUDA suite passed 14 tests. Both feature-cache modes
+passed the independently graded distinct-generation handoff.
+[Chooser receipt](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/pressure-policy.json) · [CPU regressions](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/final-cpu.log) · [CUDA regressions](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/qualification/cuda.log) · [Generation controls](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/a40/graded-generations.json) · [Final smoke](/home/anna_yoon/Djinn_asplos_A40_handoff_20260810/sam_llama_placement_20261205_evidence/backbone-cache/final-smoke/summary.json)
