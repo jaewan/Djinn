@@ -43,6 +43,23 @@ _ENTRIES: Dict[tuple, "_Entry"] = {}
 _MAX_ENTRIES = int(os.environ.get("DJINN_GRAPH_REPLAY_MAX", "64"))
 
 
+_POOLS = {}
+
+
+def _shared_pool(model):
+    """One private pool per model for all its graphs.
+
+    Safe for this use: each graph's outputs stay referenced by its entry, so
+    the allocator never hands them to another graph, and intermediates are
+    dead once a replay completes. Replays are serialized on one stream.
+    """
+    with _LOCK:
+        pool = _POOLS.get(id(model))
+        if pool is None:
+            pool = _POOLS[id(model)] = torch.cuda.graph_pool_handle()
+        return pool
+
+
 def enabled() -> bool:
     return os.environ.get("DJINN_GRAPH_REPLAY") == "1"
 
@@ -235,10 +252,18 @@ def _capture(model, ids, session, key, entry, stream):
                 return _replace(output, index, patched)
             handles.append(module.register_forward_hook(hook))
         graph = torch.cuda.CUDAGraph()
-        pool = torch.cuda.graph_pool_handle()
+        pool = _shared_pool(model)
+        # The raw capture API: torch.cuda.graph() would also run gc.collect(),
+        # a device synchronize and empty_cache() on every capture (~90 ms here).
+        # The capture stream is the request's exec stream, which already ran
+        # this key eagerly, so cuBLAS workspaces for it exist.
         try:
-            with torch.cuda.graph(graph, pool=pool, stream=stream, capture_error_mode="thread_local"):
-                output = model(input_ids=static_ids, use_cache=False)
+            with torch.cuda.stream(stream):
+                graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+                try:
+                    output = model(input_ids=static_ids, use_cache=False)
+                finally:
+                    graph.capture_end()
         except Exception:
             entry.failed = True
             raise
