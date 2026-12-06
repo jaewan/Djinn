@@ -3,10 +3,10 @@ set -euo pipefail
 
 folder=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$folder/../.."
-mode=${1:?choose study or qualify}
+mode=${1:?choose study, qualify, or handoff}
 shift
 case "$mode" in
-    study|qualify) ;;
+    study|qualify|handoff) ;;
     *) exit 2 ;;
 esac
 
