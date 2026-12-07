@@ -93,3 +93,4 @@ tests/test_resource_inventory_providers.py
 tests/test_remote_tensor_output_planner.py
 tests/test_planner_baseline_protocol.py
 tests/test_startup_resource_isolation.py
+tests/test_model_request_contracts.py

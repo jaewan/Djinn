@@ -50,6 +50,7 @@ import contextlib
 import asyncio
 import torch
 import os
+import sys
 import torch.nn as nn
 from typing import Dict, Any, List, Optional, Tuple, Union
 import time
@@ -416,8 +417,39 @@ def _last_position_head(model, inputs, compact_last_logits, directives):
     return (head.register_forward_pre_hook(_slice_head_input), length) if head is not None else (None, None)
 
 
-def _last_position_head_target(model, inputs, compact_last_logits, directives):
-    """Resolve the one-row head before choosing the launch thread.
+_DIRECT_OUTPUT_HEADS = {
+    ('transformers.models.gpt2.modeling_gpt2', 'GPT2LMHeadModel'),
+    ('transformers.models.llama.modeling_llama', 'LlamaForCausalLM'),
+    ('transformers.models.opt.modeling_opt', 'OPTForCausalLM'),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class OutputHeadPlan:
+    """The response slice, projection, and workspace discount for one request."""
+    compact: bool
+    projected_length: Optional[int]
+    one_row_workspace: bool
+
+    @classmethod
+    def for_request(cls, model, inputs, request, *, compact):
+        head, length = _last_position_head_target(
+            model, inputs, compact, inputs.get('_activation_directives'), request=request)
+        if head is None:
+            return cls(compact, None, False)
+        # A custom forward may use the weights directly, bypassing the module
+        # hook. It can still try the optimization under a full-head reservation.
+        model_type = type(model)
+        direct = ((model_type.__module__, model_type.__name__) in _DIRECT_OUTPUT_HEADS
+                  and getattr(sys.modules.get('transformers'), '__version__', None) == '4.44.2'
+                  and getattr(sys.modules.get(model_type.__module__), model_type.__name__, None) is model_type
+                  and 'forward' not in vars(model)
+                  and type(head) is torch.nn.Linear and 'forward' not in vars(head))
+        return cls(compact, length, direct)
+
+
+def _last_position_head_target(model, inputs, compact_last_logits, directives, *, request=None):
+    """Resolve the candidate head for admission or launch.
 
     Only for a plain forward whose caller asked for last-token logits, a batch
     of one sequence longer than one token, a model with an ``lm_head`` module,
@@ -426,17 +458,26 @@ def _last_position_head_target(model, inputs, compact_last_logits, directives):
     final hidden state; the head's matmul runs with one row instead of L, so
     the value may differ from the full computation in the last bits.
     """
-    if not compact_last_logits or not last_position_head_enabled():
+    if not compact_last_logits or not last_position_head_enabled(request) or not isinstance(inputs, dict):
+        return None, None
+    if (inputs.get('_continuation') is not None
+            or (inputs.get('_generation_params') and hasattr(model, 'generate'))
+            or getattr(getattr(model, 'config', None), 'pretraining_tp', 1) != 1
+            or (directives is not None and not isinstance(directives, dict))):
         return None, None
     head = getattr(model, 'lm_head', None)
-    ids = inputs.get('input_ids') if isinstance(inputs, dict) else None
+    ids = inputs.get('input_ids')
     if (not isinstance(head, torch.nn.Module) or not torch.is_tensor(ids) or ids.dim() != 2
             or ids.shape[0] != 1 or ids.shape[1] <= 1):
         return None, None
-    named = [d.get('module') for group in ('capture', 'patch')
-             for d in ((directives or {}).get(group) or []) if isinstance(d, dict)]
-    if any(str(name) == 'lm_head' or str(name).startswith('lm_head.') for name in named):
-        return None, None
+    if directives:
+        for group in ('capture', 'patch'):
+            entries = directives.get(group, ())
+            if not isinstance(entries, (list, tuple)):
+                return None, None
+            if any(isinstance(d, dict) and str(d.get('module')).split('.', 1)[0] == 'lm_head'
+                   for d in entries):
+                return None, None
 
     return head, int(ids.shape[1])
 
@@ -506,7 +547,8 @@ class HybridExecutor:
                                         preserve_patch_placement: bool = False,
                                         graph_replay: bool = False,
                                         last_position_head: bool = True,
-                                        *, graph_placement=None) -> Union[torch.Tensor, List]:
+                                        *, graph_placement=None,
+                                        output_head_plan: Optional[OutputHeadPlan] = None) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -529,6 +571,8 @@ class HybridExecutor:
         """
         from .completion_safe_launch import (
             GpuCompletionUnknown, offloop_launch_requested, run_completion_safe)
+        if output_head_plan is not None:
+            compact_last_logits = output_head_plan.compact
         offloop_launch = offloop_launch_requested(model, inputs, return_lazy=return_lazy)
         completion_joined = False
         trace_admission = os.environ.get("DJINN_STEP_ADMISSION_TRACE") == "1"
@@ -669,7 +713,13 @@ class HybridExecutor:
             plain_forward = continuation_request is None and not (
                 gpu_inputs.get('_generation_params') and hasattr(gpu_model, 'generate'))
             head = None
-            if last_position_head and plain_forward:
+            if output_head_plan is not None:
+                head_length = output_head_plan.projected_length
+                if head_length is not None:
+                    # A handoff window owns a private projection module. Bind
+                    # the admitted shape to that module on the launch path.
+                    head = forward_model.lm_head
+            elif last_position_head and plain_forward:
                 head, head_length = _last_position_head_target(
                     forward_model, gpu_inputs, compact_last_logits, activation_directives)
             graph_key = None
@@ -732,7 +782,6 @@ class HybridExecutor:
                             # position only: a 7,168-token Llama-3 prefill
                             # otherwise materialises 3.4 GiB of float32 logits
                             # that are discarded (statetenant v-* runs).
-                            # last_position_head=False: the request's tier is bitwise.
                             head_hook = head.register_forward_pre_hook(_slice_head_input) if head is not None else None
                             try:
                                 if graph_key is not None:

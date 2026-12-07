@@ -44,9 +44,9 @@ from __future__ import annotations
 
 import logging
 import sys
-import threading
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from numbers import Integral
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
@@ -73,17 +73,12 @@ class ActivationPatchError(DjinnError):
     """An activation directive that cannot be formed or completed."""
 
 
-class _State(threading.local):
-    """Directives are per-thread: two threads may patch different models."""
-
-    def __init__(self) -> None:
-        self.captures: List["ActivationCapture"] = []
-        self.patches: list[tuple[dict, Optional[int]]] = []
-        # Inline patch sources (D6b): wire name -> tensor, sent with the request.
-        self.values: Dict[str, Any] = {}
-
-
-_state = _State()
+# A child task inherits its enclosing scopes. Tuples keep sibling tasks from
+# mutating each other's directives or inline tensor bindings.
+_captures: ContextVar[tuple[ActivationCapture, ...]] = ContextVar(
+    "djinn_activation_captures", default=())
+_patches: ContextVar[tuple[tuple[dict, Optional[int], Any], ...]] = ContextVar(
+    "djinn_activation_patches", default=())
 
 
 # Config keys different architecture families use for their layer count.
@@ -414,15 +409,11 @@ def capture_activation(
         output_index=int(output_index),
         return_value=return_value,
     )
-    _state.captures.append(capture)
+    token = _captures.set((*_captures.get(), capture))
     try:
         yield capture
     finally:
-        # Remove by identity: nested contexts must not pop each other's entry.
-        try:
-            _state.captures.remove(capture)
-        except ValueError:  # pragma: no cover - defensive
-            logger.debug("Capture for %s was already removed", module)
+        _captures.reset(token)
 
 
 @contextmanager
@@ -479,17 +470,11 @@ def patch_activation(
             "positions": _normalize_positions(positions),
             "output_index": int(output_index),
         }
-        _state.values[VALUE_INPUT_PREFIX + value_name] = source.detach()
-        patch = (directive, None)
-        _state.patches.append(patch)
+        token = _patches.set((*_patches.get(), (directive, None, source.detach())))
         try:
             yield
         finally:
-            _state.values.pop(VALUE_INPUT_PREFIX + value_name, None)
-            try:
-                _state.patches.remove(patch)
-            except ValueError:  # pragma: no cover - defensive
-                logger.debug("Patch directive for %s was already removed", module)
+            _patches.reset(token)
         return
 
     if isinstance(source, ActivationCapture):
@@ -522,15 +507,12 @@ def patch_activation(
         if type(version) is not int or version < 0:
             raise ActivationPatchError(f"invalid activation handle version {version!r}")
         directive["expected_version"] = version
-    patch = (directive, getattr(source, "epoch", None))
-    _state.patches.append(patch)
+    patch = (directive, getattr(source, "epoch", None), None)
+    token = _patches.set((*_patches.get(), patch))
     try:
         yield
     finally:
-        try:
-            _state.patches.remove(patch)
-        except ValueError:  # pragma: no cover - defensive
-            logger.debug("Patch directive for %s was already removed", module)
+        _patches.reset(token)
 
 
 def pending_directives() -> Optional[Dict[str, Any]]:
@@ -539,12 +521,13 @@ def pending_directives() -> Optional[Dict[str, Any]]:
     Called by the ghost-model wrapper. Returns plain JSON-safe data so it can
     ride in the request's semantic metadata.
     """
-    if not _state.captures and not _state.patches:
+    active_captures, active_patches = _captures.get(), _patches.get()
+    if not active_captures and not active_patches:
         return None
     from ...core.persistent_state import current_session_epoch, current_session_id
-    captures = [capture.as_directive() for capture in _state.captures]
+    captures = [capture.as_directive() for capture in active_captures]
     patches = []
-    for directive, epoch in _state.patches:
+    for directive, epoch, _ in active_patches:
         if "expected_version" in directive:
             active_epoch = current_session_epoch()
             if (epoch != active_epoch or
@@ -580,7 +563,8 @@ def verify_patch_reads(directives: dict, metrics: Any) -> None:
 
 def pending_values() -> Dict[str, Any]:
     """Inline patch sources to send as extra request tensors (D6b)."""
-    return dict(_state.values)
+    return {VALUE_INPUT_PREFIX + directive["value"]: value
+            for directive, _, value in _patches.get() if value is not None}
 
 
 def settle_returned_values(result: Any, metrics: Any) -> Any:
@@ -591,7 +575,7 @@ def settle_returned_values(result: Any, metrics: Any) -> Any:
     unchanged. A requested value the worker omitted stays unset, so
     ``capture.value`` raises with the worker's reason instead of returning None.
     """
-    wanted = [capture for capture in _state.captures if capture._return_value]
+    wanted = [capture for capture in _captures.get() if capture._return_value]
     if wanted and isinstance(metrics, dict) and metrics.get(OMITTED_METRICS_KEY):
         logger.warning("worker omitted returned activations: %s", metrics[OMITTED_METRICS_KEY])
     if not wanted or not isinstance(result, dict):
@@ -616,7 +600,8 @@ def settle_captures(metrics: Any) -> None:
     A capture that the worker did not report stays incomplete, so reading its
     handle raises instead of yielding a handle to state that does not exist.
     """
-    if not _state.captures:
+    captures = _captures.get()
+    if not captures:
         return
     reports = None
     if isinstance(metrics, dict):
@@ -628,12 +613,12 @@ def settle_captures(metrics: Any) -> None:
         for report in reports
         if isinstance(report, dict) and report.get("state_id")
     }
-    for capture in _state.captures:
+    for capture in captures:
         report = by_state_id.get(capture.state_id)
         if report is not None:
             capture._settle(report)
 
 
 def active_directive_count() -> int:
-    """Diagnostics: how many directives this thread currently has installed."""
-    return len(_state.captures) + len(_state.patches)
+    """Number of activation directives in the current execution context."""
+    return len(_captures.get()) + len(_patches.get())

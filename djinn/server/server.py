@@ -21,6 +21,7 @@ import time
 import uuid
 import concurrent.futures
 from dataclasses import dataclass
+from functools import cached_property
 from contextlib import nullcontext
 from typing import Dict, List, Optional, Any
 
@@ -3524,17 +3525,43 @@ class DjinnServer:
                 'message': str(e)
             }
     
+    @cached_property
+    def _async_response_contracts(self):
+        """One process-local binding per accepted call, through result retention."""
+        # Existing entries without a contract occupy capacity and remain queryable.
+        return dict.fromkeys((*self._pending_tasks, *self._task_results))
+
+    @staticmethod
+    def _async_response_contract(request):
+        from .hybrid_executor import request_tier
+        return request_tier(request), request.get('_logits_reduction') or 'full'
+
+    def _async_replay(self, key, contract):
+        bindings = self._async_response_contracts
+        if key not in bindings and key not in self._task_results and key not in self._pending_tasks:
+            return None
+        # A retained payload with no binding can still be queried by ID. A
+        # retried EXECUTE needs evidence that the requested contract matches.
+        if bindings.get(key) != contract:
+            return self._v1_error('EXECUTION_ID_CONFLICT',
+                                  'execution_id is already bound to a different output contract',
+                                  execution_id=key[-1])
+        if key in self._task_results:
+            return self._task_results[key]
+        return {'status': 'queued', 'execution_id': key[-1], 'metrics': {'execution_id': key[-1]},
+                'message': 'Execution already queued; poll with QUERY_RESULT'}
+
     async def _cleanup_task(self, execution_key: tuple) -> None:
         """Expire a recorded outcome after the configured retention window."""
         await asyncio.sleep(self.execution_result_retention_seconds)
         async with self._task_lock:
             # Never delete pending work. Triple keys are V1 identities and keep
             # a compact replay marker after payload retention expires.
-            if len(execution_key) == 3 and execution_key in self._task_results:
-                self._task_results.pop(execution_key, None)
-                self._execution_tombstones[execution_key] = time.monotonic()
-            elif len(execution_key) != 3:
-                self._task_results.pop(execution_key, None)
+            if execution_key in self._task_results:
+                self._task_results.pop(execution_key)
+                self._async_response_contracts.pop(execution_key, None)
+                if len(execution_key) == 3:
+                    self._execution_tombstones[execution_key] = time.monotonic()
             logger.debug("Expired execution result %s", execution_key)
         await self._release_v1_output_charge(execution_key)
 
@@ -3591,6 +3618,10 @@ class DjinnServer:
                         'execution_id': execution_id,
                         'message': 'Still executing, try again later'
                     }
+            if execution_key in self._async_response_contracts and execution_key not in self._pending_tasks:
+                # An accepted V1 call may still be publishing its owner task.
+                return {'status': 'pending', 'execution_id': execution_id,
+                        'message': 'Execution is being queued'}
             if execution_key in getattr(self, '_execution_tombstones', {}):
                 return {
                     'status': 'error', 'code': 'EXECUTION_RESULT_EXPIRED',
@@ -5844,6 +5875,8 @@ class DjinnServer:
                 for execution_key, task in list(self._pending_tasks.items()):
                     if execution_key[0] == session_id and task is not current_task:
                         self._pending_tasks.pop(execution_key, None)
+                        if len(execution_key) == 2:
+                            self._async_response_contracts.pop(execution_key, None)
                         tasks_to_cancel.append(task)
             for task in tasks_to_cancel:
                 task.cancel()
@@ -6641,7 +6674,7 @@ class DjinnServer:
             preserve_patch = (retained_probe and parked is None and type(executor) is HybridExecutor
                               and ordinary_patch_read_enabled(request))
             from . import split_kv
-            from .hybrid_executor import last_position_head_enabled
+            from .hybrid_executor import OutputHeadPlan, last_position_head_enabled
             source_opening = getattr(kv_session, "public_opening", None)
             bound_cache = inputs.get("past_key_values")
             split_forward = None
@@ -6697,6 +6730,11 @@ class DjinnServer:
                     self.before_launch = before_launch
 
             launch_state = {'started': False}
+
+            head_plan = OutputHeadPlan.for_request(model, inputs, request, compact=(
+                type(executor) is HybridExecutor and v1_hold is not None
+                and request.get('_logits_reduction') == 'last_token'
+                and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'))
 
             async def _run_forward():
                 nonlocal completed_kv_state, provisional_controller, provisional_step, opening, opening_hit, private_opening
@@ -6769,7 +6807,8 @@ class DjinnServer:
                                     return False
                                 controller = get_gpu_reservation_controller()
                                 bounds = _plan_step_admission(controller, model, inputs, session_id, 'probe',
-                                    fingerprint, gpu_index, last_token_only=True, read_only_probe=True)
+                                    fingerprint, gpu_index, last_token_only=head_plan.one_row_workspace,
+                                    read_only_probe=True)
                                 allowance = int(os.environ.get('DJINN_EXACT_HANDOFF_WORKSPACE_BYTES', '0'))
                                 if allowance < 256 << 20:
                                     return False
@@ -6798,7 +6837,8 @@ class DjinnServer:
                             def fits(attempt):
                                 controller = get_gpu_reservation_controller()
                                 bounds = _plan_step_admission(controller, model, inputs, session_id, 'probe',
-                                    fingerprint, gpu_index, last_token_only=True, read_only_probe=True)
+                                    fingerprint, gpu_index, last_token_only=head_plan.one_row_workspace,
+                                    read_only_probe=True)
                                 required = max(bounds.reservation_kwargs['required_bytes'] + parked.donor_bytes,
                                     prefill_handoff.read_workspace(parked.pairs, parked.donor_bytes))
                                 return (not guard_has_waiters() and prefill_handoff.physical_fit(
@@ -6816,14 +6856,11 @@ class DjinnServer:
                             and parked is None and split_forward is None
                             and os.environ.get('DJINN_PLAN_BEFORE_GUARD', '1') == '1'):
                         try:
-                            from .hybrid_executor import last_position_head_enabled as _lph
-                            early_last = (request.get('_logits_reduction') == 'last_token' and _lph(request)
-                                          and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
                             early_version = plan_version()
-                            early_plan = (early_version, early_last, _plan_step_admission(
+                            early_plan = (early_version, _plan_step_admission(
                                 controller, model, inputs, session_id,
                                 'probe' if kv_probe else execution_phase, fingerprint, gpu_index,
-                                last_token_only=early_last, read_only_probe=retained_probe))
+                                last_token_only=head_plan.one_row_workspace, read_only_probe=retained_probe))
                         except Exception:
                             early_plan = None   # plan under the guard, where errors are handled
                     async with guard:
@@ -6842,23 +6879,18 @@ class DjinnServer:
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
                         from .kv_append import kv_tokens as _kv_tokens
-                        from .hybrid_executor import last_position_head_enabled
-                        last_token_only = (request.get('_logits_reduction') == 'last_token'
-                                           and last_position_head_enabled(request)
-                                           and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
                         if (early_plan is not None and early_plan[0] == controller.plan_version()
-                                and early_plan[1] == last_token_only
                                 and inputs.get('past_key_values') is None):
-                            plan = early_plan[2]
+                            plan = early_plan[1]
                         else:
                             plan = _plan_step_admission(controller, model, inputs, session_id,
                                                         'probe' if kv_probe else execution_phase,
                                                         fingerprint, gpu_index,
-                                                        last_token_only=last_token_only,
+                                                        last_token_only=head_plan.one_row_workspace,
                                                         read_only_probe=retained_probe)
                         public_key = hit = private_turn = None
                         split_opening = False
-                        if (public_id is not None and type(executor) is HybridExecutor and last_token_only
+                        if (public_id is not None and head_plan.compact and last_position_head_enabled(request)
                                 and kv_session is not None and kv_session.content_version == 0
                                 and not kv_session.had_authoritative_kv and plan.step_kv is not None
                                 and plan.step_context == 0 and plan.generation_steps == 1):
@@ -6973,22 +7005,9 @@ class DjinnServer:
                                        and not borrowed and not preserve_patch and continuation is None
                                        and public_key is None
                                        else {}),
-                                    # A bitwise-tier request keeps the compact last row (a
-                                    # slice, bit-identical) but not the one-row head.
-                                    **({'last_position_head': False}
-                                       if type(executor) is HybridExecutor
-                                       and not last_position_head_enabled(request) else {}),
-                                    **({'compact_last_logits': True}
-                                       if type(executor) is HybridExecutor
-                                       and v1_hold is not None
-                                       and request.get('_logits_reduction') == 'last_token'
-                                       and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
-                                       else {}),
+                                    **({'output_head_plan': head_plan} if head_plan.compact else {}),
                                     **({'compact_choice_ids': request['_choice_ids']}
-                                       if type(executor) is HybridExecutor and v1_hold is not None
-                                       and '_choice_ids' in request and public_id is None
-                                       and request.get('_logits_reduction') == 'last_token'
-                                       and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'
+                                       if head_plan.compact and '_choice_ids' in request and public_id is None
                                        else {}),
                                 )
                             if split_forward is not None:
@@ -9056,6 +9075,7 @@ class DjinnServer:
                       else f'capture-attempt-{capture_identity.sequence}' if capture_identity is not None
                       else execution_id or request.get('_request_id') or uuid.uuid4().hex)
         key = (session_id, epoch, logical_id)
+        contract = self._async_response_contract(request) if async_mode else None
         if not hasattr(self, '_v1_requests'):
             self._v1_requests = {}
         if not hasattr(self, '_execution_tombstones'):
@@ -9074,12 +9094,14 @@ class DjinnServer:
 
             # Deduplication is historical and therefore precedes lease admission.
             async with self._task_lock:
-                if async_mode and key in self._task_results:
-                    return self._task_results[key]
-                existing = self._v1_requests.get(key)
-                if async_mode and existing is not None:
-                    return {'status': 'queued', 'execution_id': execution_id,
-                            'metrics': {'execution_id': execution_id}}
+                if async_mode:
+                    replay = self._async_replay(key, contract)
+                    if replay is not None:
+                        return replay
+                    if key in self._v1_requests:
+                        return self._v1_error('EXECUTION_ID_CONFLICT',
+                                              'execution_id belongs to an active synchronous request',
+                                              execution_id=execution_id)
                 if async_mode and key in self._execution_tombstones:
                     return self._v1_error(
                         'EXECUTION_RESULT_EXPIRED',
@@ -9093,8 +9115,8 @@ class DjinnServer:
                     and marker[1] < epoch
                 )
                 if async_mode and replay_limit >= 0 and (
-                    len(self._execution_tombstones) + len(self._task_results)
-                    + len(self._pending_tasks) - reclaimable_tombstones >= replay_limit
+                    len(self._execution_tombstones) + len(self._async_response_contracts)
+                    - reclaimable_tombstones >= replay_limit
                 ):
                     return self._v1_error(
                         'EXECUTION_REPLAY_CAPACITY',
@@ -9162,6 +9184,10 @@ class DjinnServer:
         started = asyncio.get_running_loop().create_future()
         owner_coroutine = None
         try:
+            if async_mode:
+                # No await between the replay check, acquiring the hold, and this
+                # claim. A contended registry lock must not reopen the ID.
+                self._async_response_contracts[key] = contract
             async with self._task_lock:
                 # A strictly newer admitted epoch makes older compact replay
                 # markers permanently inadmissible. Retained payloads keep their
@@ -9332,21 +9358,17 @@ class DjinnServer:
                 'message': 'async execution requires a non-empty caller-supplied execution_id',
             }
         execution_key = (session_id, execution_id)
+        contract = self._async_response_contract(request)
 
         async with self._task_lock:
-            if execution_key in self._task_results:
-                return self._task_results[execution_key]
-            if execution_key in self._pending_tasks:
-                return {
-                    'status': 'queued',
-                    'execution_id': execution_id,
-                    'metrics': {'execution_id': execution_id},
-                    'message': 'Execution already queued; poll with QUERY_RESULT',
-                }
+            replay = self._async_replay(execution_key, contract)
+            if replay is not None:
+                return replay
             task = asyncio.create_task(
                 self._run_and_record_execution(execution_key, execution_id, request)
             )
             self._pending_tasks[execution_key] = task
+            self._async_response_contracts[execution_key] = contract
         
         # Return immediately with task_id
         logger.info("📋 Execution %s queued (non-blocking)", execution_id)
