@@ -188,6 +188,14 @@ class DjinnRunner(ReplayRunner):
             reply = SecureSerializer.deserialize_response(body)
             if reply.get("status") != "success":
                 raise RuntimeError(f"registration of {name} failed: {reply}")
+        # Emulated client<->GPU link (runners/platform/link.py): measured client traffic (steps,
+        # phase signals) goes through a shaping proxy; setup and the final report stay direct.
+        self.client_port, self.link, self._proxy = self.port, None, None
+        if self.config.get("link_mbps"):
+            from runners.platform.link import Link, ShapedProxy
+            self.link = Link(self.config["link_mbps"], self.config.get("link_latency_ms", 0.0))
+            self._proxy = ShapedProxy(self.port, self.link)
+            self.client_port = self._proxy.start()
         self.done = queue.Queue()
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
@@ -205,7 +213,7 @@ class DjinnRunner(ReplayRunner):
     async def _coordinator(self):
         from djinn.core.coordinator import CoordinatorConfig, DjinnCoordinator
         return DjinnCoordinator(CoordinatorConfig(node_id=f"djinn-runner-{os.getpid()}",
-                                                  server_address=f"127.0.0.1:{self.port}"))
+                                                  server_address=f"127.0.0.1:{self.client_port}"))
 
     def teardown(self):
         try:
@@ -221,6 +229,8 @@ class DjinnRunner(ReplayRunner):
             self.loop.call_soon_threadsafe(self.loop.stop)
         except Exception:
             pass
+        if getattr(self, "_proxy", None) is not None:
+            self._proxy.stop()
         if getattr(self, "worker", None) is not None and self.worker.poll() is None:
             self.worker.terminate()
             try:
@@ -241,6 +251,7 @@ class DjinnRunner(ReplayRunner):
         return {**super().memory_stats(), "compactions": getattr(self, "compactions", 0),
                 "phase_errors": getattr(self, "phase_errors", [])[:50], "reprefills": getattr(self, "reprefills", 0),
                 "io_wait_retries": getattr(self, "io_wait_retries", 0),
+                "link": self.link.stats() if getattr(self, "link", None) is not None else None,
                 "phase_error_counts": dict(getattr(self, "phase_error_counts", {}))}
 
     def gpu_name(self):
@@ -290,7 +301,7 @@ class DjinnRunner(ReplayRunner):
 
     def _phase(self, tid, name):
         request = {"session_id": tid, "epoch": 1, "phase": name}
-        kind, body = raw_rpc(self.port, self._mt.SIGNAL_PHASE, self._ser.serialize_request(request), timeout=120)
+        kind, body = raw_rpc(getattr(self, "client_port", self.port), self._mt.SIGNAL_PHASE, self._ser.serialize_request(request), timeout=120)
         return self._ser.deserialize_response(body)
 
     async def _turn(self, unit):
@@ -561,6 +572,11 @@ def main(argv=None):
                     help="patchcache_20261202: patch from server-held captures or from client-held copies")
     ap.add_argument("--capture-return-max-mb", type=int, default=0,
                     help="worker cap on returned captures (DJINN_V1_CAPTURE_RETURN_MAX_BYTES); 0 = default")
+    ap.add_argument("--stop-on-stall", action="store_true",
+                    help="end the run at the first post-warm-up minute with no successful step (runners/base.py)")
+    ap.add_argument("--link-mbps", type=float, default=None,
+                    help="emulated client<->GPU link through a shaping proxy (runners/platform/link.py)")
+    ap.add_argument("--link-latency-ms", type=float, default=0.0, help="one-way latency of the emulated link")
     ap.add_argument("--persistent-host-gb", type=float, default=8.0,
                     help="host tier for parked persistent state (captures); nsweep_20261206 used 0.5, "
                          "which kept every tenant's captures on the GPU. Size it >= tenants x capture bytes")
@@ -572,7 +588,8 @@ def main(argv=None):
            "host_pool_gb": a.host_pool_gb, "last_position_head": a.last_position_head,
            "text_cap_gb": a.text_cap_gb, "hbm_margin_gb": a.hbm_margin_gb, "patch_mode": a.patch_mode,
            "capture_return_max_bytes": a.capture_return_max_mb << 20,
-           "persistent_host_gb": a.persistent_host_gb}
+           "persistent_host_gb": a.persistent_host_gb,
+           "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

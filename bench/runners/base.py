@@ -13,6 +13,7 @@ At the run end every ready but not completed unit is written as 'unfinished' wit
 (unit.first, unit.tokens_out, which the subclass keeps current).
 """
 import hashlib
+import collections
 import heapq
 import json
 import resource
@@ -123,7 +124,32 @@ class ReplayRunner:
             self._seq += 1
             heapq.heappush(self._heap, (ready, self._seq, tid, k))
 
+    STALL_WINDOW_S = 60.0
+    STALL_MIN_OFFERS = 10
+
+    def _watch(self, status, now):
+        """Liveness watchdog (nsweep_20261206 n32-s3 served nothing for its last two minutes).
+
+        After the warm-up, a window of STALL_WINDOW_S with at least STALL_MIN_OFFERS completions
+        and none ok is recorded as a stall (at most one per window). With config stop_on_stall
+        the run ends there; its in-flight units are written as unfinished, as at any run end."""
+        t0 = getattr(self, "t0", None)
+        header = getattr(self, "header", None) or {}
+        if t0 is None or now < t0 + float(header.get("warmup_s", 0.0)):
+            return
+        recent = self.__dict__.setdefault("_recent", collections.deque())
+        stalls = self.__dict__.setdefault("stalls", [])
+        recent.append((now, status == "ok"))
+        while recent and recent[0][0] < now - self.STALL_WINDOW_S:
+            recent.popleft()
+        if (len(recent) >= self.STALL_MIN_OFFERS and not any(ok for _, ok in recent)
+                and (not stalls or now - stalls[-1]["t"] >= self.STALL_WINDOW_S)):
+            stalls.append({"t": now, "since_start_s": now - t0, "offers": len(recent)})
+            if self.config.get("stop_on_stall"):
+                self.t_end = min(getattr(self, "t_end", now), now)
+
     def complete(self, unit, status, end, first=None, tokens_out=None, detail=""):
+        self._watch(status, self.clock())
         self.inflight.pop((unit.tid, unit.index), None)
         if first is not None:
             unit.first = first
@@ -185,5 +211,5 @@ class ReplayRunner:
                 for unit in sorted(self.inflight.values(), key=lambda u: u.ready):
                     self.write(self.record(unit, "unfinished", None, "ready at run end"))
                 self.write({"kind": "run_end", "system": self.system, "start": t0, "stop": stop,
-                            "errors": self.errors, **self.memory_stats()})
+                            "errors": self.errors, "stalls": getattr(self, "stalls", []), **self.memory_stats()})
                 self.teardown()

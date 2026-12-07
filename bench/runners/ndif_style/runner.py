@@ -43,6 +43,13 @@ class NdifStyleRunner(ReplayRunner):
         self.prefix_cache = PrefixCache(mode, cap, self.device,
                                         int(self.config.get("host_pool_bytes", 16 << 30)))
         self.history = {}  # client-side conversation token ids per agent tenant (never on the "server")
+        # Emulated client<->GPU link (runners/platform/link.py), charged on the client side: upload
+        # before the request joins the FIFO, download after the reply, so the link never holds the GPU.
+        self.link = None
+        if self.config.get("link_mbps"):
+            from runners.platform.link import Link
+            self.link = Link(self.config["link_mbps"], self.config.get("link_latency_ms", 0.0), clock=self.clock)
+        self._arrivals = []   # (eligible time, seq, unit) while the upload is on the link
         self._ballast = None
         budget = self.config.get("budget_bytes")
         if budget and self.device.startswith("cuda"):
@@ -59,7 +66,8 @@ class NdifStyleRunner(ReplayRunner):
         return {"device": self.device, "first_token_timing": "server-side, as if streamed",
                 "dtype": str(next(iter(self.models.values())).dtype), "attention": "sdpa", "fifo": "global",
                 "prefix_cache": self.config.get("prefix_cache", "none"),
-                "prefix_cache_bytes": self.config.get("prefix_cache_bytes")}
+                "prefix_cache_bytes": self.config.get("prefix_cache_bytes"),
+                "link_mbps": self.config.get("link_mbps"), "link_latency_ms": self.config.get("link_latency_ms", 0.0)}
 
     def gpu_name(self):
         return torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
@@ -70,14 +78,30 @@ class NdifStyleRunner(ReplayRunner):
             m["gpu_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
         if getattr(self, "prefix_cache", None) is not None:
             m["prefix_cache"] = dict(self.prefix_cache.stats)
+        if getattr(self, "link", None) is not None:
+            m["link"] = self.link.stats()
         return m
 
     def on_ready(self, unit):
-        self.queue.append(unit)
+        if self.link is None:
+            self.queue.append(unit)
+            return
+        up, _down = self.wire_bytes(unit)
+        import heapq
+        heapq.heappush(self._arrivals, (self.link.transfer(up, "up", unit.ready), id(unit), unit))
+
+    def _admit_arrivals(self):
+        import heapq
+        now = self.clock()
+        while self._arrivals and self._arrivals[0][0] <= now:
+            self.queue.append(heapq.heappop(self._arrivals)[2])
 
     def poll(self, deadline):
+        if self.link is not None:
+            self._admit_arrivals()
         if not self.queue:
-            wait = deadline - self.clock()
+            until = min([deadline] + ([self._arrivals[0][0]] if self._arrivals else []))
+            wait = until - self.clock()
             if wait > 0:
                 time.sleep(wait)
             return
@@ -90,6 +114,37 @@ class NdifStyleRunner(ReplayRunner):
             self.complete(unit, "oom", self.clock(), detail=repr(e)[:200])
         except Exception as e:  # noqa: BLE001 - every failure is a recorded miss, the run continues
             self.complete(unit, "error", self.clock(), detail=repr(e)[:200])
+
+    def wire_bytes(self, unit):
+        """(up, down) bytes a remote client of this service would move for `unit`.
+
+        The same quantities Djinn's wire carries: int64 token ids up; the last-position
+        logits down (model dtype); inline patch values up (the client's copies); in
+        mode 'inline' the clean step's captures of every layer down to the client.
+        Agent turns are not modelled (link runs are tensor-step workloads)."""
+        line = unit.line
+        if unit.kind != "step":
+            return 0, 0
+        model = self.models[unit.tenant["model"]]
+        hidden, vocab = model.config.hidden_size, model.config.vocab_size
+        esize = next(model.parameters()).element_size()
+        n = int(line["input_tokens"])
+        up, down = 8 * n, vocab * esize
+        inline = self.config.get("patch_mode", "recompute") == "inline"
+        if line["capture"] == "patch":
+            up += n * hidden * 2                      # the client's fp16 value
+        elif line["capture"] == "output":
+            down += n * hidden * esize                # the saved value returned
+        elif line["capture"] == "patch_clean" and inline:
+            up += len(patch_layers(line, model.config.num_hidden_layers)) * n * hidden * esize
+        elif line["capture"] == "clean" and inline:
+            down += model.config.num_hidden_layers * n * hidden * esize
+        return up, down
+
+    def complete(self, unit, status, end, first=None, tokens_out=None, detail=""):
+        if self.link is not None and status == "ok" and end is not None:
+            end = self.link.transfer(self.wire_bytes(unit)[1], "down", end)
+        super().complete(unit, status, end, first=first, tokens_out=tokens_out, detail=detail)
 
     def _vocab(self, model):
         return model.config.vocab_size
@@ -350,8 +405,14 @@ def main(argv=None):
     ap.add_argument("--host-pool-gb", type=float, default=16.0, help="host tier cap of the 'host' cache mode")
     ap.add_argument("--patch-mode", default="recompute", choices=["recompute", "inline"],
                     help="patchcache_20261202: where a patched step's clean activations come from")
+    ap.add_argument("--stop-on-stall", action="store_true",
+                    help="end the run at the first post-warm-up minute with no successful step (runners/base.py)")
+    ap.add_argument("--link-mbps", type=float, default=None,
+                    help="emulated client<->GPU link (runners/platform/link.py); default: none (in-process)")
+    ap.add_argument("--link-latency-ms", type=float, default=0.0, help="one-way latency of the emulated link")
     a = ap.parse_args(argv)
     cfg = {"device": a.device, "tiny": a.tiny, "prefix_cache": a.prefix_cache, "patch_mode": a.patch_mode,
+           "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall,
            "prefix_cache_bytes": int(a.prefix_cache_gb * (1 << 30)),
            "host_pool_bytes": int(a.host_pool_gb * (1 << 30))}
     if a.budget_gb:

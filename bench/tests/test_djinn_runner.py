@@ -51,3 +51,30 @@ def test_persistent_host_tier_holds_parked_captures(tmp_path):
     assert env["DJINN_PERSISTENT_HOST_CAPACITY_GB"] == "16.0"
     # The worker-wide host payload budget grows with the tier, keeping the other headroom.
     assert int(env["DJINN_HOST_PAYLOAD_LIMIT_BYTES"]) == (40 + 16 + 24) * (1 << 30)
+
+
+def test_link_routes_client_traffic_through_the_proxy(monkeypatch):
+    # Phase signals are client traffic: with an emulated link they go to the proxy port.
+    seen = []
+    r = object.__new__(djinn.DjinnRunner)
+    r.port, r.client_port = 1111, 2222
+    r._ser = type("S", (), {"serialize_request": staticmethod(lambda x: x),
+                            "deserialize_response": staticmethod(lambda b: b)})
+    r._mt = type("M", (), {"SIGNAL_PHASE": 7})
+    monkeypatch.setattr(djinn, "raw_rpc", lambda port, kind, body, timeout=None: seen.append(port) or (kind, {"ok": 1}))
+    r._phase("t0", "IO_WAIT")
+    assert seen == [2222]
+
+    captured = {}
+
+    class Fake:
+        def __init__(self, trace, out, cfg):
+            captured.update(cfg)
+
+        def run(self):
+            pass
+    monkeypatch.setattr(djinn, "DjinnRunner", Fake)
+    djinn.main(["--trace", "t", "--out", "o", "--source", "/s", "--link-mbps", "1000", "--link-latency-ms", "0.1"])
+    assert captured["link_mbps"] == 1000.0 and captured["link_latency_ms"] == 0.1
+    djinn.main(["--trace", "t", "--out", "o", "--source", "/s"])
+    assert captured["link_mbps"] is None

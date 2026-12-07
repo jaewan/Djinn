@@ -257,3 +257,46 @@ def test_patching_trace_and_both_patch_modes_give_identical_results(tmp_path):
         common = min(len(outs["recompute"]), len(outs["inline"]))
         assert common > 2
         assert all(torch.equal(a, b) for a, b in zip(outs["recompute"][:common], outs["inline"][:common]))
+
+
+def test_link_charges_the_baseline_client_side_for_the_bytes_it_would_move(tmp_path):
+    """An emulated link: a patched step's inline values go up before the request queues, the
+    logits come down after; the clean step's captures come down in mode 'inline' only."""
+    params = {**SMALL, "tensor": {**SMALL["tensor"], "patching": {"span": 2}}, "duration_s": 2.0}
+    trace = make_trace(tmp_path, isolated="tensor_stateful:llama3-8b", params=params, name="l.jsonl")
+    r = NdifStyleRunner(trace, tmp_path / "l.out", {"device": "cpu", "tiny": True, "patch_mode": "inline",
+                                                     "prefix_cache": "drop", "link_mbps": 50.0})
+    r.run()
+    model = r.models["llama3-8b"]
+    hidden, vocab, layers = model.config.hidden_size, model.config.vocab_size, model.config.num_hidden_layers
+    esize = next(model.parameters()).element_size()
+    lines = [x for x in read_jsonl(trace) if x.get("kind") == "step"]
+    unit = type("U", (), {"kind": "step", "line": lines[1], "tenant": r.tenants[lines[1]["tenant"]]})()
+    n = lines[1]["input_tokens"]
+    assert r.wire_bytes(unit) == (8 * n + 2 * n * hidden * esize, vocab * esize)
+    clean = type("U", (), {"kind": "step", "line": lines[0], "tenant": r.tenants[lines[0]["tenant"]]})()
+    assert r.wire_bytes(clean)[1] == vocab * esize + layers * n * hidden * esize
+    rows = [u for u in read_jsonl(tmp_path / "l.out") if u.get("kind") == "step" and u["status"] == "ok"]
+    end = read_jsonl(tmp_path / "l.out")[-1]
+    assert rows and end["link"]["mbps"] == 50.0 and end["link"]["bytes"]["down"] >= len(rows) * vocab * esize
+    r.config["patch_mode"] = "recompute"                         # nothing but ids and logits on the wire
+    assert r.wire_bytes(unit) == (8 * n, vocab * esize) and r.wire_bytes(clean) == (8 * n, vocab * esize)
+
+
+def test_liveness_watchdog_records_a_window_with_no_success(tmp_path):
+    from runners.base import ReplayRunner
+    r = ReplayRunner(make_trace(tmp_path, name="w.jsonl"), tmp_path / "w.out", {"stop_on_stall": True})
+    r.t0, r.t_end = 0.0, 1000.0
+    warm = float(r.header["warmup_s"])
+    for i in range(9):                                     # inside the warm-up: ignored
+        r._watch("refused", warm * i / 10)
+    for i in range(9):
+        r._watch("refused", warm + 1 + i)
+    assert r.__dict__.get("stalls", []) == []              # fewer than STALL_MIN_OFFERS
+    r._watch("ok", warm + 10)
+    for i in range(12):
+        r._watch("error", warm + 11 + i)                   # the 'ok' is still inside the window
+    assert r.__dict__.get("stalls", []) == []
+    for i in range(12):
+        r._watch("refused", warm + 80 + i)                 # a full window of misses
+    assert len(r.stalls) == 1 and r.stalls[0]["offers"] >= 10 and r.t_end == r.stalls[0]["t"]
