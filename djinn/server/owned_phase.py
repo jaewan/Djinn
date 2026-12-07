@@ -330,6 +330,7 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
         hold.check()
         if phase == "COMPUTE" and kv is not None:
             from .multi_tenant.kv_session_manager import StaleKVParkTicket
+            from .kv_retention_charge import KVRetentionQuotaRefused
             ticket_kwargs = {"expected_ticket": ticket} if ticket is not None else {}
             if lean:
                 assert_gpu_completion_known()
@@ -387,6 +388,13 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                     progress["kv_residency"] = "swapped"
                     return _error("RESOURCE_EXHAUSTED", str(refused), phase=phase,
                                   session_id=sid, progress=progress)
+            except KVRetentionQuotaRefused as quota:
+                # The tenant's device quota cannot take this KV back; nothing
+                # was copied, the session stays parked and its ticket valid.
+                progress["kv_action"] = "restore_refused_quota"
+                progress["kv_residency"] = "swapped"
+                return _error("TENANT_QUOTA_EXCEEDED", str(quota), phase=phase,
+                              session_id=sid, progress=progress)
             except StaleKVParkTicket as stale:
                 # Reached only when the early check was skipped (no persistent
                 # state) or the park changed after it; nothing was copied.

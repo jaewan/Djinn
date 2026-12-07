@@ -1199,7 +1199,7 @@ class KVSessionManager:
         park_token = object()
         refusal = {}
         # The identity a retained clean host image must carry to stand in for
-        # this park's copy (DJINN_KV_RETAIN_CLEAN_HOST=1).
+        # this park's copy (unless DJINN_KV_RETAIN_CLEAN_HOST=0).
         clean_tag = (_clean_image_tag(sess, revision)
                      if getattr(pool, 'retain_clean_enabled', lambda: False)() else None)
         def swap_and_fence(chunk_hook=None):
@@ -1300,6 +1300,9 @@ class KVSessionManager:
                             pool.discard_managed_park(session_id, park_token)
         except GpuCompletionUnknown as error:
             return KVPlacementResult('indeterminate', f'completion_unknown: {error}', **info)
+        if ticket is not None and sess.retained_charge is not None:
+            # The KV left the device: its tenant-quota charge goes with it.
+            await await_uninterruptibly(sess.retained_charge.align(False))
         if cancellation is not None:
             raise cancellation
         if ticket is not None:
@@ -1511,8 +1514,28 @@ class KVSessionManager:
                                    expected_ticket: Optional[KVParkTicket] = None) -> int:
         if diagnostics.tracing:
             with diagnostics.restore(session_id, expected_ticket) as trace:
-                return await self._restore(session_id, publication_guard, expected_ticket, trace)
-        return await self._restore(session_id, publication_guard, expected_ticket, None)
+                return await self._restore_charged(session_id, publication_guard, expected_ticket, trace)
+        return await self._restore_charged(session_id, publication_guard, expected_ticket, None)
+
+    async def _restore_charged(self, session_id, publication_guard, expected_ticket, trace):
+        """Restore with the tenant-quota charge following residency.
+
+        A parked session's charge was returned at park; it is taken back before
+        any copy (a refusal is KVRetentionQuotaRefused, nothing moved) and
+        returned again if the session is still parked afterwards.
+        """
+        from djinn.server.completion_safe_launch import await_uninterruptibly
+        sess = self._sessions.get(session_id)
+        charge = getattr(sess, 'retained_charge', None) if sess is not None else None
+        if charge is None or not getattr(sess, 'is_swapped', False):
+            return await self._restore(session_id, publication_guard, expected_ticket, trace)
+        await charge.align(True)
+        try:
+            return await self._restore(session_id, publication_guard, expected_ticket, trace)
+        finally:
+            current = self._sessions.get(session_id)
+            if current is not sess or sess.is_swapped or sess.kv_cache is None:
+                await await_uninterruptibly(charge.align(False))
 
     async def _restore(self, session_id, publication_guard, expected_ticket, trace):
         """Restore KV with one authoritative image throughout cancellation.

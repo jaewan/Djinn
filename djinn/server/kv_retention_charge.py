@@ -1,11 +1,27 @@
 """A semantic KV snapshot's memory owner, independent of its producing request."""
+import asyncio
+
 from .completion_safe_launch import quarantine_if_completion_unknown
 
 
+class KVRetentionQuotaRefused(MemoryError):
+    """The tenant's VRAM quota cannot hold this KV on the device (typed refusal)."""
+
+
 class KVRetentionCharge:
+    """The tenant-quota charge of one retained KV snapshot.
+
+    The VRAM charge follows device residency: a park releases it and a restore
+    takes it again before any copy (``align``). Before 7 Dec 2026 a parked
+    session kept its charge until close, so a tenant's parked sessions counted
+    against its device quota while their KV sat on host.
+    """
+
     def __init__(self, policy, tenant, amount, host):
         self.policy, self.tenant, self.amount, self.host = policy, tenant, amount, host
         self.released = False
+        self.suspended = False      # VRAM charge returned while the KV is parked
+        self._lock = asyncio.Lock()
 
     @classmethod
     async def acquire(cls, kv, policy, tenant):
@@ -42,16 +58,37 @@ class KVRetentionCharge:
             if amount:
                 ok, reason = await policy.reserve_memory(tenant, amount)
                 if not ok:
-                    raise MemoryError('KV retention quota refused: ' + reason)
+                    raise KVRetentionQuotaRefused('KV retention quota refused: ' + reason)
         except BaseException:
             host.release()
             raise
         return cls(policy, tenant, amount, host)
 
+    async def align(self, resident: bool) -> None:
+        """Hold the VRAM charge iff the KV is on the device.
+
+        Taking it back can refuse (KVRetentionQuotaRefused), before any copy;
+        returning it never fails. Idempotent; serialized per charge.
+        """
+        async with self._lock:
+            if self.released or not self.amount or resident != self.suspended:
+                return
+            if resident:
+                ok, reason = await self.policy.reserve_memory(self.tenant, self.amount)
+                if not ok:
+                    raise KVRetentionQuotaRefused('KV retention quota refused on restore: ' + reason)
+                self.suspended = False
+            else:
+                await self.policy.release_memory(self.tenant, self.amount)
+                self.suspended = True
+
     async def release(self):
         if self.released or quarantine_if_completion_unknown(self):
             return
-        if self.amount:
-            await self.policy.release_memory(self.tenant, self.amount)
-        self.host.release()
-        self.released = True
+        async with self._lock:
+            if self.released:
+                return
+            if self.amount and not self.suspended:
+                await self.policy.release_memory(self.tenant, self.amount)
+            self.host.release()
+            self.released = True
