@@ -76,6 +76,8 @@ confirmed ticket even when the capture tier is full.
 Run the Djinn benchmark with `--step-mode auto` to use the serving profile.
 In the H2 fixed-arrival driver, `--mode auto` and `--mode profile-forced`
 use the same worker configuration and compare neutral and client-routed reads.
+The `forced-stock` arm reproduces the earlier H100 policy with stock resident
+KV for clean capture.
 
 ## Repository layout
 

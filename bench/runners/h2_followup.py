@@ -13,7 +13,8 @@ from runners.ndif_style.runner import patch_layers
 from workload.models import MODELS, resolve_snapshot
 from workload.trace import clamp_ids, context_ids, unit_ids
 
-MODES = ("observe", "wait", "joined", "parked_read", "auto", "profile-forced", "on_refusal", "observe-enabled", "parked-layered",
+MODES = ("observe", "wait", "joined", "parked_read", "auto", "profile-forced", "forced-stock",
+         "on_refusal", "observe-enabled", "parked-layered",
          "native-retained", "native-recompute", "native-layer")
 RETRYABLE_PHASE = {"RESOURCE_EXHAUSTED", "SESSION_BUSY", "REQUEST_LIFETIME_SESSION_BUSY"}
 CLEAN_RETRY = RETRYABLE_PHASE | {"PROBE_REQUIRES_RESIDENT_KV"}
@@ -52,10 +53,14 @@ class FollowupRunner(DjinnRunner):
         arm = self.config["mode"]
         if arm in ("auto", "profile-forced"):
             self.config["step_mode"] = "auto"
+        elif arm == "forced-stock":
+            # The original H100 forced route, including its stock clean-capture KV layout.
+            self.config.update(step_mode="parked_read", patch_read="transient",
+                               compute_persistent="deferred", memory_wait_ms=400)
         self.header = dict(self.header, models={name: str(resolve_snapshot(path))
                                                 for name, path in self.header["models"].items()})
         self.mode = {"observe-enabled": "observe", "parked-layered": "parked_read",
-                     "profile-forced": "parked_read"}.get(arm, arm)
+                     "profile-forced": "parked_read", "forced-stock": "parked_read"}.get(arm, arm)
         self.native = self.mode.startswith("native-")
         self.system = self.mode if self.native else "djinn"
         self.tickets.clear()

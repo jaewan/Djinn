@@ -556,7 +556,6 @@ class DjinnRunner(ReplayRunner):
                 await asyncio.sleep(1.0)
 
     async def _step_once(self, unit):
-        from djinn.core.model_step_client import ModelStepClientError
         from djinn.core.model_execution_serializer import ModelExecutionSerializer as wire
         tid, line, ten = unit.tid, unit.line, unit.tenant
         model, vocab = ten["model"], self._vocab(ten["model"])
@@ -660,8 +659,8 @@ class DjinnRunner(ReplayRunner):
             if line["capture"] == "clean" and inline:
                 self.client_activations[tid] = {
                     i: result[f"activation:{tid}-clean-{i}"].detach().cpu() for i in which}
-        except ModelStepClientError as error:
-            receipt = error.metrics.get("parked_probe") or {}
+        except RuntimeError as error:
+            receipt = (getattr(error, "metrics", None) or {}).get("parked_probe") or {}
             if receipt.get("ticket"):
                 self.tickets[tid] = receipt["ticket"]
                 reparked = True
