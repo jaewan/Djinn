@@ -277,6 +277,25 @@ async def test_exact_read_holds_out_real_append_and_reopen_fences_old_epoch(monk
 
 
 @pytest.mark.asyncio
+async def test_absent_patch_source_returns_typed_failure_and_preserves_prefix(monkeypatch, model):
+    from djinn.server import persistent_state_store as stores
+    harness, caches, request = _handler(monkeypatch, model)
+    store = stores.PersistentStateStore(device="cpu", session_manager=harness.manager)
+    monkeypatch.setattr(stores, "get_persistent_state_store", lambda: store)
+    try:
+        assert (await request("s", [2, 3, 5]))["status"] == "success"
+        version = caches._sessions["s"].content_version
+        directive = {"patch": [{"module": "transformer.h.0", "session_id": "s",
+                                 "state_id": "missing-clean", "positions": [0]}]}
+        reply = await request("s", [7], probe=True, _activation_directives=directive)
+        assert reply.get("code") == "STATE_NOT_FOUND", reply
+        assert caches._sessions["s"].content_version == version
+        assert (await request("s", [7], probe=True))["status"] == "success"
+    finally:
+        harness.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_probe_leaves_the_session_untouched_and_later_steps_bitwise_equal(monkeypatch, model):
     harness, caches, request = _handler(monkeypatch, model)
     try:
