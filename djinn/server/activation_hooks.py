@@ -166,6 +166,25 @@ def _replace(output: Any, index: int, replacement: torch.Tensor) -> Any:
     return type(output)(rebuilt)
 
 
+def _position_index(positions: List[int], device: torch.device):
+    """An index over the sequence dimension that never makes the host wait for the GPU.
+
+    Indexing a CUDA tensor with a Python list builds the index with a pageable
+    host-to-device copy, which blocks the host until all queued work has run:
+    every hooked layer then drains the launch queue (span 8 costs ~6 ms per step
+    on an H100). A contiguous ascending run is a slice; any other order is sent
+    from pinned memory without blocking. Both select exactly the same elements.
+    """
+    first = positions[0]
+    if positions == list(range(first, first + len(positions))):
+        return slice(first, first + len(positions))
+    index = torch.tensor(positions, dtype=torch.long)
+    if torch.device(device).type == "cuda":
+        # The caching host allocator keeps the pinned block until the copy has run.
+        return index.pin_memory().to(device, non_blocking=True)
+    return index
+
+
 def _normalize_positions(
     positions: Optional[Sequence[Any]], sequence_length: int, what: str
 ) -> Optional[List[int]]:
@@ -454,7 +473,9 @@ class ActivationSession:
                     # Later modules can modify this very storage in-place.
                     snapshot = activation.clone(memory_format=torch.contiguous_format)
                 else:
-                    snapshot = activation[:, positions, :]
+                    # A copy, as list indexing made: later modules can modify the storage in place.
+                    snapshot = activation[:, _position_index(positions, activation.device), :].clone(
+                        memory_format=torch.contiguous_format)
             # Staged, not persisted: the reference keeps the values alive until
             # the forward has succeeded (_commit_captures publishes them).
             self._staged.append(
@@ -605,10 +626,11 @@ class ActivationSession:
                         patched.copy_(source)
                         replaced = list(range(activation.shape[-2]))
                     else:
-                        slice_source = source[:, positions, :] if indexed_source else source
+                        slice_source = (source[:, _position_index(positions, source.device), :]
+                                        if indexed_source else source)
                         if owners is not None and indexed_source:
                             owners.append(slice_source)
-                        patched[:, positions, :] = slice_source
+                        patched[:, _position_index(positions, patched.device), :] = slice_source
                         replaced = positions
                 if "expected_version" in directive:
                     # Reaching this point required the borrow to validate and pin

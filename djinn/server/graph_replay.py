@@ -36,7 +36,7 @@ import weakref
 
 import torch
 
-from .activation_hooks import (ActivationDirectiveError, _normalize_positions, _replace,
+from .activation_hooks import (ActivationDirectiveError, _normalize_positions, _position_index, _replace,
                                _resolve_module, _select)
 
 logger = logging.getLogger(__name__)
@@ -232,7 +232,7 @@ def _stage_sources(session, key, entry):
                 raise ActivationDirectiveError(
                     f"patch source at {module_path} has sequence length {source.shape[-2]}")
             indexed = source.shape[-2] != len(positions)
-            value = source[:, positions, :] if indexed else source
+            value = source[:, _position_index(positions, source.device), :] if indexed else source
             entry.static_sources[i].copy_(value)
             if "expected_version" in directive:
                 session._reads.append({"state_id": state_id, "version": directive["expected_version"]})
@@ -309,7 +309,8 @@ def _capture(model, ids, session, key, entry, stream):
                     or source.shape[0] != shape[0] or source.shape[-1] != shape[-1]
                     or (source.shape[-2] != len(positions) and source.shape[-2] <= max(positions))):
                 raise ActivationDirectiveError(f"patch source for {module_path} does not fit {shape}")
-            value = source[:, positions, :] if source.shape[-2] != len(positions) else source
+            value = (source[:, _position_index(positions, source.device), :]
+                     if source.shape[-2] != len(positions) else source)
             statics.append(value.clone(memory_format=torch.contiguous_format))
             indices.append(torch.tensor(positions, device=device, dtype=torch.long))
             if "expected_version" in directive:
