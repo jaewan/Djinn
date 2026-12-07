@@ -58,7 +58,7 @@ metadata, transient copies and applicable terminal parking.
 | --- | --- |
 | `djinn/` | Client, worker, wire, ownership, placement and compatibility code |
 | `tests/` | Runtime and protocol regression checks |
-| `bench/` | Evaluation harness: trace generator (`workload/`), runners for Djinn and the baselines (`runners/`), scoring (`analysis/`) and its tests |
+| `bench/` | Trace generator (`workload/`), Djinn and baseline runners (`runners/`), scoring (`analysis/`), H2 replay (`h2/`), placement studies (`experiments/`) and tests |
 | `scripts/` | The three scripts CI calls |
 | `requirements/` | Qualification environment constraints |
 
@@ -69,6 +69,37 @@ for `--real-text` traces), `CUDA_CHECKPOINT` (the cuda-checkpoint binary for the
 swapping baseline), `VENV` (the vLLM + LMCache environment for
 `bench/composition/serve_vllm_lmcache.sh`). Write run outputs outside the
 repository or under an ignored `runs*/` directory.
+
+### Activation patching and mixed-workload placement
+
+The H2 runner compares Djinn and native on the same stateful activation-patching
+trace. From `bench/`, the following commands generate the 7,168-token study
+traces, compute independent reference outputs and qualify six modes on two
+tenants. The preflight requires an idle GPU and a cached Llama-3-8B snapshot.
+Set `PYTHON` if the worker interpreter differs from `python3`.
+
+```bash
+export H2_EVIDENCE="$PWD/runs_h2"
+python -m h2.prepare_traces --out "$H2_EVIDENCE/traces"
+bash h2/locked.sh bash h2/preflight.sh
+```
+
+`python -m runners.h2_followup --help` lists the additional native layer
+baseline, resident layer scratch, combined parked-read and scratch mode, and
+fixed-arrival switch. To regrade a completed five-seed fixed-arrival campaign,
+point `H2_EVIDENCE` at its results, traces and oracles and run
+`python -m h2.confirm_fixed`. The historical comparison uses a 363.74 ms
+deadline derived from the A40 isolated run. A fresh H100 run with that
+deadline measures performance at the same service target.
+
+The mixed SAM–Llama study runs both adapters under one device owner. Its
+private KV append pilot compares dense and spare-slot layouts. From `bench/`,
+`python -m experiments.sam_llama_placement.run_kv_layout_probe --list`
+prints the 64 cells. Use `--check --baseline DIR --manifest FILE` to verify
+the device, weights, inputs and calibrated study files before timing. Set
+`DJINN_SAM2_ASSETS` for the SAM checkout and checkpoint, and
+`DJINN_LLAMA_SNAPSHOT` for a relocated copy of the pinned Llama snapshot.
+Each GPU model needs its own calibration and reference outputs.
 
 ## Setting up a new GPU machine
 
@@ -86,7 +117,8 @@ repository or under an ignored `runs*/` directory.
 4. Check the install:
    - `CUDA_VISIBLE_DEVICES="" python -m pytest -q tests` should report 15
      failures, all known (listed below).
-   - `cd bench && python -m pytest -q tests` should pass (75 tests).
+   - `(cd bench && python -m pytest -q tests runners/platform/tests)` exercises
+     the harness, platform baselines and placement studies.
 
 Known failures in the CPU suite (they also fail on `asplos-resubmission` at
 37ae5e9):

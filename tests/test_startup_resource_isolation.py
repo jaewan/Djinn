@@ -1,5 +1,6 @@
 """Existing-owner housekeeping; CPU metadata evidence, not CUDA qualification."""
 import asyncio
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -52,11 +53,12 @@ def existing_pool(monkeypatch, entries):
     """Use the real public retirement/accounting path without its constructor."""
     pool = object.__new__(pools.HostSwapPool)
     pool._lock = threading.Lock()
+    pool._clean = OrderedDict()
     pool.swapped_sessions = {
         sid: pools.SwapMapping(sid, torch.arange(size, dtype=torch.uint8), size, -1, timestamp=0)
         for sid, size in entries.items()
     }
-    pool.stats = {'current_swapped_mb': sum(entries.values()) / 1024**2}
+    pool.stats = {'current_swapped_mb': sum(entries.values()) / 1024**2, 'clean_retained': 0}
     monkeypatch.setattr(pools, '_global_swap_pool', pool)
     return pool
 

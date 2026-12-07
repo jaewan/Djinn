@@ -420,7 +420,9 @@ def test_shared_prefixes_one_prompt_per_group_and_one_cache_entry(tmp_path):
     from workload.trace import context_ids
     params = {**SMALL, "tensor_fraction": 1.0,
               "tensor": {**SMALL["tensor"], "stateful_fraction": 1.0, "shared_prefixes": 2}}
-    trace = make_trace(tmp_path, n=6, params=params, name="share.jsonl")
+    # Exercise every tenant and its first reuse without placing offers on the timed cutoff.
+    trace = tmp_path / "share.jsonl"
+    write([row for row in generate("A", 6, 1, params) if row.get("step", 0) < 2], trace)
     r, rows = run(trace, tmp_path / "share.out", prefix_cache="host")
     tens = r.tenants
     groups = {t: x["prefix_group"] for t, x in tens.items()}
@@ -430,7 +432,8 @@ def test_shared_prefixes_one_prompt_per_group_and_one_cache_entry(tmp_path):
         for b in tens:
             assert (ids[a] == ids[b]) == (groups[a] == groups[b])
     assert rows[-1]["prefix_cache"]["computed"] == 2
-    assert all(u["status"] == "ok" for u in rows if u.get("kind") == "step")
+    steps = [row for row in rows if row["kind"] == "step"]
+    assert len(steps) == 2 * len(tens) and all(row["status"] == "ok" for row in steps)
     man = public_prefix_manifest(tens, lambda m: 1000)
     assert len(man["public_openings"]) == 2
     one = next(iter(tens.values()))

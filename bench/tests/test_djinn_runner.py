@@ -93,7 +93,7 @@ def test_chaos_crash_picks_a_deterministic_fraction_after_k_steps():
     assert not any(pick(0.0, t, 9) for t in tids)
 
 
-def test_live_tenants_renew_their_leases_and_a_crashed_one_stops():
+def test_live_tenants_renew_their_leases_and_a_crashed_one_stops(monkeypatch):
     import asyncio
     import threading
     from types import SimpleNamespace
@@ -116,13 +116,11 @@ def test_live_tenants_renew_their_leases_and_a_crashed_one_stops():
 
     async def drive():
         r.loop = asyncio.get_running_loop()
-        djinn.asyncio.run_coroutine_threadsafe = lambda coro, loop: coro.close()
-        try:
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "run_coroutine_threadsafe", lambda coro, loop: coro.close())
             djinn.DjinnRunner.on_ready(r, SimpleNamespace(tid="t00", index=0, kind="step"))
             djinn.DjinnRunner.on_ready(r, SimpleNamespace(tid="t01", index=0, kind="step"))
             djinn.DjinnRunner.on_ready(r, SimpleNamespace(tid="t01", index=2, kind="step"))  # crashes
-        finally:
-            djinn.asyncio.run_coroutine_threadsafe = asyncio.run_coroutine_threadsafe
         task = asyncio.ensure_future(djinn.DjinnRunner._renew_leases(r, 0.04))
         await asyncio.sleep(0.05)
         task.cancel()
