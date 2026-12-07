@@ -279,6 +279,26 @@ class DjinnRunner(ReplayRunner):
         self.batched_log = []
         fut = asyncio.run_coroutine_threadsafe(self._coordinator(), self.loop)
         self.coord = fut.result(60)
+        self.live, self.renewals = set(), {"ok": 0, "refused": 0, "error": 0}
+        self.live_lock = threading.Lock()   # `live` changes on the replay thread, is read on the loop
+        if self.config.get("lease_timeout_s"):
+            asyncio.run_coroutine_threadsafe(self._renew_leases(float(self.config["lease_timeout_s"])), self.loop)
+
+    async def _renew_leases(self, lease_s):
+        """A real client renews its leases from a background thread (djinn.core.session_lease),
+        so its think time and its requests' queueing are never read as silence. Only tenants
+        whose client is alive renew: a crashed one (chaos) stops, and the worker must reclaim
+        it by expiry. Used only with --lease-timeout-s; the default 300 s lease needs none."""
+        while True:
+            await asyncio.sleep(lease_s / 4)
+            with self.live_lock:
+                sids = sorted(self.live)
+            for sid in sids:
+                try:
+                    ok = await self.coord.renew_remote_state_session(sid, epoch=1)
+                    self.renewals["ok" if ok else "refused"] += 1
+                except Exception:  # noqa: BLE001 - a closed or expired session simply stops renewing
+                    self.renewals["error"] += 1
 
     async def _coordinator(self):
         from djinn.core.coordinator import CoordinatorConfig, DjinnCoordinator
@@ -324,7 +344,8 @@ class DjinnRunner(ReplayRunner):
                 "joined_steps": getattr(self, "joined_steps", 0),
                 "link": ({**self.link.stats(), "connections": self._proxy.connections}
                          if getattr(self, "link", None) is not None else None),
-                "phase_error_counts": dict(getattr(self, "phase_error_counts", {}))}
+                "phase_error_counts": dict(getattr(self, "phase_error_counts", {})),
+                "lease_renewals": dict(getattr(self, "renewals", {}))}
 
     def gpu_name(self):
         return "remote worker (cuda:0)"
@@ -342,8 +363,14 @@ class DjinnRunner(ReplayRunner):
 
     def on_ready(self, unit):
         if self.crashed(unit):
+            with self.live_lock:
+                self.live.discard(unit.tid)
+                self.live.discard(self.sid.get(unit.tid))
             self.complete(unit, "abandoned", self.clock(), detail="chaos: client crashed")
             return
+        if unit.kind != "turn":
+            with self.live_lock:
+                self.live.add(unit.tid)    # tensor steps use the tenant id as the session id
         coro = self._turn(unit) if unit.kind == "turn" else self._step(unit)
         asyncio.run_coroutine_threadsafe(self._guarded(unit, coro), self.loop)
 
@@ -411,6 +438,9 @@ class DjinnRunner(ReplayRunner):
                 reply = await self.coord.close_remote_session(old, epoch=1)
                 if isinstance(reply, dict) and reply.get("status") not in (None, "success", "ok"):
                     raise RuntimeError(f"closing session {old} failed: {reply}")
+            with self.live_lock:
+                self.live.discard(self.sid.get(tid))
+                self.live.add(sid)
             self.sid[tid] = sid
             self.clients[tid] = await ModelStepClient.connect(self.coord, sid, 1)
         elif self.phases:

@@ -91,3 +91,43 @@ def test_chaos_crash_picks_a_deterministic_fraction_after_k_steps():
     assert all(not pick(0.25, t, 2) for t in tids)          # never before step k
     assert chosen == [t for t in tids if pick(0.25, t, 9)]  # the same tenants at every later step
     assert not any(pick(0.0, t, 9) for t in tids)
+
+
+def test_live_tenants_renew_their_leases_and_a_crashed_one_stops():
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+    renewed = []
+
+    class Coord:
+        async def renew_remote_state_session(self, sid, epoch=None):
+            renewed.append((sid, epoch))
+            return True
+
+    r = SimpleNamespace(config={"chaos_crash_frac": 1.0, "chaos_crash_after": 2}, sid={},
+                        live=set(), live_lock=threading.Lock(), coord=Coord(),
+                        renewals={"ok": 0, "refused": 0, "error": 0}, done=[])
+    r.crashed = lambda unit: djinn.DjinnRunner.crashed(r, unit)
+    r.complete = lambda unit, status, end, **kw: r.done.append((unit.tid, status))
+    ran = []
+    r._step = lambda unit: ran.append(unit.tid)
+    r._guarded = lambda unit, coro: asyncio.sleep(0)
+    r.clock = lambda: 0.0
+
+    async def drive():
+        r.loop = asyncio.get_running_loop()
+        djinn.asyncio.run_coroutine_threadsafe = lambda coro, loop: coro.close()
+        try:
+            djinn.DjinnRunner.on_ready(r, SimpleNamespace(tid="t00", index=0, kind="step"))
+            djinn.DjinnRunner.on_ready(r, SimpleNamespace(tid="t01", index=0, kind="step"))
+            djinn.DjinnRunner.on_ready(r, SimpleNamespace(tid="t01", index=2, kind="step"))  # crashes
+        finally:
+            djinn.asyncio.run_coroutine_threadsafe = asyncio.run_coroutine_threadsafe
+        task = asyncio.ensure_future(djinn.DjinnRunner._renew_leases(r, 0.04))
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    asyncio.run(drive())
+    assert r.done == [("t01", "abandoned")]
+    assert renewed and set(renewed) == {("t00", 1)}
+    assert r.renewals["ok"] == len(renewed)
