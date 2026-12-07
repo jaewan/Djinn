@@ -188,22 +188,23 @@ class DjinnRunner(ReplayRunner):
                                  joined=self.config.get("step_mode", "phased") in ONE_CALL_MODES)
         if self.config.get("step_timing"):
             env["DJINN_STEP_ADMISSION_TRACE"] = "1"
-        if self.config.get("budget_bytes"):
-            # admit_h100_full_20261207 N=128: every harness tenant is the server's "default" tenant,
-            # whose KV-retention quota defaults to half the device (GENIE_TENANT_MAX_VRAM_GB). On a
-            # whole-device budget that capped retained KV at 39.6 of 79 GiB and refused prefills in
-            # the start burst. The quota follows the run's budget, like every other memory limit.
-            env["GENIE_TENANT_MAX_VRAM_GB"] = str(self.config["budget_bytes"] / (1 << 30))
         if self.config.get("retain_clean_host"):
             env["DJINN_KV_RETAIN_CLEAN_HOST"] = "1"
         if self.config.get("parked_read_prefetch"):
             env["DJINN_PARKED_READ_PREFETCH"] = "1"
-        self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_") or k == "GENIE_TENANT_MAX_VRAM_GB"}
+        self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
                "--gpu", "0", "--registration-dtype", "float16",
                "--registration-attention", self.config.get("attention", "sdpa"),
-               "--log-level", "warning"]
+               "--log-level", "warning",
+               # admit_h100_full / opt_h100 N=128: every workload tenant is the server's one "default"
+               # tenant, so its per-tenant limits (server_main: 64 concurrent requests, 80 GB of
+               # quota, and retained-KV charges that stay while a session is parked) bound the whole
+               # workload. A deployment gives each tenant its own. Device memory stays guarded by the
+               # HBM reservation controller, as in every arm.
+               "--max-concurrent", str(self.config.get("max_concurrent", 4096)),
+               "--max-vram-gb", str(self.config.get("tenant_quota_gb", 1e6))]
         self.worker = subprocess.Popen(cmd, cwd=self.source, env=env,
                                        stdout=(self.run_dir / "worker.log").open("w"), stderr=subprocess.STDOUT,
                                        start_new_session=True)
