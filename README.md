@@ -70,6 +70,37 @@ swapping baseline), `VENV` (the vLLM + LMCache environment for
 `bench/composition/serve_vllm_lmcache.sh`). Write run outputs outside the
 repository or under an ignored `runs*/` directory.
 
+## Setting up a new GPU machine
+
+1. Install the worker environment: `pip install -e ".[server,dev]"`
+2. Download the models into `~/.cache/huggingface`: Llama-3-8B for the
+   benchmarks, and gpt2 for the GPU probe test.
+3. Set the environment:
+   - `DJINN_BENCH_TEXT`: one or more prose files, separated by `:`. The
+     workload generator draws its real-text prompts from these and stops with
+     an error if the variable is unset.
+   - `CUDA_CHECKPOINT`: the path to the `cuda-checkpoint` binary, if it is not
+     on `PATH`.
+   - `VENV`: the vLLM + LMCache environment, only if you use
+     `bench/composition/serve_vllm_lmcache.sh`.
+4. Check the install:
+   - `CUDA_VISIBLE_DEVICES="" python -m pytest -q tests` should report 15
+     failures, all known (listed below).
+   - `cd bench && python -m pytest -q tests` should pass (75 tests).
+
+Known failures in the CPU suite (they also fail on `asplos-resubmission` at
+37ae5e9):
+
+- `test_close_reclaim_candidate` (5)
+- `test_remote_tensor_output_repairs` (2)
+- `test_declared_dependency_contract` (2): the pinned dependency
+- `test_capability_policy` (2): these need a GPU
+- `test_wire_transport_protocol`, `test_restore_close_shadow`,
+  `test_remote_tensor_phase` and `test_exact_identity_wire` (1 each)
+
+`test_owned_phase_ticket_e2e` is sensitive to garbage-collection timing. It can
+fail when the whole suite runs, but passes when run alone.
+
 Current qualification lanes and their exact rosters are documented in
 [tests/qualification](tests/qualification/README.md). CPU-only client installation,
 server CPU tests, public CUDA gates and sanitizers are separate checks. Archived
