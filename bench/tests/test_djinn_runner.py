@@ -40,3 +40,14 @@ def test_text_region_and_margin_are_configurable(tmp_path):
     assert env["GENIE_VMU_TEXT_CAP_GB"] == "16.0" and "DJINN_HBM_SAFETY_MARGIN_BYTES" not in env
     env = djinn.worker_environment("/src", tmp_path, text_cap_gb=15.05, hbm_margin_gb=1.0)
     assert env["GENIE_VMU_TEXT_CAP_GB"] == "15.05" and env["DJINN_HBM_SAFETY_MARGIN_BYTES"] == str(1 << 30)
+
+
+def test_persistent_host_tier_holds_parked_captures(tmp_path):
+    # nsweep_20261206 hard-coded 0.5 GB, so 32 x 128 MiB of captures could not park and
+    # stayed on the GPU. The tier is a cap (filled on demand), sized per run.
+    env = djinn.worker_environment("/src", tmp_path)
+    assert float(env["DJINN_PERSISTENT_HOST_CAPACITY_GB"]) >= 64 * 128 / 1024
+    env = djinn.worker_environment("/src", tmp_path, host_pool_gb=40.0, persistent_host_gb=16.0)
+    assert env["DJINN_PERSISTENT_HOST_CAPACITY_GB"] == "16.0"
+    # The worker-wide host payload budget grows with the tier, keeping the other headroom.
+    assert int(env["DJINN_HOST_PAYLOAD_LIMIT_BYTES"]) == (40 + 16 + 24) * (1 << 30)

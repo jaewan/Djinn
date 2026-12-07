@@ -121,7 +121,19 @@ def install():
         except ImportError:
             chunks = None
         pool = peek_swap_pool()
-        result["pilot"] = {"transfer_chunks": chunks, "copy2d": {"copies": copy2d.STATS["copies"], "fallback": dict(copy2d.STATS["fallback"]),
+        try:
+            # nsweep_20261206: captures stayed on the GPU unnoticed; report persistent-state
+            # residency (resident vs parked bytes, host tier use) beside the KV pool.
+            from djinn.server.persistent_state_store import peek_persistent_state_store
+            store = peek_persistent_state_store()
+            persistent = None if store is None else {
+                k: v for k, v in store.stats().items()
+                if k in ("entries", "sessions", "resident_states", "parked_states", "resident_bytes",
+                         "parked_bytes", "pinned_parked_bytes", "host_capacity_bytes",
+                         "host_reserved_bytes", "max_host_reserved_bytes")}
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never fail a report
+            persistent = {"error": repr(exc)[:200]}
+        result["pilot"] = {"persistent_state": persistent, "transfer_chunks": chunks, "copy2d": {"copies": copy2d.STATS["copies"], "fallback": dict(copy2d.STATS["fallback"]),
                                       "enabled": copy2d.enabled()},"allocated": int(torch.cuda.memory_allocated(0)),
                            "reserved": int(torch.cuda.memory_reserved(0)),
                            "device_free": int(torch.cuda.mem_get_info(0)[0]),

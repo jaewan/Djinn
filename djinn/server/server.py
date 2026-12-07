@@ -6393,7 +6393,7 @@ class DjinnServer:
                         # later. A probe needs resident KV: COMPUTE first.
                         return self._v1_error(
                             'PROBE_REQUIRES_RESIDENT_KV',
-                            'a probe runs on resident session KV; send COMPUTE first')
+                            'KV parked; a probe needs a successful COMPUTE first')
                     if kv_session.is_swapped:
                         logger.debug(
                             "Continuation (%s): session %s KV cache swapped out; "
@@ -7489,7 +7489,15 @@ class DjinnServer:
             if isinstance(e, HostMemoryRejected):
                 return self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(e))
             from .activation_hooks import ActivationDirectiveError
-            from .persistent_state_store import ActivationHandleCapacityError, StateOwnershipViolation, StateVersionConflict
+            from .persistent_state_store import (ActivationHandleCapacityError, StateNotFound,
+                                                 StateOwnershipViolation, StateVersionConflict)
+            if isinstance(e, StateNotFound):
+                # A directive named state this worker does not hold (e.g. a capture
+                # whose producing step failed). Typed like the parked-probe route;
+                # in-flight frames are released exactly as on the generic path.
+                from .completion_safe_launch import release_completed_error_frames
+                release_completed_error_frames(e)
+                return self._v1_error('STATE_NOT_FOUND', str(e))
             if isinstance(e, ActivationHandleCapacityError):
                 return self._v1_error('STATE_RECEIPT_CAPACITY', str(e))
             if isinstance(e, StateVersionConflict):

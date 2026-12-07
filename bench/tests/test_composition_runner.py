@@ -287,3 +287,36 @@ def test_djinn_failed_probe_still_parks_and_phase_replies_are_recorded(monkeypat
     asyncio.run(go())
     assert calls == ["COMPUTE", "probe", "IO_WAIT"]
     assert r.phase_errors and r.phase_errors[0]["phase"] == "COMPUTE"
+
+
+async def _no_sleep(_s):
+    return None
+
+
+def test_io_wait_retries_only_a_busy_session_and_counts_every_error(monkeypatch):
+    import asyncio
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    # nsweep_20261206: IO_WAIT raced the step's borrows (SESSION_BUSY) and was never retried.
+    from runners.djinn import runner as djinn
+    r = object.__new__(djinn.DjinnRunner)
+    r.phase_errors = []
+    replies = iter([{"status": "error", "code": "REQUEST_LIFETIME_SESSION_BUSY"},
+                    {"status": "error", "code": "REQUEST_LIFETIME_SESSION_BUSY"},
+                    {"status": "success"}])
+    calls = []
+    r._phase = lambda tid, name: calls.append(name) or next(replies)
+    asyncio.run(r._io_wait("t0"))
+    assert calls == ["IO_WAIT"] * 3 and r.io_wait_retries == 2 and r.phase_errors == []
+
+    # Any other refusal is not retried (it may have moved state), and is counted.
+    r.phase_errors, calls[:] = [], []
+    r._phase = lambda tid, name: calls.append(name) or {"status": "error", "code": "PHASE_TRANSITION_PARTIAL"}
+    asyncio.run(r._io_wait("t0"))
+    assert calls == ["IO_WAIT"] and r.phase_error_counts == {"IO_WAIT:PHASE_TRANSITION_PARTIAL": 1}
+
+    # A worker that stays busy is given up on after the bounded attempts, and recorded.
+    r.phase_errors, calls[:] = [], []
+    r._phase = lambda tid, name: calls.append(name) or {"status": "error", "code": "REQUEST_LIFETIME_SESSION_BUSY"}
+    asyncio.run(r._io_wait("t0"))
+    assert len(calls) == djinn.DjinnRunner.IO_WAIT_ATTEMPTS
+    assert r.phase_error_counts["IO_WAIT:REQUEST_LIFETIME_SESSION_BUSY"] == 1

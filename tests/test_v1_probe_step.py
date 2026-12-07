@@ -667,3 +667,30 @@ def test_probe_kv_copy_is_dropped_from_the_model_output():
     out = {"logits": torch.ones(1), "past_key_values": ((torch.ones(1), torch.ones(1)),)}
     _drop_probe_kv(out)
     assert out["past_key_values"] is None and torch.equal(out["logits"], torch.ones(1))
+
+
+@pytest.mark.asyncio
+async def test_patch_from_missing_state_is_a_typed_refusal(monkeypatch, model):
+    # nsweep_20261206 n32-s3: a tenant whose clean (capturing) step never succeeded
+    # later patched from the capture it does not have and got an untyped error.
+    import contextlib
+    from djinn.server.persistent_state_store import StateNotFound
+    harness, caches, request = _handler(monkeypatch, model)
+
+    @contextlib.contextmanager
+    def borrow_for_execution(*, state_id, session_id):
+        raise StateNotFound(f"state {state_id} not found")   # what the real store's _require raises
+        yield  # pragma: no cover
+
+    import djinn.server.persistent_state_store as store_module
+    fake = store_module.get_persistent_state_store()
+    monkeypatch.setattr(fake, "borrow_for_execution", borrow_for_execution, raising=False)
+    try:
+        assert (await request("owner", [1, 2, 3]))["status"] == "success"
+        missing = await request("owner", [4, 5], probe=True, _activation_directives={
+            "patch": [{"module": "transformer.h.0", "state_id": "never-captured", "session_id": "owner"}]})
+        assert missing["status"] == "error" and missing.get("code") == "STATE_NOT_FOUND", missing
+        # The refusal leaves the session usable.
+        assert (await request("owner", [4], probe=True))["status"] == "success"
+    finally:
+        harness.shutdown()

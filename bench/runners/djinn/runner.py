@@ -77,7 +77,7 @@ def raw_rpc(port, opcode, body, timeout=900):
 
 def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, batched=False,
                        last_position_head=False, text_cap_gb=16.0, hbm_margin_gb=None,
-                       capture_return_max_bytes=None):
+                       capture_return_max_bytes=None, persistent_host_gb=8.0):
     """The pilots' worker settings (pause_share launch3/mixed4) + paper config."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DJINN_", "GENIE_", "PILOT_"))}
     env.update(PYTHONPATH=str(source), DJINN_INTEGRATION_SOURCE=str(source), CUDA_VISIBLE_DEVICES="0",
@@ -89,7 +89,8 @@ def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, b
                DJINN_KV_HOST_PREPIN_STRICT="1",
                PYTORCH_CUDA_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_register_threads:8,"
                                        "expandable_segments:True",
-               DJINN_PERSISTENT_HOST_CAPACITY_GB="0.5", DJINN_HOST_PAYLOAD_LIMIT_BYTES=str(int(max(30, host_pool_gb + 24)) * GIB),
+               DJINN_PERSISTENT_HOST_CAPACITY_GB=str(persistent_host_gb),
+               DJINN_HOST_PAYLOAD_LIMIT_BYTES=str(int(max(30, host_pool_gb + persistent_host_gb + 24)) * GIB),
                DJINN_REQUEST_TIMEOUT_DEFAULT_MS="120000", DJINN_REQUEST_TIMEOUT_MAX_MS="120000",
                DJINN_NEXT_TURN_TOKENS_DEFAULT="256",
                DJINN_KV_TRANSFER_CHUNK_BYTES=str(128 << 20), DJINN_KV_TRANSFER_YIELD="park",
@@ -152,7 +153,8 @@ class DjinnRunner(ReplayRunner):
                                  last_position_head=bool(self.config.get("last_position_head")),
                                  text_cap_gb=self.config.get("text_cap_gb", 16.0),
                                  hbm_margin_gb=self.config.get("hbm_margin_gb"),
-                                 capture_return_max_bytes=self.config.get("capture_return_max_bytes"))
+                                 capture_return_max_bytes=self.config.get("capture_return_max_bytes"),
+                                 persistent_host_gb=self.config.get("persistent_host_gb", 8.0))
         self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
@@ -237,7 +239,9 @@ class DjinnRunner(ReplayRunner):
 
     def memory_stats(self):
         return {**super().memory_stats(), "compactions": getattr(self, "compactions", 0),
-                "phase_errors": getattr(self, "phase_errors", [])[:50], "reprefills": getattr(self, "reprefills", 0)}
+                "phase_errors": getattr(self, "phase_errors", [])[:50], "reprefills": getattr(self, "reprefills", 0),
+                "io_wait_retries": getattr(self, "io_wait_retries", 0),
+                "phase_error_counts": dict(getattr(self, "phase_error_counts", {}))}
 
     def gpu_name(self):
         return "remote worker (cuda:0)"
@@ -473,12 +477,29 @@ class DjinnRunner(ReplayRunner):
         if probe and self.phases:
             await self.phase_tail[tid]
 
+    IO_WAIT_ATTEMPTS = 4
+
     async def _io_wait(self, tid):
-        self._phase_checked(tid, "IO_WAIT", await asyncio.to_thread(self._phase, tid, "IO_WAIT"))
+        # nsweep_20261206: IO_WAIT (its own connection) can reach the worker while the step's
+        # borrows are still draining and is refused REQUEST_LIFETIME_SESSION_BUSY; not retried,
+        # the tenant's state stayed on the GPU for its whole think time. Retry that code only
+        # (nothing was moved), with a short backoff; this runs inside the think time.
+        for attempt in range(self.IO_WAIT_ATTEMPTS):
+            reply = await asyncio.to_thread(self._phase, tid, "IO_WAIT")
+            busy = isinstance(reply, dict) and reply.get("code") == "REQUEST_LIFETIME_SESSION_BUSY"
+            if not busy or attempt == self.IO_WAIT_ATTEMPTS - 1:
+                break
+            self.io_wait_retries = getattr(self, "io_wait_retries", 0) + 1
+            await asyncio.sleep(0.05 * (attempt + 1))
+        self._phase_checked(tid, "IO_WAIT", reply)
 
     def _phase_checked(self, tid, name, reply):
         if not isinstance(reply, dict) or reply.get("status") not in ("success", "ok", None):
             self.phase_errors.append({"tenant": tid, "phase": name, "reply": str(reply)[:200]})
+            # Every error counted by code (phase_errors keeps only the first 50, truncated).
+            code = reply.get("code", "UNTYPED") if isinstance(reply, dict) else "NOT_A_DICT"
+            counts = self.__dict__.setdefault("phase_error_counts", {})
+            counts[f"{name}:{code}"] = counts.get(f"{name}:{code}", 0) + 1
 
     async def _send_step(self, unit, model, inputs, metadata, wire):
         from djinn.core.coordinator import _configured_execution_budget
@@ -540,6 +561,9 @@ def main(argv=None):
                     help="patchcache_20261202: patch from server-held captures or from client-held copies")
     ap.add_argument("--capture-return-max-mb", type=int, default=0,
                     help="worker cap on returned captures (DJINN_V1_CAPTURE_RETURN_MAX_BYTES); 0 = default")
+    ap.add_argument("--persistent-host-gb", type=float, default=8.0,
+                    help="host tier for parked persistent state (captures); nsweep_20261206 used 0.5, "
+                         "which kept every tenant's captures on the GPU. Size it >= tenants x capture bytes")
     ap.add_argument("--last-position-head", action="store_true",
                     help="worker runs the output head on the last position for last-token requests")
     a = ap.parse_args(argv)
@@ -547,7 +571,8 @@ def main(argv=None):
            "launch_thread": a.launch_thread, "attention": a.attention, "probe": a.probe,
            "host_pool_gb": a.host_pool_gb, "last_position_head": a.last_position_head,
            "text_cap_gb": a.text_cap_gb, "hbm_margin_gb": a.hbm_margin_gb, "patch_mode": a.patch_mode,
-           "capture_return_max_bytes": a.capture_return_max_mb << 20}
+           "capture_return_max_bytes": a.capture_return_max_mb << 20,
+           "persistent_host_gb": a.persistent_host_gb}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:
