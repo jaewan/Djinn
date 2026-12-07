@@ -1,6 +1,7 @@
 """Reading traces (SPEC 'Trace schema') and helpers every runner shares."""
 import hashlib
 import json
+import functools
 import random
 
 
@@ -37,9 +38,16 @@ def load_trace(path):
 
 def synth_ids(seed, n, vocab):
     """Deterministic placeholder token ids when the trace carries no real-text ids."""
+    return list(_synth_ids(str(seed), int(n), int(vocab)))
+
+
+@functools.lru_cache(maxsize=1024)
+def _synth_ids(seed, n, vocab):
+    # Memoized: a tenant's prefix is regenerated on every step otherwise
+    # (cpuprof_a40: ~1.9 ms per 7k-token step, half of the client loop's CPU).
     rng = random.Random(f"ids-{seed}")
     hi = max(4, vocab - 1)
-    return [rng.randrange(3, hi) for _ in range(n)]
+    return tuple(rng.randrange(3, hi) for _ in range(n))
 
 
 def context_ids(tenant, vocab):
