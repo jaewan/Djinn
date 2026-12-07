@@ -7489,9 +7489,14 @@ class DjinnServer:
             if isinstance(e, HostMemoryRejected):
                 return self._v1_error('V1_OUTPUT_ADMISSION_REFUSED', str(e))
             from .activation_hooks import ActivationDirectiveError
-            from .persistent_state_store import ActivationHandleCapacityError, StateOwnershipViolation, StateVersionConflict
+            from .persistent_state_store import ActivationHandleCapacityError, StateNotFound, StateOwnershipViolation, StateVersionConflict
             if isinstance(e, ActivationHandleCapacityError):
                 return self._v1_error('STATE_RECEIPT_CAPACITY', str(e))
+            if isinstance(e, StateNotFound):
+                from .completion_safe_launch import release_completed_error_frames
+                result = self._v1_error('STATE_NOT_FOUND', str(e))
+                release_completed_error_frames(e)
+                return result
             if isinstance(e, StateVersionConflict):
                 from .completion_safe_launch import release_completed_error_frames
                 result = {'status': 'error', 'code': 'STATE_VERSION_CONFLICT', 'message': str(e),
