@@ -57,13 +57,17 @@ def test_link_routes_client_traffic_through_the_proxy(monkeypatch):
     # Phase signals are client traffic: with an emulated link they go to the proxy port.
     seen = []
     r = object.__new__(djinn.DjinnRunner)
-    r.port, r.client_port = 1111, 2222
+    r.port, r.client_port, r.config = 1111, 2222, {}
     r._ser = type("S", (), {"serialize_request": staticmethod(lambda x: x),
                             "deserialize_response": staticmethod(lambda b: b)})
     r._mt = type("M", (), {"SIGNAL_PHASE": 7})
-    monkeypatch.setattr(djinn, "raw_rpc", lambda port, kind, body, timeout=None: seen.append(port) or (kind, {"ok": 1}))
+    monkeypatch.setattr(djinn, "raw_rpc", lambda port, kind, body, timeout=None: seen.append((port, body)) or (kind, {"ok": 1}))
     r._phase("t0", "IO_WAIT")
-    assert seen == [2222]
+    r.config["idle_placement"] = "auto"
+    r._phase("t0", "IO_WAIT")
+    r._phase("t0", "COMPUTE")
+    assert [port for port, _ in seen] == [2222] * 3
+    assert [body.get("kv_park") for _, body in seen] == [None, "auto", None]
 
     captured = {}
 
