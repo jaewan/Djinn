@@ -202,6 +202,14 @@ def _fence_watchdog(label):
             )
 
 
+if os.environ.get("DJINN_GIL_SWITCH_INTERVAL_MS"):
+    # Opt-in: with the launch thread, Python dispatch of a forward holds the GIL
+    # and yields it only every switch interval (5 ms by default); the event loop
+    # then waits that long for each reply step. A shorter interval hands it over sooner.
+    import sys as _sys
+    _sys.setswitchinterval(float(os.environ["DJINN_GIL_SWITCH_INTERVAL_MS"]) / 1000.0)
+
+
 def launch_thread_enabled():
     """General launch thread (ARCHITECTURE_20261130 step 3): ordinary model
     executions launch on a worker thread while the guard-owning asyncio task

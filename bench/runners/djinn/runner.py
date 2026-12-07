@@ -220,6 +220,8 @@ class DjinnRunner(ReplayRunner):
         env["DJINN_KV_RETAIN_CLEAN_HOST"] = "1" if self.config.get("retain_clean_host", True) else "0"
         env["DJINN_PARKED_READ_PREFETCH"] = "1" if self.config.get("parked_read_prefetch", True) else "0"
         env["DJINN_KV_SHARED_HOST_IMAGE"] = "1" if self.config.get("shared_host_image") else "0"
+        if self.config.get("gil_switch_ms"):
+            env["DJINN_GIL_SWITCH_INTERVAL_MS"] = str(self.config["gil_switch_ms"])
         manifest = public_prefix_manifest(self.tenants, self._vocab)
         if manifest and self.config.get("share_prefixes", True):
             path = self.run_dir / "public-prefixes.json"
@@ -860,6 +862,8 @@ def main(argv=None):
                     help="worker session lease timeout (default: the harness's 900 s)")
     ap.add_argument("--share-prefixes", action=argparse.BooleanOptionalAction, default=True,
                     help="declare the trace's shared prompts (prefix_group) as public openings; no-op without them")
+    ap.add_argument("--gil-switch-ms", type=float, default=None,
+                    help="worker sys.setswitchinterval in ms (default: Python's 5 ms)")
     ap.add_argument("--shared-host-image", action="store_true",
                     help="parks of a public opening reference one shared host image (one copy, charged once)")
     ap.add_argument("--logit-digest", action="store_true",
@@ -880,7 +884,7 @@ def main(argv=None):
            "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb,
            "share_prefixes": a.share_prefixes, "chaos_crash_frac": a.chaos_crash_frac,
            "chaos_crash_after": a.chaos_crash_after, "lease_timeout_s": a.lease_timeout_s,
-           "public_trace": a.public_trace, "idle_placement": a.idle_placement, "shared_host_image": a.shared_host_image}
+           "public_trace": a.public_trace, "idle_placement": a.idle_placement, "shared_host_image": a.shared_host_image, "gil_switch_ms": a.gil_switch_ms}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

@@ -14,6 +14,13 @@ def normalize_activation_positions(
         raise ValueError("positions must be a sequence of integers")
     if not positions:
         raise ValueError("positions is empty; use None for the whole activation")
+    if type(positions) is list and set(map(type, positions)) == {int}:
+        # Fast path (C-speed): an ascending contiguous range of in-bounds,
+        # non-negative ints has no duplicates and needs no resolution.
+        first, count = positions[0], len(positions)
+        if (first >= 0 and (sequence_length is None or first + count <= sequence_length)
+                and positions == list(range(first, first + count))):
+            return list(positions)
 
     normalized = []
     seen = set()
