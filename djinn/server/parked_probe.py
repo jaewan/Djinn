@@ -211,7 +211,14 @@ async def execute_parked_probe(server, request, spec):
                                    kv_host_bytes=sum(t.nbytes for pair in pairs for t in pair))
                     try:
                         snapshot = ParkedSnapshot(session, pairs, sum(t.nbytes for t in donors.values()), metrics)
-                        result = await server._execute_model_steps(request, parked=snapshot)
+                        if request.get("_kv_read") and getattr(getattr(server, "_deployment_profile", None),
+                                                              "placement_reads", False):
+                            # Both the immutable KV and its exact donor versions are pinned.
+                            from .bounded_dispatch import dispatch_hint
+                            with dispatch_hint("ready_read", request.get("_offer_deadline", 0.0)):
+                                result = await server._execute_model_steps(request, parked=snapshot)
+                        else:
+                            result = await server._execute_model_steps(request, parked=snapshot)
                     finally:
                         _sources.reset(scope)
                     with hold.manager.request_publication_guard(hold):

@@ -322,8 +322,13 @@ def signal_phase_detail(
     session_id: Optional[str] = None,
     estimated_resume_ms: Optional[int] = None,
     epoch: Optional[int] = None,
+    *, kv_park: Optional[str] = None,
 ) -> dict:
     """Signal a phase and return the worker's full answer, not just success.
+
+    On model-v1-placement, IO_WAIT with kv_park="auto" allows the worker to
+    retain resident KV. The reply reports the actual residency. Omitting the
+    option requests the normal synchronous park.
 
     `signal_phase` answers "did the transition complete". That is not the same
     question as "was this session's KV still there", and a caller measuring
@@ -351,7 +356,7 @@ def signal_phase_detail(
     from .backend.runtime.blocking_async_bridge import run_coroutine_blocking
     return run_coroutine_blocking(signal_phase_detail_async(
         phase_name, session_id=session_id,
-        estimated_resume_ms=estimated_resume_ms, epoch=epoch,
+        estimated_resume_ms=estimated_resume_ms, epoch=epoch, kv_park=kv_park,
     ))
 
 
@@ -361,6 +366,7 @@ async def signal_phase_detail_async(
     estimated_resume_ms: Optional[int] = None,
     epoch: Optional[int] = None,
     worker_id: Optional[str] = None,
+    *, kv_park: Optional[str] = None,
 ) -> dict:
     """Signal a phase and return the worker's response dict. See signal_phase_detail."""
     hints = get_current_hints()
@@ -373,6 +379,7 @@ async def signal_phase_detail_async(
         session_id = current_session_id()
     return await get_coordinator().send_signal_phase_detail(
         session_id, phase_name, estimated_resume_ms, epoch, worker_id=worker_id,
+        **({"kv_park": kv_park} if kv_park is not None else {}),
     )
 
 

@@ -70,8 +70,10 @@ async def handle_owned_phase(server, request, *, origin="client"):
         return _error("INVALID_PHASE", "phase must be IO_WAIT or COMPUTE")
     phase = phase.upper()
     kv_park = request.get("kv_park", "sync")
-    if kv_park not in ("sync", "background") or (kv_park == "background" and phase != "IO_WAIT"):
-        return _error("INVALID_KV_PARK_MODE", "kv_park must be 'sync' or, for IO_WAIT, 'background'")
+    if (kv_park not in ("sync", "background", "auto") or (kv_park != "sync" and phase != "IO_WAIT")
+            or (kv_park == "auto" and not getattr(getattr(server, "_deployment_profile", None),
+                                                  "placement_reads", False))):
+        return _error("INVALID_KV_PARK_MODE", "unsupported KV placement mode for this phase and profile")
     ticket = None
     if request.get("kv_ticket") is not None:
         from .multi_tenant.kv_session_manager import ticket_from_wire
@@ -108,6 +110,8 @@ async def handle_owned_phase(server, request, *, origin="client"):
 
     task = None
     record = None
+    window = getattr(server, "_preparations", None)
+    preparation = window.resume(hold) if window is not None and window.sessions else None
     try:
         # CLOSE joins this operation completion, never the long-lived ingress
         # task that happened to submit it. Register before the first await.
@@ -124,7 +128,7 @@ async def handle_owned_phase(server, request, *, origin="client"):
             # pressure park that actually moved bytes overrides it.
             from .multi_tenant.kv_session_manager import get_kv_session_manager
             session = getattr(get_kv_session_manager(), "_sessions", {}).get(sid)
-            if session is not None and origin == "client":
+            if session is not None and origin == "client" and kv_park != "auto":
                 session.park_origin = "client"
         coroutine = _transition(sid, phase, hold, ticket, kv_park=kv_park, server=server,
                                 origin=None if origin == "client" else origin)
@@ -162,6 +166,12 @@ async def handle_owned_phase(server, request, *, origin="client"):
             owners.pop(hold.request_id, None)
             if not record[1].done():
                 record[1].set_result(None)
+        if preparation is not None:
+            background_owner = (getattr(server, "_v1_phase_owners", {}) or {}).get("kv-park:" + hold.request_id)
+            if background_owner is not None:
+                background_owner[1].add_done_callback(lambda _: preparation.release())
+            else:
+                preparation.release()
 
 
 async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=None, origin=None):
@@ -257,10 +267,22 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
             # Not an unparked resident KV: handled exactly like a synchronous park.
             progress["kv_bytes"] = placement.moved_bytes
             progress["kv_placement"] = placement.as_dict()
-        if phase == "IO_WAIT" and kv is not None and not background:
+        retained = False
+        if kv_park == "auto" and kv is not None:
+            assert_gpu_completion_known()
+            session = kv._sessions.get(sid)
+            if (session is not None and getattr(session, "_publication_lease", None) is hold.lease
+                    and session.kv_cache is not None and not session.is_swapped
+                    and not session.background_park):
+                window = getattr(server, "_preparations", None)
+                demand = max(session.bytes_used, window.charged if window is not None else 0)
+                retained = get_gpu_reservation_controller().can_retain_idle(session.gpu_id, demand)
+            progress.update(kv_park_mode="auto", kv_bytes=0)
+        if phase == "IO_WAIT" and kv is not None and not background and not retained:
             # Bound to this hold's exact lease and epoch at entry and commit.
+            park_origin = "idle" if kv_park == "auto" else origin
             placement = await kv.park_kv_to_host(sid, publication_guard=publication_guard,
-                                                 **({"origin": origin} if origin is not None else {}))
+                                                 **({"origin": park_origin} if park_origin is not None else {}))
             progress["kv_bytes"] = placement.moved_bytes
             progress["kv_placement"] = placement.as_dict()
         if placement is not None:
@@ -453,7 +475,7 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                 progress["kv_restore_source"] = source
                 if source == "resident_public":
                     progress["kv_transferred_bytes"] = 0
-        target = "resident" if phase == "COMPUTE" else "swapped"
+        target = "resident" if phase == "COMPUTE" or retained else "swapped"
         if residency not in {"absent", target}:
             progress["kv_action"] = (
                 "kv_state_missing" if residency == "missing" else
@@ -463,7 +485,9 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
             return _error("PHASE_TRANSITION_PARTIAL",
                           "KV placement did not reach the requested phase; completed placements remain authoritative",
                           phase=phase, session_id=sid, progress=progress)
-        if phase == "COMPUTE":
+        if retained:
+            progress["kv_action"] = "retained"
+        elif phase == "COMPUTE":
             progress["kv_action"] = "restored" if moved else {
                 "resident": "already_resident", "absent": "no_kv_state",
             }.get(residency, "kv_state_unknown")
@@ -472,7 +496,7 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                                      "absent": "no_kv_state"}.get(
                 placement.outcome if placement is not None else "absent", "kv_state_unknown")
         return dict(status="ok", phase=phase, session_id=sid, epoch=hold.epoch,
-                    action="parked" if phase == "IO_WAIT" else "restored", **progress)
+                    action=("retained" if retained else "parked" if phase == "IO_WAIT" else "restored"), **progress)
     except Exception as exc:
         from .gpu_reservation import GpuReservationRejected
         if isinstance(exc, GpuReservationRejected):

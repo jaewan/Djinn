@@ -102,6 +102,26 @@ def phase(rig, name, epoch=3, **extra):
                                                            phase=name, **extra)))
 
 
+def test_auto_idle_reports_actual_kv_and_sync_still_parks(rig, monkeypatch):
+    rig.server._deployment_profile = SimpleNamespace(placement_reads=True)
+    keep = True
+    controller = SimpleNamespace(can_retain_idle=lambda device, demand: keep and demand == 32,
+                                 reservation=lambda **kw: nullcontext())
+    monkeypatch.setattr('djinn.server.gpu_reservation.get_gpu_reservation_controller', lambda: controller)
+    retained = phase(rig, 'IO_WAIT', kv_park='auto')
+    assert retained['status'] == 'ok' and retained['action'] == retained['kv_action'] == 'retained'
+    assert retained['kv_residency'] == 'resident' and retained['kv_bytes'] == 0
+    assert 'kv_placement' not in retained and not rig.session.is_swapped
+    assert rig.store_calls  # Explicit activation state was still processed.
+    keep = False
+    parked = phase(rig, 'IO_WAIT', kv_park='auto')
+    assert parked['status'] == 'ok' and parked['kv_action'] == 'evicted'
+    assert rig.session.park_origin == 'idle' and rig.session.is_swapped
+    forced = phase(rig, 'IO_WAIT')
+    assert forced['kv_placement']['ticket'] == parked['kv_placement']['ticket']
+    assert rig.session.park_origin == 'client'
+
+
 def test_public_ticket_round_trip_with_real_managers(rig):
     parked = phase(rig, 'IO_WAIT')
     assert parked['status'] == 'ok' and parked['kv_action'] == 'evicted'

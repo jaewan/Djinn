@@ -1,4 +1,4 @@
-"""A non-preemptive GPU admission queue with one bounded overtake per waiting job."""
+"""Non-preemptive GPU dispatch with bounded overtaking and FIFO ties."""
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
@@ -22,6 +22,7 @@ class BoundedDispatchLock:
         self._locked = False
         self._waiters = deque()
         self._may_yield = set()
+        self._remaining_passes = {}
         self.overtakes = 0
 
     def locked(self):
@@ -37,11 +38,22 @@ class BoundedDispatchLock:
             return True
         f = asyncio.get_running_loop().create_future()
         kind, deadline = _hint.get()
-        if kind == "short" and time.monotonic() < deadline and self._waiters:
+        if kind == "ready_read":
+            index = len(self._waiters)
+            for earlier in reversed(self._waiters):
+                remaining = self._remaining_passes.get(earlier, 0)
+                if earlier.done() or remaining == 0:
+                    break
+                self._remaining_passes[earlier] = remaining - 1
+                self.overtakes += 1
+                index -= 1
+            self._waiters.insert(index, f)
+        elif kind == "short" and time.monotonic() < deadline and self._waiters:
             last = self._waiters[-1]
-            if last in self._may_yield and not last.done():
+            if last in self._may_yield and self._remaining_passes[last] and not last.done():
                 self._waiters.insert(len(self._waiters)-1, f)
                 self._may_yield.remove(last)
+                self._remaining_passes[last] -= 1
                 self.overtakes += 1
             else:
                 self._waiters.append(f)
@@ -49,12 +61,15 @@ class BoundedDispatchLock:
             self._waiters.append(f)
         if kind == "long_read":
             self._may_yield.add(f)
+        if kind not in ("ready_read", "short"):
+            self._remaining_passes[f] = 2
         try:
             try:
                 await f
             finally:
                 self._waiters.remove(f)
                 self._may_yield.discard(f)
+                self._remaining_passes.pop(f, None)
         except asyncio.CancelledError:
             if not self._locked:
                 self._wake()

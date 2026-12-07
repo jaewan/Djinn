@@ -436,6 +436,8 @@ class DjinnRunner(ReplayRunner):
 
     def _phase(self, tid, name):
         request = {"session_id": tid, "epoch": 1, "phase": name}
+        if name == "IO_WAIT" and self.config.get("idle_placement") == "auto":
+            request["kv_park"] = "auto"
         kind, body = raw_rpc(getattr(self, "client_port", self.port), self._mt.SIGNAL_PHASE, self._ser.serialize_request(request), timeout=120)
         return self._ser.deserialize_response(body)
 
@@ -573,7 +575,10 @@ class DjinnRunner(ReplayRunner):
                 await tail
             joined = self._joined_ticket(tid, line)
             if tid not in self.prefixed:
-                await self._prefill_prefix(tid, model, prefix)
+                if line["capture"] == "clean" and self.config.get("step_mode") == "auto":
+                    await self._prefill_prefix(tid, model, prefix, prepare_capture=True)
+                else:
+                    await self._prefill_prefix(tid, model, prefix)
                 joined = None
             elif self.phases and joined is None and not neutral:
                 t0 = time.monotonic()
@@ -764,7 +769,7 @@ class DjinnRunner(ReplayRunner):
         self._finish(unit, "ok", self.clock())
         return _result, metrics
 
-    async def _prefill_prefix(self, tid, model, prefix):
+    async def _prefill_prefix(self, tid, model, prefix, *, prepare_capture=False):
         """Publish the tenant's prefix KV once (a model step); later steps probe it.
 
         One model-step client per tenant for the whole run (statetenant v-* runs: a new client
@@ -778,8 +783,10 @@ class DjinnRunner(ReplayRunner):
         if client.has_pending_step:
             await client.retry()
         else:
+            profile = (getattr(self, "manifest", {}) or {}).get("deployment_profile", {})
             await client.execute(model, {"input_ids": torch.tensor([prefix], dtype=torch.long)},
-                                 phase="prefill", options={"logits_reduction": "last_token"})
+                                 phase="prefill", options={"logits_reduction": "last_token"},
+                                 **({"prepare_capture": True} if prepare_capture and profile.get("capture_preparation") else {}))
         self.prefixed.add(tid)
 
 
@@ -790,6 +797,8 @@ def main(argv=None):
     ap.add_argument("--source", required=True, help="Djinn source tree (integration worktree)")
     ap.add_argument("--agent-mode", default="per_token", choices=["per_token", "generate"])
     ap.add_argument("--no-phases", action="store_true")
+    ap.add_argument("--idle-placement", choices=("sync", "auto"), default="sync",
+                    help="allow model-v1-placement to retain KV on an idle signal with auto")
     ap.add_argument("--launch-thread", action="store_true",
                     help="off by default: launch3_20261130's gate failed (+57%% execution)")
     ap.add_argument("--attention", default="sdpa", help="same kernel as the other arms (fairness rule 1)")
@@ -861,7 +870,7 @@ def main(argv=None):
            "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb,
            "share_prefixes": a.share_prefixes, "chaos_crash_frac": a.chaos_crash_frac,
            "chaos_crash_after": a.chaos_crash_after, "lease_timeout_s": a.lease_timeout_s,
-           "public_trace": a.public_trace}
+           "public_trace": a.public_trace, "idle_placement": a.idle_placement}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

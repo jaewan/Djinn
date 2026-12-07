@@ -35,6 +35,9 @@ def record_profile(manifest, capabilities):
     if "serving_profile" in profile:
         manifest["deployment_profile"].update(serving_profile=profile["serving_profile"],
                                               placement_settings=profile["placement_settings"])
+        for feature in ("capture_preparation", "idle_kv_placement"):
+            if feature in profile:
+                manifest["deployment_profile"][feature] = profile[feature]
     return manifest
 
 

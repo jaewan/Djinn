@@ -566,6 +566,14 @@ class GpuReservationController:
                     margin_bytes=self.safety_margin_bytes,
                     demand_bytes=destination + headroom + self.safety_margin_bytes)
 
+    def can_retain_idle(self, device, preparation_bytes):
+        """An idle placement hint. Keeping a resident image earns no release credit."""
+        free = self._free_bytes(device, reclaim=False)
+        if free is None:
+            return False
+        transient, growth = self._ledger()
+        return free >= self.safety_margin_bytes + transient + growth + preparation_bytes
+
     def settle_reservations(self) -> None:
         """Renew resident turns at a quiescent entry under the GPU guard."""
         with self._lock:

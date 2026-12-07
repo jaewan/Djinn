@@ -114,6 +114,8 @@ class FollowupRunner(DjinnRunner):
 
     async def signal(self, unit, phase):
         request = {"session_id": unit.tid, "epoch": 1, "phase": phase}
+        if phase == "IO_WAIT" and self.mode == "auto" and self.config.get("idle_placement") == "auto":
+            request["kv_park"] = "auto"
         ticket = self.tickets.get(unit.tid)
         if ticket and phase == "COMPUTE":
             request["kv_ticket"] = ticket
@@ -150,9 +152,9 @@ class FollowupRunner(DjinnRunner):
             return body.result, body.metrics, body.status, body.message
         return wire.deserialize_execute_response(body)
 
-    async def _prefill_prefix(self, tid, model, prefix):
+    async def _prefill_prefix(self, tid, model, prefix, *, prepare_capture=False):
         if not self.native:
-            return await super()._prefill_prefix(tid, model, prefix)
+            return await super()._prefill_prefix(tid, model, prefix, prepare_capture=prepare_capture)
         _, metrics, status, msg = await self.exchange(model, {"input_ids": torch.tensor([prefix])},
                     {"session_id": tid, "epoch": 1, "execution_phase": "prefill", "logits_reduction": "last_token"})
         if status != "success":
@@ -199,7 +201,10 @@ class FollowupRunner(DjinnRunner):
         try:
             if tid not in self.prefixed:
                 prefix = clamp_ids(context_ids(ten, vocab), vocab)
-                await self._prefill_prefix(tid, model, prefix)
+                if clean and self.mode == "auto":
+                    await self._prefill_prefix(tid, model, prefix, prepare_capture=True)
+                else:
+                    await self._prefill_prefix(tid, model, prefix)
                 should_park = True
             elif not action_mode and not neutral:
                 should_park = True

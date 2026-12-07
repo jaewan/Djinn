@@ -3436,6 +3436,7 @@ class DjinnCoordinator:
         estimated_resume_ms: Optional[int] = None,
         epoch: Optional[int] = None,
         worker_id: Optional[str] = None,
+        *, kv_park: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Send a semantic phase signal and wait for the worker response.
@@ -3484,6 +3485,8 @@ class DjinnCoordinator:
             }
             if epoch is not None:
                 request['epoch'] = epoch
+            if kv_park is not None:
+                request['kv_park'] = kv_park
             request = self._target_request(request, worker_id)
             
             # Serialize and send

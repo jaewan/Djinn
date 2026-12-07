@@ -188,6 +188,8 @@ class DeploymentProfile:
         if self.placement_reads:
             result["serving_profile"] = PLACEMENT_PROFILE
             result["placement_settings"] = dict(_PLACEMENT_SETTINGS)
+            result["capture_preparation"] = "djinn.capture-preparation/1"
+            result["idle_kv_placement"] = ["sync", "background", "auto"]
         if self.lifetime_v1 and self.allows(MessageType.EXECUTE_MODEL):
             result["semantic_kv"] = dict(
                 schema="djinn.semantic-kv-context/1",

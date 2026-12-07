@@ -62,6 +62,7 @@ class ModelStepClient:
         self._lock = asyncio.Lock()
         self._read_supported = None
         self._version_only_supported = None
+        self._capture_preparation_supported = False
 
     @classmethod
     async def connect(cls, coordinator, session_id: str, epoch: int,
@@ -73,6 +74,7 @@ class ModelStepClient:
         client = cls(coordinator, session_id, epoch, capabilities.get('worker_process_epoch'),
                      worker_id=worker_id)
         client._read_supported = (profile.get('exact_version_read') or {}).get('schema') == READ_SCHEMA
+        client._capture_preparation_supported = profile.get('capture_preparation') == 'djinn.capture-preparation/1'
         client._version_only_supported = ((profile.get('model_step') or {}).get('committed_open_receipt')
                                           == 'djinn.model-step-version-only/1')
         return client
@@ -87,7 +89,8 @@ class ModelStepClient:
 
     async def execute(self, fingerprint: str, inputs: dict, *,
                       phase: str, prompt_mode: str = 'delta', options=None,
-                      profile_id=None, qos_class=None, deadline_ms=None, version_only=False):
+                      profile_id=None, qos_class=None, deadline_ms=None, version_only=False,
+                      prepare_capture=False):
         async with self._lock:
             if self._pending is not None:
                 raise ModelStepClientError('an earlier step is unresolved; retry or explicitly acknowledge its outcome')
@@ -96,6 +99,15 @@ class ModelStepClient:
             if prompt_mode not in {'delta', 'full'}:
                 raise ValueError('prompt_mode must be delta or full')
             metadata = dict(options or {})
+            if 'prepare_capture' in metadata:
+                raise ValueError('use the prepare_capture argument on a prefix opening')
+            if type(prepare_capture) is not bool:
+                raise ValueError('prepare_capture must be boolean')
+            if prepare_capture:
+                if (not self._capture_preparation_supported or self.version != 0
+                        or phase not in {'prefill', 'llm_prefill'}):
+                    raise ValueError('capture preparation requires a negotiated prefix opening')
+                metadata['prepare_capture'] = True
             reserved = {'session_id', 'epoch', 'session_prompt', 'execution_phase',
                         'model_step', 'capture_attempt', 'async_mode', 'execution_id', '_worker_id',
                         'kv_probe', 'kv_read', 'model_step_receipt'}

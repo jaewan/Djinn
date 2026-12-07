@@ -74,6 +74,32 @@ def model_step_fixture(monkeypatch):
     harness.shutdown()
 
 
+def test_prepared_prefix_waits_before_lease_and_replay_uses_no_slot(model_step_fixture):
+    from djinn.server.preparation import PreparationWindow
+    harness, _, _, calls, request = model_step_fixture
+    server = harness.server
+    server._deployment_profile.placement_reads = True
+    window = server._preparations = PreparationWindow(slots=1)
+
+    def prefix(sid):
+        return dict(request([1, 2, 3], 1, 0, sid=sid), _prepare_capture=True)
+
+    async def run():
+        first = await server._handle_execute_model(prefix('a'))
+        assert first['status'] == 'success' and window.active == 1
+        assert (await server._handle_execute_model(prefix('a')))['status'] == 'success'
+        assert window.admitted == 1 and len(calls) == 1
+        peer = asyncio.create_task(server._handle_execute_model(prefix('b')))
+        await asyncio.sleep(0)
+        assert window.waiters and 'b' not in harness.manager.sessions
+        # A different use of the prepared prefix completes its scheduling turn.
+        assert (await server._handle_execute_model(request([4], 2, 1, sid='a')))['status'] == 'success'
+        assert (await peer)['status'] == 'success'
+        assert window.peak == 1 and window.admitted == 2
+        assert 'a' not in window.sessions and window.sessions['b'].lease is harness.manager.sessions['b']
+    asyncio.run(run())
+
+
 def test_committed_output_failure_and_retry_do_not_double_append(model_step_fixture):
     harness, caches, model, calls, request = model_step_fixture
 

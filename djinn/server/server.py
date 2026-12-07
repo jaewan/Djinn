@@ -2556,6 +2556,7 @@ class DjinnServer:
                                 k in request for k in ('model_step', '_model_step', '_model_step_digest',
                                                        'capture_attempt', '_capture_attempt', '_capture_attempt_digest',
                                                        'kv_read', '_kv_read', 'choice_ids', '_choice_ids',
+                                                       'prepare_capture', '_prepare_capture',
                                                        'model_step_receipt', '_model_step_receipt')):
                             raise ValueError('model-step, capture-attempt and versioned reads require the binary model protocol')
                         if (profile_ingress
@@ -4109,6 +4110,9 @@ class DjinnServer:
             report['kv_restore_diagnostics'] = dict(mode=restore_diagnostics.mode,
                 tracing=restore_diagnostics.tracing, records=list(restore_diagnostics.records))
         report['server_park_waits'] = dict(getattr(self, '_server_park_waits', None) or {})
+        preparations = getattr(self, '_preparations', None)
+        if preparations is not None:
+            report['preparations'] = preparations.report()
         return report
 
     async def _handle_export_state(self, request: Dict) -> Dict:
@@ -5178,6 +5182,8 @@ class DjinnServer:
             request['_model_step'] = extras['model_step']
         if 'model_step_receipt' in extras:
             request['_model_step_receipt'] = extras['model_step_receipt']
+        if 'prepare_capture' in extras:
+            request['_prepare_capture'] = extras['prepare_capture']
         if 'capture_attempt' in extras:
             request['_capture_attempt'] = extras['capture_attempt']
         if extras.get('kv_probe') is True:
@@ -8904,6 +8910,8 @@ class DjinnServer:
         result = None
         if record.owner is None:
             record.owner = asyncio.current_task()
+        window = getattr(self, '_preparations', None)
+        preparation = window.resume(record.hold) if window is not None and window.sessions else None
         try:
             from .completion_safe_launch import offloop_enabled, offloop_request_scope
             if offloop_enabled():
@@ -8956,6 +8964,13 @@ class DjinnServer:
                     'request exceeded its total deadline')
         finally:
             record.cancel_deadline()
+            if preparation is not None:
+                if (not preparation.captured and (request.get('_activation_directives') or {}).get('capture')
+                        and result is not None and result.get('status') == 'success'):
+                    preparation.captured = True
+                    preparation.between_requests()
+                else:
+                    preparation.release()
             if request.get('_session_finalize'):
                 record.self_finalizing = True
             from .completion_safe_launch import quarantine_if_completion_unknown
@@ -9010,6 +9025,23 @@ class DjinnServer:
                 and not request_lifetime_v1_enabled()):
             return self._v1_error('KV_READ_UNSUPPORTED',
                                   'exact reads and choices require the model-v1 request hold')
+        if '_prepare_capture' in request:
+            if (request['_prepare_capture'] is not True or '_model_step' not in request
+                    or not getattr(getattr(self, '_deployment_profile', None), 'placement_reads', False)
+                    or not request_lifetime_v1_enabled()):
+                return self._v1_error('PREPARATION_UNSUPPORTED', 'capture preparation requires a model-v1-placement opening')
+            from .preparation import PreparationWindow
+            if not hasattr(self, '_preparations'):
+                self._preparations = PreparationWindow()
+            grant = self._preparations.opening()
+            try:
+                result = await self._handle_execute_model_v1(request, preparation=grant)
+                if grant.lease is not None and result.get('status') == 'success':
+                    grant.between_requests()
+                return result
+            finally:
+                if grant.timer is None:
+                    grant.release()
         if request_lifetime_v1_enabled():
             return await self._handle_execute_model_v1(request)
         from .completion_safe_launch import offloop_enabled, offloop_request_scope
@@ -9018,7 +9050,7 @@ class DjinnServer:
                 return await self._handle_execute_model_body(request)
         return await self._handle_execute_model_body(request)
 
-    async def _handle_execute_model_v1(self, request: Dict) -> Dict:
+    async def _handle_execute_model_v1(self, request: Dict, *, preparation=None) -> Dict:
         started_at = time.monotonic()
         if getattr(self, '_v1_stopping', False):
             return self._v1_error('SERVER_DRAINING', 'server is draining V1 requests')
@@ -9085,6 +9117,29 @@ class DjinnServer:
                 return self._v1_error(exc.code, str(exc))
             try:
                 disposition, prior = self._model_step_ledger().inspect(step_identity, step_digest)
+                if preparation is not None:
+                    if step_identity.base_version != 0 or phase not in {'prefill', 'llm_prefill'}:
+                        return self._v1_error('PREPARATION_UNSUPPORTED', 'capture preparation requires an opening')
+                    if disposition == 'new':
+                        from .completion_safe_launch import GpuCompletionUnknown
+                        from .kv_append import growth_split
+                        from .model_cache_v23 import get_model_cache_v23
+                        ids = (request.get('inputs') or {}).get('input_ids')
+                        if not torch.is_tensor(ids) or ids.ndim != 2 or ids.shape[0] != 1:
+                            return self._v1_error('PREPARATION_UNSUPPORTED', 'capture preparation requires one prefix')
+                        model = get_model_cache_v23().get_model(request.get('fingerprint'))
+                        estimate = growth_split(None, ids.shape[1], model=model)
+                        try:
+                            await preparation.acquire(estimate.persistent if estimate else None,
+                                                      self._v1_deadline(request, started_at=started_at))
+                        except asyncio.TimeoutError:
+                            return self._v1_error('REQUEST_DEADLINE_EXCEEDED', 'deadline waiting to prepare the prefix')
+                        except GpuCompletionUnknown as exc:
+                            return self._v1_error('GPU_COMPLETION_UNKNOWN', str(exc))
+                        except ValueError as exc:
+                            return self._v1_error('REQUEST_ADMISSION_REFUSED', str(exc))
+                        # Another identical RPC could have committed while this one waited.
+                        disposition, prior = self._model_step_ledger().inspect(step_identity, step_digest)
             except ModelStepError as exc:
                 # Say whether this attempt provably never ran, and the session's
                 # state, so a refused writer is not left with an unresolvable step.
@@ -9232,6 +9287,8 @@ class DjinnServer:
                 hold.release()
                 return self._v1_error(exc.code, str(exc))
             request['_model_step_record'] = step_record
+            if preparation is not None:
+                preparation.lease, preparation.epoch = hold.lease, hold.epoch
             if previous is not None:
                 if previous.expiry is not None:
                     previous.expiry.cancel()
