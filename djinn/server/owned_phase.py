@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import os
 import uuid
+import time
 
 
 def _capacity_refusal(exc) -> bool:
@@ -45,6 +46,41 @@ def server_park_holds(server):
     if holds is None:
         holds = server._server_park_holds = set()
     return holds
+
+
+async def _wait_for_quiescence(server, manager, sid, epoch, deadline):
+    """Let a client's phase signal wait out the session's draining borrows (bounded).
+
+    A client sends IO_WAIT right after its step's reply, on another connection, and
+    can arrive while that step's request hold is still being released (or a capture
+    obligation discharged): refusing it BUSY left the tenant's KV on the GPU for its
+    whole think time. Hold nothing while waiting; admission below re-checks under the
+    lock and still refuses BUSY if the session is busy for longer than
+    DJINN_PHASE_BUSY_WAIT_MS (default 500) or the request's deadline. Server-initiated
+    parks never wait (they skip a busy session).
+    """
+    from .session_manager import SessionState
+    bound = float(os.environ.get("DJINN_PHASE_BUSY_WAIT_MS", "500")) / 1000.0
+    give_up = min(deadline, time.monotonic() + bound)
+    stats = server.__dict__.setdefault("_phase_busy_waits", {"waits": 0, "seconds": 0.0, "gave_up": 0})
+    started = None
+    while True:
+        with manager.lock:
+            lease = manager.sessions.get(sid)
+            busy = (lease is not None and lease.state is SessionState.ACTIVE and lease.epoch == epoch
+                    and bool(lease.resource_borrows or lease.terminal_obligations))
+        if not busy:
+            break
+        now = time.monotonic()
+        if started is None:
+            started = now
+            stats["waits"] += 1
+        if now >= give_up or getattr(server, "_v1_stopping", False):
+            stats["gave_up"] += 1
+            break
+        await asyncio.sleep(min(0.005, give_up - now))
+    if started is not None:
+        stats["seconds"] += time.monotonic() - started
 
 
 async def handle_owned_phase(server, request, *, origin="client"):
@@ -86,6 +122,8 @@ async def handle_owned_phase(server, request, *, origin="client"):
     manager = get_session_manager()
     try:
         deadline = server._v1_deadline(request)
+        if origin == "client":
+            await _wait_for_quiescence(server, manager, sid, epoch, deadline)
         # Keep the existence check and admission atomic: admit_request by itself
         # may create/reopen a session, which phase signals must never do.
         with manager.lock:

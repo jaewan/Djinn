@@ -434,3 +434,37 @@ def test_invalid_public_ticket_refused_before_admission(rig, kw):
     result = asyncio.run(handle_owned_phase(rig.server, dict(session_id='s', epoch=3,
                                                              phase=phase_name, **params)))
     assert result['code'] == 'INVALID_KV_TICKET' and rig.calls == []
+
+
+def test_client_phase_waits_out_a_draining_borrow(rig, monkeypatch):
+    """perf_a40_20261207 P3: IO_WAIT sent right after a step's reply can meet that step's hold
+    still being released; it now waits (holding nothing) instead of leaving the KV resident."""
+    monkeypatch.setenv('DJINN_PHASE_BUSY_WAIT_MS', '2000')
+    hold = rig.manager.admit_request('s', 3, 'draining', time.monotonic() + 60)
+
+    async def run():
+        asyncio.get_running_loop().call_later(0.05, hold.release)
+        started = time.monotonic()
+        result = await handle_owned_phase(rig.server, request())
+        return result, time.monotonic() - started
+    result, waited = asyncio.run(run())
+    assert result['status'] == 'ok' and 0.04 <= waited < 1.5
+    assert rig.server._phase_busy_waits['waits'] == 1 and rig.server._phase_busy_waits['gave_up'] == 0
+    assert rig.manager.sessions['s'].resource_borrows == 0
+
+
+def test_client_phase_wait_is_bounded_and_server_parks_never_wait(rig, monkeypatch):
+    monkeypatch.setenv('DJINN_PHASE_BUSY_WAIT_MS', '30')
+    hold = rig.manager.admit_request('s', 3, 'long', time.monotonic() + 60)
+    try:
+        started = time.monotonic()
+        assert asyncio.run(handle_owned_phase(rig.server, request()))['code'] == 'REQUEST_LIFETIME_SESSION_BUSY'
+        assert 0.025 <= time.monotonic() - started < 1.0
+        assert rig.server._phase_busy_waits['gave_up'] == 1
+        started = time.monotonic()
+        assert asyncio.run(handle_owned_phase(rig.server, request(), origin='pressure'))['code'] == \
+            'REQUEST_LIFETIME_SESSION_BUSY'
+        assert time.monotonic() - started < 0.02 and rig.server._phase_busy_waits['waits'] == 1
+        assert rig.calls == []
+    finally:
+        hold.release()
