@@ -54,9 +54,15 @@ def prefix_capacity(tensor: torch.Tensor) -> Optional[int]:
     layout (e.g. a transposed projection output); such tensors are never written
     in place.
     """
-    if not torch.is_tensor(tensor) or tensor.ndim != 4 or tensor.storage_offset() != 0:
+    if not torch.is_tensor(tensor) or tensor.ndim != 4:
         return None
-    b, h, length, d = tensor.shape
+    return _prefix_capacity(tensor, tensor.shape, tensor.element_size())
+
+
+def _prefix_capacity(tensor, shape, element_size, storage_bytes=None):
+    if tensor.storage_offset() != 0:
+        return None
+    b, h, length, d = shape
     s0, s1, s2, s3 = tensor.stride()
     if d == 0 or s3 != 1 or s2 != d or s1 % d:
         return None
@@ -66,7 +72,9 @@ def prefix_capacity(tensor: torch.Tensor) -> Optional[int]:
     if b > 1 and s0 != h * capacity * d:
         return None
     # This checks extent only; it cannot prove that no other tensor aliases it.
-    if tensor.untyped_storage().nbytes() != b * h * capacity * d * tensor.element_size():
+    if storage_bytes is None:
+        storage_bytes = tensor.untyped_storage().nbytes()
+    if storage_bytes != b * h * capacity * d * element_size:
         return None
     return capacity
 
@@ -377,7 +385,7 @@ def _replay_state(cache, model=None, batch_size: int = 1):
     """Per-tensor replay state of ``cache``, or None for unknown geometry.
 
     Each item: [length, capacity (None: no in-place), record key, per-token
-    bytes, original storage bytes, allocated-by-this-replay]. ``extents`` maps
+    bytes, original (storage identity, bytes), allocated-by-this-replay]. ``extents`` maps
     record keys to write extents. An empty cache is one aggregate tensor.
     """
     append_path = bound_append(cache)
@@ -390,25 +398,28 @@ def _replay_state(cache, model=None, batch_size: int = 1):
         per_token = _model_bytes_per_token(model, batch_size)
         if per_token is None:
             return None
-        return [[0, None, None, per_token, 0, False]], extents, append_path
+        return [[0, None, None, per_token, None, False]], extents, append_path
     if isinstance(cache, (tuple, list)):
         order = [t for pair in cache for t in pair]
     else:
         order = [t for pair in zip(cache.key_cache, cache.value_cache) for t in pair]
-    if any(not torch.is_tensor(t) or t.ndim != 4 for t in order):
-        return None
     state = []
     for tensor in order:
-        b, h, length, d = tensor.shape
-        per_token = b * h * d * tensor.element_size()
+        if not torch.is_tensor(tensor) or tensor.ndim != 4:
+            return None
+        shape = tensor.shape
+        b, h, length, d = shape
+        element_size = tensor.element_size()
+        per_token = b * h * d * element_size
+        storage = tensor.untyped_storage()
+        storage_bytes = storage.nbytes()
         record = buffer_record(tensor) if append_path else None
-        capacity = prefix_capacity(tensor) if record is not None else None
+        capacity = _prefix_capacity(tensor, shape, element_size, storage_bytes) if record is not None else None
         key = None
         if record is not None and capacity is not None:
             key = id(record)
             extents.setdefault(key, record.extent)
-        state.append([int(length), capacity, key, per_token,
-                      tensor.untyped_storage().nbytes(), False])
+        state.append([int(length), capacity, key, per_token, (storage._cdata, storage_bytes), False])
     return state, extents, append_path
 
 
@@ -460,6 +471,15 @@ def _replay(state, extents, appends, append_path):
     return peak, live, first
 
 
+def _released_bytes(state):
+    """Credit each original backing once, when its last cache view was replaced."""
+    replaced = {item[4] for item in state if item[5] and item[4] is not None}
+    if not replaced:
+        return 0
+    replaced.difference_update(item[4] for item in state if not item[5])
+    return sum(size for _, size in replaced)
+
+
 def _inplace_run(state, extents, appends, forward):
     """How many one-token forwards from ``forward`` on append in place for
     every item (0 when any item must regrow next, or items share a record)."""
@@ -509,8 +529,7 @@ def growth_split(cache, new_tokens: int, *, model=None, batch_size: int = 1,
     state, extents, append_path = initial
     peak, live, first = _replay(state, extents, _appends(new_tokens, generation_steps),
                                 append_path)
-    released = sum(item[4] for item in state if item[5])
-    return KVGrowth(peak, live - released, first)
+    return KVGrowth(peak, live - _released_bytes(state), first)
 
 
 def turn_after(cache, new_tokens: int, next_tokens: int, *, model=None, batch_size: int = 1,
@@ -543,17 +562,16 @@ def step_and_turn_after(cache, new_tokens: int, next_tokens: int, *, model=None,
     state, extents, append_path = initial
     peak, live, first = _replay(state, extents, _appends(new_tokens, generation_steps),
                                 append_path)
-    step = KVGrowth(peak, live - sum(item[4] for item in state if item[5]), first)
+    step = KVGrowth(peak, live - _released_bytes(state), first)
     for item in state:                       # publication
         length, capacity, key, per_token, orig, intermediate = item
         if intermediate:
             stored = (capacity if capacity is not None else length) * per_token
             item[:] = [length, capacity if append_path else None,
-                       key if append_path else None, per_token, stored, False]
+                       key if append_path else None, per_token, (object(), stored), False]
     steps = generation_steps if next_steps is None else max(1, int(next_steps))
     peak, live, first = _replay(state, extents, _appends(next_tokens, steps), enabled())
-    released = sum(item[4] for item in state if item[5])
-    return step, KVGrowth(peak, live - released, first)
+    return step, KVGrowth(peak, live - _released_bytes(state), first)
 
 
 def resident_bytes(cache) -> int:

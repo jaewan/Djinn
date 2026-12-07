@@ -1,5 +1,7 @@
 from dataclasses import replace
-from itertools import permutations
+from itertools import permutations, product
+
+import pytest
 
 from experiments.sam_llama_placement.policy import Cut, Offer, choose, optimum, simulate
 
@@ -51,3 +53,61 @@ def test_expired_offers_are_late_and_oldest_feasible_gets_priority():
     assert choose(cut, (old, newer), joint=True).steps == ("edit", "decode")
     assert choose(cut, (old, newer), joint=True).on_time == 0
     assert choose(cut, (replace(old, authorized=False), newer), joint=True).steps == ("decode",)
+
+
+def test_reclaim_for_grants_matches_independent_capacity_enumeration():
+    def fits(available, demand, growth, grants):
+        return available >= demand and available - growth >= grants
+
+    for free, demand, reclaim in product(range(1, 9), range(1, 9), (1, 3)):
+        for grants, growth in product(range(free + 1), range(demand + 1)):
+            cut = Cut(0, free, True, reclaim, reclaim, 2, 3, grants=grants)
+            decode = Offer("decode", 0, 10, 3, demand, growth=growth)
+            expected = ()
+            if fits(free, demand, growth, grants):
+                expected = ("decode",)
+            elif fits(free + reclaim, demand, growth, grants):
+                expected = ("release", "decode")
+            assert choose(cut, [decode], joint=True).steps == expected
+            assert optimum(cut, [decode]).on_time == int(bool(expected))
+
+
+def test_protected_growth_on_idle_notice_and_release_authority():
+    from experiments.sam_llama_placement.model_check import replay
+
+    cut = Cut(0, 100, True, 30, 30, 2, 3, grants=90)
+    decode = Offer("decode", 4, 7, 3, 90, growth=20)
+    for joint in (False, True):
+        upcoming = decode if joint else None
+        assert choose(cut, [decode], joint=joint, notice=True,
+                      upcoming_decode=upcoming).steps == ("release",)
+        assert replay(cut, [decode], joint=joint, notice_ns=0) == 1
+        assert replay(cut, [decode], joint=joint, notice_ns=None) == 0
+        for blocked in (replace(cut, release_authorized=False), replace(cut, reclaimable=9)):
+            assert not choose(blocked, [decode], joint=joint, notice=True,
+                              upcoming_decode=upcoming).steps
+            assert replay(blocked, [decode], joint=joint, notice_ns=0) == 0
+    too_small = replace(cut, reclaimable=9)
+    assert choose(too_small, [decode], joint=False, notice=True, deadline_notice=False).steps == ("release",)
+    unavailable = replace(decode, authorized=False)
+    assert not choose(cut, [unavailable], joint=False, notice=True).steps
+
+
+def test_receipt_model_replays_initial_protected_bytes():
+    from experiments.sam_llama_placement.model_check import compare
+
+    mib = 1 << 20
+    trial = dict(arm="djinn-joint", initial_memory={"driver_free": 100 * mib},
+                 initial_grants_bytes=100 * mib, actions=[{"admission": {"margin_bytes": 0}}],
+                 offer_duration_predictions={"edit": 3, "track": 3, "decode": 3, "release": 2, "restore": 3})
+    config = dict(schema="sam-llama-placement/2", deadlines_ns={"edit": 3, "track": 3, "decode": 3},
+                  release_bytes=30 * mib, execution_profile={"decode_workspace_bytes": 11 * mib})
+    pattern = dict(llama_ns=0, sam_ns=0, notice_ns=None)
+    protected = compare(trial, pattern, config)
+    assert protected["online_on_time"] == protected["exhaustive_on_time"] == 0
+    trial["initial_grants_bytes"] = 0
+    roomy = compare(trial, pattern, config)
+    assert roomy["online_on_time"] == roomy["exhaustive_on_time"] == 1
+    del trial["initial_grants_bytes"]
+    with pytest.raises(ValueError, match="initial grant"):
+        compare(trial, pattern, config)

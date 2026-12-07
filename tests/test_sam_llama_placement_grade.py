@@ -109,3 +109,38 @@ def test_host_publication_requires_final_fenced_device_phase():
         check_actions(events)
     with pytest.raises(ValueError, match="duplicate publication"):
         check_actions(events + [publish], allow_host_publication=True)
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_clocked_receipt_cannot_precede_its_exact_publication(host):
+    trial, pattern, config, refs = case()
+    trial.update(arm="djinn-local", clock_origin_ns=100)
+    config.update(schema="sam-llama-placement/2", execution_profile={"phased_sam": host})
+    publications = [event for event in trial["actions"] if event["event"] == "publication"]
+    for event in publications:
+        event["ns"] = 102  # equality with send is legal
+    if host:
+        dispatch, publish, settled = trial["actions"][:3]
+        publish["event"] = "host_publication"
+        settled.update(host_commit_ready=True, error=None)
+        trial["actions"][:3] = [dispatch, settled, publish]
+    assert grade_trial(trial, pattern, config, refs, "next", 1)["joint"]
+    publications[0]["ns"] = 103  # still earlier than or equal to receipt, but after send
+    with pytest.raises(ValueError, match="publication.*send"):
+        grade_trial(trial, pattern, config, refs, "next", 1)
+
+
+def test_clock_evidence_is_required_by_the_frozen_manifest():
+    trial, pattern, config, refs = case()
+    config["schema"] = "sam-llama-placement/2"
+    with pytest.raises(ValueError, match="clock origin"):
+        grade_trial(trial, pattern, config, refs, "next", 1)
+    for invalid in (None, True, -1):
+        trial["clock_origin_ns"] = invalid
+        with pytest.raises(ValueError, match="clock origin"):
+            grade_trial(trial, pattern, config, refs, "next", 1)
+    trial["clock_origin_ns"] = 100
+    for schema in ("sam-llama-placement/1", "sam-llama-placement/2"):
+        config["schema"] = schema
+        with pytest.raises(ValueError, match="publication.*timestamp"):
+            grade_trial(trial, pattern, config, refs, "next", 1)

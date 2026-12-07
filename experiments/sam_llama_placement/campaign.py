@@ -229,7 +229,7 @@ class Trial:
                 # Overlap is only for a ready, resident offer. Dispatch still
                 # revalidates capacity and authority at each actual device cut.
                 cut = self.cut(start, committed)
-                if cut.resident and cut.free >= max(other.demand, cut.grants + other.growth):
+                if cut.resident and cut.free >= other.required_free(cut.grants):
                     scheduled.add(other.name)
                     if await self.submit(other.name, start, other.ready_ns):
                         committed.add(other.name)
@@ -316,11 +316,6 @@ class Trial:
             ready = [offer for offer in remaining if offer.ready_ns <= cut.now_ns and offer.requires <= committed]
             if notice:
                 notice_used = True
-                if (not self.joint and not ready and upcoming is None and cut.resident
-                        and cut.reclaimable and cut.free < self.llama.workspace + self.llama.next_bytes
-                        and (not deadline_notice or
-                             cut.free + cut.reclaimable >= self.llama.workspace + self.llama.next_bytes)):
-                    plan = replace(plan, steps=("release",))
             if plan.steps:
                 action = plan.steps[0]
                 if action in ("release", "restore"):
@@ -330,7 +325,7 @@ class Trial:
                     try:
                         if action == "release" and self.arm == "djinn":
                             decode = offers_by_name["decode"]
-                            shortfall = max(decode.demand, cut.grants + decode.growth) - cut.free
+                            shortfall = decode.required_free(cut.grants) - cut.free
                             released = await self.sam.park_frames(self.sid, self.revision, shortfall)
                             if released:
                                 self.physical_release += released
@@ -373,7 +368,7 @@ class Trial:
         for offer in offers:
             received.setdefault(offer.name, {"offer": offer.name, "offered_ns": offer.ready_ns, "status": "missing"})
         return dict(offers=received, moves=moves, actions=self.trace[first_trace:], initial_memory=initial_memory,
-                    clock_origin_ns=start,
+                    clock_origin_ns=start, initial_grants_bytes=initial_cut.grants,
                     model_optimum=oracle.on_time, model_optimum_order=oracle.steps,
                     offer_duration_predictions=self.prediction,
                     staging_bytes=self.hooks.staging_bytes - first_copy_bytes, commits=self.hooks.commits.copy(),

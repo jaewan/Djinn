@@ -141,3 +141,40 @@ async def test_duplicate_decode_replays_after_dispatch_without_reservation(arm, 
     assert new_retry.reply["logit_sha256"] == "expected"
     assert reservations == [768 << 20]
     assert original.published_version == 2 and replay.published_version is None
+
+
+@pytest.mark.asyncio
+async def test_trial_reclaims_only_the_protected_growth_shortfall(monkeypatch):
+    mib = 1 << 20
+    free = 100 * mib
+    events = []
+    controller = SimpleNamespace(safety_margin_bytes=0, guaranteed=lambda sid: (100 * mib, 0))
+    block = SimpleNamespace(args=SimpleNamespace(release_bytes=30 * mib))
+    hooks = SimpleNamespace(staging_bytes=0, continuation_transfer_bytes={}, feature_cache_events={},
+                            staging_cpu_ns=0, commits=[])
+    trial = campaign.Trial("djinn", block, SimpleNamespace(controller=controller), hooks, [])
+    trial.sid, trial.joint = "1", True
+    trial.llama = SimpleNamespace(workspace=11 * mib, next_bytes=64 * mib + 128 * 1024)
+    monkeypatch.setattr(campaign, "memory", lambda: {"driver_free": free})
+    for name in ("reset_peak_memory_stats", "max_memory_allocated", "max_memory_reserved"):
+        monkeypatch.setattr(campaign.torch.cuda, name, lambda: 0)
+
+    async def park(sid, revision, shortfall):
+        nonlocal free
+        events.append(("park", shortfall))
+        free += 30 * mib
+        return 30 * mib
+
+    async def submit(name, start, ready_ns):
+        events.append(("submit", name))
+        return name == "decode"
+
+    trial.sam = SimpleNamespace(placement=lambda: "gpu:original", restore_demand=lambda: 320 * mib,
+                                park_frames=park)
+    trial.submit = submit
+    config = dict(predictions={"djinn": dict(edit=3, track=3, decode=3, release=2, restore=3)},
+                  deadlines_ns=dict(edit=20_000_000, track=20_000_000, decode=10_000_000))
+    receipt = await trial.timing(dict(sam_ns=0, llama_ns=0, notice_ns=None), config)
+    assert events[:2] == [("park", 128 * 1024), ("submit", "decode")]
+    assert receipt["initial_grants_bytes"] == 100 * mib
+    assert [move["action"] for move in receipt["moves"]] == ["park_frames"]
