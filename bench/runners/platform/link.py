@@ -86,19 +86,37 @@ class ShapedProxy:
         return self.port
 
     def stop(self):
-        def _stop():
-            if self._server is not None:
-                self._server.close()
-            self._loop.stop()
-        self._loop.call_soon_threadsafe(_stop)
-        self._thread.join(5)
+        if self._thread.is_alive():
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            self._thread.join(5)
 
     def _run(self):
         asyncio.set_event_loop(self._loop)
         self._server = self._loop.run_until_complete(asyncio.start_server(self._handle, "127.0.0.1", 0))
         self.port = self._server.sockets[0].getsockname()[1]
         self._ready.set()
-        self._loop.run_forever()
+        try:
+            self._loop.run_forever()
+        finally:
+            self._server.close()
+            self._loop.run_until_complete(self._server.wait_closed())
+            pending = asyncio.all_tasks(self._loop)
+            for task in pending:
+                task.cancel()
+            if pending:
+                self._loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self._loop.close()
+
+    @staticmethod
+    async def _run_pair(first, second):
+        tasks = [asyncio.create_task(first), asyncio.create_task(second)]
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _pipe(self, reader, writer, direction):
         queue = asyncio.Queue(maxsize=self.QUEUE_CHUNKS)
@@ -117,24 +135,12 @@ class ShapedProxy:
             if writer.can_write_eof():
                 writer.write_eof()
 
-        sender = asyncio.ensure_future(deliver())
-        try:
-            while not sender.done() and (data := await reader.read(self.CHUNK)):
-                put = asyncio.ensure_future(queue.put((self.link.transfer(len(data), direction), data)))
-                await asyncio.wait({put, sender}, return_when=asyncio.FIRST_COMPLETED)
-                if not put.done():          # delivery failed while the queue was full
-                    put.cancel()
-                    break
-        finally:
-            if not sender.done():
-                try:
-                    queue.put_nowait(None)
-                except asyncio.QueueFull:
-                    sender.cancel()
-            try:
-                await sender
-            except (asyncio.CancelledError, ConnectionError, OSError):
-                pass
+        async def receive():
+            while data := await reader.read(self.CHUNK):
+                await queue.put((self.link.transfer(len(data), direction), data))
+            await queue.put(None)
+
+        await self._run_pair(receive(), deliver())
 
     async def _handle(self, client_reader, client_writer):
         self.connections += 1
@@ -147,13 +153,8 @@ class ShapedProxy:
                 sock = w.get_extra_info("socket")
                 if sock is not None:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            pipes = [asyncio.ensure_future(self._pipe(client_reader, worker_writer, "up")),
-                     asyncio.ensure_future(self._pipe(worker_reader, client_writer, "down"))]
-            done, pending = await asyncio.wait(pipes, return_when=asyncio.FIRST_EXCEPTION)
-            for task in pending:
-                if any(t.exception() is not None for t in done):
-                    task.cancel()
-            await asyncio.gather(*pipes, return_exceptions=True)
+            await self._run_pair(self._pipe(client_reader, worker_writer, "up"),
+                                 self._pipe(worker_reader, client_writer, "down"))
         except (ConnectionError, OSError):
             pass
         finally:

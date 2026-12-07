@@ -62,6 +62,32 @@ def test_proxy_carries_bytes_in_order_at_the_link_rate():
     assert link.stats()["bytes"] == {"up": 1_000_000, "down": 1_000_000}
 
 
+@pytest.mark.asyncio
+async def test_pipe_drains_last_chunk_when_eof_arrives_with_a_full_queue():
+    import asyncio
+    from types import SimpleNamespace
+    eof, unblock = asyncio.Event(), asyncio.Event()
+    chunks = iter((b"a", b"b", b""))
+    output = []
+
+    async def read(_):
+        chunk = next(chunks)
+        if not chunk:
+            eof.set()
+        return chunk
+
+    proxy = object.__new__(ShapedProxy)
+    proxy.QUEUE_CHUNKS = 1
+    proxy.link = SimpleNamespace(transfer=lambda *_: 0, clock=lambda: 0)
+    writer = SimpleNamespace(write=output.append, drain=unblock.wait, can_write_eof=lambda: True,
+                             write_eof=lambda: output.append(b""))
+    pipe = asyncio.create_task(proxy._pipe(SimpleNamespace(read=read), writer, "up"))
+    await asyncio.wait_for(eof.wait(), 1)
+    unblock.set()
+    await asyncio.wait_for(pipe, 1)
+    assert output == [b"a", b"b", b""]
+
+
 def test_proxy_charges_a_handshake_and_stops_charging_when_the_client_goes_away():
     import struct
     # Upstream that streams 20 MB to whoever connects.
