@@ -119,13 +119,37 @@ class SlabRegion:
         return flat.as_strided(tuple(source.shape), tuple(source.stride()))
 
 
+def _register_host(tensor: torch.Tensor) -> None:
+    nbytes = tensor.numel() * tensor.element_size()
+    error = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), nbytes, 0)
+    if int(error) != 0:
+        raise RuntimeError(f'cudaHostRegister of the KV slab ({nbytes} bytes) failed: error {int(error)}')
+
+
+def _unregister_host(tensor: torch.Tensor) -> None:
+    # Holds the buffer until it is unregistered; runs at slab collection or exit.
+    try:
+        torch.cuda.cudart().cudaHostUnregister(tensor.data_ptr())
+    except Exception:  # pragma: no cover - interpreter/driver shutdown
+        pass
+
+
 class PinnedKVSlab:
     def __init__(self, capacity_bytes: int, *, streams=(), pin: bool = True):
         if capacity_bytes <= 0:
             raise ValueError('pinned KV slab needs a positive capacity')
         self.capacity = _align(int(capacity_bytes), ALIGNMENT)
         # pin=False exists only for CPU-only tests of layout and lifetime.
-        self._base = torch.empty(self.capacity, dtype=torch.uint8, pin_memory=pin)
+        if pin:
+            # Page-lock exactly `capacity` bytes in place. pin_memory=True goes
+            # through PyTorch's caching host allocator, which rounds a request
+            # up to the next power of two: a 120 GiB slab pinned 128 GiB, and a
+            # slab over 128 GiB asked for 256 GiB and crashed the worker.
+            self._base = torch.empty(self.capacity, dtype=torch.uint8)
+            _register_host(self._base)
+            weakref.finalize(self, _unregister_host, self._base)
+        else:
+            self._base = torch.empty(self.capacity, dtype=torch.uint8)
         if pin and not self._base.is_pinned():
             raise RuntimeError('pinned KV slab did not obtain pinned host memory')
         self.base_ptr = self._base.data_ptr()
