@@ -374,14 +374,31 @@ def install_public_trace():
             log({"fn": "execution_key", "ok": True})
         return result
     public_prefix.match, public_prefix.execution_key = traced_match, traced_key
+    protect, opening_cls = public_prefix.protect_opening, public_prefix.ResidentOpening
+
+    def traced_protect(plan, hit, prefix_bytes, *, physical=False):
+        kw = dict(plan.reservation_kwargs)
+        result = protect(plan, hit, prefix_bytes, physical=physical)
+        log({"fn": "protect_opening", "ok": result, "hit": hit is not None,
+             "owners": getattr(hit, "owners", None), "require_next": kw.get("require_next"),
+             "next_turn": "next_turn" in kw, "physical": physical, "prefix_bytes": prefix_bytes})
+        return result
+
+    class TracedOpening(opening_cls):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            log({"fn": "ResidentOpening", "length": a[3] if len(a) > 3 else None})
+    public_prefix.protect_opening, public_prefix.ResidentOpening = traced_protect, TracedOpening
     original = DjinnServer._execute_model_steps
 
     async def steps(self, request, parked=None):
         reply = await original(self, request, parked)
         if request.get("_execution_phase") in ("prefill", "llm_prefill"):
             fields = reply if isinstance(reply, dict) else {}
-            log({"fn": "reply", "session": request.get("session_id"),
-                 **{k: fields.get(k) for k in ("public_prefix_hit", "public_prefix_private_fallback")},
+            metrics = fields.get("metrics") if isinstance(fields.get("metrics"), dict) else {}
+            log({"fn": "reply", "session": request.get("session_id"), "status": fields.get("status"),
+                 **{k: metrics.get(k, fields.get(k))
+                    for k in ("public_prefix_hit", "public_prefix_private_fallback")},
                  "keys": sorted(fields)[:40]})
         return reply
     DjinnServer._execute_model_steps = steps
