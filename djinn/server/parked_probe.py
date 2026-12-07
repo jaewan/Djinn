@@ -1,12 +1,12 @@
 """Ticket-bound read-only model work on a parked notebook session."""
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 import asyncio
 import os
 import time
 
-from .bounded_dispatch import model_dispatch
+from .bounded_dispatch import dispatch_hint, model_dispatch
 from .completion_safe_launch import assert_gpu_completion_known, quarantine_if_completion_unknown
 from .multi_tenant.kv_session_manager import (
     StaleKVParkTicket, _ticket_mismatch, get_kv_session_manager, ticket_from_wire,
@@ -22,6 +22,50 @@ def current_source(sid, name, version):
         return None
     # A missing key in a parked request can never fall back to a promoting read.
     return sources[(sid, name, version)]
+
+
+@contextmanager
+def pinned_sources(hold, versions):
+    """Bind exact donor versions to the forward through completion on either KV tier."""
+    from .persistent_state_store import get_persistent_state_store
+    pins = ExitStack()
+    sid = hold.lease.session_id
+    try:
+        store = get_persistent_state_store()
+        with store.request_scope(hold):
+            donors = pins.enter_context(store.borrow_many_for_execution(
+                session_id=sid, expected_versions=versions, preserve_placement=True)) if versions else {}
+        token = _sources.set({(sid, name, versions[name]): tensor for name, tensor in donors.items()})
+        try:
+            yield donors
+        finally:
+            _sources.reset(token)
+    finally:
+        if not quarantine_if_completion_unknown(pins):
+            pins.close()
+
+
+@asynccontextmanager
+async def resident_read_guard(guard, request, session):
+    """Give a waiting resident reader the same bounded turn as a pinned host reader."""
+    from djinn.core.choice_read import patch_handles
+    hold = request['_v1_hold']
+    versions = patch_handles(request['_activation_directives'], hold.lease.session_id)
+    with ExitStack() as scopes:
+        with hold.manager.request_publication_guard(hold):
+            resident = (session._publication_lease is hold.lease
+                        and session.content_version == request['_kv_read']['version']
+                        and session.kv_cache is not None and not session.is_swapped and not session.background_park
+                        and session._v1_model_owner == (request['fingerprint'], request.get('tenant_id', 'default')))
+        if resident and versions:
+            try:
+                scopes.enter_context(pinned_sources(hold, versions))
+            except (StateNotFound, StateOwnershipViolation, StateVersionConflict):
+                pass  # Ordinary execution returns the existing typed refusal.
+            else:
+                scopes.enter_context(dispatch_hint("ready_read", request.get("_offer_deadline", 0.0)))
+        async with guard:
+            yield
 
 
 @dataclass
@@ -161,7 +205,6 @@ async def execute_parked_probe(server, request, spec):
     if os.environ.get("DJINN_PARKED_PROBE") != "1":
         return server._v1_error("PARKED_PROBE_DISABLED", "parked probes are opt-in")
     from .host_swap_pool_v2 import get_swap_pool
-    from .persistent_state_store import get_persistent_state_store
     try:
         mode, hold, ticket, versions = decode(request, spec)
         sid = ticket.session_id
@@ -200,27 +243,14 @@ async def execute_parked_probe(server, request, spec):
                 pins.callback(pool.abort_managed_restore, sid, token)
                 try:
                     pairs = pool.pinned_read_pairs(sid, token)
-                    store = get_persistent_state_store()
-                    with store.request_scope(hold):
-                        donors = pins.enter_context(store.borrow_many_for_execution(
-                            session_id=sid, expected_versions=versions, preserve_placement=True
-                        )) if versions else {}
-                    sources = {(sid, name, versions[name]): tensor for name, tensor in donors.items()}
-                    scope = _sources.set(sources)
-                    metrics = dict(mode=mode, sources_pinned=time.monotonic(),
-                                   kv_host_bytes=sum(t.nbytes for pair in pairs for t in pair))
-                    try:
+                    with pinned_sources(hold, versions) as donors:
+                        metrics = dict(mode=mode, sources_pinned=time.monotonic(),
+                                       kv_host_bytes=sum(t.nbytes for pair in pairs for t in pair))
                         snapshot = ParkedSnapshot(session, pairs, sum(t.nbytes for t in donors.values()), metrics)
-                        if request.get("_kv_read") and getattr(getattr(server, "_deployment_profile", None),
-                                                              "placement_reads", False):
-                            # Both the immutable KV and its exact donor versions are pinned.
-                            from .bounded_dispatch import dispatch_hint
-                            with dispatch_hint("ready_read", request.get("_offer_deadline", 0.0)):
-                                result = await server._execute_model_steps(request, parked=snapshot)
-                        else:
+                        ready = request.get("_kv_read") and getattr(getattr(server, "_deployment_profile", None),
+                                                                    "placement_reads", False)
+                        with dispatch_hint("ready_read", request.get("_offer_deadline", 0.0)) if ready else nullcontext():
                             result = await server._execute_model_steps(request, parked=snapshot)
-                    finally:
-                        _sources.reset(scope)
                     with hold.manager.request_publication_guard(hold):
                         if manager._sessions.get(sid) is not session or session.park_ticket != ticket:
                             raise StaleKVParkTicket(sid, "park_changed_before_reply")

@@ -6,6 +6,21 @@ from djinn.server.gpu_reservation import (
 )
 
 
+def test_retention_uses_only_whole_inactive_blocks_and_preserves_grants(monkeypatch):
+    import torch
+    controller = GpuReservationController(safety_margin_bytes=10)
+    controller._guaranteed['peer'] = (20, 10, 0, 1)
+    monkeypatch.setattr(controller, '_free_bytes', lambda device, reclaim: 15)
+    stats = {"reserved_bytes.all.current": 100, "active_bytes.all.current": 30,
+             "inactive_split_bytes.all.current": 10}
+    monkeypatch.setattr(torch.cuda, 'memory_stats', lambda device: stats)
+    assert controller.can_retain_idle(0, 35)
+    assert not controller.can_retain_idle(0, 36)
+    del stats["active_bytes.all.current"]
+    assert not controller.can_retain_idle(0, 0)
+    assert controller.guaranteed('peer') == (20, 10, 0, 1)
+
+
 def test_reservation_rejects_before_launch(monkeypatch):
     import djinn.server.gpu_reservation as reservation_module
 

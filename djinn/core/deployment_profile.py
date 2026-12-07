@@ -72,7 +72,10 @@ _PROFILE_ENV = (
 
 _PROFILE_ENV_KEYS = tuple(os.environ.encodekey(k) for k in _PROFILE_ENV)
 _SERVING_PROFILE_INDEX = _PROFILE_ENV.index("DJINN_SERVING_PROFILE")
-_PLACEMENT_FLAGS = tuple(k for k in _PLACEMENT_SETTINGS if k not in _PROFILE_ENV)
+DEFAULT_PREPARATION_SLOTS = 4
+DEFAULT_PREPARATION_BYTES = 4 << 30
+_PREPARATION_FLAGS = ("DJINN_PREPARATION_SLOTS", "DJINN_PREPARATION_WINDOW_BYTES")
+_PLACEMENT_FLAGS = tuple(k for k in _PLACEMENT_SETTINGS if k not in _PROFILE_ENV) + _PREPARATION_FLAGS
 _PLACEMENT_KEYS = _PROFILE_ENV_KEYS + tuple(os.environ.encodekey(k) for k in _PLACEMENT_FLAGS)
 _ENCODED = {}
 
@@ -102,6 +105,8 @@ class DeploymentProfile:
     temporary_bytes: int
     region_cache_enabled: bool
     configuration: tuple
+    preparation_slots: int = DEFAULT_PREPARATION_SLOTS
+    preparation_bytes: int = DEFAULT_PREPARATION_BYTES
 
     @property
     def placement_reads(self):
@@ -189,6 +194,7 @@ class DeploymentProfile:
             result["serving_profile"] = PLACEMENT_PROFILE
             result["placement_settings"] = dict(_PLACEMENT_SETTINGS)
             result["capture_preparation"] = "djinn.capture-preparation/1"
+            result["preparation_limits"] = dict(slots=self.preparation_slots, window_bytes=self.preparation_bytes)
             result["idle_kv_placement"] = ["sync", "background", "auto"]
         if self.lifetime_v1 and self.allows(MessageType.EXECUTE_MODEL):
             result["semantic_kv"] = dict(
@@ -269,12 +275,17 @@ def configured_profile(environ=None):
     if name not in PROFILE_NAMES:
         raise ValueError(f"unknown Djinn deployment profile: {name}")
     preset = env.get("DJINN_SERVING_PROFILE")
+    slots, window_bytes = DEFAULT_PREPARATION_SLOTS, DEFAULT_PREPARATION_BYTES
     if preset is not None:
         if preset != PLACEMENT_PROFILE or name != "model-v1":
             raise ValueError(f"invalid serving profile {preset!r} for {name}")
         for key, required in _PLACEMENT_SETTINGS.items():
             if env.get(key) != required:
                 raise ValueError(f"{preset} requires {key}={required}")
+        slots, window_bytes = (int(env.get(k, default))
+                               for k, default in zip(_PREPARATION_FLAGS, (slots, window_bytes)))
+        if min(slots, window_bytes) < 1:
+            raise ValueError("preparation slots and window bytes must be positive")
     if env.get(REQUIRE_NAMED_ENV, "0") == "1" and name == "compatibility":
         # Evaluation runs must not fall back to the legacy request routes
         # (ARCHITECTURE_20261130 step 1): refuse to start instead.
@@ -309,7 +320,8 @@ def configured_profile(environ=None):
     temporary = configured_region_temporary_bytes(env) if remote else 0
     return DeploymentProfile(name, v1, remote, serial, executor, max_bytes, temporary,
                              env.get("DJINN_REMOTE_REGION_PLAN_CACHE", "1") == "1",
-                             tuple(env.get(k) for k in (_PROFILE_ENV + _PLACEMENT_FLAGS if preset else _PROFILE_ENV)))
+                             tuple(env.get(k) for k in (_PROFILE_ENV + _PLACEMENT_FLAGS if preset else _PROFILE_ENV)),
+                             slots, window_bytes)
 
 
 def configure_launch_profile(name, environ=None):

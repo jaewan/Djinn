@@ -91,6 +91,58 @@ def test_ticket_read_replay_cancel_close_version_and_epoch(rig, monkeypatch):
     asyncio.run(exercise())
 
 
+def test_resident_ready_wait_pins_exact_donors_until_cancel_or_completion(rig, monkeypatch):
+    from contextlib import asynccontextmanager
+    from djinn.server import bounded_dispatch, persistent_state_store as stores
+    store = stores.PersistentStateStore(device="cpu", session_manager=rig.manager)
+    monkeypatch.setattr(stores, "get_persistent_state_store", lambda: store)
+    hold = rig.manager.admit_request("s", 3, "resident-probe", time.monotonic() + 10)
+    hold.grant_started()
+    rig.session._v1_model_owner = ("m", "default")
+    site = dict(session_id="s", state_id="row", expected_version=0)
+    request = dict(_v1_hold=hold, fingerprint="m", _kv_read={"version": rig.session.content_version},
+                   _activation_directives={"patch": [site]})
+    with store.request_scope(hold):
+        entry = store.persist(state_id="row", session_id="s", tensor=torch.tensor([2.]))
+        store.park_session("s")
+
+    async def exercise():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        @asynccontextmanager
+        async def guarded(ready):
+            assert bounded_dispatch._hint.get()[0] == ("ready_read" if ready else "ordinary")
+            assert entry.active_borrows == int(ready)
+            if ready:
+                assert api.current_source("s", "row", 0) is entry.host_tensor
+            entered.set()
+            await release.wait()
+            yield
+
+        async def attempt(req, ready):
+            async with api.resident_read_guard(guarded(ready), req, rig.session):
+                pass
+
+        waiting = asyncio.create_task(attempt(request, True))
+        await asyncio.wait_for(entered.wait(), 2)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert entry.active_borrows == 0
+        release.set()
+        await attempt(request, True)
+        await attempt(dict(request, fingerprint="foreign"), False)
+        await attempt(dict(request, _kv_read={"version": rig.session.content_version + 1}), False)
+        site["expected_version"] += 1
+        await attempt(request, False)
+        assert entry.active_borrows == 0 and entry.host_tensor is not None
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        hold.release()
+
+
 def test_automatic_ticket_requires_a_live_owner_and_a_supported_read(rig, monkeypatch):
     ticket = phase(rig, "IO_WAIT")["kv_placement"]["ticket"]
     rig.session._v1_model_owner = ("m", "alice")

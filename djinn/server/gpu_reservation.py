@@ -572,7 +572,19 @@ class GpuReservationController:
         if free is None:
             return False
         transient, growth = self._ledger()
-        return free >= self.safety_margin_bytes + transient + growth + preparation_bytes
+        needed = self.safety_margin_bytes + transient + growth + preparation_bytes
+        if free >= needed:
+            return True
+        # Keeping existing storage allocates nothing. Whole inactive allocator
+        # blocks can serve later work. Do not count live, awaiting-free or split
+        # bytes. The physical admission path still checks actual driver headroom.
+        try:
+            stats = torch.cuda.memory_stats(device)
+            reusable = (stats["reserved_bytes.all.current"] - stats["active_bytes.all.current"]
+                        - stats["inactive_split_bytes.all.current"])
+        except (KeyError, RuntimeError):
+            return False
+        return free + max(0, reusable) >= needed
 
     def settle_reservations(self) -> None:
         """Renew resident turns at a quiescent entry under the GPU guard."""

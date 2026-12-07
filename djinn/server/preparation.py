@@ -7,11 +7,12 @@ import asyncio
 from collections import deque
 import time
 
+from djinn.core.deployment_profile import DEFAULT_PREPARATION_BYTES, DEFAULT_PREPARATION_SLOTS
 from .completion_safe_launch import GpuCompletionUnknown, assert_gpu_completion_known, quarantine_if_completion_unknown
 
 
 class PreparationWindow:
-    def __init__(self, slots=4, window_bytes=4 << 30, idle_seconds=1.0):
+    def __init__(self, slots=DEFAULT_PREPARATION_SLOTS, window_bytes=DEFAULT_PREPARATION_BYTES, idle_seconds=1.0):
         self.slots = slots
         self.window_bytes = window_bytes
         self.idle_seconds = idle_seconds
@@ -41,9 +42,12 @@ class PreparationWindow:
             future.set_result(None)
 
     def resume(self, hold):
-        grant = self.sessions.get(hold.lease.session_id)
-        if grant is not None and grant.lease is hold.lease and grant.epoch == hold.epoch:
-            self.sessions.pop(hold.lease.session_id)
+        return self.take_idle(hold.lease, hold.epoch)
+
+    def take_idle(self, lease, epoch):
+        grant = self.sessions.get(lease.session_id)
+        if grant is not None and grant.lease is lease and grant.epoch == epoch:
+            self.sessions.pop(lease.session_id)
             grant.timer.cancel()
             grant.timer = None
             return grant
@@ -79,14 +83,17 @@ class Preparation:
         if self.admitted:
             return
         window.queued += 1
+
         def timed_out():
             if not future.done():
                 future.set_exception(asyncio.TimeoutError())
+
         timeout = loop.call_later(remaining, timed_out)
         try:
             await future
             if time.monotonic() >= deadline:
                 raise asyncio.TimeoutError
+            assert_gpu_completion_known()
         except BaseException:
             if entry in window.waiters:
                 window.waiters.remove(entry)

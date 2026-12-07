@@ -25,12 +25,24 @@ def test_model_placement_preset_has_model_v1_wire_routes_and_freezes_its_setting
     assert manifest['name'] == 'model-v1' and manifest['serving_profile'] == 'model-v1-placement'
     assert manifest['placement_settings']['DJINN_PROBE_LAYER_KV'] == '1'
     assert manifest['placement_settings']['DJINN_MEMORY_WAIT_MS'] == '400'
+    assert manifest['preparation_limits'] == dict(slots=4, window_bytes=4 << 30)
     profile.check_configuration(env)
     with pytest.raises(ValueError, match='configuration changed'):
         profile.check_configuration(dict(env, DJINN_PROBE_LAYER_KV='0'))
     with pytest.raises(ValueError, match='requires DJINN_MEMORY_WAIT_MS'):
         configure_launch_profile('model-v1-placement', {'DJINN_MEMORY_WAIT_MS': '0'})
     assert 'serving_profile' not in configured_profile(profile_environment('model-v1')).manifest()
+
+
+def test_preparation_limits_are_configurable_positive_and_frozen():
+    env = profile_environment('model-v1-placement', DJINN_PREPARATION_SLOTS='2',
+                              DJINN_PREPARATION_WINDOW_BYTES='1048576')
+    profile = configured_profile(env)
+    assert profile.manifest()['preparation_limits'] == dict(slots=2, window_bytes=1048576)
+    with pytest.raises(ValueError, match='configuration changed'):
+        profile.check_configuration(dict(env, DJINN_PREPARATION_SLOTS='3'))
+    with pytest.raises(ValueError, match='positive'):
+        configure_launch_profile('model-v1-placement', {'DJINN_PREPARATION_WINDOW_BYTES': '0'})
 
 
 def install_environment(monkeypatch, env):

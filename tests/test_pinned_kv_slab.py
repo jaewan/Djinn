@@ -281,6 +281,11 @@ def test_store_empty_transition_matches_the_real_movers():
     assert store.has_session_entries('someone') and store.empty_transition('someone', 'park_session') is None
     with pytest.raises(ValueError):
         store.empty_transition('nobody', 'release')
+    assert store.settled_park('someone') is None
+    assert store.park_session('someone')['moved_states'] == 1
+    assert store.settled_park('someone') == store.park_session('someone')
+    store.persist(state_id='y', session_id='someone', tensor=torch.zeros(4))
+    assert store.settled_park('someone') is None
 
 
 def test_unowned_prefix_view_is_refused_without_allocating_or_changing_source(pool):

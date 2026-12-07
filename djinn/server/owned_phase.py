@@ -319,6 +319,9 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
         if empty is None and lean and phase == "IO_WAIT":
             assert_gpu_completion_known()
             empty = store.empty_transition(sid, "park_session")
+        elif kv_park == "auto" and callable(getattr(store, "settled_park", None)):
+            assert_gpu_completion_known()
+            empty = store.settled_park(sid)
         if empty is not None:
             # No persistent state: same result, no mover thread, guard or sync.
             progress["persistent_state"] = empty

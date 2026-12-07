@@ -490,7 +490,9 @@ class ActivationSession:
             from .parked_probe import current_source
             snapshot = current_source(session_id, state_id, expected_version)
             if snapshot is not None:
-                yield snapshot.to(store.device, non_blocking=True)
+                # Resident probes charge staging scratch in the hook; the parked
+                # reader already admits all of its pinned donor bytes at launch.
+                yield snapshot if self._preserve_patch_placement else snapshot.to(store.device, non_blocking=True)
                 return
             if self._preserve_patch_placement:
                 from .completion_safe_launch import quarantine_if_completion_unknown

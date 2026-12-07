@@ -1302,6 +1302,23 @@ class PersistentStateStore:
         self._record(op, session_id)
         return result
 
+    def settled_park(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """Acknowledge already parked backing without entering the device queue."""
+        entries = self._session_entries(session_id)
+        with ExitStack() as locks:
+            for entry in entries:
+                locks.enter_context(entry.lock)
+                if entry.residency is not Residency.PARKED or entry.draining:
+                    return None
+            with self._lock:
+                if (len(entries) != len(self._session_state_ids.get(session_id, ()))
+                        or any(self._entries.get(e.state_id) is not e for e in entries)):
+                    return None
+                result = self._transfer_result(session_id=session_id, moved_states=0, moved_bytes=0,
+                                               already_states=len(entries), failures=[])
+        self._record("park_session", session_id)
+        return result
+
     def get_parked_size_bytes(self, session_id: str, names=None) -> int:
         """Return the exact bytes a complete restore would allocate on device.
 

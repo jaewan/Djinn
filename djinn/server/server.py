@@ -5788,6 +5788,10 @@ class DjinnServer:
         # must not be able to commit between the decision to close and the
         # cancellation that enforces it.
         running = manager.begin_close(lease, expected_epoch=epoch, hard=not self_close)
+        if (window := getattr(self, '_preparations', None)) is not None:
+            idle = window.take_idle(lease, epoch)
+            if idle is not None:
+                idle.release()
 
         # Ownership of the close starts HERE, with the transition that made the
         # session unreclaimable by anything else. `begin_close` has already put
@@ -6739,11 +6743,11 @@ class DjinnServer:
                     'model-step replay requires the qualified native executor')
 
             def bind_probe_cache():
-                from .probe_kv import prepare_probe_kv
+                from .probe_kv import HostProbeKV, prepare_probe_kv
                 cache = prepare_probe_kv(model, probe_source, _input_token_count(inputs),
                                          device=executor.vmu.device, host_backed=parked is not None)
                 inputs['past_key_values'] = cache
-                return cache is not probe_source
+                return isinstance(cache, HostProbeKV) if parked is not None else cache is not probe_source
 
             class _ForwardRefusal(Exception):
                 """Carry an admission refusal out of the guarded forward."""
@@ -6892,6 +6896,13 @@ class DjinnServer:
                                 last_token_only=head_plan.one_row_workspace, read_only_probe=retained_probe))
                         except Exception:
                             early_plan = None   # plan under the guard, where errors are handled
+                    if (preserve_patch and exact_read is not None and not handoff_enabled
+                            and request.get('_exactness') != 'bitwise'
+                            and getattr(getattr(self, '_deployment_profile', None), 'placement_reads', False)):
+                        from .gpu_serialization import gpu_guard_idle
+                        if not gpu_guard_idle():
+                            from .parked_probe import resident_read_guard
+                            guard = resident_read_guard(guard, request, kv_session)
                     async with guard:
                         borrowed = reader_candidate and prefill_handoff.is_reader()
                         if step_trace is not None:
@@ -9032,7 +9043,8 @@ class DjinnServer:
                 return self._v1_error('PREPARATION_UNSUPPORTED', 'capture preparation requires a model-v1-placement opening')
             from .preparation import PreparationWindow
             if not hasattr(self, '_preparations'):
-                self._preparations = PreparationWindow()
+                profile = self._deployment_profile
+                self._preparations = PreparationWindow(profile.preparation_slots, profile.preparation_bytes)
             grant = self._preparations.opening()
             try:
                 result = await self._handle_execute_model_v1(request, preparation=grant)
@@ -9130,8 +9142,10 @@ class DjinnServer:
                         model = get_model_cache_v23().get_model(request.get('fingerprint'))
                         estimate = growth_split(None, ids.shape[1], model=model)
                         try:
-                            await preparation.acquire(estimate.persistent if estimate else None,
-                                                      self._v1_deadline(request, started_at=started_at))
+                            deadline = self._v1_deadline(request, started_at=started_at)
+                            if (request.get('_deadline_ms') or 0) > 0 and '_offer_deadline' in request:
+                                deadline = min(deadline, request['_offer_deadline'])
+                            await preparation.acquire(estimate.persistent if estimate else None, deadline)
                         except asyncio.TimeoutError:
                             return self._v1_error('REQUEST_DEADLINE_EXCEEDED', 'deadline waiting to prepare the prefix')
                         except GpuCompletionUnknown as exc:

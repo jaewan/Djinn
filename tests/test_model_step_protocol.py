@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import nullcontext
 import hashlib
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -89,6 +90,10 @@ def test_prepared_prefix_waits_before_lease_and_replay_uses_no_slot(model_step_f
         assert first['status'] == 'success' and window.active == 1
         assert (await server._handle_execute_model(prefix('a')))['status'] == 'success'
         assert window.admitted == 1 and len(calls) == 1
+        short = dict(prefix('b'), _deadline_ms=5, _offer_deadline=time.monotonic() + .005)
+        expired = await asyncio.wait_for(server._handle_execute_model(short), .5)
+        assert expired['code'] == 'REQUEST_DEADLINE_EXCEEDED'
+        assert window.admitted == 1 and not window.waiters and 'b' not in harness.manager.sessions
         peer = asyncio.create_task(server._handle_execute_model(prefix('b')))
         await asyncio.sleep(0)
         assert window.waiters and 'b' not in harness.manager.sessions
@@ -97,6 +102,10 @@ def test_prepared_prefix_waits_before_lease_and_replay_uses_no_slot(model_step_f
         assert (await peer)['status'] == 'success'
         assert window.peak == 1 and window.admitted == 2
         assert 'a' not in window.sessions and window.sessions['b'].lease is harness.manager.sessions['b']
+        stale = await server._handle_close_session(dict(session_id='b', epoch=0))
+        assert stale['code'] == 'STALE_EPOCH' and window.active == 1
+        closed = await server._handle_close_session(dict(session_id='b', epoch=1))
+        assert closed['status'] == 'success' and not window.sessions and window.active == 0
     asyncio.run(run())
 
 
