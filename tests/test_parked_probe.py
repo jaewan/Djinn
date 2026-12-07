@@ -91,6 +91,50 @@ def test_ticket_read_replay_cancel_close_version_and_epoch(rig, monkeypatch):
     asyncio.run(exercise())
 
 
+def test_automatic_ticket_requires_a_live_owner_and_a_supported_read(rig, monkeypatch):
+    ticket = phase(rig, "IO_WAIT")["kv_placement"]["ticket"]
+    rig.session._v1_model_owner = ("m", "alice")
+    monkeypatch.setattr(api, "get_kv_session_manager", lambda: rig.kv)
+    hold = rig.manager.admit_request("s", 3, "probe", time.monotonic() + 30)
+    hold.grant_started()
+    site = dict(state_id="row", session_id="s", expected_version=0)
+    req = dict(_v1_hold=hold, _kv_probe=True, _logits_reduction="last_token", fingerprint="m",
+               tenant_id="alice", inputs={"input_ids": torch.tensor([[1]])}, _activation_directives={"patch": [site]})
+    try:
+        assert api.automatic_ticket(req).as_dict() == ticket
+        for change in (dict(tenant_id="bob"), dict(fingerprint="other"), dict(_exactness="bitwise"),
+                       dict(_activation_directives={"capture": [site]}),
+                       dict(_activation_directives={"patch": [dict(site, value="inline")]}),
+                       dict(_activation_directives={"patch": [dict(site, session_id="other")]})):
+            assert api.automatic_ticket(dict(req, **change)) is None
+    finally:
+        hold.release()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["moved", "refused", "indeterminate"])
+async def test_joined_repark_failure_reports_structured_progress_and_only_confirmed_ticket(monkeypatch, outcome):
+    from djinn.server import owned_phase
+    placement = {"outcome": outcome, "ticket": {"park_id": "second"} if outcome == "moved" else None}
+    partial = dict(status="error", code="PHASE_TRANSITION_PARTIAL",
+                   progress={"kv_placement": placement, "persistent_state": {"failed_states": 1}})
+
+    async def transition(sid, phase, hold, ticket=None, **kwargs):
+        return {"status": "ok"} if phase == "COMPUTE" else partial
+
+    async def forward(req):
+        return {"status": "success", "result": torch.ones(1)}
+
+    monkeypatch.setattr(owned_phase, "_transition", transition)
+    hold = SimpleNamespace(lease=SimpleNamespace(session_id="s"), check=lambda: None)
+    server = SimpleNamespace(_execute_model_steps=forward, _v1_error=DjinnServer._v1_error)
+    result = await api._joined(server, {}, hold, None)
+    assert result["code"] == "PARKED_PROBE_REPARK_FAILED" and "result" not in result
+    receipt = result["metrics"]["parked_probe"]
+    assert receipt["repark"] == partial and "answer_ready" in receipt and not receipt["output_in_reply"]
+    assert receipt.get("ticket") == placement["ticket"] and "parked_complete" not in receipt
+
+
 
 @pytest.mark.asyncio
 async def test_one_overtake_protects_age_cancelled_winner_and_mutation():

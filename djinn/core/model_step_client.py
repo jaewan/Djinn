@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 from .model_execution_serializer import ModelExecutionSerializer
 from .secure_serializer import SecureSerializer
-from .choice_read import READ_SCHEMA, token_ids
+from .choice_read import READ_SCHEMA, patch_handles, token_ids
 from djinn.wire.transport.protocol import MessageType
 
 
@@ -39,6 +39,7 @@ class _PendingRead:
     version: int
     payload: bytes
     choices: Optional[list[int]]
+    patches: tuple = ()
 
 
 class ModelStepClient:
@@ -148,11 +149,12 @@ class ModelStepClient:
         return await self._read(fingerprint, expected_version, suffix_ids,
                                 token_ids(choice_ids), deadline_ms)
 
-    async def read_logits(self, fingerprint: str, expected_version: int, suffix_ids, *, deadline_ms=None):
-        """Read the complete last-position vocabulary scores at this version."""
-        return await self._read(fingerprint, expected_version, suffix_ids, None, deadline_ms)
+    async def read_logits(self, fingerprint: str, expected_version: int, suffix_ids, *, deadline_ms=None,
+                          patches=None):
+        """Read the last vocabulary row at this KV version, optionally applying exact stored activations."""
+        return await self._read(fingerprint, expected_version, suffix_ids, None, deadline_ms, patches)
 
-    async def _read(self, fingerprint, version, suffix_ids, choices, deadline_ms):
+    async def _read(self, fingerprint, version, suffix_ids, choices, deadline_ms, patches=None):
         import torch
 
         if type(version) is not int or version < 1:
@@ -168,11 +170,18 @@ class ModelStepClient:
                             kv_read=dict(worker_epoch=self.worker_epoch, version=version))
             if choices is not None:
                 metadata['choice_ids'] = choices
+            expected = ()
+            if patches is not None:
+                directives = {'patch': patches}
+                if patch_handles(directives, self.session_id) is None:
+                    raise ValueError('patches must name exact stored versions in this session')
+                metadata['activation_directives'] = directives
+                expected = tuple(sorted((p['state_id'], p['expected_version']) for p in patches))
             self._route_metadata(metadata)
             payload = ModelExecutionSerializer.serialize_execute_request(
                 fingerprint, {'input_ids': torch.tensor([ids], dtype=torch.int64)},
                 deadline_ms=deadline_ms, extra_metadata=metadata)
-            self._pending = _PendingRead(version, payload, choices)
+            self._pending = _PendingRead(version, payload, choices, expected)
             return await self._send_pending()
 
     async def retry(self):
@@ -250,6 +259,14 @@ class ModelStepClient:
                                            code=metrics.get('error_code'), metrics=metrics)
             if metrics.get('kv_read') != dict(worker_epoch=self.worker_epoch, version=pending.version):
                 raise ModelStepClientError('worker returned an inconsistent read version', metrics=metrics)
+            if pending.patches:
+                receipts = metrics.get('activation_reads') or []
+                if (not isinstance(receipts, list)
+                        or any(not isinstance(r, dict) or not isinstance(r.get('state_id'), str)
+                        or type(r.get('version')) is not int
+                        or r.get('session_id', self.session_id) != self.session_id for r in receipts)
+                        or tuple(sorted((r['state_id'], r['version']) for r in receipts)) != pending.patches):
+                    raise ModelStepClientError('worker returned inconsistent patch versions', metrics=metrics)
             if pending.choices is not None:
                 import torch
 

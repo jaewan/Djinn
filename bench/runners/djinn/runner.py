@@ -81,6 +81,15 @@ def raw_rpc(port, opcode, body, timeout=900):
 ONE_CALL_MODES = ("joined", "parked_read")
 
 
+def parked_ticket(reply):
+    """A completed KV park can survive a later capture-placement failure."""
+    if isinstance(reply, dict):
+        place = reply.get("kv_placement") or (reply.get("progress") or {}).get("kv_placement") or {}
+        if place.get("outcome") in ("moved", "already_parked"):
+            return place.get("ticket")
+    return None
+
+
 def public_prefix_manifest(tenants, vocab_of):
     """Sharing (F, 7 Dec): the trace's shared prompts (tenant 'prefix_group') as the operator's list of
     public clean openings (djinn/server/public_prefix.py): tenants whose prefill is exactly one of them
@@ -217,8 +226,9 @@ class DjinnRunner(ReplayRunner):
             env["DJINN_PUBLIC_PREFIX_MANIFEST"] = str(path)
             if self.config.get("public_trace"):
                 env["PILOT_PUBLIC_TRACE"] = str(self.run_dir / "public-trace.jsonl")
+        profile = "model-v1-placement" if self.config.get("step_mode") == "auto" else "model-v1"
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
-               "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
+               "--profile", profile, "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
                "--gpu", "0", "--registration-dtype", "float16",
                "--registration-attention", self.config.get("attention", "sdpa"),
                "--log-level", "warning",
@@ -290,6 +300,9 @@ class DjinnRunner(ReplayRunner):
     def worker_manifest(self, reply):
         manifest = record_profile({}, reply)
         check_profile(manifest)
+        if (self.config.get("step_mode") == "auto"
+                and manifest["deployment_profile"].get("serving_profile") != "model-v1-placement"):
+            raise ValueError("worker did not negotiate model-v1-placement")
         return manifest
 
     async def _renew_leases(self, lease_s):
@@ -351,6 +364,7 @@ class DjinnRunner(ReplayRunner):
                 "phase_errors": getattr(self, "phase_errors", [])[:50], "reprefills": getattr(self, "reprefills", 0),
                 "io_wait_retries": getattr(self, "io_wait_retries", 0),
                 "joined_steps": getattr(self, "joined_steps", 0),
+                "probe_routes": dict(getattr(self, "probe_routes", {})),
                 "link": ({**self.link.stats(), "connections": self._proxy.connections}
                          if getattr(self, "link", None) is not None else None),
                 "phase_error_counts": dict(getattr(self, "phase_error_counts", {})),
@@ -542,13 +556,16 @@ class DjinnRunner(ReplayRunner):
                 await asyncio.sleep(1.0)
 
     async def _step_once(self, unit):
-        from djinn.core.coordinator import _configured_execution_budget
+        from djinn.core.model_step_client import ModelStepClientError
         from djinn.core.model_execution_serializer import ModelExecutionSerializer as wire
         tid, line, ten = unit.tid, unit.line, unit.tenant
         model, vocab = ten["model"], self._vocab(ten["model"])
         new = clamp_ids(unit_ids(ten, line, vocab), vocab)
         prefix = clamp_ids(context_ids(ten, vocab), vocab) if line["stateful_prefix_tokens"] else []
         probe = bool(prefix) and bool(self.config.get("probe"))
+        joined = None
+        neutral = (probe and self.config.get("step_mode") == "auto" and line["capture"] == "patch_clean"
+                   and self.config.get("patch_mode", "stored") == "stored" and self.capture_versions.get(tid))
         if probe:
             # statetenant_20261130 (step 4c): the prefix is prefilled once into the tenant's
             # session; each step is a probe on it (hooks allowed, never published).
@@ -559,7 +576,7 @@ class DjinnRunner(ReplayRunner):
             if tid not in self.prefixed:
                 await self._prefill_prefix(tid, model, prefix)
                 joined = None
-            elif self.phases and joined is None:
+            elif self.phases and joined is None and not neutral:
                 t0 = time.monotonic()
                 self._phase_checked(tid, "COMPUTE", await asyncio.to_thread(self._phase, tid, "COMPUTE"))
                 self._timing(unit, compute_rpc_ms=1000 * (time.monotonic() - t0))
@@ -616,6 +633,9 @@ class DjinnRunner(ReplayRunner):
             self._phase_checked(tid, "COMPUTE", await asyncio.to_thread(self._phase, tid, "COMPUTE"))
         if joined is not None:
             metadata["stage_options"] = {"parked_probe": {"mode": self.config["step_mode"], "ticket": joined}}
+        elif neutral:
+            client = self.prefix_clients[tid]
+            metadata.update(session_prompt="delta", kv_read={"worker_epoch": client.worker_epoch, "version": client.version})
         reparked = False
         try:
             t0 = time.monotonic()
@@ -628,17 +648,24 @@ class DjinnRunner(ReplayRunner):
             for record in (metrics or {}).get("activation_captures") or []:
                 if isinstance(record, dict) and "version" in record:
                     self.capture_versions.setdefault(tid, {})[record["state_id"]] = record["version"]
-            if joined is not None:
+            if joined is not None or neutral:
                 # One call restored, stepped and reparked (joined), or read the parked KV in
                 # place (parked_read): the reply carries the current park ticket.
                 ticket = ((metrics or {}).get("parked_probe") or {}).get("ticket")
                 if ticket is not None:
                     self.tickets[tid] = ticket
                     reparked = True
-                    self.joined_steps = getattr(self, "joined_steps", 0) + 1
+                    if joined is not None:
+                        self.joined_steps = getattr(self, "joined_steps", 0) + 1
             if line["capture"] == "clean" and inline:
                 self.client_activations[tid] = {
                     i: result[f"activation:{tid}-clean-{i}"].detach().cpu() for i in which}
+        except ModelStepClientError as error:
+            receipt = error.metrics.get("parked_probe") or {}
+            if receipt.get("ticket"):
+                self.tickets[tid] = receipt["ticket"]
+                reparked = True
+            raise
         finally:
             # A failed or refused probe still ends the tenant's burst: park as usual (after a
             # failed joined step this also learns the session's current park ticket).
@@ -664,7 +691,7 @@ class DjinnRunner(ReplayRunner):
 
     def _pins_versions(self):
         return (self.config.get("patch_read", "borrow") == "transient"
-                or self.config.get("step_mode", "phased") in ONE_CALL_MODES)
+                or self.config.get("step_mode", "phased") in (*ONE_CALL_MODES, "auto"))
 
     def _joined_ticket(self, tid, line):
         """The park ticket a joined step presents, or None for the phased flow."""
@@ -691,8 +718,10 @@ class DjinnRunner(ReplayRunner):
             self.io_wait_retries = getattr(self, "io_wait_retries", 0) + 1
             await asyncio.sleep(0.025 * (attempt + 1))     # <= 0.15 s in all, inside a ~30 s think time
         self._phase_checked(tid, "IO_WAIT", reply)
-        ticket = ((reply.get("kv_placement") or {}).get("ticket") if isinstance(reply, dict)
-                  and reply.get("status") in ("success", "ok") else None)
+        if isinstance(reply, dict) and reply.get("status") in ("success", "ok"):
+            ticket = (reply.get("kv_placement") or {}).get("ticket")
+        else:
+            ticket = parked_ticket(reply)
         if ticket is not None:
             self.tickets[tid] = ticket
 
@@ -706,6 +735,7 @@ class DjinnRunner(ReplayRunner):
 
     async def _send_step(self, unit, model, inputs, metadata, wire):
         from djinn.core.coordinator import _configured_execution_budget
+        from djinn.core.model_step_client import ModelStepClientError
         payload = wire.serialize_execute_request(model, inputs, extra_metadata=metadata)
         kind, body = await self.coord._send_tcp_request(self.coord._address_for(None), self._mt.EXECUTE_MODEL,
                                                         payload, execution_timeout=_configured_execution_budget())
@@ -716,12 +746,19 @@ class DjinnRunner(ReplayRunner):
             _result, metrics, status, message = body.result, body.metrics, body.status, body.message
         else:
             _result, metrics, status, message = wire.deserialize_execute_response(body)
+        metrics = metrics or {}
+        route = (metrics.get("parked_probe") or {}).get("mode") or metrics.get("probe_kv_mode")
+        if route:
+            counts = self.__dict__.setdefault("probe_routes", {})
+            counts[route] = counts.get(route, 0) + 1
         if status != "success":
             code = (metrics or {}).get('error_code')
             if code == "SESSION_STATE_LOST" or "PROBE_REQUIRES_SESSION_KV" in str(code) + str(message):
                 self.prefixed.discard(unit.tid)       # re-prefill once on the next step (counted)
                 self.reprefills += 1
-            raise RuntimeError(f"tensor step failed: {message} {code}")
+            raise ModelStepClientError(f"tensor step failed: {message} {code}", code=code, metrics=metrics)
+        if "kv_read" in metadata and metrics.get("kv_read") != metadata["kv_read"]:
+            raise ModelStepClientError("worker returned an inconsistent read version", metrics=metrics)
         if self.config.get("logit_digest"):
             from runners.base import output_digest
             unit.digest = output_digest(_result)
@@ -786,9 +823,9 @@ def main(argv=None):
                     help="COMPUTE restores every capture (all) or only the KV (deferred: the step restores what it names)")
     ap.add_argument("--memory-wait-ms", type=int, default=400,
                     help="max wait for GPU memory before a capacity refusal (0: refuse at once)")
-    ap.add_argument("--step-mode", default="parked_read", choices=["phased", *ONE_CALL_MODES],
+    ap.add_argument("--step-mode", default="parked_read", choices=["auto", "phased", *ONE_CALL_MODES],
                     help="patched probe steps as COMPUTE+probe+IO_WAIT (phased), one joined call "
-                         "(restore+step+repark) or one parked_read call (the KV stays parked)")
+                         "(restore+step+repark), parked_read, or a placement-neutral versioned read (auto)")
     ap.add_argument("--parked-read-prefetch", action=argparse.BooleanOptionalAction, default=True,
                     help="parked_read copies the next layer's prefix during this layer's compute")
     ap.add_argument("--step-timing", action="store_true",

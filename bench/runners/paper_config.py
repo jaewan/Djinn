@@ -32,6 +32,9 @@ def record_profile(manifest, capabilities):
     profile = capabilities.get("deployment_profile") or {}
     manifest["deployment_profile"] = {k: profile.get(k) for k in
                                       ("schema", "name", "request_lifetime_v1", "serialized_gpu")}
+    if "serving_profile" in profile:
+        manifest["deployment_profile"].update(serving_profile=profile["serving_profile"],
+                                              placement_settings=profile["placement_settings"])
     return manifest
 
 

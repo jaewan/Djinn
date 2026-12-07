@@ -52,6 +52,31 @@ output may retain its complete bounded receive frame; it never aliases worker
 state or a later response. Host admission includes logical output, descriptor
 metadata, transient copies and applicable terminal parking.
 
+## Placement-aware model reads
+
+Start a model worker with `python -m djinn.server --profile model-v1-placement`.
+It advertises the `model-v1` wire contract and reports its serving profile and
+effective placement settings in `GET_CAPABILITIES`. Supply device and host
+budgets for the deployment. The profile enables resident layer scratch,
+ticketed host reads with prefetch, versioned transient patches, deferred capture
+restore, allocator-based text admission, and a bounded 400 ms memory wait.
+
+A client can call `ModelStepClient.read_logits(model, kv_version, suffix_ids,
+patches=patches)`. Each patch names its session, stored activation and expected
+version. The worker selects the path under the session hold and validates the
+actual source again before execution. The response identifies the KV version,
+applied activation versions and `probe_kv_mode`. Explicit parked and joined
+requests remain available for comparisons. A joined repark failure returns
+`PARKED_PROBE_REPARK_FAILED` with no output. Its `metrics.parked_probe.repark`
+contains the phase result, including the independent KV and capture outcomes.
+A confirmed KV park also supplies `metrics.parked_probe.ticket`. After a lost
+reply, the session owner can repeat `SIGNAL_PHASE(IO_WAIT)` and use the
+confirmed ticket even when the capture tier is full.
+
+Run the Djinn benchmark with `--step-mode auto` to use the serving profile.
+In the H2 fixed-arrival driver, `--mode auto` and `--mode profile-forced`
+use the same worker configuration and compare neutral and client-routed reads.
+
 ## Repository layout
 
 | Path | Purpose |

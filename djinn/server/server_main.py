@@ -53,8 +53,8 @@ async def main():
     parser = argparse.ArgumentParser(description='Djinn Server')
     parser.add_argument('--port', type=int, default=5556, help='Server port')
     parser.add_argument('--host', type=str, default='0.0.0.0', help='Server host')
-    from djinn.core.deployment_profile import PROFILE_NAMES, configure_launch_profile
-    parser.add_argument('--profile', choices=PROFILE_NAMES,
+    from djinn.core.deployment_profile import LAUNCH_PROFILES, configure_launch_profile
+    parser.add_argument('--profile', choices=LAUNCH_PROFILES,
                         default=os.environ.get('DJINN_DEPLOYMENT_PROFILE', 'compatibility'),
                         help='Enforced route contract; compatibility preserves historical dispatch')
     parser.add_argument('--gpu', type=int, default=0, help='GPU device ID')

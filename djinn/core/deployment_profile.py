@@ -13,6 +13,19 @@ from .choice_read import READ_SCHEMA
 
 PROFILE_SCHEMA = "djinn.deployment-profile/1"
 PROFILE_NAMES = ("compatibility", "managed-tensor-v1", "model-v1")
+PLACEMENT_PROFILE = "model-v1-placement"
+LAUNCH_PROFILES = (*PROFILE_NAMES, PLACEMENT_PROFILE)
+# A serving preset of the model-v1 wire contract. Budgets remain operator supplied.
+_PLACEMENT_SETTINGS = {
+    "DJINN_V1_ACTIVATION_DIRECTIVES": "1",
+    "DJINN_PARKED_PROBE": "1",
+    "DJINN_PROBE_LAYER_KV": "1",
+    "DJINN_TRANSIENT_PATCH_READ": "1",
+    "DJINN_COMPUTE_PERSISTENT": "deferred",
+    "DJINN_MEMORY_WAIT_MS": "400",
+    "DJINN_TEXT_FIT_POLICY": "allocator",
+    "DJINN_PARKED_READ_PREFETCH": "1",
+}
 # Startup-only guard for evaluation runs: refuse the compatibility profile.
 REQUIRE_NAMED_ENV = "DJINN_REQUIRE_NAMED_PROFILE"
 V1_ACTIVATION_ENV = "DJINN_V1_ACTIVATION_DIRECTIVES"
@@ -53,10 +66,14 @@ _PROFILE_ENV = (
     "DJINN_PATCH_GRID_GROUPED_DISPLAY",
     "DJINN_PATCH_GRID_RESPONSIVE",
     "DJINN_KV_PHYSICAL_PLACEMENT",
+    "DJINN_SERVING_PROFILE",
 )
 
 
 _PROFILE_ENV_KEYS = tuple(os.environ.encodekey(k) for k in _PROFILE_ENV)
+_SERVING_PROFILE_INDEX = _PROFILE_ENV.index("DJINN_SERVING_PROFILE")
+_PLACEMENT_FLAGS = tuple(k for k in _PLACEMENT_SETTINGS if k not in _PROFILE_ENV)
+_PLACEMENT_KEYS = _PROFILE_ENV_KEYS + tuple(os.environ.encodekey(k) for k in _PLACEMENT_FLAGS)
 _ENCODED = {}
 
 
@@ -87,6 +104,10 @@ class DeploymentProfile:
     configuration: tuple
 
     @property
+    def placement_reads(self):
+        return self.configuration[_SERVING_PROFILE_INDEX] == PLACEMENT_PROFILE
+
+    @property
     def v1_activation_directives(self) -> bool:
         """V1 requests may carry activation capture/patch directives (step 4b).
 
@@ -105,11 +126,13 @@ class DeploymentProfile:
             # value decode per setting.
             data = getattr(os.environ, "_data", None)
             if type(data) is dict:
-                if tuple(data.get(k) for k in _PROFILE_ENV_KEYS) != _encoded(self.configuration):
+                keys = _PLACEMENT_KEYS if self.placement_reads else _PROFILE_ENV_KEYS
+                if tuple(data.get(k) for k in keys) != _encoded(self.configuration):
                     raise ProfileConfigurationChanged("deployment profile configuration changed after startup")
                 return
             environ = os.environ
-        if self.configuration != tuple(environ.get(k) for k in _PROFILE_ENV):
+        keys = _PROFILE_ENV + _PLACEMENT_FLAGS if self.placement_reads else _PROFILE_ENV
+        if self.configuration != tuple(environ.get(k) for k in keys):
             raise ProfileConfigurationChanged("deployment profile configuration changed after startup")
 
     def activation_handle_control(self, opcode):
@@ -162,6 +185,9 @@ class DeploymentProfile:
                       serialized_gpu=self.serialized_gpu,
                       remote_model_qos=False,
                       model_execution="synchronous_only")
+        if self.placement_reads:
+            result["serving_profile"] = PLACEMENT_PROFILE
+            result["placement_settings"] = dict(_PLACEMENT_SETTINGS)
         if self.lifetime_v1 and self.allows(MessageType.EXECUTE_MODEL):
             result["semantic_kv"] = dict(
                 schema="djinn.semantic-kv-context/1",
@@ -240,6 +266,13 @@ def configured_profile(environ=None):
     name = env.get("DJINN_DEPLOYMENT_PROFILE", "compatibility")
     if name not in PROFILE_NAMES:
         raise ValueError(f"unknown Djinn deployment profile: {name}")
+    preset = env.get("DJINN_SERVING_PROFILE")
+    if preset is not None:
+        if preset != PLACEMENT_PROFILE or name != "model-v1":
+            raise ValueError(f"invalid serving profile {preset!r} for {name}")
+        for key, required in _PLACEMENT_SETTINGS.items():
+            if env.get(key) != required:
+                raise ValueError(f"{preset} requires {key}={required}")
     if env.get(REQUIRE_NAMED_ENV, "0") == "1" and name == "compatibility":
         # Evaluation runs must not fall back to the legacy request routes
         # (ARCHITECTURE_20261130 step 1): refuse to start instead.
@@ -274,13 +307,19 @@ def configured_profile(environ=None):
     temporary = configured_region_temporary_bytes(env) if remote else 0
     return DeploymentProfile(name, v1, remote, serial, executor, max_bytes, temporary,
                              env.get("DJINN_REMOTE_REGION_PLAN_CACHE", "1") == "1",
-                             tuple(env.get(k) for k in _PROFILE_ENV))
+                             tuple(env.get(k) for k in (_PROFILE_ENV + _PLACEMENT_FLAGS if preset else _PROFILE_ENV)))
 
 
 def configure_launch_profile(name, environ=None):
     """Set named-profile defaults; contradictory explicit flags are errors."""
     env = os.environ if environ is None else environ
     candidate = dict(env)
+    if name == PLACEMENT_PROFILE:
+        candidate["DJINN_SERVING_PROFILE"] = PLACEMENT_PROFILE
+        name = "model-v1"
+    if candidate.get("DJINN_SERVING_PROFILE") == PLACEMENT_PROFILE:
+        for key, required in _PLACEMENT_SETTINGS.items():
+            candidate.setdefault(key, required)
     candidate["DJINN_DEPLOYMENT_PROFILE"] = name
     if name != "compatibility":
         for key, value in (("DJINN_REQUEST_LIFETIME_V1", "1"),
@@ -288,6 +327,9 @@ def configure_launch_profile(name, environ=None):
                            ("DJINN_REMOTE_TENSOR", "1" if name == "managed-tensor-v1" else "0")):
             candidate.setdefault(key, value)
     profile = configured_profile(candidate)
+    if profile.placement_reads:
+        env.update(_PLACEMENT_SETTINGS)
+        env["DJINN_SERVING_PROFILE"] = PLACEMENT_PROFILE
     for key in ("DJINN_DEPLOYMENT_PROFILE", "DJINN_REQUEST_LIFETIME_V1",
                 "DJINN_SERIALIZE_GPU_EXECUTION", "DJINN_REMOTE_TENSOR"):
         if key in candidate:

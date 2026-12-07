@@ -19,12 +19,13 @@ def summarize(path):
     for event in rows(path / "events.jsonl"):
         if event["event"] != "execute" or event["metrics"].get("error_code") != "PARKED_PROBE_REPARK_FAILED":
             continue
-        response = ast.literal_eval(event["message"])
+        read = event["metrics"]["parked_probe"]
+        # Historical workers only embedded the mover's result in their error message.
+        response = read.get("repark") or ast.literal_eval(event["message"])
         progress = response["progress"]
         kv = progress["kv_placement"]
         captures = progress["persistent_state"]
         row = steps[key(event)]
-        read = event["metrics"]["parked_probe"]
         scored = row["step"] >= 1 and row["ready"] >= threshold
         before_deadline = read["answer_ready"] - row["ready"] <= 2 * REF
         failures = [failure["error"] for failure in captures["failures"]]

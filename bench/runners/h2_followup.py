@@ -8,12 +8,12 @@ import sys
 
 import torch
 
-from runners.djinn.runner import DjinnRunner, raw_rpc
+from runners.djinn.runner import DjinnRunner, parked_ticket, raw_rpc
 from runners.ndif_style.runner import patch_layers
 from workload.models import MODELS, resolve_snapshot
 from workload.trace import clamp_ids, context_ids, unit_ids
 
-MODES = ("observe", "wait", "joined", "parked_read", "on_refusal", "observe-enabled", "parked-layered",
+MODES = ("observe", "wait", "joined", "parked_read", "auto", "profile-forced", "on_refusal", "observe-enabled", "parked-layered",
          "native-retained", "native-recompute", "native-layer")
 RETRYABLE_PHASE = {"RESOURCE_EXHAUSTED", "SESSION_BUSY", "REQUEST_LIFETIME_SESSION_BUSY"}
 CLEAN_RETRY = RETRYABLE_PHASE | {"PROBE_REQUIRES_RESIDENT_KV"}
@@ -39,15 +39,6 @@ def wait_budget(ready, now):
     return min(0.020, max(0, ready + STRICT - ISOLATED - now))
 
 
-def parked_ticket(reply):
-    # IO_WAIT moves KV before activations. A later activation refusal can
-    # return authoritative KV placement under progress even on a partial move.
-    place = reply.get("kv_placement") or (reply.get("progress") or {}).get("kv_placement") or {}
-    if place.get("outcome") in ("moved", "already_parked"):
-        return place.get("ticket")
-    return None
-
-
 def fingerprint(result, vocab):
     value = result.get("logits", result.get("output")) if isinstance(result, dict) else result
     if not isinstance(value, torch.Tensor) or value.shape != (1, 1, vocab) or value.dtype != torch.float32:
@@ -59,9 +50,12 @@ def fingerprint(result, vocab):
 class FollowupRunner(DjinnRunner):
     def setup(self):
         arm = self.config["mode"]
+        if arm in ("auto", "profile-forced"):
+            self.config["step_mode"] = "auto"
         self.header = dict(self.header, models={name: str(resolve_snapshot(path))
                                                 for name, path in self.header["models"].items()})
-        self.mode = {"observe-enabled": "observe", "parked-layered": "parked_read"}.get(arm, arm)
+        self.mode = {"observe-enabled": "observe", "parked-layered": "parked_read",
+                     "profile-forced": "parked_read"}.get(arm, arm)
         self.native = self.mode.startswith("native-")
         self.system = self.mode if self.native else "djinn"
         self.tickets.clear()
@@ -195,13 +189,14 @@ class FollowupRunner(DjinnRunner):
             await tail
         ticket = self.tickets.get(tid)
         action_mode = self.mode if not clean and ticket and self.mode in ("joined", "parked_read") else None
+        neutral = self.mode == "auto" and not clean
         should_park = False
         try:
             if tid not in self.prefixed:
                 prefix = clamp_ids(context_ids(ten, vocab), vocab)
                 await self._prefill_prefix(tid, model, prefix)
                 should_park = True
-            elif not action_mode:
+            elif not action_mode and not neutral:
                 should_park = True
                 reply = await self.signal(unit, "COMPUTE")
                 if self.mode != "observe" and reply.get("status") not in ("ok", "success"):
@@ -235,16 +230,20 @@ class FollowupRunner(DjinnRunner):
                 meta["stage_options"] = {"parked_probe": {"mode": action_mode, "ticket": ticket}}
                 # If the action has uncertain or partial progress, query placement again with IO_WAIT.
                 should_park = True
+            elif neutral:
+                client = self.prefix_clients[tid]
+                meta.update(session_prompt="delta", kv_read={"worker_epoch": client.worker_epoch, "version": client.version})
+                should_park = True
             start = self.clock()
             value, metrics, status, msg = await self.exchange(model, inputs, meta)
             metrics = metrics or {}
             action = metrics.get("parked_probe") or {}
-            if action_mode and action.get("ticket"):
+            if (action_mode or neutral) and action.get("ticket"):
                 self.tickets[tid] = action["ticket"]
                 should_park = False
-            measured = {k: v for k, v in metrics.items() if k in ("activation_reads", "activation_captures", "parked_probe", "kv_version", "probe_kv_mode", "output_descriptor", "error_code")
+            measured = {k: v for k, v in metrics.items() if k in ("activation_reads", "activation_captures", "parked_probe", "kv_version", "kv_read", "probe_kv_mode", "output_descriptor", "error_code")
                         or k.endswith(("_bytes", "_ms", "_latency"))}
-            self.event("execute", unit, start=start, status=status, policy=action_mode or "ordinary", metrics=measured,
+            self.event("execute", unit, start=start, status=status, policy="auto" if neutral else action_mode or "ordinary", metrics=measured,
                        message=msg)
             if status != "success":
                 code = metrics.get("error_code")
@@ -254,6 +253,8 @@ class FollowupRunner(DjinnRunner):
                 raise Refusal(code, msg)
             if action_mode and (action.get("mode") != action_mode or not action.get("ticket")):
                 raise ValueError("missing parked action completion receipt")
+            if neutral and metrics.get("kv_read") != meta["kv_read"]:
+                raise ValueError("neutral read returned a different KV version")
             receipts = metrics.get("activation_captures" if clean else "activation_reads") or []
             expected = {d["state_id"]: 0 if clean else d["expected_version"] for d in entries}
             used = {r["state_id"]: r.get("version") for r in receipts if r.get("session_id", tid) == tid}

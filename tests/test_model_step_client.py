@@ -121,6 +121,27 @@ def test_full_read_refuses_an_unidentified_hidden_state():
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+async def test_neutral_patch_read_rechecks_receipts_and_retries_identical_payload():
+    coordinator = Coordinator()
+    client = ModelStepClient(coordinator, 's', 1, 'worker-a')
+    patches = [dict(session_id='s', state_id='donor', expected_version=2, module='layer')]
+    metrics = dict(kv_read=dict(worker_epoch='worker-a', version=1),
+                   output_descriptor=dict(payload_field='logits', payload_reduction='last_token'),
+                   activation_reads=[dict(state_id='donor', version=2)])
+    row = torch.ones(1, 1, 4)
+    coordinator.responses = [ConnectionResetError('lost'), Codec.serialize_execute_response(row, metrics),
+                             Codec.serialize_execute_response(row, dict(metrics, activation_reads=[]))]
+    with pytest.raises(ConnectionResetError):
+        await client.read_logits('fp', 1, [3], patches=patches)
+    value, _ = await client.retry()
+    assert torch.equal(value, row) and coordinator.requests[1] == coordinator.requests[0]
+    with pytest.raises(ModelStepClientError, match='inconsistent patch versions'):
+        await client.read_logits('fp', 1, [3], patches=patches)
+    with pytest.raises(ValueError, match='exact stored versions'):
+        await client.read_logits('fp', 1, [3], patches=[dict(patches[0], session_id='other')])
+
+
 def test_version_only_open_replays_lost_reply_and_preserves_the_next_append():
     async def run():
         coordinator = Coordinator()

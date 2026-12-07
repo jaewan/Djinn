@@ -3,6 +3,24 @@
 READ_SCHEMA = 'djinn.kv-read/1'
 
 
+def patch_handles(directives, session_id):
+    """Return the exact stored handles of a read-only patch set, or None."""
+    if not isinstance(directives, dict) or set(directives) != {"patch"}:
+        return None
+    patches = directives["patch"]
+    if not isinstance(patches, list) or not patches:
+        return None
+    handles = {}
+    for patch in patches:
+        if not isinstance(patch, dict) or patch.get("session_id") != session_id or "value" in patch:
+            return None
+        name, version = patch.get("state_id"), patch.get("expected_version")
+        if (not isinstance(name, str) or not name or type(version) is not int or version < 0
+                or handles.setdefault(name, version) != version):
+            return None
+    return handles
+
+
 def token_ids(values):
     if (not isinstance(values, (list, tuple)) or not values
             or any(type(value) is not int or not 0 <= value < 2**63 for value in values)):

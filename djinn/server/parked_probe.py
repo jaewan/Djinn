@@ -80,6 +80,32 @@ def decode(request, spec):
     return mode, hold, ticket, versions
 
 
+def automatic_ticket(request):
+    """Snapshot a candidate under the caller's hold. Execution checks it again under the KV gate."""
+    from djinn.core.choice_read import patch_handles
+
+    hold = request.get("_v1_hold")
+    if (hold is None or request.get("_kv_probe") is not True
+            or request.get("_logits_reduction") != "last_token" or request.get("_exactness") == "bitwise"
+            or request.get("_session_prompt", "delta") != "delta"
+            or set(request.get("inputs", {})) != {"input_ids"}):
+        return None
+    sid = hold.lease.session_id
+    directives = request.get("_activation_directives")
+    if directives:
+        if patch_handles(directives, sid) is None:
+            return None
+    elif "_kv_read" not in request:
+        return None
+    with hold.manager.request_publication_guard(hold):
+        session = get_kv_session_manager()._sessions.get(sid)
+        if (session is not None and session._publication_lease is hold.lease and session.is_swapped
+                and getattr(session, "_v1_model_owner", None) ==
+                (request.get("fingerprint"), request.get("tenant_id", "default"))):
+            return session.park_ticket
+    return None
+
+
 async def _joined(server, request, hold, ticket):
     from .owned_phase import _transition
     from .completion_safe_launch import await_uninterruptibly
@@ -108,12 +134,23 @@ async def _joined(server, request, hold, ticket):
                 # before publication. A close/fence retains control of its lease.
                 parked = await await_uninterruptibly(_transition(sid, "IO_WAIT", hold, server=server))
     if parked is not None:
-        terminal = parked.get("kv_placement", {})
-        if parked.get("status") != "ok" or terminal.get("outcome") not in ("moved", "already_parked"):
-            result = server._v1_error("PARKED_PROBE_REPARK_FAILED", str(parked))
-        else:
+        progress = parked.get("progress", parked)
+        terminal = progress.get("kv_placement", {})
+        confirmed = terminal.get("outcome") in ("moved", "already_parked") and terminal.get("ticket") is not None
+        if confirmed:
+            if parked.get("status") != "ok":
+                hold.check()
+                assert_gpu_completion_known()
             metrics["ticket"] = terminal["ticket"]
+        if parked.get("status") == "ok" and confirmed:
             metrics["parked_complete"] = time.monotonic()
+        else:
+            # KV and captures have independent placement outcomes. A capacity refusal
+            # after a committed KV park must carry its ticket over the normal error wire.
+            metrics["repark"] = parked
+            result = server._v1_error("PARKED_PROBE_REPARK_FAILED",
+                                      "joined repark incomplete; see parked_probe.repark")
+    metrics["output_in_reply"] = result.get("status") == "success"
     metrics["restored_bytes"] = restored.get("kv_bytes", 0)
     metrics["job_complete"] = time.monotonic()
     result.setdefault("metrics", {})["parked_probe"] = metrics
@@ -154,6 +191,9 @@ async def execute_parked_probe(server, request, spec):
                     reason = _ticket_mismatch(current, ticket, pool.mapping_state(sid))
                     if reason or current is not session or current.content_version != ticket.content_version:
                         raise StaleKVParkTicket(sid, reason or "version_changed")
+                    identity = request.get("_kv_read")
+                    if identity is not None and identity["version"] != ticket.content_version:
+                        return server._v1_error("KV_READ_VERSION_CONFLICT", "parked KV differs from the requested version")
                     assert_gpu_completion_known()
                     token = pool.begin_managed_restore(sid)
                 pins = ExitStack()

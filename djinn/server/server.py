@@ -1169,8 +1169,10 @@ class DjinnServer:
     """
 
     def __init__(self, config: ServerConfig):
-        from djinn.core.deployment_profile import configured_profile
-        self._deployment_profile = configured_profile()
+        from djinn.core.deployment_profile import PLACEMENT_PROFILE, configure_launch_profile, configured_profile
+        self._deployment_profile = (configure_launch_profile(PLACEMENT_PROFILE)
+                                    if os.environ.get('DJINN_DEPLOYMENT_PROFILE') == PLACEMENT_PROFILE
+                                    else configured_profile())
         self.config = config
         # Get centralized configuration
         from ..config import get_config
@@ -6196,6 +6198,17 @@ class DjinnServer:
             if 'parked_probe' in options:
                 from .parked_probe import execute_parked_probe
                 return await execute_parked_probe(self, request, spec)
+            if (not options and request.get('_kv_probe')
+                    and getattr(getattr(self, '_deployment_profile', None), 'placement_reads', False)):
+                from .parked_probe import automatic_ticket, execute_parked_probe
+                ticket = automatic_ticket(request)
+                if ticket is not None:
+                    result = await execute_parked_probe(self, request, {
+                        'mode': 'parked_read', 'ticket': ticket.as_dict()})
+                    # The adapter can decline an unsupported model/cache before launch.
+                    # Preserve the ordinary worker's handling of these models and parks.
+                    if result.get('code') != 'PARKED_PROBE_UNSUPPORTED':
+                        return result
             async with model_dispatch(self).turn():
                 return await self._execute_model_steps(request)
 
@@ -6715,7 +6728,7 @@ class DjinnServer:
                     return self._v1_error('PARKED_PROBE_UNSUPPORTED', 'unqualified prefix or model')
                 inputs['past_key_values'] = cache
                 layer_probe = True
-            elif (retained_probe and type(executor) is HybridExecutor
+            elif (retained_probe and type(executor) is HybridExecutor and request.get('_exactness') != 'bitwise'
                     and os.environ.get('DJINN_PROBE_LAYER_KV', '0') == '1'):
                 from .probe_kv import prepare_probe_kv
                 past = inputs['past_key_values']
@@ -8728,13 +8741,20 @@ class DjinnServer:
         return None
 
     def _validate_choice_read(self, request, phase):
-        from djinn.core.choice_read import token_ids
+        from djinn.core.choice_read import patch_handles, token_ids
+
+        directives = request.get('_activation_directives')
+        if directives and not (
+                '_kv_read' in request and '_choice_ids' not in request
+                and self._route_profile().v1_activation_directives
+                and patch_handles(directives, request.get('_session_id') or request.get('session_id')) is not None):
+            return self._v1_error('KV_READ_UNSUPPORTED', 'exact patched reads require versioned session handles')
 
         if (not request.get('_binary_protocol') or self._route_profile().name != 'model-v1'
                 or phase not in {'prefill', 'llm_prefill'} or request.get('_session_prompt') != 'delta'
                 or request.get('_logits_reduction') != 'last_token'
                 or any(request.get(key) for key in ('_async_mode', '_session_finalize',
-                    '_stage', '_stage_options', '_continuation', '_activation_directives',
+                    '_stage', '_stage_options', '_continuation',
                     '_capture_attempt', '_patch_grid', '_generation_params', 'use_generate'))
                 or set(request.get('inputs', {})) != {'input_ids'}):
             return self._v1_error('KV_READ_UNSUPPORTED', 'requires binary model-v1 delta prefill with token IDs')
