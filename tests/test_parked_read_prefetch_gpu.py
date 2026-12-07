@@ -11,13 +11,22 @@ from tests.test_probe_kv import make_model
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 
-def _pinned(pairs):
-    return tuple(tuple(t.to("cpu").pin_memory() for t in pair) for pair in pairs)
+def _pinned(pairs, layout="contiguous"):
+    def host(t):
+        if layout == "hf":
+            # A parked HF image: [B, H, L, D] view over [B, L, H, D] memory.
+            t = t.transpose(1, 2).contiguous().transpose(1, 2)
+            out = torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, pin_memory=True)
+        else:
+            out = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        return out.copy_(t)
+    return tuple(tuple(host(t) for t in pair) for pair in pairs)
 
 
 @pytest.mark.parametrize("tokens", [1, 7])
 @pytest.mark.parametrize("pitched", [False, True])
-def test_prefetch_matches_stock_read_and_resident_forward(monkeypatch, tokens, pitched):
+@pytest.mark.parametrize("layout", ["contiguous", "hf"])
+def test_prefetch_matches_stock_read_and_resident_forward(monkeypatch, tokens, pitched, layout):
     model = make_model("sdpa").to("cuda", torch.float16)
     ids = torch.arange(3, 3 + 40, device="cuda")[None]
     suffix = torch.arange(50, 50 + tokens, device="cuda")[None]
@@ -25,7 +34,8 @@ def test_prefetch_matches_stock_read_and_resident_forward(monkeypatch, tokens, p
         resident = tuple(model.model(input_ids=ids, use_cache=True).past_key_values)
         expected = model(input_ids=suffix, past_key_values=tuple(
             tuple(t.clone() for t in pair) for pair in resident)).logits
-        host = _pinned(resident)
+        host = _pinned(resident, layout)
+        assert layout != "hf" or not host[0][0].is_contiguous()
         saved = tuple(tuple(t.clone() for t in pair) for pair in host)
         if not pitched:
             monkeypatch.setenv("DJINN_KV_COPY2D", "0")
@@ -45,7 +55,7 @@ def test_prefetch_matches_stock_read_and_resident_forward(monkeypatch, tokens, p
         assert all(torch.equal(a, b) for x, y in zip(host, saved) for a, b in zip(x, y))
 
 
-def test_prefetch_scratch_is_two_combined_pairs():
+def test_prefetch_scratch_is_two_combined_pairs_and_two_staging_pairs():
     model = make_model("sdpa").to("cuda", torch.float16)
     with torch.inference_mode():
         resident = tuple(model.model(input_ids=torch.arange(10, device="cuda")[None],
@@ -53,7 +63,8 @@ def test_prefetch_scratch_is_two_combined_pairs():
     host = _pinned(resident)
     k = host[0][0]
     fast = PrefetchHostProbeKV(host, 3, "cuda")
-    assert fast.scratch_bytes() == 2 * 2 * k.shape[1] * (10 + 3) * k.shape[-1] * k.element_size()
+    assert fast.scratch_bytes() == (2 * 2 * k.shape[1] * (10 + 3) * k.shape[-1] * k.element_size()
+                                    + 4 * k.nbytes)
 
 
 def test_slab_registers_exactly_its_capacity():

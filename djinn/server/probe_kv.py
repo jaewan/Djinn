@@ -86,6 +86,7 @@ class PrefetchHostProbeKV(HostProbeKV):
         self.device = torch.device(device)
         self.stream = None
         self.buffers = None
+        self.staging = {}   # (parity, 0 for K / 1 for V) -> device tensor with the host layout
         self.ready = {}
 
     def _issue(self, layer):
@@ -95,11 +96,24 @@ class PrefetchHostProbeKV(HostProbeKV):
         self.stream.wait_stream(compute)
         from .copy2d import copy_2d
         with torch.cuda.stream(self.stream):
-            for buffer, prefix in zip(self.buffers[layer % 2],
-                                      (self.key_cache[layer], self.value_cache[layer])):
+            for index, (buffer, prefix) in enumerate(zip(self.buffers[layer % 2],
+                                                         (self.key_cache[layer], self.value_cache[layer]))):
                 target = buffer.narrow(-2, 0, self.prefix_length)
-                if not copy_2d(target, prefix):
-                    target.copy_(prefix, non_blocking=True)
+                if copy_2d(target, prefix):
+                    continue
+                # A parked image keeps the device layout, e.g. HF's [B, L, H, D]
+                # memory order behind a [B, H, L, D] view, which is not row-
+                # pitched. Copy it unchanged (one dense memcpy over the link),
+                # then reorder on the device; a strided H2D copy_ would stage
+                # synchronously.
+                stage = self.staging.get((layer % 2, index))
+                if stage is None or stage.stride() != prefix.stride():
+                    stage = torch.empty_strided(prefix.shape, prefix.stride(), dtype=prefix.dtype,
+                                                device=self.device)
+                    stage.record_stream(self.stream)
+                    self.staging[(layer % 2, index)] = stage
+                stage.copy_(prefix, non_blocking=True)
+                target.copy_(stage)
             event = torch.cuda.Event()
             event.record(self.stream)
         self.ready[layer] = event
@@ -135,8 +149,9 @@ class PrefetchHostProbeKV(HostProbeKV):
         return key, value
 
     def scratch_bytes(self):
-        # Two combined K/V pairs; no prefix temporary and no concatenation.
-        return 2 * ProbeKV.scratch_bytes(self)
+        # Two combined K/V pairs, plus two prefix-sized staging pairs for a
+        # host layout without a pitched copy; no concatenation.
+        return 2 * ProbeKV.scratch_bytes(self) + 4 * self.key_cache[0].nbytes
 
 
 def _custom_forward(module):
