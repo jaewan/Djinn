@@ -513,7 +513,7 @@ class HostSwapPool:
         self._lock = threading.Lock()
         from djinn.backend.runtime.host_memory import get_host_memory_budget
         self._host_budget = host_budget or get_host_memory_budget()
-        # Clean host images (DJINN_KV_RETAIN_CLEAN_HOST=1): after a managed
+        # Clean host images (default on; DJINN_KV_RETAIN_CLEAN_HOST=0 disables): after a managed
         # restore the host image is kept, tagged by the caller with the state
         # identity it equals. A later park of the same unchanged state reuses
         # it instead of copying. Retained bytes count against the pool and are
@@ -1111,7 +1111,7 @@ class HostSwapPool:
 
     @staticmethod
     def retain_clean_enabled() -> bool:
-        return os.environ.get('DJINN_KV_RETAIN_CLEAN_HOST', '0') == '1'
+        return os.environ.get('DJINN_KV_RETAIN_CLEAN_HOST', '1') == '1'
 
     def _evict_clean_locked(self) -> bool:
         """Drop the least recently retained clean image; False if none. Lock held."""
@@ -1283,7 +1283,7 @@ class HostSwapPool:
     def finish_managed_restore(self, session_id: str, token, publish, clean_tag=None):
         """Publish the manager result and consume the same source atomically.
 
-        With ``clean_tag`` (and DJINN_KV_RETAIN_CLEAN_HOST=1) the consumed image
+        With ``clean_tag`` (unless DJINN_KV_RETAIN_CLEAN_HOST=0) the consumed image
         is retained as clean, tagged with the identity of the state it equals;
         the returned mapping is then still owned by the pool (the caller must
         not clear its ``cpu_data``) and ``mapping.retained`` is True.

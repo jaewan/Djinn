@@ -39,7 +39,7 @@ def test_prefetch_matches_stock_read_and_resident_forward(monkeypatch, tokens, p
         saved = tuple(tuple(t.clone() for t in pair) for pair in host)
         if not pitched:
             monkeypatch.setenv("DJINN_KV_COPY2D", "0")
-        monkeypatch.delenv("DJINN_PARKED_READ_PREFETCH", raising=False)
+        monkeypatch.setenv("DJINN_PARKED_READ_PREFETCH", "0")
         stock = prepare_probe_kv(model, host, tokens, device="cuda", host_backed=True)
         assert type(stock) is HostProbeKV
         stock_logits = model(input_ids=suffix, past_key_values=stock).logits

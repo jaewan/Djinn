@@ -78,7 +78,7 @@ class PrefetchHostProbeKV(HostProbeKV):
     own copy (issued one layer earlier). The suffix is written into the tail
     of the buffer, so the attention input is the same contiguous tensor the
     concatenation would build, without the concatenation or a prefix
-    temporary. Opt-in: DJINN_PARKED_READ_PREFETCH=1.
+    temporary. Default on; DJINN_PARKED_READ_PREFETCH=0 selects the stock read.
     """
 
     def __init__(self, pairs, suffix_tokens, device):
@@ -216,7 +216,7 @@ def prepare_probe_kv(model, past, suffix_tokens, device=None, *, host_backed=Fal
     if host_backed:
         if model_device.type == "cuda" and not all(t.is_pinned() for pair in pairs for t in pair):
             return past
-        if execution_device.type == "cuda" and os.environ.get("DJINN_PARKED_READ_PREFETCH", "0") == "1":
+        if execution_device.type == "cuda" and os.environ.get("DJINN_PARKED_READ_PREFETCH", "1") == "1":
             return PrefetchHostProbeKV(pairs, suffix_tokens, execution_device)
         return HostProbeKV(pairs, suffix_tokens)
     return ProbeKV(pairs, suffix_tokens)

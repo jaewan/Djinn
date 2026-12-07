@@ -188,10 +188,9 @@ class DjinnRunner(ReplayRunner):
                                  joined=self.config.get("step_mode", "phased") in ONE_CALL_MODES)
         if self.config.get("step_timing"):
             env["DJINN_STEP_ADMISSION_TRACE"] = "1"
-        if self.config.get("retain_clean_host"):
-            env["DJINN_KV_RETAIN_CLEAN_HOST"] = "1"
-        if self.config.get("parked_read_prefetch"):
-            env["DJINN_PARKED_READ_PREFETCH"] = "1"
+        # Recorded explicitly either way (both default on in the server since 7 Dec).
+        env["DJINN_KV_RETAIN_CLEAN_HOST"] = "1" if self.config.get("retain_clean_host", True) else "0"
+        env["DJINN_PARKED_READ_PREFETCH"] = "1" if self.config.get("parked_read_prefetch", True) else "0"
         self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
@@ -698,20 +697,28 @@ def main(argv=None):
     ap.add_argument("--persistent-host-gb", type=float, default=8.0,
                     help="host tier for parked persistent state (captures); nsweep_20261206 used 0.5, "
                          "which kept every tenant's captures on the GPU. Size it >= tenants x capture bytes")
-    ap.add_argument("--patch-read", default="borrow", choices=["borrow", "transient"],
+    # Defaults (7 Dec, opt_h100_20261207): the best measured H100 configuration -- one
+    # parked_read call per patched step with the prefetched read, version-pinned transient
+    # patch reads, KV-only COMPUTE, a 400 ms memory wait and clean host images. The earlier
+    # behaviour is selected explicitly: --step-mode phased --patch-read borrow
+    # --compute-persistent all --memory-wait-ms 0 --no-parked-read-prefetch --no-retain-clean-host.
+    ap.add_argument("--patch-read", default="transient", choices=["borrow", "transient"],
                     help="stored patches: borrow (restore a parked capture) or a version-pinned transient read")
-    ap.add_argument("--compute-persistent", default="all", choices=["all", "deferred"],
+    ap.add_argument("--compute-persistent", default="deferred", choices=["all", "deferred"],
                     help="COMPUTE restores every capture (all) or only the KV (deferred: the step restores what it names)")
-    ap.add_argument("--memory-wait-ms", type=int, default=0,
+    ap.add_argument("--memory-wait-ms", type=int, default=400,
                     help="max wait for GPU memory before a capacity refusal (0: refuse at once)")
-    ap.add_argument("--step-mode", default="phased", choices=["phased", *ONE_CALL_MODES],
+    ap.add_argument("--step-mode", default="parked_read", choices=["phased", *ONE_CALL_MODES],
                     help="patched probe steps as COMPUTE+probe+IO_WAIT (phased), one joined call "
                          "(restore+step+repark) or one parked_read call (the KV stays parked)")
-    ap.add_argument("--parked-read-prefetch", action="store_true",
+    ap.add_argument("--parked-read-prefetch", action=argparse.BooleanOptionalAction, default=True,
                     help="parked_read copies the next layer's prefix during this layer's compute")
     ap.add_argument("--step-timing", action="store_true",
                     help="record per-step COMPUTE/step RPC times and the worker's timing and admission trace")
-    ap.add_argument("--retain-clean-host", action="store_true",
+    ap.add_argument("--tenant-quota-gb", type=float, default=1e6,
+                    help="the worker's default-tenant VRAM quota (all workload tenants share it); "
+                         "default: not binding, the HBM reservation controller guards memory")
+    ap.add_argument("--retain-clean-host", action=argparse.BooleanOptionalAction, default=True,
                     help="keep the KV host image after a restore; parking the unchanged KV then copies nothing")
     ap.add_argument("--logit-digest", action="store_true",
                     help="record a sha256 of each step's returned tensors (bitwise checks across modes)")
@@ -728,7 +735,7 @@ def main(argv=None):
            "patch_read": a.patch_read, "compute_persistent": a.compute_persistent,
            "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode, "logit_digest": a.logit_digest,
            "step_timing": a.step_timing, "retain_clean_host": a.retain_clean_host,
-           "parked_read_prefetch": a.parked_read_prefetch}
+           "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

@@ -56,8 +56,13 @@ def test_a_changed_state_is_copied_again(rig, retain):
                for pair in rig.session.kv_cache for t in pair)
 
 
-def test_off_by_default(rig, monkeypatch):
+def test_on_by_default_and_off_when_disabled(rig, monkeypatch):
     monkeypatch.delenv('DJINN_KV_RETAIN_CLEAN_HOST', raising=False)
+    _cycle(rig)
+    assert set(rig.pool._clean) == {'s'}
+    rig.pool.clear()
+    monkeypatch.setenv('DJINN_KV_RETAIN_CLEAN_HOST', '0')
+    rig.pool.stats.update(swaps_performed=0, clean_parks=0)
     _cycle(rig)
     _cycle(rig)
     assert not rig.pool._clean and rig.pool.stats['swaps_performed'] == 2
