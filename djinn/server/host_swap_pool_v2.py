@@ -1585,6 +1585,9 @@ class HostSwapPool:
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
             if mapping is None or mapping.park_pending or mapping.restore_token is not None:
+                if session_id in self._clean:
+                    self._drop_clean_locked(session_id)
+                    self.stats["current_swapped_mb"] = self._reserved_mb()
                 return 0
             del self.swapped_sessions[session_id]
             released = int(mapping.size_bytes)

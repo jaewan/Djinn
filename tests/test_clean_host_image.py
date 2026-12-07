@@ -88,3 +88,8 @@ def test_retained_images_are_evicted_before_a_park_is_refused(rig, retain):
     assert parked['status'] == 'ok' and parked['kv_action'] == 'evicted'
     assert 'x' not in rig.pool._clean and rig.pool.stats['clean_evictions'] == 1
     assert filler.cpu_data is None
+
+
+def test_orphan_reconciliation_drops_the_image(rig, retain):
+    _cycle(rig)
+    assert rig.pool.release_idle_session('s') == 0 and not rig.pool._clean
