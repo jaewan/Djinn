@@ -2,12 +2,16 @@
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
+from threading import Lock
 import uuid
 from pathlib import Path
 
 import torch
 
+from djinn.core.choice_read import patch_handles
+from djinn.core.model_execution_serializer import PROTOCOL_VERSION
 from djinn.core.secure_serializer import SecureSerializer
 from djinn.wire.response_framing import write_bounded_response
 from djinn.wire.transport.protocol import MessageType
@@ -21,6 +25,7 @@ class H2Owner(LabOwner):
         super().__init__(model, policy, kv_limit, activation_limit)
         self.device_prefix_limit = device_prefix_limit
         self.peak_device_prefix_bytes = 0
+        self.read_order = None
 
     def _last(self, hidden):
         # The public EXECUTE_MODEL last-token result retains the sequence axis.
@@ -80,16 +85,76 @@ class H2Owner(LabOwner):
 
     def execute(self, inputs, meta):
         result, metrics = super().execute(inputs, meta)
+        if self.read_order is not None and metrics.get("activation_captures"):
+            self.read_order.publish(meta["session_id"], meta["epoch"], metrics["activation_captures"])
         return result, dict(metrics, connection_reusable=True)
 
+    def close(self, request):
+        result = super().close(request)
+        if self.read_order is not None:
+            self.read_order.forget(request["session_id"])
+        return result
+
     def report(self):
-        return dict(native=super().report(), peak_device_prefix_bytes=self.peak_device_prefix_bytes)
+        result = dict(native=super().report(), peak_device_prefix_bytes=self.peak_device_prefix_bytes)
+        if self.read_order is not None:
+            result["ready_read_overtakes"] = self.read_order.gate.overtakes
+        return result
+
+
+class NativeReadOrder:
+    """Schedule from completed native capture receipts. The owner verifies again at execution."""
+    def __init__(self):
+        from djinn.server.bounded_dispatch import BoundedDispatchLock
+        self.gate = BoundedDispatchLock()
+        self.lock = Lock()
+        self.versions = {}
+
+    def publish(self, sid, epoch, captures):
+        with self.lock:
+            versions = self.versions.setdefault((sid, epoch), {})
+            versions.update((item["state_id"], item["version"]) for item in captures)
+
+    def forget(self, sid):
+        with self.lock:
+            self.versions.pop((sid, 1), None)  # The native H2 contract accepts only epoch 1.
+
+    def ready(self, op, body):
+        if op != MessageType.EXECUTE_MODEL or len(body) < 9 or body[0] != PROTOCOL_VERSION:
+            return False
+        end = 9 + int.from_bytes(body[1:5], "big")
+        if end > len(body):
+            return False
+        try:
+            meta = json.loads(body[9:end])
+            sid = meta["session_id"]
+            handles = patch_handles(meta.get("activation_directives"), sid)
+            if meta["fingerprint"] != "llama3-8b" or meta.get("kv_probe") is not True or not handles:
+                return False
+            with self.lock:
+                known = self.versions.get((sid, meta.get("epoch")), {})
+                return all(known.get(name) == version for name, version in handles.items())
+        except (TypeError, KeyError, ValueError):
+            return False
+
+    async def dispatch(self, loop, executor, dispatch, op, body):
+        from djinn.server.bounded_dispatch import dispatch_hint
+        from djinn.server.completion_safe_launch import await_uninterruptibly
+        kind = "ready_read" if self.gate.locked() and self.ready(op, body) else "ordinary"
+        with dispatch_hint(kind):
+            await self.gate.acquire()
+        try:
+            return await await_uninterruptibly(loop.run_in_executor(executor, dispatch, op, body))
+        finally:
+            self.gate.release()
 
 
 async def serve(args, owner_type=H2Owner):
     torch.set_num_threads(2)
     model = load_model("llama3-8b", args.snapshot, device=args.device)
-    owner = owner_type(model, args.policy, args.kv_host_bytes, args.capture_host_bytes, int(6.125 * (1 << 30)))
+    owner = owner_type(model, args.policy, args.kv_host_bytes, args.capture_host_bytes, args.device_prefix_bytes)
+    if args.ready_read_priority:
+        owner.read_order = NativeReadOrder()
     loop = asyncio.get_running_loop()
     queue_limit = asyncio.Semaphore(64)
 
@@ -113,7 +178,10 @@ async def serve(args, owner_type=H2Owner):
                         break
                     async with queue_limit:
                         body = await asyncio.wait_for(reader.readexactly(size), 30)
-                        reply = await loop.run_in_executor(executor, dispatch, op, body)
+                        if owner.read_order is None:
+                            reply = await loop.run_in_executor(executor, dispatch, op, body)
+                        else:
+                            reply = await owner.read_order.dispatch(loop, executor, dispatch, op, body)
                         await write_bounded_response(writer, op, reply)
                     if op != MessageType.EXECUTE_MODEL:
                         break
@@ -134,6 +202,8 @@ def worker_arguments(parser):
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--kv-host-bytes", type=int, default=40 << 30)
     parser.add_argument("--capture-host-bytes", type=int, default=512 << 20)
+    parser.add_argument("--device-prefix-bytes", type=int, default=6272 << 20)
+    parser.add_argument("--ready-read-priority", action="store_true")
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--policy", choices=("compact", "recompute"), required=True)

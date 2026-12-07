@@ -17,6 +17,25 @@ from runners.native_retained import H2Owner
 from h2.reference import fired, visible_digest
 
 
+def test_native_read_preference_requires_completed_exact_receipts():
+    from runners.native_retained import NativeReadOrder
+    order = NativeReadOrder()
+    op = MessageType.EXECUTE_MODEL
+    patch = dict(state_id="cell", session_id="s", expected_version=0)
+    def message(epoch=1, version=0):
+        return Codec.serialize_execute_request("llama3-8b", {"input_ids": torch.tensor([[1]])},
+            extra_metadata=dict(session_id="s", epoch=epoch, kv_probe=True,
+                                activation_directives={"patch": [dict(patch, expected_version=version)]}))
+    frame = message()
+    assert not order.ready(op, frame)
+    order.publish("s", 1, [dict(state_id="cell", version=0)])
+    assert order.ready(op, frame)
+    assert not order.ready(op, message(epoch=2)) and not order.ready(op, message(version=1))
+    assert not order.ready(MessageType.CLOSE_SESSION, frame) and not order.ready(op, frame[:10])
+    order.forget("s")
+    assert not order.ready(op, frame)
+
+
 @pytest.mark.parametrize("policy", ["compact", "recompute"])
 def test_native_wire_matches_independent_patched_row_and_prefix_is_immutable(policy):
     model = tiny_llama("wire")

@@ -7,6 +7,8 @@ from runners.h2_followup import FollowupRunner
 class FixedArrivalRunner(FollowupRunner):
     def setup(self):
         self.tenant_locks = {}
+        slots = self.config.get("native_prepare_slots")
+        self.native_preparations = asyncio.Semaphore(slots) if slots else None
         super().setup()
 
     def schedule(self, tid, k, ready):
@@ -21,7 +23,14 @@ class FixedArrivalRunner(FollowupRunner):
 
     async def _step(self, unit):
         async with self.tenant_locks.setdefault(unit.tid, asyncio.Lock()):
-            await super()._step(unit)
+            gate = self.native_preparations
+            if gate is None or not self.native or unit.line["capture"] != "clean":
+                return await super()._step(unit)
+            async with gate:
+                await super()._step(unit)
+                phase = self.phase_tail.get(unit.tid)
+                if phase is not None:
+                    await phase
 
     def complete(self, unit, status, end, first=None, tokens_out=None, detail=""):
         if unit.kind != "step":

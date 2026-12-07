@@ -99,6 +99,9 @@ class FollowupRunner(DjinnRunner):
                 self.header["models"]["llama3-8b"], "--policy", "recompute" if self.mode == "native-recompute" else "compact",
                 "--kv-host-bytes", str(int(self.config["host_pool_gb"] * (1 << 30))),
                 "--capture-host-bytes", str(int(self.config["persistent_host_gb"] * (1 << 30))),
+                *(["--device-prefix-bytes", str(self.config["native_device_prefix_bytes"])]
+                  if "native_device_prefix_bytes" in self.config else []),
+                *(["--ready-read-priority"] if self.config.get("native_ready_read_priority") else []),
                 *(["--layer-kv"] if self.mode == "native-layer" else [])]
 
     def worker_manifest(self, reply):
@@ -206,7 +209,8 @@ class FollowupRunner(DjinnRunner):
                 else:
                     await self._prefill_prefix(tid, model, prefix)
                 should_park = True
-            elif not action_mode and not neutral:
+            elif not action_mode and not neutral and not (
+                    self.mode == "native-layer" and not clean and self.config.get("native_direct_reads")):
                 should_park = True
                 reply = await self.signal(unit, "COMPUTE")
                 if self.mode != "observe" and reply.get("status") not in ("ok", "success"):

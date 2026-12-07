@@ -333,7 +333,7 @@ class DjinnRunner(ReplayRunner):
                 _k, body = raw_rpc(self.port, self._mt.RESOURCE_REPORT, self._ser.serialize_request({}), timeout=600)
                 report = self._ser.deserialize_response(body)
                 summary = {k: report.get(k) for k in ("pressure_park", "pilot")}
-                summary.update({k: report[k] for k in ("native", "peak_device_prefix_bytes") if k in report})
+                summary.update({k: report[k] for k in ("native", "peak_device_prefix_bytes", "ready_read_overtakes") if k in report})
                 (self.run_dir / "resource-report-final.json").write_text(json.dumps(summary, indent=1, default=str))
         except Exception:  # noqa: BLE001 - diagnostics must never fail a run
             pass
