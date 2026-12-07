@@ -36,7 +36,10 @@ async def restore_named_states(session_id, names):
     from .gpu_reservation import get_gpu_reservation_controller
     from .persistent_state_store import get_persistent_state_store
     store = get_persistent_state_store()
-    size = store.get_parked_size_bytes(session_id, names)
+    sizer = getattr(store, "get_parked_size_bytes", None)
+    if sizer is None:
+        return None          # a store without parking (test doubles): nothing can be parked
+    size = sizer(session_id, names)
     if not size:
         return None
     device = torch.device(getattr(store, "device", "cpu"))
