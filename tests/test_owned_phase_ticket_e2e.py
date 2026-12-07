@@ -67,7 +67,7 @@ def rig(monkeypatch, request, store_mode):
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(torch.cuda, 'Event', lambda: SimpleNamespace(record=lambda *_: None,
                                                                     synchronize=lambda: None))
-    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: SimpleNamespace(wait_event=lambda *_: None))
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda *_: SimpleNamespace(wait_event=lambda *_: None))
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda *_: None)
     monkeypatch.setattr(kvm, '_swap_ttl_for', lambda sid: None)
     monkeypatch.setattr(kvm, '_swap_deadline_probe_for', lambda sid: None)
