@@ -81,3 +81,43 @@ def test_a_failed_restore_returns_the_charge(rig, monkeypatch):
     failed = phase(rig, "COMPUTE", kv_ticket=ticket)
     assert failed["status"] == "error"
     assert rig.session.is_swapped and rig.session.retained_charge.suspended and used(policy) == 0.0
+
+
+def test_a_park_committing_while_a_restore_waits_for_the_gate_leaves_the_charge_held():
+    """7 Dec review: COMPUTE arrives while a background park holds the session gate. The
+    restore must take the charge under the gate, after the park committed (and returned
+    it), so the restored KV is charged. The old pre-gate check saw a resident session,
+    skipped the charge, and the restore then published KV with its charge suspended."""
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+    policy = _policy(1.5)
+    charge, _ = _charge(policy)
+    sess = SimpleNamespace(retained_charge=charge, is_swapped=False, kv_cache=object())
+
+    async def restore(session_id, guard, ticket, trace, take_charge=None):
+        # The gate is free: the park that held it has committed and returned the charge.
+        sess.is_swapped, sess.kv_cache = True, None
+        await charge.align(False)
+        assert used(policy) == 0.0
+        await take_charge(sess)                    # under the gate, after the checks
+        sess.is_swapped, sess.kv_cache = False, object()
+        return 1
+    mgr = SimpleNamespace(_sessions={"s": sess}, _restore=restore)
+    assert asyncio.run(KVSessionManager._restore_charged(mgr, "s", None, None, None)) == 1
+    assert used(policy) == 1.0 and not charge.suspended
+
+
+def test_a_restore_that_leaves_the_session_parked_returns_the_charge_taken_under_the_gate():
+    from djinn.server.multi_tenant.kv_session_manager import KVSessionManager
+    policy = _policy(1.5)
+    charge, _ = _charge(policy)
+    asyncio.run(charge.align(False))
+    sess = SimpleNamespace(retained_charge=charge, is_swapped=True, kv_cache=None)
+
+    async def restore(session_id, guard, ticket, trace, take_charge=None):
+        await take_charge(sess)
+        assert used(policy) == 1.0
+        raise RuntimeError("copy failed")
+    mgr = SimpleNamespace(_sessions={"s": sess}, _restore=restore)
+    with pytest.raises(RuntimeError):
+        asyncio.run(KVSessionManager._restore_charged(mgr, "s", None, None, None))
+    assert used(policy) == 0.0 and charge.suspended

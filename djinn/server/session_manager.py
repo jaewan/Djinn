@@ -854,8 +854,10 @@ class SessionManager:
             lease = hold.lease
             if hold.released or lease.request_holds.get(hold.request_id) is not hold:
                 raise SessionLeaseInvalid(lease.session_id, "request_hold_not_live")
-            if self.sessions.get(lease.session_id) is not lease or lease.epoch != hold.epoch:
+            if self.sessions.get(lease.session_id) is not lease:
                 raise SessionLeaseInvalid(lease.session_id, "session_incarnation_changed")
+            if lease.epoch != hold.epoch:   # a fence between admission and start
+                raise SessionLeaseInvalid(lease.session_id, "session_epoch_changed")
             if hold.state == "revoked":
                 raise SessionLeaseInvalid(
                     lease.session_id, hold.revocation_reason or "request_revoked")
@@ -893,9 +895,10 @@ class SessionManager:
         """Check hard revocation/deadline without treating soft expiry as revocation."""
         with self.lock:
             lease = hold.lease
-            if (hold.released or self.sessions.get(lease.session_id) is not lease
-                    or lease.epoch != hold.epoch):
+            if hold.released or self.sessions.get(lease.session_id) is not lease:
                 raise SessionLeaseInvalid(lease.session_id, "session_incarnation_changed")
+            if lease.epoch != hold.epoch:
+                raise SessionLeaseInvalid(lease.session_id, "session_epoch_changed")
             if hold.state == "revoked":
                 raise SessionLeaseInvalid(
                     lease.session_id, hold.revocation_reason or "request_revoked")

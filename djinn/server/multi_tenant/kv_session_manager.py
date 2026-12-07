@@ -1520,24 +1520,31 @@ class KVSessionManager:
     async def _restore_charged(self, session_id, publication_guard, expected_ticket, trace):
         """Restore with the tenant-quota charge following residency.
 
-        A parked session's charge was returned at park; it is taken back before
-        any copy (a refusal is KVRetentionQuotaRefused, nothing moved) and
-        returned again if the session is still parked afterwards.
+        A parked session's charge was returned at park. It is taken back under the
+        session's operation gate, after the ticket and state checks and before any
+        copy (a refusal is KVRetentionQuotaRefused, nothing moved), and returned
+        again if the session is still parked afterwards. Taking it under the gate
+        matters: a park still holding the gate when this restore arrives commits,
+        and returns the charge, before this restore sees the session (7 Dec review).
         """
         from djinn.server.completion_safe_launch import await_uninterruptibly
-        sess = self._sessions.get(session_id)
-        charge = getattr(sess, 'retained_charge', None) if sess is not None else None
-        if charge is None or not getattr(sess, 'is_swapped', False):
-            return await self._restore(session_id, publication_guard, expected_ticket, trace)
-        await charge.align(True)
-        try:
-            return await self._restore(session_id, publication_guard, expected_ticket, trace)
-        finally:
-            current = self._sessions.get(session_id)
-            if current is not sess or sess.is_swapped or sess.kv_cache is None:
-                await await_uninterruptibly(charge.align(False))
+        taken = []
 
-    async def _restore(self, session_id, publication_guard, expected_ticket, trace):
+        async def take(sess):
+            charge = getattr(sess, 'retained_charge', None)
+            if charge is not None:
+                await charge.align(True)
+                taken.append((sess, charge))
+        try:
+            return await self._restore(session_id, publication_guard, expected_ticket, trace,
+                                       take_charge=take)
+        finally:
+            for sess, charge in taken:
+                current = self._sessions.get(session_id)
+                if current is not sess or sess.is_swapped or sess.kv_cache is None:
+                    await await_uninterruptibly(charge.align(False))
+
+    async def _restore(self, session_id, publication_guard, expected_ticket, trace, take_charge=None):
         """Restore KV with one authoritative image throughout cancellation.
 
         The pool keeps its host mapping until the copy's completion fence and
@@ -1579,6 +1586,8 @@ class KVSessionManager:
                     unguarded_lease = (publication_guard is None
                                        and sess._publication_lease is not None)
                     identity = self._publication_identity(sess, publication_guard)
+            if take_charge is not None:
+                await take_charge(sess)
             pool = get_swap_pool()
             if trace is not None:
                 trace.update(guard_requested=time.monotonic(), device=sess.gpu_id,

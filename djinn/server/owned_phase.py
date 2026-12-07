@@ -144,6 +144,10 @@ async def handle_owned_phase(server, request, *, origin="client"):
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if getattr(exc, "reason", None) == "session_epoch_changed":
+            # A fence landed between admission and start: the same typed answer as a
+            # request that arrived with the old epoch (found by the interleaving search).
+            return _error("STALE_EPOCH", str(exc), phase=phase, session_id=sid)
         return _error("PHASE_TRANSITION_FAILED", str(exc), phase=phase, session_id=sid)
     finally:
         try:
@@ -476,6 +480,8 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
             # placements (if any) remain authoritative, as for any partial phase.
             return _error("RESOURCE_EXHAUSTED", str(exc), phase=phase, session_id=sid,
                           progress=progress)
+        if not progress and getattr(exc, "reason", None) == "session_epoch_changed":
+            return _error("STALE_EPOCH", str(exc), phase=phase, session_id=sid)
         return _error("PHASE_TRANSITION_PARTIAL" if progress else "PHASE_TRANSITION_FAILED",
                       str(exc), phase=phase, session_id=sid, progress=progress)
 
