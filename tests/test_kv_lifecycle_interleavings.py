@@ -6,7 +6,9 @@ drive the session:
 - a client loop (IO_WAIT sync or background, then COMPUTE with its ticket);
 - a server idle park (background) and a server pressure park;
 - optionally an epoch fence, after which the client uses the new epoch, or a CLOSE
-  (drain the owned phases, then close the KV), as the server's CLOSE path runs them.
+  (drain the owned phases, then close the KV), as the server's CLOSE path runs them,
+  or a lease expiry (the lease stops being live mid-flight; the server then drains
+  and closes, as its lease cleanup loop does).
 
 Random yields are injected at the await points where the code hands control back:
 the charge align, the pool-state read and the background park task. Every reply must
@@ -31,6 +33,7 @@ from djinn.server.owned_phase import handle_owned_phase
 TYPED = {"STALE_PARK_TICKET", "INVALID_KV_TICKET", "REQUEST_LIFETIME_SESSION_BUSY", "SESSION_BUSY",
          "LEASE_EPOCH_MISMATCH", "EPOCH_MISMATCH", "STALE_EPOCH", "TENANT_QUOTA_EXCEEDED",
          "PHASE_TRANSITION_PARTIAL", "RESOURCE_EXHAUSTED", "SESSION_EPOCH_MISMATCH"}
+EXPIRED = {"SESSION_LEASE_INVALID", "REQUEST_ADMISSION_REFUSED", "KV_BACKGROUND_PARK_FAILED"}   # typed answers once the lease is dead
 
 
 def _policy():
@@ -112,21 +115,31 @@ async def _schedule(rig, seed, monkeypatch, extra):
         await drain_owned_phases(rig.server, rig.lease)
         await rig.kv.close_session("s")   # the rig's manager (close_existing_kv_session peeks the global one)
 
-    actors = [client(), idle(), pressure()] + {"none": [], "fence": [fencer], "close": [closer]}[extra]
+    async def expirer():
+        from djinn.server.owned_phase import drain_owned_phases
+        for _ in range(rng.randrange(12)):
+            await asyncio.sleep(0)
+        rig.lease.last_heartbeat_monotonic = float("-inf")   # timed out: no longer live
+        await jitter()
+        await drain_owned_phases(rig.server, rig.lease)
+        await rig.kv.close_session("s")
+
+    actors = [client(), idle(), pressure()] + {"none": [], "fence": [fencer], "close": [closer],
+                                               "expire": [expirer]}[extra]
     actors = [a() if callable(a) else a for a in actors]
     rng.shuffle(actors)
     await asyncio.gather(*actors)
     await settle(rig)
     # Leave the session resident through the public path (a valid ticket if parked).
     sess = rig.session
-    if extra != "close" and sess.is_swapped and sess.park_ticket is not None:
+    if extra not in ("close", "expire") and sess.is_swapped and sess.park_ticket is not None:
         await call("COMPUTE", kv_ticket=sess.park_ticket.as_dict())
     await settle(rig)
     return replies, charge, policy
 
 
 @pytest.mark.parametrize("seed", range(300))
-@pytest.mark.parametrize("extra", ["none", "fence", "close"])
+@pytest.mark.parametrize("extra", ["none", "fence", "close", "expire"])
 def test_interleavings_keep_the_kv_lifecycle_invariants(rig, store_mode, monkeypatch, seed, extra):
     if store_mode != "empty_store":
         pytest.skip("background parks require the lean store interface")
@@ -136,9 +149,11 @@ def test_interleavings_keep_the_kv_lifecycle_invariants(rig, store_mode, monkeyp
         for origin, name, reply in replies:
             print("TRACE", origin, name, {k: reply.get(k) for k in ("status", "code", "message", "kv_action")})
     for origin, name, reply in replies:
-        assert reply.get("status") == "ok" or reply.get("code") in TYPED, (origin, name, reply)
+        allowed = TYPED | (EXPIRED if extra == "expire" else set())
+        assert reply.get("status") == "ok" or reply.get("code") in allowed, (origin, name, reply)
     sess, pool = rig.session, rig.pool
-    if extra == "close" and "s" not in rig.kv._sessions:
+    if extra in ("close", "expire"):
+        assert "s" not in rig.kv._sessions
         # Closed: nothing of the session may remain, and its charge is gone exactly once.
         assert "s" not in pool.swapped_sessions and "s" not in getattr(pool, "_clean", {})
         assert charge.released and policy._current_vram.get("default", 0.0) == 0.0
