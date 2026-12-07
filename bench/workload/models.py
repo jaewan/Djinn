@@ -1,7 +1,10 @@
 """Model table shared by the generator and the runners (local HF snapshots)."""
+import os
 from pathlib import Path
 
 HUB = Path.home() / ".cache/huggingface/hub"
+PINNED_LLAMA3 = (HUB / "models--NousResearch--Meta-Llama-3-8B" / "snapshots"
+                 / "315b20096dc791d381d514deb5f8bd9c8d6d3061")
 
 # name -> local snapshot dir, layer count, usable context, vocab size (from each config.json).
 MODELS = {
@@ -22,3 +25,13 @@ def model_path(name):
     if not snaps.is_dir():
         return str(snaps)  # recorded even if absent (e.g. on a CPU-only dev host)
     return str(sorted(snaps.iterdir())[0])
+
+
+def resolve_snapshot(path):
+    """Relocate a recorded Hub snapshot by repository and revision on another host."""
+    path = Path(path).expanduser()
+    if path.exists() or path.parent.name != "snapshots" or not path.parent.parent.name.startswith("models--"):
+        return path
+    cache = Path(os.environ.get("HF_HUB_CACHE", Path(os.environ.get("HF_HOME", HUB.parent)) / "hub"))
+    local = cache / path.parent.parent.name / "snapshots" / path.name
+    return local if local.is_dir() else path

@@ -135,7 +135,17 @@ def _claim(current: torch.Tensor, n: int) -> Optional[_BufferRecord]:
     return record
 
 
-def _append(current: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
+class InPlaceAppendUnavailable(RuntimeError):
+    """A caller that reserved no replacement storage must re-enter admission."""
+
+
+def append_in_place(current: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
+    if current is None:
+        raise InPlaceAppendUnavailable("no owned prefix")
+    return _append(current, new, in_place_only=True)
+
+
+def _append(current: Optional[torch.Tensor], new: torch.Tensor, *, in_place_only=False) -> torch.Tensor:
     n = new.shape[-2]
     if current is None:
         out = allocate_prefix(new.shape, new.dtype, new.device)
@@ -149,6 +159,8 @@ def _append(current: Optional[torch.Tensor], new: torch.Tensor) -> torch.Tensor:
         tail.copy_(new)
         return _tag(current.as_strided((current.shape[0], current.shape[1], length + n, current.shape[3]),
                                        current.stride(), 0), record)
+    if in_place_only:
+        raise InPlaceAppendUnavailable("prefix capacity or write extent changed")
     grown = allocate_prefix((current.shape[0], current.shape[1], length + n, current.shape[3]),
                             current.dtype, current.device)
     grown[:, :, :length].copy_(current)
