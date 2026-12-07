@@ -69,6 +69,7 @@ class NdifStyleRunner(ReplayRunner):
                 "dtype": str(next(iter(self.models.values())).dtype), "attention": "sdpa", "fifo": "global",
                 "prefix_cache": self.config.get("prefix_cache", "none"),
                 "prefix_cache_bytes": self.config.get("prefix_cache_bytes"),
+                "patch_mode": self.config.get("patch_mode", "recompute"),
                 "link_mbps": self.config.get("link_mbps"), "link_latency_ms": self.config.get("link_latency_ms", 0.0)}
 
     def gpu_name(self):
@@ -270,7 +271,9 @@ def _patching_step(self, unit, model, vocab, prefix, new):
     """patchcache_20261202. clean: capture every layer's output at the new positions and hand it to
     the client (CPU). patch_clean: patch layers [l, l + span) of a forward on this step's tokens with
     the clean run's activations, which mode 'recompute' recomputes in the same request (a second
-    forward on the clean tokens) and mode 'inline' takes from the client (patch_mode config)."""
+    forward on the clean tokens), mode 'inline' takes from the client (patch_mode config), and mode
+    'server' (B2, the engineer's bespoke service, confirm_h100_20261207) keeps on the service in
+    pinned host memory: nothing crosses the wire but ids and logits, as for Djinn's stored patches."""
     line, n = unit.line, len(new)
     layers = model.model.layers
     which = patch_layers(line, len(layers))
@@ -298,7 +301,9 @@ def _patching_step(self, unit, model, vocab, prefix, new):
     if line["capture"] == "clean":
         caught = {}
         forward(new, [(i, keep(caught, i, True)) for i in which])
-        self.client_activations[unit.tid] = caught          # the client's copy
+        if self.config.get("patch_mode") == "server" and str(self.device).startswith("cuda"):
+            caught = {i: v.pin_memory() for i, v in caught.items()}   # B2: the service's pinned host copy
+        self.client_activations[unit.tid] = caught          # the client's copy (B2: the service's)
         sync(self.device)
         self.complete(unit, "ok", self.clock())
         return
@@ -307,7 +312,7 @@ def _patching_step(self, unit, model, vocab, prefix, new):
         forward(clean_ids(unit.tenant, vocab, n), [(i, keep(src, i, False)) for i in which])
     else:
         held = self.client_activations[unit.tid]
-        src = {i: held[i].to(self.device, model.dtype) for i in which}
+        src = {i: held[i].to(self.device, model.dtype, non_blocking=True) for i in which}
 
     def patch(i):
         def hook(mod, args, output):
@@ -417,7 +422,7 @@ def main(argv=None):
     ap.add_argument("--prefix-cache", default="none", choices=["none", "drop", "host"])
     ap.add_argument("--prefix-cache-gb", type=float, default=0.0, help="device bytes for cached prefixes (0 = unbounded)")
     ap.add_argument("--host-pool-gb", type=float, default=16.0, help="host tier cap of the 'host' cache mode")
-    ap.add_argument("--patch-mode", default="recompute", choices=["recompute", "inline"],
+    ap.add_argument("--patch-mode", default="recompute", choices=["recompute", "inline", "server"],
                     help="patchcache_20261202: where a patched step's clean activations come from")
     ap.add_argument("--stop-on-stall", action="store_true",
                     help="end the run at the first post-warm-up minute with no successful step (runners/base.py)")

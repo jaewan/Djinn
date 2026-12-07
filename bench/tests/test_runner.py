@@ -237,7 +237,7 @@ def test_patching_trace_and_both_patch_modes_give_identical_results(tmp_path):
         assert lines[0]["capture"] == "clean" and all(x["capture"] == "patch_clean" for x in lines[1:])
         assert [x["hook_layer"] for x in lines[1:4]] == [0, span, 2 * span]
         outs = {}
-        for mode in ("recompute", "inline"):
+        for mode in ("recompute", "inline", "server"):
             r = NdifStyleRunner(trace, tmp_path / f"{mode}{span}.jsonl",
                                 {"device": "cpu", "tiny": True, "patch_mode": mode, "prefix_cache": "drop"})
             got = []
@@ -257,6 +257,8 @@ def test_patching_trace_and_both_patch_modes_give_identical_results(tmp_path):
         common = min(len(outs["recompute"]), len(outs["inline"]))
         assert common > 2
         assert all(torch.equal(a, b) for a, b in zip(outs["recompute"][:common], outs["inline"][:common]))
+        common = min(len(outs["server"]), len(outs["inline"]))
+        assert all(torch.equal(a, b) for a, b in zip(outs["server"][:common], outs["inline"][:common]))
 
 
 def test_link_charges_the_baseline_client_side_for_the_bytes_it_would_move(tmp_path):
@@ -280,7 +282,11 @@ def test_link_charges_the_baseline_client_side_for_the_bytes_it_would_move(tmp_p
     rows = [u for u in read_jsonl(tmp_path / "l.out") if u.get("kind") == "step" and u["status"] == "ok"]
     end = read_jsonl(tmp_path / "l.out")[-1]
     assert rows and end["link"]["mbps"] == 50.0 and end["link"]["bytes"]["down"] >= len(rows) * vocab * esize
-    r.config["patch_mode"] = "recompute"                         # nothing but ids and logits on the wire
+    for mode in ("recompute", "server"):                         # nothing but ids and logits on the wire
+        r.config["patch_mode"] = mode
+        assert r.wire_bytes(unit) == (8 * (n + prefix), vocab * esize)
+        assert r.wire_bytes(clean) == (8 * (n + prefix), vocab * esize)
+    r.config["patch_mode"] = "recompute"
     assert r.wire_bytes(unit) == (8 * (n + prefix), vocab * esize)
     assert r.wire_bytes(clean) == (8 * (n + prefix), vocab * esize)
 
