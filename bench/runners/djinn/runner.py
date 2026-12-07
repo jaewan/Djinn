@@ -739,7 +739,6 @@ class DjinnRunner(ReplayRunner):
 
     async def _send_step(self, unit, model, inputs, metadata, wire):
         from djinn.core.coordinator import _configured_execution_budget
-        from djinn.core.model_step_client import ModelStepClientError
         payload = wire.serialize_execute_request(model, inputs, extra_metadata=metadata)
         kind, body = await self.coord._send_tcp_request(self.coord._address_for(None), self._mt.EXECUTE_MODEL,
                                                         payload, execution_timeout=_configured_execution_budget())
@@ -756,12 +755,14 @@ class DjinnRunner(ReplayRunner):
             counts = self.__dict__.setdefault("probe_routes", {})
             counts[route] = counts.get(route, 0) + 1
         if status != "success":
+            from djinn.core.model_step_client import ModelStepClientError
             code = (metrics or {}).get('error_code')
             if code == "SESSION_STATE_LOST" or "PROBE_REQUIRES_SESSION_KV" in str(code) + str(message):
                 self.prefixed.discard(unit.tid)       # re-prefill once on the next step (counted)
                 self.reprefills += 1
             raise ModelStepClientError(f"tensor step failed: {message} {code}", code=code, metrics=metrics)
         if "kv_read" in metadata and metrics.get("kv_read") != metadata["kv_read"]:
+            from djinn.core.model_step_client import ModelStepClientError
             raise ModelStepClientError("worker returned an inconsistent read version", metrics=metrics)
         if self.config.get("logit_digest"):
             from runners.base import output_digest
