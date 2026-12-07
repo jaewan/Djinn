@@ -158,6 +158,9 @@ class SwapMapping:
     # Parked from Djinn-owned KV prefix views (kv_append): the host image is a
     # dense copy of the logical prefix, and restore re-reserves append capacity.
     prefix_layout: bool = False
+    # Set by finish_managed_restore: the pool kept this image as clean, so the
+    # caller must not clear cpu_data.
+    retained: bool = False
 
 
 def _note_refusal(refusal, reason, error=None):
@@ -276,6 +279,19 @@ def _require_restore_device(data, gpu_device: int) -> None:
 def _has_prefix_views(data) -> bool:
     from .kv_append import is_prefix_view
     return any(is_prefix_view(tensor) for tensor in _host_tensors(data))
+
+
+def _clean_mb(pool) -> float:
+    clean = getattr(pool, '_clean', None) or {}
+    return sum(m.size_bytes for m, _ in clean.values()) / (1024**2)
+
+
+def _forget_image(mapping) -> None:
+    """Drop a retained image's backing. The host lease is released by its
+    finalizer, which never blocks on an outstanding copy (an explicit release
+    would synchronize the pool's streams under the pool lock)."""
+    mapping.cpu_data = None
+    mapping.host_lease = None
 
 
 def _kv_logical_signature(data):
@@ -497,6 +513,13 @@ class HostSwapPool:
         self._lock = threading.Lock()
         from djinn.backend.runtime.host_memory import get_host_memory_budget
         self._host_budget = host_budget or get_host_memory_budget()
+        # Clean host images (DJINN_KV_RETAIN_CLEAN_HOST=1): after a managed
+        # restore the host image is kept, tagged by the caller with the state
+        # identity it equals. A later park of the same unchanged state reuses
+        # it instead of copying. Retained bytes count against the pool and are
+        # evicted LRU before any park is refused. Never visible as swapped.
+        from collections import OrderedDict
+        self._clean = OrderedDict()   # session_id -> (SwapMapping, tag)
 
         # A host pool must not initialize a device VMU merely for declarative
         # telemetry: its default Text segment may allocate a large GPU arena.
@@ -560,6 +583,10 @@ class HostSwapPool:
             "stale_cleanups": 0,          # Cleaned up stale swaps
             "prepinned_parks": 0,         # parks served from the pre-pinned slab
             "prepin_fallbacks": 0,        # slab enabled but no region fitted
+            "clean_retained": 0,          # host images kept after a restore
+            "clean_parks": 0,             # parks that reused a clean image (no copy)
+            "clean_mismatches": 0,        # retained image no longer equal to the state
+            "clean_evictions": 0,         # retained images dropped for capacity
             "prepin_strict_rejections": 0,
         }
         
@@ -659,7 +686,7 @@ class HostSwapPool:
         if stale_sessions:
             self.stats["current_swapped_mb"] = sum(
                 m.size_bytes for m in self.swapped_sessions.values()
-            ) / (1024**2)
+            ) / (1024**2) + _clean_mb(self)
         
         return len(stale_sessions)
     
@@ -712,7 +739,8 @@ class HostSwapPool:
                          ttl_seconds: Optional[float] = None,
                          deadline_probe: Optional[Any] = None, *,
                          managed: bool = False, park_token: Optional[Any] = None,
-                         refusal: Optional[dict] = None, chunk_hook=None) -> int:
+                         refusal: Optional[dict] = None, chunk_hook=None,
+                         clean_tag: Optional[Any] = None) -> int:
         """
         Swap KV cache from GPU to pinned host memory.
 
@@ -733,6 +761,10 @@ class HostSwapPool:
         each tensor copy; it may complete the copies issued so far and yield
         the GPU guard to queued work. GpuCompletionUnknown raised by it (or by
         the drain) propagates after rollback instead of returning 0.
+
+        ``clean_tag``: the identity of the state being parked. When the image
+        retained by the last managed restore carries an equal tag (and the same
+        logical layout), it is re-published without a copy.
         """
         if type(managed) is not bool or managed != (park_token is not None):
             raise TypeError('managed KV park requires exactly one owner token')
@@ -752,6 +784,17 @@ class HostSwapPool:
 
         # -- Phase 1: admission and reservation under the lock ----------------
         host_lease = None
+        dropped = []
+        try:
+            with self._lock:
+                clean_parked = self._park_clean_locked(session_id, kv_cache_gpu, split, gpu_device,
+                                                 clean_tag, ttl_seconds, deadline_probe,
+                                                 managed, park_token, dropped)
+        finally:
+            del dropped
+        if clean_parked is not None:
+            _record_transfer_metric("record_swap_success")
+            return clean_parked
         with self._lock:
             self._cleanup_stale_swaps()
             if session_id in self.swapped_sessions:
@@ -799,6 +842,8 @@ class HostSwapPool:
                 size_mb = size_bytes / (1024**2)
                 # In-flight placeholders count toward the limit: they are reservations.
                 new_total_mb = self._reserved_mb() + size_mb
+                while new_total_mb > self.pool_size_gb * 1024 and self._evict_clean_locked():
+                    new_total_mb = self._reserved_mb() + size_mb
                 if new_total_mb > self.pool_size_gb * 1024:
                     self.stats["swap_rejections_memory"] += 1
                     logger.warning(f"Swap rejected for {session_id[:12]}: "
@@ -821,6 +866,8 @@ class HostSwapPool:
                     region_dense = [is_prefix_view(t) for t in sources]
                     region_offsets, region_bytes = region_layout(sources, region_dense)
                     region = self._slab.allocate(region_bytes)
+                    while region is None and self._evict_clean_locked():
+                        region = self._slab.allocate(region_bytes)
                     if region is None:
                         if strict_slab:
                             self.stats['prepin_strict_rejections'] += 1
@@ -829,8 +876,14 @@ class HostSwapPool:
                         self.stats["prepin_fallbacks"] += 1
                 # A slab region is already charged by the slab lease; the park
                 # lease then only carries stream events and release ordering.
-                host_lease = self._host_budget.reserve(
-                    f'kv-swap:{session_id}', 'kv_swap', 0 if region is not None else size_bytes)
+                while True:
+                    try:
+                        host_lease = self._host_budget.reserve(
+                            f'kv-swap:{session_id}', 'kv_swap', 0 if region is not None else size_bytes)
+                        break
+                    except HostMemoryRejected:
+                        if not self._evict_clean_locked():
+                            raise
                 for stream in (self.swap_stream, self.restore_stream):
                     if stream is not None:
                         host_lease.record_event(stream)
@@ -1052,8 +1105,73 @@ class HostSwapPool:
         return size_bytes
 
     def _reserved_mb(self) -> float:
-        """Committed plus in-flight host reservations. Caller holds the lock."""
-        return sum(m.size_bytes for m in self.swapped_sessions.values()) / (1024**2)
+        """Committed, in-flight and retained clean host images. Caller holds the lock."""
+        return (sum(m.size_bytes for m in self.swapped_sessions.values())
+                + sum(m.size_bytes for m, _ in self._clean.values())) / (1024**2)
+
+    @staticmethod
+    def retain_clean_enabled() -> bool:
+        return os.environ.get('DJINN_KV_RETAIN_CLEAN_HOST', '0') == '1'
+
+    def _evict_clean_locked(self) -> bool:
+        """Drop the least recently retained clean image; False if none. Lock held."""
+        if not self._clean:
+            return False
+        _, (mapping, _) = self._clean.popitem(last=False)
+        self.stats['clean_evictions'] += 1
+        _forget_image(mapping)
+        return True
+
+    def _drop_clean_locked(self, session_id: str) -> None:
+        entry = self._clean.pop(session_id, None)
+        if entry is not None:
+            mapping = entry[0]
+            _forget_image(mapping)
+
+    def _park_clean_locked(self, session_id, kv_cache_gpu, split, gpu_device, clean_tag,
+                           ttl_seconds, deadline_probe, managed, park_token, dropped):
+        """Re-publish a retained clean image as this park, or drop a stale one.
+
+        Returns the parked size, or None to continue with a copying park.
+        """
+        entry = self._clean.pop(session_id, None)
+        if entry is None:
+            return None
+        mapping, tag = entry
+        reuse = False
+        pairs = ('tuple', 'list', 'dynamic_cache')   # one host image format: (k, v) per layer
+        if (clean_tag is not None and tag == clean_tag and split is None
+                and session_id not in self.swapped_sessions and mapping.cpu_data is not None
+                and mapping.gpu_device == gpu_device):
+            try:
+                data, data_type = self._prepare_for_swap(kv_cache_gpu)
+                reuse = ((data_type == mapping.data_type
+                          or (data_type in pairs and mapping.data_type in pairs))
+                         and _kv_logical_signature(data) == _kv_logical_signature(mapping.cpu_data))
+            except (TypeError, ValueError):
+                reuse = False
+        if not reuse:
+            self.stats['clean_mismatches'] += 1
+            _forget_image(mapping)
+            dropped.append(mapping)
+            return None
+        mapping.timestamp = time.time()
+        mapping.expires_at = self._expiry_for(ttl_seconds)
+        mapping.deadline_probe = deadline_probe
+        mapping.completion_event = None   # the image was complete before its restore
+        mapping.managed = managed
+        mapping.park_pending = managed
+        mapping.park_token = park_token
+        mapping.staging = False
+        mapping.park_id = None
+        mapping.restore_token = None
+        # Restore must rebuild exactly what a copying park of this source would.
+        mapping.data_type = data_type
+        mapping.prefix_layout = _has_prefix_views(data)
+        self.swapped_sessions[session_id] = mapping
+        self.stats['clean_parks'] += 1
+        self.stats['current_swapped_mb'] = self._reserved_mb()
+        return int(mapping.size_bytes)
 
     def commit_managed_park(self, session_id: str, size_bytes: int, park_token, publish,
                             park_id: Optional[str] = None) -> None:
@@ -1097,8 +1215,7 @@ class HostSwapPool:
                     or mapping.park_token is not park_token):
                 raise RuntimeError('cannot discard a committed or staging KV park')
             del self.swapped_sessions[session_id]
-            self.stats['current_swapped_mb'] = sum(
-                item.size_bytes for item in self.swapped_sessions.values()) / 1024**2
+            self.stats["current_swapped_mb"] = self._reserved_mb()
         mapping.cpu_data = None
 
     def begin_managed_restore(self, session_id: str):
@@ -1163,19 +1280,40 @@ class HostSwapPool:
             except TypeError as error:
                 raise RuntimeError('restored KV layout is unsupported') from error
 
-    def finish_managed_restore(self, session_id: str, token, publish):
-        """Publish the manager result and consume the same source atomically."""
+    def finish_managed_restore(self, session_id: str, token, publish, clean_tag=None):
+        """Publish the manager result and consume the same source atomically.
+
+        With ``clean_tag`` (and DJINN_KV_RETAIN_CLEAN_HOST=1) the consumed image
+        is retained as clean, tagged with the identity of the state it equals;
+        the returned mapping is then still owned by the pool (the caller must
+        not clear its ``cpu_data``) and ``mapping.retained`` is True.
+        """
         with self._lock:
             mapping = self.swapped_sessions.get(session_id)
             if mapping is None or mapping.restore_token is not token:
                 raise RuntimeError('managed KV restore source identity changed')
-            usage = sum(item.size_bytes for sid, item in self.swapped_sessions.items()
-                        if sid != session_id) / 1024**2
             publish()
             del self.swapped_sessions[session_id]
             mapping.restore_token = None
-            self.stats['current_swapped_mb'] = usage
+            retain = (clean_tag is not None and mapping.managed and mapping.cpu_data is not None
+                      and self.retain_clean_enabled())
+            mapping.retained = retain
+            if retain:
+                self._drop_clean_locked(session_id)
+                self._clean[session_id] = (mapping, clean_tag)
+                self.stats['clean_retained'] += 1
+            self.stats['current_swapped_mb'] = self._reserved_mb()
             return mapping
+
+    def drop_clean(self, session_id: str) -> None:
+        """Forget a retained clean image (its state changed or ended)."""
+        with self._lock:
+            self._drop_clean_locked(session_id)
+            self.stats['current_swapped_mb'] = self._reserved_mb()
+
+    def clean_bytes(self) -> int:
+        with self._lock:
+            return sum(m.size_bytes for m, _ in self._clean.values())
     
     def restore_and_copy(
         self,
@@ -1425,16 +1563,16 @@ class HostSwapPool:
     def release_session(self, session_id: str) -> int:
         """Idempotently destroy one session's parked host mapping."""
         with self._lock:
+            self._drop_clean_locked(session_id)
             mapping = self.swapped_sessions.get(session_id)
             if mapping is None:
+                self.stats["current_swapped_mb"] = self._reserved_mb()
                 return 0
             if mapping.park_pending or mapping.restore_token is not None:
                 raise RuntimeError('cannot release a pending managed KV park or restore')
             del self.swapped_sessions[session_id]
             released = int(mapping.size_bytes)
-            self.stats["current_swapped_mb"] = sum(
-                item.size_bytes for item in self.swapped_sessions.values()
-            ) / (1024**2)
+            self.stats["current_swapped_mb"] = self._reserved_mb()
         mapping.cpu_data = None
         return released
     
@@ -1474,6 +1612,8 @@ class HostSwapPool:
                    for mapping in self.swapped_sessions.values()):
                 raise RuntimeError('cannot clear a pending managed KV park or restore')
             self.swapped_sessions.clear()
+            while self._evict_clean_locked():
+                pass
             self.stats["current_swapped_mb"] = 0.0
             logger.info("Cleared host swap pool")
     

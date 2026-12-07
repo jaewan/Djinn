@@ -43,6 +43,14 @@ def _try_swap_pool_session_ids(swap_pool) -> Optional[set[str]]:
         swap_pool._lock.release()
 
 
+
+def _clean_image_tag(sess, content_version):
+    """What a retained host image must equal: this session object and content.
+
+    ``content_version`` advances on every KV publication, so an equal tag means
+    the device KV has not been replaced since the image was taken."""
+    return (id(sess), sess.incarnation, int(content_version))
+
 @dataclass
 class KVSession:
     """Represents a stateful KV cache session."""
@@ -619,10 +627,13 @@ class KVSessionManager:
                         sess.public_opening = public_opening
                         self.stats['kv_bytes_pinned'] += added_bytes - old_bytes
                         committed = True
-                if was_swapped:
-                    swap_pool = peek_swap_pool()
-                    if swap_pool is not None:
+                swap_pool = peek_swap_pool()
+                if swap_pool is not None:
+                    if was_swapped:
                         swap_pool.release_session(session_id)
+                    elif hasattr(swap_pool, 'drop_clean'):
+                        # A retained clean host image no longer equals the state.
+                        swap_pool.drop_clean(session_id)
                 if old_charge is not None:
                     await await_uninterruptibly(old_charge.release())
                 del old_kv, old_history
@@ -1187,6 +1198,10 @@ class KVSessionManager:
         deadline_probe = _swap_deadline_probe_for(session_id)
         park_token = object()
         refusal = {}
+        # The identity a retained clean host image must carry to stand in for
+        # this park's copy (DJINN_KV_RETAIN_CLEAN_HOST=1).
+        clean_tag = (_clean_image_tag(sess, revision)
+                     if getattr(pool, 'retain_clean_enabled', lambda: False)() else None)
         def swap_and_fence(chunk_hook=None):
             def fence():
                 if sess.gpu_id >= 0:
@@ -1202,10 +1217,12 @@ class KVSessionManager:
             # runtime device discovery later starts returning false.
             fence()
             try:
+                extra = {'chunk_hook': chunk_hook} if chunk_hook is not None else {}
+                if clean_tag is not None:
+                    extra['clean_tag'] = clean_tag
                 return pool.allocate_and_swap(session_id, source, sess.gpu_id,
                     ttl_seconds=swap_ttl, deadline_probe=deadline_probe,
-                    managed=True, park_token=park_token, refusal=refusal,
-                    **({'chunk_hook': chunk_hook} if chunk_hook is not None else {}))
+                    managed=True, park_token=park_token, refusal=refusal, **extra)
             finally:
                 fence()
         ticket, conflict = None, None
@@ -1676,7 +1693,13 @@ class KVSessionManager:
                                          sess.bytes_used, self.stats['kv_bytes_pinned'],
                                          sess.park_ticket, sess.last_restored_park_id, sess.park_origin) = old
                                         raise
-                                mapping = pool.finish_managed_restore(session_id, restore_token, publish)
+                                clean_tag = (_clean_image_tag(sess, sess.content_version)
+                                             if alias is None and getattr(
+                                                 pool, 'retain_clean_enabled', lambda: False)() else None)
+                                mapping = (pool.finish_managed_restore(session_id, restore_token, publish,
+                                                                       clean_tag=clean_tag)
+                                           if clean_tag is not None else
+                                           pool.finish_managed_restore(session_id, restore_token, publish))
                                 sess.parked_opening = None
                                 sess.parked_split_priced = False
                                 if dense_growth is not None:
@@ -1691,8 +1714,10 @@ class KVSessionManager:
                                     trace.update(published=time.monotonic(), restored_bytes=size_bytes)
                         _note_admission(controller, 'note_session_resident', session_id, context,
                                         device=sess.gpu_id)
-                        # Drop the last host owner outside metadata/lease locks.
-                        mapping.cpu_data = None
+                        # Drop the last host owner outside metadata/lease locks,
+                        # unless the pool retained the image as clean.
+                        if not getattr(mapping, 'retained', False):
+                            mapping.cpu_data = None
                         del mapping, old_kv
                         if cancellation is not None:
                             raise cancellation
