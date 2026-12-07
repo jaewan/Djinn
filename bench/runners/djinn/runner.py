@@ -217,7 +217,6 @@ class DjinnRunner(ReplayRunner):
             env["DJINN_PUBLIC_PREFIX_MANIFEST"] = str(path)
             if self.config.get("public_trace"):
                 env["PILOT_PUBLIC_TRACE"] = str(self.run_dir / "public-trace.jsonl")
-        self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
                "--gpu", "0", "--registration-dtype", "float16",
@@ -230,6 +229,8 @@ class DjinnRunner(ReplayRunner):
                # HBM reservation controller, as in every arm.
                "--max-concurrent", str(self.config.get("max_concurrent", 4096)),
                "--max-vram-gb", str(self.config.get("tenant_quota_gb", 1e6))]
+        cmd = self.worker_command(cmd, env)
+        self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         self.worker = subprocess.Popen(cmd, cwd=self.source, env=env,
                                        stdout=(self.run_dir / "worker.log").open("w"), stderr=subprocess.STDOUT,
                                        start_new_session=True)
@@ -248,8 +249,7 @@ class DjinnRunner(ReplayRunner):
         self._ser, self._mt = SecureSerializer, MessageType
         _kind, body = raw_rpc(self.port, MessageType.GET_CAPABILITIES, SecureSerializer.serialize_request(
             {"protocol_min_version": 0, "protocol_max_version": 99}))
-        self.manifest = record_profile({}, SecureSerializer.deserialize_response(body))
-        check_profile(self.manifest)
+        self.manifest = self.worker_manifest(SecureSerializer.deserialize_response(body))
         for name, path in self.header["models"].items():
             _kind, body = raw_rpc(self.port, MessageType.REGISTER_MODEL, SecureSerializer.serialize_request(
                 {"fingerprint": name, "model_id": path,
@@ -284,6 +284,14 @@ class DjinnRunner(ReplayRunner):
         if self.config.get("lease_timeout_s"):
             asyncio.run_coroutine_threadsafe(self._renew_leases(float(self.config["lease_timeout_s"])), self.loop)
 
+    def worker_command(self, command, env):
+        return command
+
+    def worker_manifest(self, reply):
+        manifest = record_profile({}, reply)
+        check_profile(manifest)
+        return manifest
+
     async def _renew_leases(self, lease_s):
         """A real client renews its leases from a background thread (djinn.core.session_lease),
         so its think time and its requests' queueing are never read as silence. Only tenants
@@ -311,8 +319,9 @@ class DjinnRunner(ReplayRunner):
             if getattr(self, "worker", None) is not None and self.worker.poll() is None and getattr(self, "_mt", None):
                 _k, body = raw_rpc(self.port, self._mt.RESOURCE_REPORT, self._ser.serialize_request({}), timeout=600)
                 report = self._ser.deserialize_response(body)
-                (self.run_dir / "resource-report-final.json").write_text(
-                    json.dumps({k: report.get(k) for k in ("pressure_park", "pilot")}, indent=1, default=str))
+                summary = {k: report.get(k) for k in ("pressure_park", "pilot")}
+                summary.update({k: report[k] for k in ("native", "peak_device_prefix_bytes") if k in report})
+                (self.run_dir / "resource-report-final.json").write_text(json.dumps(summary, indent=1, default=str))
         except Exception:  # noqa: BLE001 - diagnostics must never fail a run
             pass
         try:
