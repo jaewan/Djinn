@@ -386,3 +386,18 @@ def test_output_digest_is_bitwise_and_never_matches_an_empty_result():
     assert output_digest(a) != output_digest(a.float())             # dtype is part of identity
     assert output_digest({"x": a, "y": a}) == output_digest({"y": a, "x": a})
     assert output_digest({}) is None and output_digest("text") is None
+
+
+def test_a_real_unit_carries_its_digest_into_the_record():
+    """admit_h100_full_20261207: Unit has __slots__; setting a digest on it failed every step of a
+    --logit-digest run (the runner tests used a stand-in unit class)."""
+    import torch
+    from runners.base import Unit, ReplayRunner, output_digest
+    line = {"kind": "step", "tenant": "t0", "step": 1}
+    unit = Unit(line, {"tenant": "t0"}, 0.0)
+    unit.digest = output_digest(torch.ones(2, dtype=torch.float16))
+    r = object.__new__(ReplayRunner)
+    r.system = "x"
+    rec = r.record(unit, "ok", 1.0)
+    assert rec["digest"] == unit.digest and len(rec["digest"]) == 32
+    assert "digest" not in r.record(Unit(line, {"tenant": "t0"}, 0.0), "ok", 1.0)
