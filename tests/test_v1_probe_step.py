@@ -690,7 +690,19 @@ async def test_patch_from_missing_state_is_a_typed_refusal(monkeypatch, model):
         missing = await request("owner", [4, 5], probe=True, _activation_directives={
             "patch": [{"module": "transformer.h.0", "state_id": "never-captured", "session_id": "owner"}]})
         assert missing["status"] == "error" and missing.get("code") == "STATE_NOT_FOUND", missing
+        assert missing["message"] == "state never-captured not found"
         # The refusal leaves the session usable.
         assert (await request("owner", [4], probe=True))["status"] == "success"
     finally:
         harness.shutdown()
+
+
+def test_only_the_lookup_miss_is_typed_state_not_found():
+    # Other StateNotFound raises (a state being released, a race) are not "you never captured
+    # this": they keep the generic, logged error path (code review 7 Dec).
+    from djinn.server.persistent_state_store import StateNotFound
+    from djinn.server.server import _is_missing_state
+    assert _is_missing_state(StateNotFound("state t26-clean-0 not found"))
+    assert not _is_missing_state(StateNotFound("state t26-clean-0 is being released"))
+    assert not _is_missing_state(StateNotFound("state changed while capturing execution snapshot"))
+    assert not _is_missing_state(StateNotFound())

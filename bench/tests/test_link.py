@@ -60,3 +60,37 @@ def test_proxy_carries_bytes_in_order_at_the_link_rate():
     # plus latency, and well below the two in series plus slack.
     assert 0.2 <= took < 0.6, took
     assert link.stats()["bytes"] == {"up": 1_000_000, "down": 1_000_000}
+
+
+def test_proxy_charges_a_handshake_and_stops_charging_when_the_client_goes_away():
+    import struct
+    # Upstream that streams 20 MB to whoever connects.
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+
+    def serve():
+        conn, _ = srv.accept()
+        try:
+            conn.sendall(b"x" * 20_000_000)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+    link = Link(100, latency_ms=20)                              # 12.5 MB/s: 1.6 s for 20 MB
+    proxy = ShapedProxy(srv.getsockname()[1], link)
+    port = proxy.start()
+    t0 = time.monotonic()
+    c = socket.create_connection(("127.0.0.1", port))
+    first = c.recv(1)
+    assert time.monotonic() - t0 >= 0.04 + 0.02                  # handshake RTT + one-way latency
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+    c.close()                                                    # reset: nobody reads the rest
+    time.sleep(0.5)
+    charged = link.stats()["bytes"]["down"]
+    proxy.stop()
+    srv.close()
+    assert first == b"x" and proxy.connections == 1
+    # Bounded queue: the proxy charged at most what was buffered (<= 4 MiB + socket buffers), not 20 MB.
+    assert charged < 8_000_000, charged

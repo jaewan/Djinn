@@ -592,6 +592,13 @@ def _workspace_from_peak(measured_peak, forecast_growth):
     return measured_peak - min(max(0, int(forecast_growth)), measured_peak)
 
 
+def _is_missing_state(exc) -> bool:
+    """True for PersistentStateStore._require's lookup miss ("state <id> not found")."""
+    import re
+    message = exc.args[0] if getattr(exc, "args", None) else ""
+    return isinstance(message, str) and re.fullmatch(r"state \S+ not found", message) is not None
+
+
 def _request_private_session_kv(cache_obj, lend_append: bool = True):
     """Fork supported cache metadata without copying its immutable prefix.
 
@@ -7491,13 +7498,17 @@ class DjinnServer:
             from .activation_hooks import ActivationDirectiveError
             from .persistent_state_store import (ActivationHandleCapacityError, StateNotFound,
                                                  StateOwnershipViolation, StateVersionConflict)
-            if isinstance(e, StateNotFound):
+            if isinstance(e, StateNotFound) and _is_missing_state(e):
                 # A directive named state this worker does not hold (e.g. a capture
                 # whose producing step failed). Typed like the parked-probe route;
-                # in-flight frames are released exactly as on the generic path.
+                # in-flight frames are released exactly as on the generic path. Only
+                # the store's "state <id> not found" lookup is typed: other
+                # StateNotFound raises (publication races, an inactive session or
+                # lease) keep the generic, logged path.
+                logger.warning("Model execution refused: %s", e.args[0] if e.args else e)
                 from .completion_safe_launch import release_completed_error_frames
                 release_completed_error_frames(e)
-                return self._v1_error('STATE_NOT_FOUND', str(e))
+                return self._v1_error('STATE_NOT_FOUND', str(e.args[0]) if e.args else str(e))
             if isinstance(e, ActivationHandleCapacityError):
                 return self._v1_error('STATE_RECEIPT_CAPACITY', str(e))
             if isinstance(e, StateVersionConflict):

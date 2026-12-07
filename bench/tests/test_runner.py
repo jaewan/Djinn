@@ -273,14 +273,16 @@ def test_link_charges_the_baseline_client_side_for_the_bytes_it_would_move(tmp_p
     lines = [x for x in read_jsonl(trace) if x.get("kind") == "step"]
     unit = type("U", (), {"kind": "step", "line": lines[1], "tenant": r.tenants[lines[1]["tenant"]]})()
     n = lines[1]["input_tokens"]
-    assert r.wire_bytes(unit) == (8 * n + 2 * n * hidden * esize, vocab * esize)
+    prefix = lines[1]["stateful_prefix_tokens"]
+    assert r.wire_bytes(unit) == (8 * (n + prefix) + 2 * n * hidden * esize, vocab * esize)
     clean = type("U", (), {"kind": "step", "line": lines[0], "tenant": r.tenants[lines[0]["tenant"]]})()
     assert r.wire_bytes(clean)[1] == vocab * esize + layers * n * hidden * esize
     rows = [u for u in read_jsonl(tmp_path / "l.out") if u.get("kind") == "step" and u["status"] == "ok"]
     end = read_jsonl(tmp_path / "l.out")[-1]
     assert rows and end["link"]["mbps"] == 50.0 and end["link"]["bytes"]["down"] >= len(rows) * vocab * esize
     r.config["patch_mode"] = "recompute"                         # nothing but ids and logits on the wire
-    assert r.wire_bytes(unit) == (8 * n, vocab * esize) and r.wire_bytes(clean) == (8 * n, vocab * esize)
+    assert r.wire_bytes(unit) == (8 * (n + prefix), vocab * esize)
+    assert r.wire_bytes(clean) == (8 * (n + prefix), vocab * esize)
 
 
 def test_liveness_watchdog_records_a_window_with_no_success(tmp_path):
@@ -335,3 +337,40 @@ def test_fair_baseline_b1_host_cache_with_inline_patches_under_eviction(tmp_path
     assert stats["inline"]["offloaded"] > 0 and stats["inline"]["restored"] > 0, stats
     common = min(len(outs["inline"]), len(outs["recompute"]))
     assert common > 2
+
+
+def test_link_reply_still_on_the_wire_at_run_end_is_unfinished(tmp_path):
+    """Code review 7 Dec: a reply whose download arrives after the run stopped must not be scored ok."""
+    params = {**SMALL, "tensor": {**SMALL["tensor"], "patching": {"span": 1}}, "duration_s": 2.0}
+    trace = make_trace(tmp_path, isolated="tensor_stateful:llama3-8b", params=params, name="late.jsonl")
+    r = NdifStyleRunner(trace, tmp_path / "late.out", {"device": "cpu", "tiny": True, "patch_mode": "inline",
+                                                        "prefix_cache": "drop", "link_mbps": 1000.0,
+                                                        "link_latency_ms": 1200.0})
+    r.run()
+    rows = read_jsonl(tmp_path / "late.out")
+    stop = rows[-1]["stop"]
+    done = [u for u in rows if u.get("kind") == "step" and u["status"] == "ok"]
+    assert all(u["end"] <= stop for u in done)
+    assert any(u.get("kind") == "step" and u["status"] == "unfinished" for u in rows)
+
+
+def test_link_refuses_traces_with_agent_turns(tmp_path):
+    import pytest
+    r = NdifStyleRunner(make_trace(tmp_path, name="turns.jsonl"), tmp_path / "turns.out",
+                        {"device": "cpu", "tiny": True, "link_mbps": 100.0})
+    with pytest.raises(ValueError, match="tensor-step"):
+        r.run()
+
+
+def test_watchdog_flags_a_run_where_nothing_completes(tmp_path):
+    from runners.base import ReplayRunner
+    r = ReplayRunner(make_trace(tmp_path, name="hang.jsonl"), tmp_path / "hang.out", {"stop_on_stall": True})
+    warm = float(r.header["warmup_s"])
+    r.t0, r.t_end, r.inflight = 0.0, 1000.0, {("t0", 1): object()}
+    r._watch_idle(warm + 30)
+    assert r.__dict__.get("stalls", []) == []
+    r._watch_idle(warm + 61)
+    assert r.stalls[0]["kind"] == "no_completion" and r.t_end == warm + 61
+    r._last_completion = warm + 100                        # progress resumes: no new stall
+    r._watch_idle(warm + 120)
+    assert len(r.stalls) == 1

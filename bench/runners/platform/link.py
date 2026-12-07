@@ -19,6 +19,14 @@ import threading
 import time
 
 
+def refuse_link_with_turns(units):
+    """Link runs are tensor-step workloads. Agent turns are not modelled the same way by every
+    arm (Djinn sends one request per output token, the in-process baseline one per turn), so a
+    trace with turns is refused rather than compared unfairly (code review 7 Dec)."""
+    if any(u.get("kind") == "turn" for lines in units.values() for u in lines):
+        raise ValueError("--link-mbps supports tensor-step traces only (the trace has agent turns)")
+
+
 class Link:
     def __init__(self, mbps, latency_ms=0.0, clock=time.monotonic):
         if mbps <= 0:
@@ -51,14 +59,22 @@ class ShapedProxy:
     Each direction of each connection keeps its order: a reader stamps chunks with
     their arrival time from the shared link and a writer delivers them at that time,
     so propagation latency is paid once per chunk in flight, not once per chunk in
-    series. Runs on its own thread and event loop.
+    series. The queue between them is bounded (backpressure: a slow receiver stalls
+    the sender instead of the proxy buffering and charging the link for bytes nobody
+    reads); once delivery fails the reader stops and charges nothing more. A new
+    connection pays one round trip (the TCP handshake a real link would add) before
+    its first byte. Runs on its own thread and event loop.
     """
 
     CHUNK = 64 << 10
+    QUEUE_CHUNKS = 64      # 4 MiB per direction: about what kernel socket buffers hold, so a client
+                           # that writes before it reads cannot deadlock where real TCP would not
 
     def __init__(self, upstream_port, link):
         self.upstream, self.link = int(upstream_port), link
         self.port = None
+        self.connections = 0
+        self._server = None
         self._loop = asyncio.new_event_loop()
         self._ready = threading.Event()
         self._thread = threading.Thread(target=self._run, name="shaped-proxy", daemon=True)
@@ -70,18 +86,22 @@ class ShapedProxy:
         return self.port
 
     def stop(self):
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        def _stop():
+            if self._server is not None:
+                self._server.close()
+            self._loop.stop()
+        self._loop.call_soon_threadsafe(_stop)
         self._thread.join(5)
 
     def _run(self):
         asyncio.set_event_loop(self._loop)
-        server = self._loop.run_until_complete(asyncio.start_server(self._handle, "127.0.0.1", 0))
-        self.port = server.sockets[0].getsockname()[1]
+        self._server = self._loop.run_until_complete(asyncio.start_server(self._handle, "127.0.0.1", 0))
+        self.port = self._server.sockets[0].getsockname()[1]
         self._ready.set()
         self._loop.run_forever()
 
     async def _pipe(self, reader, writer, direction):
-        queue = asyncio.Queue()
+        queue = asyncio.Queue(maxsize=self.QUEUE_CHUNKS)
 
         async def deliver():
             while True:
@@ -99,22 +119,41 @@ class ShapedProxy:
 
         sender = asyncio.ensure_future(deliver())
         try:
-            while data := await reader.read(self.CHUNK):
-                await queue.put((self.link.transfer(len(data), direction), data))
+            while not sender.done() and (data := await reader.read(self.CHUNK)):
+                put = asyncio.ensure_future(queue.put((self.link.transfer(len(data), direction), data)))
+                await asyncio.wait({put, sender}, return_when=asyncio.FIRST_COMPLETED)
+                if not put.done():          # delivery failed while the queue was full
+                    put.cancel()
+                    break
         finally:
-            await queue.put(None)
-            await sender
+            if not sender.done():
+                try:
+                    queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    sender.cancel()
+            try:
+                await sender
+            except (asyncio.CancelledError, ConnectionError, OSError):
+                pass
 
     async def _handle(self, client_reader, client_writer):
+        self.connections += 1
         worker_writer = None
         try:
+            if self.link.latency_s:
+                await asyncio.sleep(2 * self.link.latency_s)       # SYN, SYN-ACK
             worker_reader, worker_writer = await asyncio.open_connection("127.0.0.1", self.upstream)
             for w in (client_writer, worker_writer):
                 sock = w.get_extra_info("socket")
                 if sock is not None:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            await asyncio.gather(self._pipe(client_reader, worker_writer, "up"),
-                                 self._pipe(worker_reader, client_writer, "down"))
+            pipes = [asyncio.ensure_future(self._pipe(client_reader, worker_writer, "up")),
+                     asyncio.ensure_future(self._pipe(worker_reader, client_writer, "down"))]
+            done, pending = await asyncio.wait(pipes, return_when=asyncio.FIRST_EXCEPTION)
+            for task in pending:
+                if any(t.exception() is not None for t in done):
+                    task.cancel()
+            await asyncio.gather(*pipes, return_exceptions=True)
         except (ConnectionError, OSError):
             pass
         finally:

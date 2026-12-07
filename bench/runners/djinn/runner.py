@@ -192,7 +192,8 @@ class DjinnRunner(ReplayRunner):
         # phase signals) goes through a shaping proxy; setup and the final report stay direct.
         self.client_port, self.link, self._proxy = self.port, None, None
         if self.config.get("link_mbps"):
-            from runners.platform.link import Link, ShapedProxy
+            from runners.platform.link import Link, ShapedProxy, refuse_link_with_turns
+            refuse_link_with_turns(self.units)
             self.link = Link(self.config["link_mbps"], self.config.get("link_latency_ms", 0.0))
             self._proxy = ShapedProxy(self.port, self.link)
             self.client_port = self._proxy.start()
@@ -251,7 +252,8 @@ class DjinnRunner(ReplayRunner):
         return {**super().memory_stats(), "compactions": getattr(self, "compactions", 0),
                 "phase_errors": getattr(self, "phase_errors", [])[:50], "reprefills": getattr(self, "reprefills", 0),
                 "io_wait_retries": getattr(self, "io_wait_retries", 0),
-                "link": self.link.stats() if getattr(self, "link", None) is not None else None,
+                "link": ({**self.link.stats(), "connections": self._proxy.connections}
+                         if getattr(self, "link", None) is not None else None),
                 "phase_error_counts": dict(getattr(self, "phase_error_counts", {}))}
 
     def gpu_name(self):
@@ -501,7 +503,7 @@ class DjinnRunner(ReplayRunner):
             if not busy or attempt == self.IO_WAIT_ATTEMPTS - 1:
                 break
             self.io_wait_retries = getattr(self, "io_wait_retries", 0) + 1
-            await asyncio.sleep(0.05 * (attempt + 1))
+            await asyncio.sleep(0.025 * (attempt + 1))     # <= 0.15 s in all, inside a ~30 s think time
         self._phase_checked(tid, "IO_WAIT", reply)
 
     def _phase_checked(self, tid, name, reply):

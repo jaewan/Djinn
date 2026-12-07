@@ -144,12 +144,28 @@ class ReplayRunner:
             recent.popleft()
         if (len(recent) >= self.STALL_MIN_OFFERS and not any(ok for _, ok in recent)
                 and (not stalls or now - stalls[-1]["t"] >= self.STALL_WINDOW_S)):
-            stalls.append({"t": now, "since_start_s": now - t0, "offers": len(recent)})
+            stalls.append({"t": now, "since_start_s": now - t0, "offers": len(recent), "kind": "no_success"})
+            if self.config.get("stop_on_stall"):
+                self.t_end = min(getattr(self, "t_end", now), now)
+
+    def _watch_idle(self, now):
+        """The other liveness failure: nothing completes at all (a hung worker). After the
+        warm-up, units in flight and no completion for STALL_WINDOW_S is recorded as a stall."""
+        t0 = getattr(self, "t0", None)
+        header = getattr(self, "header", None) or {}
+        if t0 is None or not self.inflight:
+            return
+        last = max(self.__dict__.get("_last_completion", t0), t0 + float(header.get("warmup_s", 0.0)))
+        stalls = self.__dict__.setdefault("stalls", [])
+        if now - last >= self.STALL_WINDOW_S and (not stalls or now - stalls[-1]["t"] >= self.STALL_WINDOW_S):
+            stalls.append({"t": now, "since_start_s": now - t0, "offers": 0, "in_flight": len(self.inflight),
+                           "kind": "no_completion"})
             if self.config.get("stop_on_stall"):
                 self.t_end = min(getattr(self, "t_end", now), now)
 
     def complete(self, unit, status, end, first=None, tokens_out=None, detail=""):
-        self._watch(status, self.clock())
+        self._last_completion = self.clock()
+        self._watch(status, self._last_completion)
         self.inflight.pop((unit.tid, unit.index), None)
         if first is not None:
             unit.first = first
@@ -198,7 +214,10 @@ class ReplayRunner:
                         self.inflight[(tid, unit.index)] = unit
                         self.on_ready(unit)
                     deadline = min(self._heap[0][0], self.t_end) if self._heap else self.t_end
+                    if self.inflight:      # wake at least once a window so a hang is noticed
+                        deadline = min(deadline, now + self.STALL_WINDOW_S / 4)
                     self.poll(deadline)
+                    self._watch_idle(self.clock())
             except Exception as e:  # recorded, then re-raised after the footer
                 self.errors.append(repr(e))
                 raise

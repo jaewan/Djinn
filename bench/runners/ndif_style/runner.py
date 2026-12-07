@@ -47,9 +47,11 @@ class NdifStyleRunner(ReplayRunner):
         # before the request joins the FIFO, download after the reply, so the link never holds the GPU.
         self.link = None
         if self.config.get("link_mbps"):
-            from runners.platform.link import Link
+            from runners.platform.link import Link, refuse_link_with_turns
+            refuse_link_with_turns(self.units)
             self.link = Link(self.config["link_mbps"], self.config.get("link_latency_ms", 0.0), clock=self.clock)
-        self._arrivals = []   # (eligible time, seq, unit) while the upload is on the link
+        self._arrivals = []     # (eligible time, seq, unit) while the upload is on the link
+        self._deliveries = []   # (arrival, seq, unit, completion args) while the reply is on the link
         self._ballast = None
         budget = self.config.get("budget_bytes")
         if budget and self.device.startswith("cuda"):
@@ -95,12 +97,17 @@ class NdifStyleRunner(ReplayRunner):
         now = self.clock()
         while self._arrivals and self._arrivals[0][0] <= now:
             self.queue.append(heapq.heappop(self._arrivals)[2])
+        # A reply completes when its download arrives; one still on the link at the run end
+        # stays in flight and is written 'unfinished', as Djinn's would be (code review 7 Dec).
+        while self._deliveries and self._deliveries[0][0] <= now:
+            arrival, _seq, unit, status, first, tokens_out, detail = heapq.heappop(self._deliveries)
+            super().complete(unit, status, arrival, first=first, tokens_out=tokens_out, detail=detail)
 
     def poll(self, deadline):
         if self.link is not None:
             self._admit_arrivals()
         if not self.queue:
-            until = min([deadline] + ([self._arrivals[0][0]] if self._arrivals else []))
+            until = min([deadline] + [h[0][0] for h in (self._arrivals, self._deliveries) if h])
             wait = until - self.clock()
             if wait > 0:
                 time.sleep(wait)
@@ -129,7 +136,9 @@ class NdifStyleRunner(ReplayRunner):
         hidden, vocab = model.config.hidden_size, model.config.vocab_size
         esize = next(model.parameters()).element_size()
         n = int(line["input_tokens"])
-        up, down = 8 * n, vocab * esize
+        # A stateless service is sent the whole prompt (prefix + new ids) every step; its
+        # token-keyed prefix cache saves compute, not upload.
+        up, down = 8 * (n + int(line.get("stateful_prefix_tokens") or 0)), vocab * esize
         inline = self.config.get("patch_mode", "recompute") == "inline"
         if line["capture"] == "patch":
             up += n * hidden * 2                      # the client's fp16 value
@@ -142,8 +151,13 @@ class NdifStyleRunner(ReplayRunner):
         return up, down
 
     def complete(self, unit, status, end, first=None, tokens_out=None, detail=""):
-        if self.link is not None and status == "ok" and end is not None:
-            end = self.link.transfer(self.wire_bytes(unit)[1], "down", end)
+        if getattr(self, "link", None) is not None and status == "ok" and end is not None:
+            arrival = self.link.transfer(self.wire_bytes(unit)[1], "down", end)
+            if arrival > self.clock():
+                import heapq
+                heapq.heappush(self._deliveries, (arrival, id(unit), unit, status, first, tokens_out, detail))
+                return
+            end = arrival
         super().complete(unit, status, end, first=first, tokens_out=tokens_out, detail=detail)
 
     def _vocab(self, model):

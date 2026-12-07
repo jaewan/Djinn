@@ -45,13 +45,16 @@ def diagnose(run_dir, weights_gb=None):
     if report_path.exists():
         pilot = (json.loads(report_path.read_text()) or {}).get("pilot") or {}
         cfg = head.get("config", {})
+        source = "given"
         if weights_gb is None:
             cap = (cfg.get("worker_env") or {}).get("GENIE_VMU_TEXT_CAP_GB") or cfg.get("text_cap_gb")
             weights_gb = float(cap) if cap else None
+            source = "text cap (an upper bound on the weights: tenant state is a lower bound)"
         allocated, reserved = pilot.get("allocated"), pilot.get("reserved")
         mem = {"allocated_gib": _g(allocated), "reserved_gib": _g(reserved),
                "reserved_not_allocated_gib": _g(reserved - allocated) if None not in (allocated, reserved) else None,
-               "device_free_gib": _g(pilot.get("device_free")), "weights_gib": weights_gb}
+               "device_free_gib": _g(pilot.get("device_free")), "weights_gib": weights_gb,
+               "weights_source": source}
         if weights_gb is not None and allocated is not None:
             state = allocated - weights_gb * GIB
             mem["tenant_state_gib"] = _g(state)
