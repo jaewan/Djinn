@@ -295,6 +295,13 @@ class DjinnRunner(ReplayRunner):
             asyncio.run_coroutine_threadsafe(self._renew_leases(float(self.config["lease_timeout_s"])), self.loop)
 
     def worker_command(self, command, env):
+        out = self.config.get("worker_profile")
+        if out:
+            # Diagnostic: sample the worker with py-spy, which launches it (ptrace_scope 1
+            # allows a parent to trace its child). taskset execs python in the same pid.
+            spy = str(Path(sys.executable).with_name("py-spy"))
+            return [spy, "record", "--native", "--threads", "--rate", "500", "--format", "raw",
+                    "--output", str(out), "--", *command]
         return command
 
     def worker_manifest(self, reply):
@@ -558,6 +565,7 @@ class DjinnRunner(ReplayRunner):
                 await asyncio.sleep(1.0)
 
     async def _step_once(self, unit):
+        woke = time.monotonic()
         from djinn.core.model_execution_serializer import ModelExecutionSerializer as wire
         tid, line, ten = unit.tid, unit.line, unit.tenant
         model, vocab = ten["model"], self._vocab(ten["model"])
@@ -643,6 +651,7 @@ class DjinnRunner(ReplayRunner):
         reparked = False
         try:
             t0 = time.monotonic()
+            self._timing(unit, client_woke=woke, client_built=t0)
             result, metrics = await self._send_step(unit, model, inputs, metadata, wire)
             if self.config.get("step_timing"):
                 m = metrics or {}
@@ -740,13 +749,16 @@ class DjinnRunner(ReplayRunner):
     async def _send_step(self, unit, model, inputs, metadata, wire):
         from djinn.core.coordinator import _configured_execution_budget
         payload = wire.serialize_execute_request(model, inputs, extra_metadata=metadata)
+        self._timing(unit, client_serialized=time.monotonic())
         kind, body = await self.coord._send_tcp_request(self.coord._address_for(None), self._mt.EXECUTE_MODEL,
                                                         payload, execution_timeout=_configured_execution_budget())
         if kind != self._mt.EXECUTE_MODEL:
             raise RuntimeError(f"tensor step: unexpected reply {kind}")
         from djinn.wire.owned_response import OwnedModelResponse
+        self._timing(unit, client_replied=time.monotonic())
         if isinstance(body, OwnedModelResponse):
             _result, metrics, status, message = body.result, body.metrics, body.status, body.message
+            self._timing(unit, client_wire=dict(getattr(body, "timings_ms", None) or {}))
         else:
             _result, metrics, status, message = wire.deserialize_execute_response(body)
         metrics = metrics or {}
@@ -767,6 +779,7 @@ class DjinnRunner(ReplayRunner):
         if self.config.get("logit_digest"):
             from runners.base import output_digest
             unit.digest = output_digest(_result)
+        self._timing(unit, client_digested=time.monotonic())
         self._finish(unit, "ok", self.clock())
         return _result, metrics
 
@@ -853,6 +866,8 @@ def main(argv=None):
                     help="worker session lease timeout (default: the harness's 900 s)")
     ap.add_argument("--share-prefixes", action=argparse.BooleanOptionalAction, default=True,
                     help="declare the trace's shared prompts (prefix_group) as public openings; no-op without them")
+    ap.add_argument("--worker-profile", default=None,
+                    help="diagnostic: run the worker under py-spy record (raw collapsed stacks) to this path")
     ap.add_argument("--logit-digest", action="store_true",
                     help="record a sha256 of each step's returned tensors (bitwise checks across modes)")
     ap.add_argument("--last-position-head", action="store_true",
@@ -871,7 +886,8 @@ def main(argv=None):
            "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb,
            "share_prefixes": a.share_prefixes, "chaos_crash_frac": a.chaos_crash_frac,
            "chaos_crash_after": a.chaos_crash_after, "lease_timeout_s": a.lease_timeout_s,
-           "public_trace": a.public_trace, "idle_placement": a.idle_placement}
+           "public_trace": a.public_trace, "idle_placement": a.idle_placement,
+           "worker_profile": a.worker_profile}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:
