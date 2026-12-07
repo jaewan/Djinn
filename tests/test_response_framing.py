@@ -238,25 +238,6 @@ async def test_queue_bound_is_checked_and_violation_aborts(monkeypatch):
     assert writer.transport.get_write_buffer_limits() == writer.transport.original_limits
 
 
-@pytest.mark.asyncio
-async def test_profile_writer_proxy_observes_exact_schedule_without_body_conversion():
-    from OSDI_Evaluation.resubmission_replay.response_attribution.service_tracing import WriterProxy
-    from OSDI_Evaluation.resubmission_replay.response_attribution.tracing import Recorder
-
-    recorder = Recorder("worker")
-    writer = Writer()
-    proxy = WriterProxy(writer, recorder, "worker", {"connection": 1})
-    body = b"x" * (framing.RESPONSE_CHUNK_BYTES + 1)
-    await framing.write_bounded_response(proxy, 2, body)
-    writes = [event for event in recorder.events if event["name"] == "worker_write"]
-    drains = [event for event in recorder.events if event["name"] == "worker_drain"]
-    assert [event["bytes"] for event in writes] == [9, framing.RESPONSE_CHUNK_BYTES, 1]
-    assert len(drains) == len(writes) + 2
-    assert all(event["write_buffer_after"] <= framing.RESPONSE_MAX_QUEUED_BYTES
-               for event in writes)
-    assert all(view.obj is body for view in writer.writes[1:])
-    writer.close()
-    assert writer.transport.delivered == b"\x02" + len(body).to_bytes(8, "big") + body
 
 
 @pytest.mark.asyncio

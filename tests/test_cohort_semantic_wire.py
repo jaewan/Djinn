@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture
-from OSDI_Evaluation.resubmission_replay.dormancy.test_owned_decode_cohort import owned
+from tests.test_decode_cohort import fixture
+from tests.test_owned_decode_cohort import owned
 from tests.test_qos_batch_integration import prepare_public
 from djinn.core.model_execution_serializer import ModelExecutionSerializer as Codec
 from djinn.server.hybrid_executor import HybridExecutor, run_generation_loop

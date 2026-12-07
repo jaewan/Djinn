@@ -12,8 +12,8 @@ from contextlib import contextmanager
 import pytest
 import torch
 
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture
-from OSDI_Evaluation.resubmission_replay.dormancy.test_owned_decode_cohort import owned
+from tests.test_decode_cohort import fixture
+from tests.test_owned_decode_cohort import owned
 from tests.test_cohort_semantic_wire import semantic_setup, wire_call
 from tests.test_qos_batch_integration import until
 

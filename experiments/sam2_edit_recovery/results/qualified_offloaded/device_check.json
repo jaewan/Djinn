@@ -1,7 +1,0 @@
-{
-  "device": "cuda:0",
-  "required_substring": "A40",
-  "name": "NVIDIA A40",
-  "stderr": "",
-  "exit_code": 0
-}

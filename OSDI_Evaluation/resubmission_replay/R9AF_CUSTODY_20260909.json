@@ -1,6 +1,0 @@
-{
-  "destination": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/closure_20260906_syjuwk0k",
-  "authoritative_manifest": "/home/anna_yoon/djinn_evidence_backup_20260905T220838Z/closure_20260906_syjuwk0k/MANIFEST.json",
-  "instruction": "Read the manifest status and verify its file hashes.",
-  "protection": "Same-disk copy outside worktrees; not independent storage."
-}

@@ -1,1 +1,0 @@
-{"port": 34763, "arm": "native", "benchmark": true, "worker_incarnation": "44980efa-3e21-467a-8611-3e705d02a6e7", "pid": 1674085, "device": "cuda:0", "placement": {"offload_video_to_cpu": false, "offload_state_to_cpu": false}}

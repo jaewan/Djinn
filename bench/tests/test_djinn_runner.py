@@ -1,0 +1,42 @@
+"""Djinn runner: worker configuration and refusals (CPU only; the GPU smoke runs it for real)."""
+import pytest
+
+from runners.djinn import runner as djinn
+
+
+def test_worker_environment_is_a_named_v1_profile_with_activations_and_no_launch_thread(tmp_path):
+    env = djinn.worker_environment("/src", tmp_path)
+    assert env["DJINN_DEPLOYMENT_PROFILE"] == "model-v1" and env["DJINN_REQUEST_LIFETIME_V1"] == "1"
+    assert env["DJINN_REQUIRE_NAMED_PROFILE"] == "1" and env["DJINN_LAUNCH_THREAD"] == "0"
+    assert env["DJINN_V1_ACTIVATION_DIRECTIVES"] == "1" and env["DJINN_REMOTE_TENSOR"] == "0"
+    assert djinn.worker_environment("/src", tmp_path, launch_thread=True)["DJINN_LAUNCH_THREAD"] == "1"
+    assert env["PILOT_REQUEST_LOG"].endswith("request-log.jsonl")
+
+
+def test_value_prefix_matches_the_server():
+    # Read the integration source directly: the main Djinn_asplos tree (an
+    # ancestor of this directory) may shadow it on sys.path in tests.
+    import os
+    from pathlib import Path
+    src = Path(os.environ.get("DJINN_INTEGRATION_SOURCE", Path(__file__).resolve().parents[2]))
+    text = (src / "djinn/server/activation_hooks.py").read_text()
+    assert f'VALUE_INPUT_PREFIX = "{djinn.VALUE_PREFIX}"' in text
+
+
+def test_generated_ids_parsing():
+    assert djinn._generated_ids({"generation": {"generated_ids": [5, 6]}}) == [5, 6]
+    for bad in ({}, {"generation": {}}, {"generation": {"generated_ids": []}}, None):
+        with pytest.raises(RuntimeError):
+            djinn._generated_ids(bad)
+
+
+def test_last_position_head_is_opt_in(tmp_path):
+    assert "DJINN_LAST_POSITION_HEAD" not in djinn.worker_environment("/src", tmp_path)
+    assert djinn.worker_environment("/src", tmp_path, last_position_head=True)["DJINN_LAST_POSITION_HEAD"] == "1"
+
+
+def test_text_region_and_margin_are_configurable(tmp_path):
+    env = djinn.worker_environment("/src", tmp_path)
+    assert env["GENIE_VMU_TEXT_CAP_GB"] == "16.0" and "DJINN_HBM_SAFETY_MARGIN_BYTES" not in env
+    env = djinn.worker_environment("/src", tmp_path, text_cap_gb=15.05, hbm_margin_gb=1.0)
+    assert env["GENIE_VMU_TEXT_CAP_GB"] == "15.05" and env["DJINN_HBM_SAFETY_MARGIN_BYTES"] == str(1 << 30)

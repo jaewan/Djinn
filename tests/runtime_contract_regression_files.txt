@@ -9,7 +9,6 @@ tests/test_continuation_requires_grad.py
 tests/test_deployment_profile_boundaries.py
 tests/test_gpu_reservation.py
 tests/test_gpu_serialization.py
-tests/test_hint_allowlist_round_trip.py
 tests/test_host_swap_ttl.py
 tests/test_host_swap_vmu_laziness.py
 tests/test_integrated_gpu_ownership.py
@@ -53,7 +52,6 @@ tests/test_pool_lock_release.py
 tests/test_hot_path_trims.py
 tests/test_worker_factory_interception.py
 tests/test_cuda_memory_snapshot.py
-tests/test_evaluation_allocator_budget.py
 tests/test_owned_phase_ticket_e2e.py
 tests/test_pinned_kv_slab.py
 tests/test_text_allocator_fit.py

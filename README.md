@@ -6,17 +6,8 @@ managed route provides explicit sessions, shared immutable backing, isolated
 private mutation, alias-aware storage, and parking/restoration under request and
 lease ownership.
 
-Research expansion is paused in the latest recorded decisions. This repository
-preserves the implementation, tests, and experiment evidence; historical plans
-are not an automatic queue of work.
-
-## Read first
-
-- [Current status and evidence](docs/DJINN_CURRENT_STATUS.md)
-- [Deployment profiles and public API](docs/CONSOLIDATED_PROFILES_20260922.md)
-- [Implementation plan](docs/DJINN_IMPLEMENTATION_PLAN.md)
-- [Environment and reproduction](REPRODUCING.md)
-- [Repository cleanup and recovery](docs/REPOSITORY_CLEANUP_20261003.md)
+This branch holds the implementation, its tests and the evaluation harness only.
+Experiment results, plans and design records are kept outside the repository.
 
 ## Supported scope
 
@@ -28,8 +19,7 @@ Their guarantees do not automatically compose into an arbitrary PyTorch program.
 Managed tensor state supports float32, int64 and bool, explicit handle release,
 and bounded retained storage. Autograd, arbitrary Python state, general custom
 operators, transparent remote garbage collection and durable worker recovery are
-not qualified. A failed completion fence can require worker restart. Consult the
-profile document for exact negotiated limits and refused routes.
+not qualified. A failed completion fence can require worker restart.
 
 ```python
 import torch
@@ -67,17 +57,18 @@ metadata, transient copies and applicable terminal parking.
 | Path | Purpose |
 | --- | --- |
 | `djinn/` | Client, worker, wire, ownership, placement and compatibility code |
-| `tests/` | Runtime, protocol and evidence regression checks |
-| `OSDI_Evaluation/`, `experiments/`, `scripts/` | Source-specific experiments and controls |
-| `docs/` | Current contracts, design records and classified historical evidence |
-| `artifacts/` | Frozen acquisitions, source snapshots and reports; mostly Git-ignored |
+| `tests/` | Runtime and protocol regression checks |
+| `bench/` | Evaluation harness: trace generator (`workload/`), runners for Djinn and the baselines (`runners/`), scoring (`analysis/`) and its tests |
+| `scripts/` | The three scripts CI calls |
 | `requirements/` | Qualification environment constraints |
 
-The working tree contains substantial pre-existing uncommitted work. HEAD alone
-does not identify the tested implementation. Source manifests identify individual
-experiments; old measurements are not automatically measurements of current code.
-The raw artifact tree remains intact. A full suite may require historical
-artifacts or hardware unavailable in a source-only checkout.
+The harness runs from `bench/` (`python -m workload.generate ...`,
+`python -m runners.djinn.runner --source <repo root> ...`). Models are read from
+`~/.cache/huggingface/hub`. Optional environment: `DJINN_BENCH_TEXT` (prose files
+for `--real-text` traces), `CUDA_CHECKPOINT` (the cuda-checkpoint binary for the
+swapping baseline), `VENV` (the vLLM + LMCache environment for
+`bench/composition/serve_vllm_lmcache.sh`). Write run outputs outside the
+repository or under an ignored `runs*/` directory.
 
 Current qualification lanes and their exact rosters are documented in
 [tests/qualification](tests/qualification/README.md). CPU-only client installation,

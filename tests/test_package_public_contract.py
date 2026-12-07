@@ -109,16 +109,6 @@ def test_optimizer_does_not_reuse_model_id_only_bound_code(model_version):
     assert not stats.tensorrt_used and not stats.tensorrt_compiled
 
 
-@pytest.mark.parametrize("name,symbols", [
-    ("allocator_budget", ("AllocatorBudget", "install_from_environment")),
-    ("resident_profile", ("Observer",)),
-    ("generation_profile", ("GenerationProfile", "install", "timeline_wrap")),
-])
-def test_evaluator_imports_are_compatibility_reexports(name, symbols):
-    runtime = importlib.import_module("djinn.server." + name)
-    previous = importlib.import_module("OSDI_Evaluation.resubmission_replay.dormancy." + name)
-    for symbol in symbols:
-        assert getattr(previous, symbol) is getattr(runtime, symbol)
 
 
 @pytest.fixture(scope="module")

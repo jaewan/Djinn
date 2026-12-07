@@ -1,6 +1,6 @@
 import pytest
 import torch
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture
+from tests.test_decode_cohort import fixture
 from djinn.server.qwen2_native_gqa import native_gqa_scope
 from djinn.server.hybrid_executor import run_generation_loop
 from djinn.server.generation_projection import run_generation_with_projection

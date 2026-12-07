@@ -1,1 +1,0 @@
-{"port": 42251, "worker_incarnation": "029277f0-0b46-4080-82db-408606605bb1", "pid": 1667386, "device": "cpu", "placement": {"offload_video_to_cpu": false, "offload_state_to_cpu": false}}

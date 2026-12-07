@@ -1,0 +1,559 @@
+"""Djinn runner (killcheck_20261130): replay a trace against one Djinn worker.
+
+The worker is started like the pause_share pilots (owner.py: server_main plus
+request log and loop-stall monitor), configured by runners.paper_config
+(named V1 profile, legacy routes refused) plus V1 activation directives
+(the launch thread is off: launch3_20261130's gate failed). Tenants are concurrent remote clients: an asyncio loop
+in a background thread runs one coroutine per ready unit; completions come
+back to the replay thread through a queue (ReplayRunner.complete is not
+thread-safe).
+
+Agent turn (agent_mode):
+  per_token - today's client path: ModelStepClient, one prefill call with the
+              new input (the first turn also carries the initial context;
+              later turns lead with the pending token), then one decode call
+              per output token. Times: first = first decode token's arrival.
+  generate  - server-side generation through the step loop (batched,
+              opt-in "batch": true): two requests per turn (input + first
+              token; then the remaining tokens), so first output is measured
+              when it exists. Needs DJINN_BATCHED_GENERATION=1 on the worker.
+Semantic phases (phases=True): IO_WAIT after a turn, COMPUTE before the next.
+Tensor step: one plain V1 forward with activation directives on the hook
+layer: capture "output" -> capture the new positions with "return": true;
+"patch" -> replace them with an inline value (seeded per step). A stateful
+prefix is re-sent with the step (stateless, like the NDIF-style baseline);
+keeping it server-side is a later item.
+
+Usage: python -m runners.djinn.runner --trace T --out R --source SRC [--agent-mode per_token]
+"""
+import argparse
+import asyncio
+import json
+import os
+import queue
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import torch
+
+from runners.base import ReplayRunner
+from runners.paper_config import check_profile, record_profile, worker_env
+from workload.generate import int_seed
+from workload.models import MODELS
+from workload.trace import clamp_ids, context_ids, turn_prompt, unit_ids
+
+HERE = Path(__file__).resolve().parent
+PY = sys.executable
+VALUE_PREFIX = "__djinn_activation_value__:"   # = djinn.server.activation_hooks.VALUE_INPUT_PREFIX
+GIB = 1 << 30
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def raw_rpc(port, opcode, body, timeout=900):
+    def exact(sock, n):
+        data = b""
+        while len(data) < n:
+            chunk = sock.recv(n - len(data))
+            if not chunk:
+                raise ConnectionError("worker closed the connection")
+            data += chunk
+        return data
+    with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        sock.sendall(bytes([opcode]) + struct.pack(">Q", len(body)) + body)
+        kind, length = exact(sock, 1)[0], struct.unpack(">Q", exact(sock, 8))[0]
+        return kind, exact(sock, length)
+
+
+def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, batched=False,
+                       last_position_head=False, text_cap_gb=16.0, hbm_margin_gb=None,
+                       capture_return_max_bytes=None):
+    """The pilots' worker settings (pause_share launch3/mixed4) + paper config."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DJINN_", "GENIE_", "PILOT_"))}
+    env.update(PYTHONPATH=str(source), DJINN_INTEGRATION_SOURCE=str(source), CUDA_VISIBLE_DEVICES="0",
+               GENIE_ENABLE_QOS="false", GENIE_VMU_LAZY_TEXT_BACKING="true", GENIE_VMU_TEXT_CAP_GB=str(text_cap_gb),
+               GENIE_VMU_TEXT_RATIO="0.99", GENIE_VMU_DATA_RATIO="0.005", GENIE_VMU_STACK_RATIO="0.005",
+               GENIE_VMU_SESSION_ARENA_MB="1", DJINN_TEXT_FIT_POLICY="allocator",
+               DJINN_EXECUTION_RESULT_RETENTION_SECONDS="2", DJINN_SESSION_LEASE_TIMEOUT_SECONDS="900",
+               DJINN_KV_HOST_POOL_GB=str(host_pool_gb), DJINN_KV_HOST_PREPIN_GB=str(host_pool_gb),
+               DJINN_KV_HOST_PREPIN_STRICT="1",
+               PYTORCH_CUDA_ALLOC_CONF="pinned_use_cuda_host_register:True,pinned_num_register_threads:8,"
+                                       "expandable_segments:True",
+               DJINN_PERSISTENT_HOST_CAPACITY_GB="0.5", DJINN_HOST_PAYLOAD_LIMIT_BYTES=str(int(max(30, host_pool_gb + 24)) * GIB),
+               DJINN_REQUEST_TIMEOUT_DEFAULT_MS="120000", DJINN_REQUEST_TIMEOUT_MAX_MS="120000",
+               DJINN_NEXT_TURN_TOKENS_DEFAULT="256",
+               DJINN_KV_TRANSFER_CHUNK_BYTES=str(128 << 20), DJINN_KV_TRANSFER_YIELD="park",
+               DJINN_KV_TRANSFER_MAX_INFLIGHT_CHUNKS="2",
+               HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
+               OPENBLAS_NUM_THREADS="2", TOKENIZERS_PARALLELISM="false", PYTHONDONTWRITEBYTECODE="1",
+               PILOT_KV_DIGEST="0", PILOT_KV_DIGESTS=str(run_dir / "kv-digests.jsonl"),
+               PILOT_WORKER_META=str(run_dir / "worker-meta.json"),
+               PILOT_REQUEST_LOG=str(run_dir / "request-log.jsonl"),
+               PILOT_LOOP_LAG=str(run_dir / "worker-loop-lag.jsonl"))
+    if os.environ.get("HARNESS_MEMORY_SNAPSHOT") == "1":       # diagnostic runs only
+        env["PILOT_MEMORY_SNAPSHOT"] = str(run_dir / "memory-snapshot.pickle")
+    env.update(worker_env("model-v1"))
+    env["DJINN_LAUNCH_THREAD"] = "1" if launch_thread else "0"
+    env["DJINN_V1_ACTIVATION_DIRECTIVES"] = "1"
+    if hbm_margin_gb is not None:
+        env["DJINN_HBM_SAFETY_MARGIN_BYTES"] = str(int(hbm_margin_gb * GIB))
+    if capture_return_max_bytes:
+        env["DJINN_V1_CAPTURE_RETURN_MAX_BYTES"] = str(int(capture_return_max_bytes))
+    if last_position_head:
+        env["DJINN_LAST_POSITION_HEAD"] = "1"     # head on the last position for last-token requests
+    if batched:
+        env["DJINN_BATCHED_GENERATION"] = "1"     # step 1-lite branch only (requests still opt in per call)
+    return env
+
+
+def _generated_ids(meta):
+    """Generated token ids from the generation_response contract (exact int list)."""
+    contract = (meta or {}).get("generation") if isinstance(meta, dict) else None
+    ids = (contract or {}).get("generated_ids")
+    if not isinstance(ids, list) or not ids:
+        raise RuntimeError("generation response carries no generated ids (generation_response missing?)")
+    return [int(t) for t in ids]
+
+
+class DjinnRunner(ReplayRunner):
+    system = "djinn"
+
+    # ---- lifecycle
+    def setup(self):
+        self.run_dir = Path(self.out_path).resolve().parent
+        self.source = Path(self.config["source"])
+        self.agent_mode = self.config.get("agent_mode", "per_token")
+        if self.agent_mode not in ("per_token", "generate"):
+            raise ValueError(f"unknown agent_mode {self.agent_mode!r}")
+        self.phases = bool(self.config.get("phases", True))
+        self.client_activations = {}         # patchcache_20261202: the client's clean-run copies
+        self._ballast = None
+        if self.config.get("budget_bytes"):
+            # Same budget rule as the other runners: a ballast holds (total - B) before the worker starts.
+            from runners import ballast
+            total = int(subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                                       capture_output=True, text=True).stdout.split()[0]) << 20
+            self.config["ballast_bytes"] = ballast.ballast_bytes(total, self.config["budget_bytes"])
+            self._ballast = ballast.start(self.config["ballast_bytes"], python=PY, cwd=str(HERE.parents[1]))
+        self.port = free_port()
+        env = worker_environment(self.source, self.run_dir, self.config.get("host_pool_gb", 8.0),
+                                 self.config.get("launch_thread", False),
+                                 batched=self.agent_mode == "generate",
+                                 last_position_head=bool(self.config.get("last_position_head")),
+                                 text_cap_gb=self.config.get("text_cap_gb", 16.0),
+                                 hbm_margin_gb=self.config.get("hbm_margin_gb"),
+                                 capture_return_max_bytes=self.config.get("capture_return_max_bytes"))
+        self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
+        cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
+               "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
+               "--gpu", "0", "--registration-dtype", "float16",
+               "--registration-attention", self.config.get("attention", "sdpa"),
+               "--log-level", "warning"]
+        self.worker = subprocess.Popen(cmd, cwd=self.source, env=env,
+                                       stdout=(self.run_dir / "worker.log").open("w"), stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+        deadline = time.monotonic() + 300
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=0.2).close()
+                break
+            except OSError:
+                if self.worker.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("Djinn worker did not start (see worker.log)")
+                time.sleep(0.2)
+        sys.path.insert(0, str(self.source))
+        from djinn.core.secure_serializer import SecureSerializer
+        from djinn.wire.transport.protocol import MessageType
+        self._ser, self._mt = SecureSerializer, MessageType
+        _kind, body = raw_rpc(self.port, MessageType.GET_CAPABILITIES, SecureSerializer.serialize_request(
+            {"protocol_min_version": 0, "protocol_max_version": 99}))
+        self.manifest = record_profile({}, SecureSerializer.deserialize_response(body))
+        check_profile(self.manifest)
+        for name, path in self.header["models"].items():
+            _kind, body = raw_rpc(self.port, MessageType.REGISTER_MODEL, SecureSerializer.serialize_request(
+                {"fingerprint": name, "model_id": path,
+                 "model_class": "transformers.models.llama.modeling_llama.LlamaForCausalLM"}))
+            reply = SecureSerializer.deserialize_response(body)
+            if reply.get("status") != "success":
+                raise RuntimeError(f"registration of {name} failed: {reply}")
+        self.done = queue.Queue()
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        self.clients, self.pending, self.opened = {}, {}, set()
+        self.hist, self.sid, self.generation, self.compactions, self.broken = {}, {}, {}, 0, set()
+        self.phase_tail = {}   # tid -> task of the last IO_WAIT signal (a tenant's client is sequential)
+        self.prefixed = set()  # tensor tenants whose prefix is kept in their session (probe mode)
+        self.phase_errors, self.reprefills = [], 0
+        self.prefix_clients = {}   # tid -> ModelStepClient used for its prefix prefill
+        self.batched_log = []
+        fut = asyncio.run_coroutine_threadsafe(self._coordinator(), self.loop)
+        self.coord = fut.result(60)
+
+    async def _coordinator(self):
+        from djinn.core.coordinator import CoordinatorConfig, DjinnCoordinator
+        return DjinnCoordinator(CoordinatorConfig(node_id=f"djinn-runner-{os.getpid()}",
+                                                  server_address=f"127.0.0.1:{self.port}"))
+
+    def teardown(self):
+        try:
+            # Final worker resource report (pressure-park counters, allocator state) for diagnosis.
+            if getattr(self, "worker", None) is not None and self.worker.poll() is None and getattr(self, "_mt", None):
+                _k, body = raw_rpc(self.port, self._mt.RESOURCE_REPORT, self._ser.serialize_request({}), timeout=600)
+                report = self._ser.deserialize_response(body)
+                (self.run_dir / "resource-report-final.json").write_text(
+                    json.dumps({k: report.get(k) for k in ("pressure_park", "pilot")}, indent=1, default=str))
+        except Exception:  # noqa: BLE001 - diagnostics must never fail a run
+            pass
+        try:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        except Exception:
+            pass
+        if getattr(self, "worker", None) is not None and self.worker.poll() is None:
+            self.worker.terminate()
+            try:
+                self.worker.wait(30)
+            except subprocess.TimeoutExpired:
+                self.worker.kill()
+        if getattr(self, "_ballast", None) is not None:
+            from runners import ballast
+            ballast.stop(self._ballast)
+
+    def run_config(self):
+        return {"agent_mode": getattr(self, "agent_mode", None), "phases": getattr(self, "phases", None),
+                "attention": self.config.get("attention", "sdpa"),
+                "worker_env": getattr(self, "env_record", {}), "manifest": getattr(self, "manifest", {}),
+                "weight_copies": 1}
+
+    def memory_stats(self):
+        return {**super().memory_stats(), "compactions": getattr(self, "compactions", 0),
+                "phase_errors": getattr(self, "phase_errors", [])[:50], "reprefills": getattr(self, "reprefills", 0)}
+
+    def gpu_name(self):
+        return "remote worker (cuda:0)"
+
+    # ---- replay interface
+    def on_ready(self, unit):
+        coro = self._turn(unit) if unit.kind == "turn" else self._step(unit)
+        asyncio.run_coroutine_threadsafe(self._guarded(unit, coro), self.loop)
+
+    def poll(self, deadline):
+        while True:
+            wait = deadline - self.clock()
+            try:
+                args = self.done.get(timeout=max(0.0, min(wait, 0.05)))
+            except queue.Empty:
+                if self.clock() >= deadline:
+                    return
+                continue
+            self.complete(*args[:3], **args[3])
+            if self.done.empty():
+                return   # back to the replay loop: the completion may have made a unit ready before `deadline`
+
+    # ---- client work (on the loop thread)
+    def _finish(self, unit, status, end, **kw):
+        self.done.put((unit, status, end, kw))
+
+    async def _guarded(self, unit, coro):
+        try:
+            await coro
+        except Exception as e:  # noqa: BLE001 - every failure is a recorded miss
+            text = repr(e)
+            status = "refused" if "resource_exhausted" in text.lower() else (
+                "oom" if "out of memory" in text.lower() else "error")
+            self._finish(unit, status, self.clock(), detail=text[:300])
+
+    def _vocab(self, model):
+        return MODELS[model]["vocab"]
+
+    def _hidden_size(self, model):
+        """From the model's config.json (the trace header records its path)."""
+        cache = self.__dict__.setdefault("_hidden", {})
+        if model not in cache:
+            config = json.loads((Path(self.header["models"][model]) / "config.json").read_text())
+            cache[model] = int(config["hidden_size"])
+        return cache[model]
+
+    def _phase(self, tid, name):
+        request = {"session_id": tid, "epoch": 1, "phase": name}
+        kind, body = raw_rpc(self.port, self._mt.SIGNAL_PHASE, self._ser.serialize_request(request), timeout=120)
+        return self._ser.deserialize_response(body)
+
+    async def _turn(self, unit):
+        from djinn.core.model_step_client import ModelStepClient
+        if self.agent_mode == "generate":
+            raise RuntimeError("generate mode is frozen (batching branch): it does not track the conversation")
+        tid, line, ten = unit.tid, unit.line, unit.tenant
+        model, vocab = ten["model"], self._vocab(ten["model"])
+        tail = self.phase_tail.pop(tid, None)
+        if tail is not None:
+            # compbase_20261130 r2-d-n4: the next turn's requests overtook the
+            # previous IO_WAIT (a separate connection) and met SESSION_BUSY.
+            # A real client is sequential: finish signalling, then continue.
+            # The wait is part of this turn's latency (ready is already stamped).
+            await tail
+        full = turn_prompt(self.hist.get(tid), ten, line, unit.index, vocab)   # same ids as every runner
+        ids, sid = self._plan_turn(tid, line, full)
+        if sid != self.sid.get(tid):          # first turn, a compaction or a failed turn: a new session
+            old = self.sid.get(tid)
+            if old is not None:               # Djinn has no KV truncation: close and re-prefill
+                self.compactions += 1
+                reply = await self.coord.close_remote_session(old, epoch=1)
+                if isinstance(reply, dict) and reply.get("status") not in (None, "success", "ok"):
+                    raise RuntimeError(f"closing session {old} failed: {reply}")
+            self.sid[tid] = sid
+            self.clients[tid] = await ModelStepClient.connect(self.coord, sid, 1)
+        elif self.phases:
+            await asyncio.to_thread(self._phase, sid, "COMPUTE")
+        client = self.clients[tid]
+        self.broken.add(tid)                  # until this turn completes, the session's KV is not trusted
+        out, _meta = await client.execute(model, {"input_ids": torch.tensor([ids], dtype=torch.long)},
+                                          phase="prefill", options={"logits_reduction": "last_token"})
+        token = int(out[0, -1].argmax())
+        generated = [token]
+        unit.first, unit.tokens_out = self.clock(), 1
+        for _ in range(line["output_tokens"] - 1):
+            out, _meta = await client.execute(model, {"input_ids": torch.tensor([[token]], dtype=torch.long)},
+                                              phase="decode", options={"logits_reduction": "last_token"})
+            token = int(out[0, -1].argmax())
+            generated.append(token)
+            unit.tokens_out += 1
+        self.pending[tid] = token
+        self.hist[tid] = full + generated
+        self.broken.discard(tid)
+        end = self.clock()
+        self._finish(unit, "ok", end, first=unit.first, tokens_out=unit.tokens_out)
+        if self.phases:
+            self.phase_tail[tid] = asyncio.ensure_future(asyncio.to_thread(self._phase, sid, "IO_WAIT"))
+            await self.phase_tail[tid]
+
+    def _plan_turn(self, tid, line, full):
+        """-> (ids to send, session id). full = the turn's whole prompt (workload.trace.turn_prompt).
+
+        The session continues with [pending token] + new input only when its
+        KV is exactly the trace's conversation. Otherwise (first turn; the
+        trace compacted the context; an earlier turn failed) the whole prompt
+        is prefilled on a new session <tid>.c<k> (the composition's engine
+        gets the common prefix as a cache hit instead).
+        """
+        hist = self.hist.get(tid)
+        if hist is None and tid not in self.sid:
+            return full, tid
+        want = line.get("context_before_tokens", len(hist or []))
+        if hist is None or tid in self.broken or want != len(hist):
+            k = self.generation[tid] = self.generation.get(tid, 0) + 1
+            return full, f"{tid}.c{k}"
+        return [self.pending[tid]] + full[len(hist):], self.sid[tid]
+
+    async def _turn_generate(self, unit, client, model, ids):
+        """Server-side generation (step 6) through the step loop (batched,
+        opt-in). Two requests per turn so the first output is measured when
+        it exists: (1) the new input + 1 generated token; (2) the remaining
+        tokens from that pending token. Per-token time = (end - first)/(k-1).
+        The returned KV covers everything but the final token, which leads
+        the next request (pending), as with run_generation_loop."""
+        k = int(unit.line["output_tokens"])
+        options = {"use_generate": True, "do_sample": False, "generation_response": True,
+                   "batch": bool(self.config.get("batch", True))}
+        out, meta = await client.execute(model, {"input_ids": torch.tensor([ids], dtype=torch.long)},
+                                         phase="prefill", options={**options, "max_new_tokens": 1})
+        first = _generated_ids(meta)
+        unit.first, unit.tokens_out = self.clock(), 1
+        self.batched_log.append((meta or {}).get("batched_generation"))
+        token = first[-1]
+        if k > 1:
+            out, meta = await client.execute(model, {"input_ids": torch.tensor([[token]], dtype=torch.long)},
+                                             phase="prefill", options={**options, "max_new_tokens": k - 1})
+            rest = _generated_ids(meta)
+            unit.tokens_out = 1 + len(rest)
+            token = rest[-1]
+            self.batched_log.append((meta or {}).get("batched_generation"))
+        self.pending[unit.tid] = token
+        self._finish(unit, "ok", self.clock(), first=unit.first, tokens_out=unit.tokens_out)
+        if self.phases:
+            await asyncio.to_thread(self._phase, unit.tid, "IO_WAIT")
+
+    async def _step(self, unit):
+        if unit.line.get("capture") != "clean":
+            return await self._step_once(unit)
+        # patchcache_20261202: every later step of the tenant needs the clean capture, so a client
+        # retries a clean step that was refused for capacity (typed, never executed); bounded.
+        for attempt in range(30):
+            try:
+                return await self._step_once(unit)
+            except Exception as e:  # noqa: BLE001 - only typed capacity/busy refusals are retried
+                text = str(e)
+                # nsweep_20261206: PROBE_REQUIRES_RESIDENT_KV is also typed and never executed. It
+                # tells the client to send COMPUTE first, which the retry does (the prefix is
+                # already prefilled, so _step_once signals COMPUTE before probing).
+                if attempt == 29 or not ("RESOURCE_EXHAUSTED" in text or "SESSION_BUSY" in text
+                                         or "PROBE_REQUIRES_RESIDENT_KV" in text):
+                    raise
+                self.clean_retries = getattr(self, "clean_retries", 0) + 1
+                await asyncio.sleep(1.0)
+
+    async def _step_once(self, unit):
+        from djinn.core.coordinator import _configured_execution_budget
+        from djinn.core.model_execution_serializer import ModelExecutionSerializer as wire
+        tid, line, ten = unit.tid, unit.line, unit.tenant
+        model, vocab = ten["model"], self._vocab(ten["model"])
+        new = clamp_ids(unit_ids(ten, line, vocab), vocab)
+        prefix = clamp_ids(context_ids(ten, vocab), vocab) if line["stateful_prefix_tokens"] else []
+        probe = bool(prefix) and bool(self.config.get("probe"))
+        if probe:
+            # statetenant_20261130 (step 4c): the prefix is prefilled once into the tenant's
+            # session; each step is a probe on it (hooks allowed, never published).
+            tail = self.phase_tail.pop(tid, None)
+            if tail is not None:
+                await tail
+            if tid not in self.prefixed:
+                await self._prefill_prefix(tid, model, prefix)
+            elif self.phases:
+                self._phase_checked(tid, "COMPUTE", await asyncio.to_thread(self._phase, tid, "COMPUTE"))
+            ids, positions = new, list(range(len(new)))   # hooks see only the new tokens
+        else:
+            ids = prefix + new
+            positions = list(range(len(prefix), len(ids)))
+        layer = f"model.layers.{line['hook_layer'] % MODELS[model]['layers']}"
+        inputs = {"input_ids": torch.tensor([ids], dtype=torch.long)}
+        inline = self.config.get("patch_mode", "stored") == "inline"
+        if line["capture"] in ("clean", "patch_clean"):
+            # patchcache_20261202: the clean step captures every layer under per-layer state ids
+            # (returned to the client too in mode 'inline'); a patched step patches layers
+            # [l, l + span) from the stored ids (mode 'stored') or from the client's copies sent
+            # inline (mode 'inline').
+            from runners.ndif_style.runner import patch_layers
+            which = patch_layers(line, MODELS[model]["layers"])
+            if line["capture"] == "clean":
+                directives = {"capture": [{"module": f"model.layers.{i}", "state_id": f"{tid}-clean-{i}",
+                                           "session_id": tid, "positions": positions, "return": inline}
+                                          for i in which]}
+            elif inline:
+                held = self.client_activations[tid]
+                for i in which:
+                    inputs[VALUE_PREFIX + f"v{i}"] = held[i]
+                directives = {"patch": [{"module": f"model.layers.{i}", "value": f"v{i}", "session_id": tid,
+                                         "positions": positions} for i in which]}
+            else:
+                directives = {"patch": [{"module": f"model.layers.{i}", "state_id": f"{tid}-clean-{i}",
+                                         "session_id": tid, "positions": positions} for i in which]}
+        elif line["capture"] == "output":
+            # One capture per tenant (replaced each step): bounded retained state, like the cache
+            # arms, which keep nothing (red team R1 finding 6: per-step ids accumulated).
+            directives = {"capture": [{"module": layer, "state_id": f"{tid}-cap", "session_id": tid,
+                                       "positions": positions, "return": True}]}
+        else:
+            g = torch.Generator().manual_seed(int_seed(ten["rng_seed"], "patch", unit.index) % (1 << 31))
+            hidden = self._hidden_size(model)
+            inputs[VALUE_PREFIX + "v"] = (0.01 * torch.randn(1, len(positions), hidden, generator=g)).half()
+            directives = {"patch": [{"module": layer, "value": "v", "session_id": tid, "positions": positions}]}
+        metadata = {"session_id": tid, "epoch": 1, "activation_directives": directives,
+                    "logits_reduction": "last_token"}
+        if probe:
+            metadata.update(execution_phase="prefill", kv_probe=True)
+        try:
+            result = await self._send_step(unit, model, inputs, metadata, wire)
+            if line["capture"] == "clean" and inline:
+                self.client_activations[tid] = {
+                    i: result[f"activation:{tid}-clean-{i}"].detach().cpu() for i in which}
+        finally:
+            # A failed or refused probe still ends the tenant's burst: park as usual.
+            if probe and self.phases:
+                self.phase_tail[tid] = asyncio.ensure_future(self._io_wait(tid))
+        if probe and self.phases:
+            await self.phase_tail[tid]
+
+    async def _io_wait(self, tid):
+        self._phase_checked(tid, "IO_WAIT", await asyncio.to_thread(self._phase, tid, "IO_WAIT"))
+
+    def _phase_checked(self, tid, name, reply):
+        if not isinstance(reply, dict) or reply.get("status") not in ("success", "ok", None):
+            self.phase_errors.append({"tenant": tid, "phase": name, "reply": str(reply)[:200]})
+
+    async def _send_step(self, unit, model, inputs, metadata, wire):
+        from djinn.core.coordinator import _configured_execution_budget
+        payload = wire.serialize_execute_request(model, inputs, extra_metadata=metadata)
+        kind, body = await self.coord._send_tcp_request(self.coord._address_for(None), self._mt.EXECUTE_MODEL,
+                                                        payload, execution_timeout=_configured_execution_budget())
+        if kind != self._mt.EXECUTE_MODEL:
+            raise RuntimeError(f"tensor step: unexpected reply {kind}")
+        from djinn.wire.owned_response import OwnedModelResponse
+        if isinstance(body, OwnedModelResponse):
+            _result, metrics, status, message = body.result, body.metrics, body.status, body.message
+        else:
+            _result, metrics, status, message = wire.deserialize_execute_response(body)
+        if status != "success":
+            code = (metrics or {}).get('error_code')
+            if code == "SESSION_STATE_LOST" or "PROBE_REQUIRES_SESSION_KV" in str(code) + str(message):
+                self.prefixed.discard(unit.tid)       # re-prefill once on the next step (counted)
+                self.reprefills += 1
+            raise RuntimeError(f"tensor step failed: {message} {code}")
+        self._finish(unit, "ok", self.clock())
+        return _result
+
+    async def _prefill_prefix(self, tid, model, prefix):
+        """Publish the tenant's prefix KV once (a model step); later steps probe it.
+
+        One model-step client per tenant for the whole run (statetenant v-* runs: a new client
+        after a refused prefill restarted at sequence 1 and met "retained response expired").
+        A refusal that did not commit clears the pending step, so the same input is sent again;
+        an unresolved step is retried as is."""
+        from djinn.core.model_step_client import ModelStepClient
+        client = self.prefix_clients.get(tid)
+        if client is None:
+            client = self.prefix_clients[tid] = await ModelStepClient.connect(self.coord, tid, 1)
+        if client.has_pending_step:
+            await client.retry()
+        else:
+            await client.execute(model, {"input_ids": torch.tensor([prefix], dtype=torch.long)},
+                                 phase="prefill", options={"logits_reduction": "last_token"})
+        self.prefixed.add(tid)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--trace", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--source", required=True, help="Djinn source tree (integration worktree)")
+    ap.add_argument("--agent-mode", default="per_token", choices=["per_token", "generate"])
+    ap.add_argument("--no-phases", action="store_true")
+    ap.add_argument("--launch-thread", action="store_true",
+                    help="off by default: launch3_20261130's gate failed (+57%% execution)")
+    ap.add_argument("--attention", default="sdpa", help="same kernel as the other arms (fairness rule 1)")
+    ap.add_argument("--duration", type=float, default=None)
+    ap.add_argument("--probe", action="store_true", help="stateful tensor steps probe a kept prefix (step 4c)")
+    ap.add_argument("--host-pool-gb", type=float, default=8.0)
+    ap.add_argument("--budget-gb", type=float, default=None, help="GPU budget B; a ballast holds total - B")
+    ap.add_argument("--text-cap-gb", type=float, default=16.0, help="VMU text (weights) region size")
+    ap.add_argument("--hbm-margin-gb", type=float, default=None, help="admission safety margin (default: code default)")
+    ap.add_argument("--patch-mode", default="stored", choices=["stored", "inline"],
+                    help="patchcache_20261202: patch from server-held captures or from client-held copies")
+    ap.add_argument("--capture-return-max-mb", type=int, default=0,
+                    help="worker cap on returned captures (DJINN_V1_CAPTURE_RETURN_MAX_BYTES); 0 = default")
+    ap.add_argument("--last-position-head", action="store_true",
+                    help="worker runs the output head on the last position for last-token requests")
+    a = ap.parse_args(argv)
+    cfg = {"source": a.source, "agent_mode": a.agent_mode, "phases": not a.no_phases,
+           "launch_thread": a.launch_thread, "attention": a.attention, "probe": a.probe,
+           "host_pool_gb": a.host_pool_gb, "last_position_head": a.last_position_head,
+           "text_cap_gb": a.text_cap_gb, "hbm_margin_gb": a.hbm_margin_gb, "patch_mode": a.patch_mode,
+           "capture_return_max_bytes": a.capture_return_max_mb << 20}
+    if a.budget_gb:
+        cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
+    if a.duration:
+        cfg["duration_s"] = a.duration
+    DjinnRunner(a.trace, a.out, cfg).run()
+
+
+if __name__ == "__main__":
+    main()

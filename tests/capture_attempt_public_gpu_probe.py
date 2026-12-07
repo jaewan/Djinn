@@ -24,7 +24,7 @@ from djinn.core.model_execution_serializer import ModelExecutionSerializer as Co
 from djinn.core.secure_serializer import SecureSerializer
 from djinn.wire.transport.protocol import MessageType
 
-CHECKPOINT = Path('/home/anna_yoon/.cache/huggingface/hub/models--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e')
+CHECKPOINT = Path.home() / '.cache/huggingface/hub/models--gpt2/snapshots/607a30d783dfa663caf39e06633721c8d4cfcd7e'
 torch.set_num_threads(1)
 
 

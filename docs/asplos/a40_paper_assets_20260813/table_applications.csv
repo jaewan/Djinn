@@ -1,4 +1,0 @@
-application,status,trial_units,identity_error,capture_error,cross_prompt_error,top5_equal,round_results_checked,all_correct,local_finite,remote_outcome,path_proof
-activation_intervention,supported,1,0.0,0.0,0.071358,True,,,,,worker-owned activation handle; patch effect; foreign-session refusal; closed handle
-explicit_state_transform,supported,1,,,,,15,True,,,phase signal changes measured idle residency and worker-side as_lazy consumption
-clip_retrieval,unsupported_fail_closed,1,,,,,,,True,refused,ModelInterceptionError before registration or execution

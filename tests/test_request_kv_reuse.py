@@ -1,6 +1,6 @@
 import pytest
 import torch
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture
+from tests.test_decode_cohort import fixture
 from djinn.server.hybrid_executor import run_generation_loop
 
 

@@ -3,7 +3,7 @@ import asyncio
 from dataclasses import replace
 import pytest
 import torch
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture, snapshots, unchanged
+from tests.test_decode_cohort import fixture, snapshots, unchanged
 from djinn.server.decode_cohort import decode_cohort
 from djinn.server.hybrid_executor import run_generation_loop
 

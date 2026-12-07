@@ -1,4 +1,3 @@
 # Explicit opt-in archive check: hydrate the referenced sealed receipts first.
 # This roster is not part of fresh source qualification.
 tests/test_declared_dependency_contract.py::test_the_compliant_environment_receipt_is_sealed_and_records_the_resolution
-tests/test_tensor_process_contract_freeze.py

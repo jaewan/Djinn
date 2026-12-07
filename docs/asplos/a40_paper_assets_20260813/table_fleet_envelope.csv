@@ -1,2 +1,0 @@
-supported_n,fresh_worker_trials,successful_trials,clients,checkpoints,cp95_lower,turn_p95_median_ms,resume_p95_median_ms,queue_p95_median_ms,overload_n,typed_rejections,overload_reason
-34,20,20,680,7480,0.8315665,3578.733,971.020,23.646,55,55,physical_hbm_reservation

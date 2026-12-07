@@ -218,26 +218,6 @@ def test_group_partial_delta_failure_rolls_back_live_state(worker, monkeypatch):
         assert torch.equal(x.materialize(), torch.full((8,), 4.))
 
 
-@pytest.mark.parametrize('handles', [2, 64, 240])
-@pytest.mark.parametrize('nodes', [1, 12])
-def test_functional_group_retirement_uses_last_use_buckets(handles, nodes, monkeypatch):
-    from OSDI_Evaluation.managed_effect_comparison.workspace_probe import case
-    from djinn.server.remote_tensor_groups import prepare_group
-    owner, record, request = case(handles, nodes, functional=True)
-    original = TransactionWorkspace.__init__
-    def instrument(self, shadow):
-        shadow.handles = TraversalDict(shadow.handles)
-        shadow.versions = TraversalDict(shadow.versions)
-        original(self, shadow)
-        self.starting = shadow.handles.traversals, shadow.versions.traversals
-    monkeypatch.setattr(TransactionWorkspace, '__init__', instrument)
-    candidate = prepare_group(owner, record, request).operation()
-    workspace = candidate.transaction_workspace
-    assert (candidate.handles.traversals, candidate.versions.traversals) == workspace.starting
-    assert len(candidate.handles) == handles + 1
-    assert workspace.extra_bytes == 32
-    assert torch.equal(candidate.handles[f'group:{nodes - 1}'][1], torch.full((8,), 1. + nodes))
-    assert_census(candidate)
 
 
 def _differential_record(indexed):

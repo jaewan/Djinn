@@ -1,1 +1,0 @@
-{"port": 41487, "worker_incarnation": "fc073a0c-f527-47fc-9cca-96c9af00afd9", "pid": 1666273, "device": "cpu", "placement": {"offload_video_to_cpu": false, "offload_state_to_cpu": false}}

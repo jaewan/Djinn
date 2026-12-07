@@ -41,3 +41,11 @@ dist/
 # Do not accidentally stage it as an unusable gitlink. See REPRODUCING.md.
 /OSDI_Paper/
 /osdi_review.txt
+
+# Experiment outputs never enter the repository (h100 branch).
+runs/
+runs_*/
+traces/
+results*/
+*.jsonl
+gpu-samples.csv

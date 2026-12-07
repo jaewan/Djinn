@@ -11,8 +11,8 @@ from djinn.server.qos.basic_scheduler import BasicQosScheduler, QoSClass
 from djinn.server.qos.decode_coordinator import DecodeCoordinator
 from djinn.server.tenant_resource_policy import TenantLimits, TenantResourcePolicy
 from djinn.server.hybrid_executor import run_generation_loop
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture
-from OSDI_Evaluation.resubmission_replay.dormancy.test_owned_decode_cohort import owned
+from tests.test_decode_cohort import fixture
+from tests.test_owned_decode_cohort import owned
 
 
 async def until(predicate):

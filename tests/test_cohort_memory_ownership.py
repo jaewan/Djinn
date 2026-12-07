@@ -3,8 +3,8 @@ import torch
 from djinn.server.cohort_device_budget import CohortDeviceBudget
 from djinn.server.tenant_resource_policy import TenantResourcePolicy, TenantLimits
 from djinn.server.kv_retention_charge import KVRetentionCharge
-from OSDI_Evaluation.resubmission_replay.dormancy.test_owned_decode_cohort import owned
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture
+from tests.test_owned_decode_cohort import owned
+from tests.test_decode_cohort import fixture
 
 
 @pytest.mark.asyncio

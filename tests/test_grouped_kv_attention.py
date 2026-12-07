@@ -1,7 +1,7 @@
 import pytest
 import torch
 from djinn.server.grouped_kv_attention import grouped_kv_attention
-from OSDI_Evaluation.resubmission_replay.dormancy.test_decode_cohort import fixture
+from tests.test_decode_cohort import fixture
 
 
 def test_cpu_falls_back_without_cuda_query(monkeypatch):
