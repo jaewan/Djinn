@@ -130,8 +130,10 @@ def test_backend_fallback_and_failed_updates_preserve_prefix():
 
 @pytest.mark.asyncio
 async def test_v1_probe_switch_preserves_guarded_patch_and_next_publication(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
     from types import SimpleNamespace
-    from djinn.server import hybrid_executor
+    from djinn.server import gpu_serialization, hybrid_executor
     from djinn.server.persistent_state_store import PersistentStateStore
     import djinn.server.persistent_state_store as stores
     from tests.test_v1_probe_step import _handler, _logits
@@ -159,7 +161,25 @@ async def test_v1_probe_switch_preserves_guarded_patch_and_next_publication(monk
         with monkeypatch.context() as m:
             m.setattr(hybrid_executor, "get_hybrid_executor", lambda: worker)
             m.setenv("DJINN_PROBE_LAYER_KV", "1")
-            probe = await request("s", [7, 8], probe=True, _activation_directives=patch)
+            queued = asyncio.Event()
+            guard = gpu_serialization.gpu_execution_guard
+
+            @asynccontextmanager
+            async def observed_guard(**options):
+                queued.set()
+                async with guard(**options):
+                    yield
+
+            m.setattr(gpu_serialization, "gpu_execution_guard", observed_guard)
+            async with guard(phase="peer"):
+                # Another request owns this hook only through its guarded forward.
+                with model.model.layers[0].register_forward_hook(lambda *_: None):
+                    pending = asyncio.create_task(request("s", [7, 8], probe=True, _activation_directives=patch))
+                    await asyncio.wait_for(queued.wait(), 2)
+            probe = await pending
+            with model.model.layers[0].register_forward_hook(lambda *_: None):
+                hooked = await request("s", [7, 8], probe=True, _activation_directives=patch)
+                assert hooked["metrics"]["probe_kv_mode"] == "stock"
         assert probe["status"] == "success", probe
         assert probe["metrics"]["probe_kv_mode"] == "layer_scratch"
         assert probe["metrics"]["activation_reads"] == [{"state_id": "row", "version": 0}]

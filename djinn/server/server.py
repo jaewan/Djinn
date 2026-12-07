@@ -6697,6 +6697,7 @@ class DjinnServer:
             from .hybrid_executor import OutputHeadPlan, last_position_head_enabled
             source_opening = getattr(kv_session, "public_opening", None)
             bound_cache = inputs.get("past_key_values")
+            probe_source = None
             split_forward = None
             split_state = type(bound_cache) is split_kv.SplitKV
             if split_state or (getattr(source_opening, "split", False) and not kv_probe):
@@ -6721,28 +6722,25 @@ class DjinnServer:
                 inputs["past_key_values"] = split_forward
                 layer_probe = kv_probe
             elif parked is not None:
-                from .probe_kv import HostProbeKV, prepare_probe_kv
-                cache = prepare_probe_kv(model, parked.pairs, _input_token_count(inputs),
-                                         device=executor.vmu.device, host_backed=True)
-                if type(executor) is not HybridExecutor or not isinstance(cache, HostProbeKV):
+                if type(executor) is not HybridExecutor:
                     return self._v1_error('PARKED_PROBE_UNSUPPORTED', 'unqualified prefix or model')
-                inputs['past_key_values'] = cache
-                layer_probe = True
+                probe_source = parked.pairs
             elif (retained_probe and type(executor) is HybridExecutor and request.get('_exactness') != 'bitwise'
                     and os.environ.get('DJINN_PROBE_LAYER_KV', '0') == '1'):
-                from .probe_kv import prepare_probe_kv
-                past = inputs['past_key_values']
-                inputs['past_key_values'] = prepare_probe_kv(
-                    model, past, _input_token_count(inputs), device=executor.vmu.device)
-                layer_probe = inputs['past_key_values'] is not past
+                probe_source = bound_cache
             if request.get('_model_step_record') is not None and type(executor) is not HybridExecutor:
                 return self._v1_error('MODEL_STEP_UNSUPPORTED',
                     'model-step replay requires the qualified native executor')
 
-            class _HbmSafetyRejection(Exception):
-                """Raised inside _run_forward when free HBM is below the
-                safety margin -- see the note at _run_forward for why this
-                check must live INSIDE the GPU execution lock."""
+            def bind_probe_cache():
+                from .probe_kv import prepare_probe_kv
+                cache = prepare_probe_kv(model, probe_source, _input_token_count(inputs),
+                                         device=executor.vmu.device, host_backed=parked is not None)
+                inputs['past_key_values'] = cache
+                return cache is not probe_source
+
+            class _ForwardRefusal(Exception):
+                """Carry an admission refusal out of the guarded forward."""
                 def __init__(self, response: Dict, before_launch: bool = False):
                     self.response = response
                     # True only when refused at admission, before any GPU work
@@ -6758,6 +6756,7 @@ class DjinnServer:
 
             async def _run_forward():
                 nonlocal completed_kv_state, provisional_controller, provisional_step, opening, opening_hit, private_opening
+                nonlocal layer_probe
                 launch_state['started'] = False
                 cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
                 if cohort is not None:
@@ -6796,6 +6795,10 @@ class DjinnServer:
                     if handoff_enabled:
                         from .prefill_handoff import configured_path
                         handoff_enabled = configured_path()
+                    if handoff_enabled and probe_source is not None:
+                        # A speculative handoff needs scratch geometry for its fit check.
+                        # A peer may still own hooks here. Requalify at actual dispatch.
+                        layer_probe = bind_probe_cache()
                     reader_candidate = False
                     exact_handoff = (handoff_enabled and os.environ.get('DJINN_EXACT_READ_HANDOFF') == '1')
                     if (exact_handoff and parked is None and retained_probe and layer_probe
@@ -6898,6 +6901,13 @@ class DjinnServer:
                         )
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
+                        if probe_source is not None:
+                            # The previous owner has now removed its temporary model hooks.
+                            # Genuine external hooks still require stock cache semantics.
+                            layer_probe = bind_probe_cache()
+                            if not layer_probe and (parked is not None or borrowed):
+                                code = 'PARKED_PROBE_UNSUPPORTED' if parked is not None else 'KV_READ_UNSUPPORTED'
+                                raise _ForwardRefusal(self._v1_error(code, 'unqualified prefix or model'))
                         if parked is None and not preserve_patch and request.get('_activation_directives'):
                             # Parked states this step's patches name are restored here,
                             # admitted before launch (a refusal is retriable), not
@@ -6966,7 +6976,7 @@ class DjinnServer:
                         if (step_tokens and step_kv is None and v1_hold is not None
                                 and phase_alias in prefill_phases.union(decode_phases)
                                 and torch.cuda.is_available()):
-                            raise _HbmSafetyRejection(self._v1_error(
+                            raise _ForwardRefusal(self._v1_error(
                                 'RESOURCE_EXHAUSTED',
                                 'KV allocation geometry is unknown for this stateful request'))
                         reservation_kwargs = plan.reservation_kwargs
@@ -7159,7 +7169,7 @@ class DjinnServer:
                                     generation_steps=plan.generation_steps)
                         return result, measured
                 except GpuReservationRejected as rejection:
-                    raise _HbmSafetyRejection(
+                    raise _ForwardRefusal(
                         rejection.response(),
                         before_launch=not launch_state['started']) from rejection
                 finally:
@@ -7177,7 +7187,7 @@ class DjinnServer:
                     # published; drop it now instead of at request exit, so it
                     # does not hold GPU memory the ledger no longer accounts for.
                     _drop_probe_kv(execution_result)
-            except _HbmSafetyRejection as _rej:
+            except _ForwardRefusal as _rej:
                 # Pressure-driven parking (design_pressure_park): the refusal
                 # happened before any GPU work; park idle resident sessions of
                 # other tenants (LRU, exact IO_WAIT transition) and retry.
@@ -7206,7 +7216,7 @@ class DjinnServer:
                             _drop_probe_kv(execution_result)
                         admitted = True
                         break
-                    except _HbmSafetyRejection as again:
+                    except _ForwardRefusal as again:
                         refusal = again
                         ok = retriable(refusal)
                 from .memory_wait import request_deadline, retry_until_deadline
@@ -7227,10 +7237,10 @@ class DjinnServer:
                     try:
                         execution_result, execution_metrics = await retry_until_deadline(
                             attempt, wait_deadline, first_refusal=refusal,
-                            refused=lambda exc: isinstance(exc, _HbmSafetyRejection) and retriable(exc),
+                            refused=lambda exc: isinstance(exc, _ForwardRefusal) and retriable(exc),
                             relieve=relieve_again)
                         admitted = True
-                    except _HbmSafetyRejection as final:
+                    except _ForwardRefusal as final:
                         refusal = final
                 if not admitted:
                     return refusal.response
