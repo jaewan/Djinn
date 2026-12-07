@@ -77,8 +77,19 @@ def raw_rpc(port, opcode, body, timeout=900):
 
 def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, batched=False,
                        last_position_head=False, text_cap_gb=16.0, hbm_margin_gb=None,
-                       capture_return_max_bytes=None, persistent_host_gb=8.0):
-    """The pilots' worker settings (pause_share launch3/mixed4) + paper config."""
+                       capture_return_max_bytes=None, persistent_host_gb=8.0, patch_read="borrow",
+                       compute_persistent="all", memory_wait_ms=0, joined=False):
+    """The pilots' worker settings (pause_share launch3/mixed4) + paper config.
+
+    Admission rebuild (7 Dec, all opt-in, defaults unchanged):
+    - patch_read "transient": a version-pinned stored patch reads a parked capture as a
+      transient copy inside the step's admission; the capture stays parked (its host copy
+      authoritative), so COMPUTE/IO_WAIT never move it again.
+    - compute_persistent "deferred": COMPUTE moves only the KV; the step restores, before
+      launch, only the captures its patches name.
+    - memory_wait_ms: a request short of memory before launch waits (earliest deadline first)
+      for a release instead of refusing at once.
+    - joined: enables the one-call restore+step+repark (parked_probe mode "joined")."""
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DJINN_", "GENIE_", "PILOT_"))}
     env.update(PYTHONPATH=str(source), DJINN_INTEGRATION_SOURCE=str(source), CUDA_VISIBLE_DEVICES="0",
                GENIE_ENABLE_QOS="false", GENIE_VMU_LAZY_TEXT_BACKING="true", GENIE_VMU_TEXT_CAP_GB=str(text_cap_gb),
@@ -114,6 +125,18 @@ def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, b
         env["DJINN_LAST_POSITION_HEAD"] = "1"     # head on the last position for last-token requests
     if batched:
         env["DJINN_BATCHED_GENERATION"] = "1"     # step 1-lite branch only (requests still opt in per call)
+    if patch_read == "transient":
+        env["DJINN_TRANSIENT_PATCH_READ"] = "1"
+    elif patch_read != "borrow":
+        raise ValueError(f"patch_read must be borrow or transient, not {patch_read!r}")
+    if compute_persistent == "deferred":
+        env["DJINN_COMPUTE_PERSISTENT"] = "deferred"
+    elif compute_persistent != "all":
+        raise ValueError(f"compute_persistent must be all or deferred, not {compute_persistent!r}")
+    if memory_wait_ms:
+        env["DJINN_MEMORY_WAIT_MS"] = str(int(memory_wait_ms))
+    if joined:
+        env["DJINN_PARKED_PROBE"] = "1"
     return env
 
 
@@ -154,7 +177,11 @@ class DjinnRunner(ReplayRunner):
                                  text_cap_gb=self.config.get("text_cap_gb", 16.0),
                                  hbm_margin_gb=self.config.get("hbm_margin_gb"),
                                  capture_return_max_bytes=self.config.get("capture_return_max_bytes"),
-                                 persistent_host_gb=self.config.get("persistent_host_gb", 8.0))
+                                 persistent_host_gb=self.config.get("persistent_host_gb", 8.0),
+                                 patch_read=self.config.get("patch_read", "borrow"),
+                                 compute_persistent=self.config.get("compute_persistent", "all"),
+                                 memory_wait_ms=self.config.get("memory_wait_ms", 0),
+                                 joined=self.config.get("step_mode", "phased") == "joined")
         self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
@@ -252,6 +279,7 @@ class DjinnRunner(ReplayRunner):
         return {**super().memory_stats(), "compactions": getattr(self, "compactions", 0),
                 "phase_errors": getattr(self, "phase_errors", [])[:50], "reprefills": getattr(self, "reprefills", 0),
                 "io_wait_retries": getattr(self, "io_wait_retries", 0),
+                "joined_steps": getattr(self, "joined_steps", 0),
                 "link": ({**self.link.stats(), "connections": self._proxy.connections}
                          if getattr(self, "link", None) is not None else None),
                 "phase_error_counts": dict(getattr(self, "phase_error_counts", {}))}
@@ -433,9 +461,11 @@ class DjinnRunner(ReplayRunner):
             tail = self.phase_tail.pop(tid, None)
             if tail is not None:
                 await tail
+            joined = self._joined_ticket(tid, line)
             if tid not in self.prefixed:
                 await self._prefill_prefix(tid, model, prefix)
-            elif self.phases:
+                joined = None
+            elif self.phases and joined is None:
                 self._phase_checked(tid, "COMPUTE", await asyncio.to_thread(self._phase, tid, "COMPUTE"))
             ids, positions = new, list(range(len(new)))   # hooks see only the new tokens
         else:
@@ -464,6 +494,12 @@ class DjinnRunner(ReplayRunner):
             else:
                 directives = {"patch": [{"module": f"model.layers.{i}", "state_id": f"{tid}-clean-{i}",
                                          "session_id": tid, "positions": positions} for i in which]}
+                versions = self.capture_versions.get(tid, {})
+                if self._pins_versions() and all(p["state_id"] in versions for p in directives["patch"]):
+                    # A version-pinned read (transient patch read / joined step); without a
+                    # known version the patch borrows as before.
+                    for p in directives["patch"]:
+                        p["expected_version"] = versions[p["state_id"]]
         elif line["capture"] == "output":
             # One capture per tenant (replaced each step): bounded retained state, like the cache
             # arms, which keep nothing (red team R1 finding 6: per-step ids accumulated).
@@ -478,17 +514,60 @@ class DjinnRunner(ReplayRunner):
                     "logits_reduction": "last_token"}
         if probe:
             metadata.update(execution_phase="prefill", kv_probe=True)
+        if joined is not None and not all("expected_version" in p for p in directives.get("patch", [])):
+            # Joined needs version-pinned reads; fall back to the phased flow (COMPUTE first).
+            joined = None
+            self._phase_checked(tid, "COMPUTE", await asyncio.to_thread(self._phase, tid, "COMPUTE"))
+        if joined is not None:
+            metadata["stage_options"] = {"parked_probe": {"mode": "joined", "ticket": joined}}
+        reparked = False
         try:
-            result = await self._send_step(unit, model, inputs, metadata, wire)
+            result, metrics = await self._send_step(unit, model, inputs, metadata, wire)
+            for record in (metrics or {}).get("activation_captures") or []:
+                if isinstance(record, dict) and "version" in record:
+                    self.capture_versions.setdefault(tid, {})[record["state_id"]] = record["version"]
+            if joined is not None:
+                # One call restored, stepped and reparked: the reply carries the new park ticket.
+                ticket = ((metrics or {}).get("parked_probe") or {}).get("ticket")
+                if ticket is not None:
+                    self.tickets[tid] = ticket
+                    reparked = True
+                    self.joined_steps = getattr(self, "joined_steps", 0) + 1
             if line["capture"] == "clean" and inline:
                 self.client_activations[tid] = {
                     i: result[f"activation:{tid}-clean-{i}"].detach().cpu() for i in which}
         finally:
-            # A failed or refused probe still ends the tenant's burst: park as usual.
-            if probe and self.phases:
+            # A failed or refused probe still ends the tenant's burst: park as usual (after a
+            # failed joined step this also learns the session's current park ticket).
+            if probe and self.phases and not reparked:
+                self.tickets.pop(tid, None)
                 self.phase_tail[tid] = asyncio.ensure_future(self._io_wait(tid))
-        if probe and self.phases:
+        if probe and self.phases and not reparked:
             await self.phase_tail[tid]
+
+    @property
+    def capture_versions(self):
+        """tid -> {state_id: version}, from the replies' activation_captures."""
+        return self.__dict__.setdefault("_capture_versions", {})
+
+    @property
+    def tickets(self):
+        """tid -> the park ticket of its last IO_WAIT or joined step."""
+        return self.__dict__.setdefault("_tickets", {})
+
+    def _pins_versions(self):
+        return (self.config.get("patch_read", "borrow") == "transient"
+                or self.config.get("step_mode", "phased") == "joined")
+
+    def _joined_ticket(self, tid, line):
+        """The park ticket a joined step presents, or None for the phased flow."""
+        if self.config.get("step_mode", "phased") != "joined" or not self.phases:
+            return None
+        if line.get("capture") != "patch_clean" or self.config.get("patch_mode", "stored") != "stored":
+            return None
+        if not self.capture_versions.get(tid):
+            return None                           # no clean-capture versions yet
+        return self.tickets.get(tid)
 
     IO_WAIT_ATTEMPTS = 4
 
@@ -505,6 +584,10 @@ class DjinnRunner(ReplayRunner):
             self.io_wait_retries = getattr(self, "io_wait_retries", 0) + 1
             await asyncio.sleep(0.025 * (attempt + 1))     # <= 0.15 s in all, inside a ~30 s think time
         self._phase_checked(tid, "IO_WAIT", reply)
+        ticket = ((reply.get("kv_placement") or {}).get("ticket") if isinstance(reply, dict)
+                  and reply.get("status") in ("success", "ok") else None)
+        if ticket is not None:
+            self.tickets[tid] = ticket
 
     def _phase_checked(self, tid, name, reply):
         if not isinstance(reply, dict) or reply.get("status") not in ("success", "ok", None):
@@ -533,7 +616,7 @@ class DjinnRunner(ReplayRunner):
                 self.reprefills += 1
             raise RuntimeError(f"tensor step failed: {message} {code}")
         self._finish(unit, "ok", self.clock())
-        return _result
+        return _result, metrics
 
     async def _prefill_prefix(self, tid, model, prefix):
         """Publish the tenant's prefix KV once (a model step); later steps probe it.
@@ -582,6 +665,14 @@ def main(argv=None):
     ap.add_argument("--persistent-host-gb", type=float, default=8.0,
                     help="host tier for parked persistent state (captures); nsweep_20261206 used 0.5, "
                          "which kept every tenant's captures on the GPU. Size it >= tenants x capture bytes")
+    ap.add_argument("--patch-read", default="borrow", choices=["borrow", "transient"],
+                    help="stored patches: borrow (restore a parked capture) or a version-pinned transient read")
+    ap.add_argument("--compute-persistent", default="all", choices=["all", "deferred"],
+                    help="COMPUTE restores every capture (all) or only the KV (deferred: the step restores what it names)")
+    ap.add_argument("--memory-wait-ms", type=int, default=0,
+                    help="max wait for GPU memory before a capacity refusal (0: refuse at once)")
+    ap.add_argument("--step-mode", default="phased", choices=["phased", "joined"],
+                    help="patched probe steps as COMPUTE+probe+IO_WAIT (phased) or one joined call")
     ap.add_argument("--last-position-head", action="store_true",
                     help="worker runs the output head on the last position for last-token requests")
     a = ap.parse_args(argv)
@@ -591,7 +682,9 @@ def main(argv=None):
            "text_cap_gb": a.text_cap_gb, "hbm_margin_gb": a.hbm_margin_gb, "patch_mode": a.patch_mode,
            "capture_return_max_bytes": a.capture_return_max_mb << 20,
            "persistent_host_gb": a.persistent_host_gb,
-           "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall}
+           "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall,
+           "patch_read": a.patch_read, "compute_persistent": a.compute_persistent,
+           "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

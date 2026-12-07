@@ -6885,6 +6885,15 @@ class DjinnServer:
                         )
                         with session_publication_guard():
                             pass  # Refuse an owner invalidated while awaiting admission.
+                        if parked is None and not preserve_patch and request.get('_activation_directives'):
+                            # Parked states this step's patches name are restored here,
+                            # admitted before launch (a refusal is retriable), not
+                            # on demand inside the forward (named_restore).
+                            from .named_restore import named_patch_states, restore_named_states
+                            restored_named = await restore_named_states(session_id, named_patch_states(
+                                request['_activation_directives'], session_id))
+                            if restored_named is not None and step_trace is not None:
+                                step_trace['named_restore_bytes'] = restored_named.get('moved_bytes', 0)
                         from .kv_append import kv_tokens as _kv_tokens
                         if (early_plan is not None and early_plan[0] == controller.plan_version()
                                 and inputs.get('past_key_values') is None):
@@ -7171,10 +7180,13 @@ class DjinnServer:
                     ok = rejection.before_launch and _capacity_refusal(rejection.__cause__)
                     _forget_frames(rejection)
                     return ok
-                while (retriable(refusal)
-                       and await self._pressure_park(exclude_session=session_id, record=request,
-                                                      **({'demand': refusal.__cause__.park_demand}
-                                                         if hasattr(refusal.__cause__, 'park_demand') else {}))):
+                def relieve(rejection):
+                    return self._pressure_park(exclude_session=session_id, record=request,
+                                               **({'demand': rejection.__cause__.park_demand}
+                                                  if hasattr(rejection.__cause__, 'park_demand') else {}))
+
+                ok = retriable(refusal)
+                while ok and await relieve(refusal):
                     try:
                         execution_result, execution_metrics = await _run_forward()
                         if kv_probe:
@@ -7183,6 +7195,30 @@ class DjinnServer:
                         break
                     except _HbmSafetyRejection as again:
                         refusal = again
+                        ok = retriable(refusal)
+                from .memory_wait import request_deadline, retry_until_deadline
+                wait_deadline = request_deadline(request) if ok and not admitted else None
+                if wait_deadline is not None:
+                    # Opt-in (DJINN_MEMORY_WAIT_MS): memory was short before launch and
+                    # nothing more could be parked; wait, earliest deadline first, for
+                    # a release instead of refusing at once (memory_wait).
+                    async def attempt():
+                        result = await _run_forward()
+                        if kv_probe:
+                            _drop_probe_kv(result[0])
+                        return result
+
+                    async def relieve_again(rejection):
+                        await relieve(rejection)
+
+                    try:
+                        execution_result, execution_metrics = await retry_until_deadline(
+                            attempt, wait_deadline, first_refusal=refusal,
+                            refused=lambda exc: isinstance(exc, _HbmSafetyRejection) and retriable(exc),
+                            relieve=relieve_again)
+                        admitted = True
+                    except _HbmSafetyRejection as final:
+                        refusal = final
                 if not admitted:
                     return refusal.response
             except StatePublicationConflict as exc:

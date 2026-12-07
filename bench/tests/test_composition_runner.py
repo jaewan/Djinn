@@ -320,3 +320,84 @@ def test_io_wait_retries_only_a_busy_session_and_counts_every_error(monkeypatch)
     asyncio.run(r._io_wait("t0"))
     assert len(calls) == djinn.DjinnRunner.IO_WAIT_ATTEMPTS
     assert r.phase_error_counts["IO_WAIT:REQUEST_LIFETIME_SESSION_BUSY"] == 1
+
+
+def test_djinn_joined_step_presents_the_park_ticket_and_pins_capture_versions(monkeypatch):
+    """Admission rebuild (7 Dec): after the clean capture and its IO_WAIT, a patched step is
+    one joined call (no COMPUTE, no IO_WAIT) presenting the last park ticket, with every patch
+    pinned to the captured version; the reply's ticket is presented next. A failed joined step
+    falls back to IO_WAIT, which learns the current ticket."""
+    import asyncio
+    import sys
+    import types
+    from runners.djinn import runner as djinn
+    calls, sent = [], []
+    r = object.__new__(djinn.DjinnRunner)
+    r.config = {"probe": True, "step_mode": "joined", "patch_read": "transient", "patch_mode": "stored"}
+    r.phases, r.phase_tail, r.prefixed = True, {}, {"t0"}
+    r.phase_errors, r.reprefills, r.clock = [], 0, (lambda: 0.0)
+    tickets = iter([{"park_id": "p1"}, {"park_id": "p3"}])
+
+    def phase(tid, name):
+        calls.append(name)
+        return ({"status": "ok", "kv_placement": {"ticket": next(tickets)}} if name == "IO_WAIT"
+                else {"status": "ok"})
+    r._phase = phase
+    fail = {"next": False}
+
+    async def send(unit, model, inputs, metadata, wire):
+        calls.append("step")
+        sent.append(metadata)
+        if fail["next"]:
+            raise RuntimeError("tensor step failed: STALE_PARK_TICKET")
+        d = metadata["activation_directives"]
+        if "capture" in d:
+            return {}, {"activation_captures": [{"state_id": c["state_id"], "version": 0} for c in d["capture"]]}
+        if "stage_options" in metadata:
+            return {}, {"parked_probe": {"ticket": {"park_id": "p2"}}}
+        return {}, {}
+    r._send_step = send
+    for k in ("djinn", "djinn.core"):
+        monkeypatch.setitem(sys.modules, k, types.ModuleType(k))
+    c = types.ModuleType("c"); c._configured_execution_budget = lambda: 1
+    s = types.ModuleType("s"); s.ModelExecutionSerializer = object
+    monkeypatch.setitem(sys.modules, "djinn.core.coordinator", c)
+    monkeypatch.setitem(sys.modules, "djinn.core.model_execution_serializer", s)
+    tenant = {"tenant": "t0", "model": "llama3-8b", "context_tokens": 40, "rng_seed": 7}
+
+    def unit(k, cap):
+        line = {"kind": "step", "tenant": "t0", "step": k, "input_tokens": 8, "hook_layer": 3,
+                "capture": cap, "stateful_prefix_tokens": 40, "span": 2}
+        return type("U", (), {"tid": "t0", "line": line, "tenant": tenant, "index": k})()
+
+    asyncio.run(r._step(unit(0, "clean")))
+    assert calls == ["COMPUTE", "step", "IO_WAIT"] and r.tickets["t0"] == {"park_id": "p1"}
+    calls.clear()
+    asyncio.run(r._step(unit(1, "patch_clean")))
+    assert calls == ["step"]                                  # one call: no COMPUTE, no IO_WAIT
+    assert sent[-1]["stage_options"] == {"parked_probe": {"mode": "joined", "ticket": {"park_id": "p1"}}}
+    assert all(p["expected_version"] == 0 for p in sent[-1]["activation_directives"]["patch"])
+    assert r.tickets["t0"] == {"park_id": "p2"} and r.joined_steps == 1
+    calls.clear()
+    fail["next"] = True
+
+    async def failing():
+        with pytest.raises(RuntimeError, match="STALE_PARK_TICKET"):
+            await r._step(unit(2, "patch_clean"))
+        await r.phase_tail["t0"]
+    asyncio.run(failing())
+    assert sent[-1]["stage_options"]["parked_probe"]["ticket"] == {"park_id": "p2"}
+    assert calls == ["step", "IO_WAIT"] and r.tickets["t0"] == {"park_id": "p3"}
+
+
+def test_djinn_worker_env_for_the_admission_rebuild(tmp_path):
+    from runners.djinn import runner as djinn
+    env = djinn.worker_environment("/src", tmp_path)
+    assert not {"DJINN_TRANSIENT_PATCH_READ", "DJINN_COMPUTE_PERSISTENT", "DJINN_MEMORY_WAIT_MS",
+                "DJINN_PARKED_PROBE"} & set(env)
+    env = djinn.worker_environment("/src", tmp_path, patch_read="transient", compute_persistent="deferred",
+                                   memory_wait_ms=400, joined=True)
+    assert (env["DJINN_TRANSIENT_PATCH_READ"], env["DJINN_COMPUTE_PERSISTENT"], env["DJINN_MEMORY_WAIT_MS"],
+            env["DJINN_PARKED_PROBE"]) == ("1", "deferred", "400", "1")
+    with pytest.raises(ValueError):
+        djinn.worker_environment("/src", tmp_path, patch_read="eager")

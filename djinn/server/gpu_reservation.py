@@ -475,6 +475,8 @@ class GpuReservationController:
                 for sid in self._resident_sessions:
                     if sid not in self._guaranteed:
                         self._rereserve.setdefault(sid, 0)
+            from .memory_wait import notify_memory_released
+            notify_memory_released()
 
     def session_closed(self, session_id: Optional[str]) -> None:
         """Forget both residency and shape for a retired session."""
@@ -493,6 +495,8 @@ class GpuReservationController:
                 self._turn_start.pop(session_id, None)
                 self._pending_steps = {t: s for t, s in self._pending_steps.items()
                                        if s[0] != session_id}
+            from .memory_wait import notify_memory_released
+            notify_memory_released()
 
     def _shape_turn_workspace(self, prefill: int, context: int, next_kv: int) -> int:
         return next_kv + max(self.workspace_estimate("decode", 1, context),
@@ -852,6 +856,9 @@ class GpuReservationController:
             with self._lock:
                 if not completion_unknown:
                     self._active = max(0, self._active - 1)
+            if not completion_unknown:
+                from .memory_wait import notify_memory_released
+                notify_memory_released()
 
     @contextmanager
     def region_telemetry(self):

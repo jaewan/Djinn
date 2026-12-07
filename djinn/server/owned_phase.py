@@ -19,6 +19,7 @@ lease authority even if the request that started it is withdrawn.
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 
 
@@ -27,6 +28,11 @@ def _capacity_refusal(exc) -> bool:
     from .gpu_reservation import GpuReservationRejected
     return (type(exc) is GpuReservationRejected
             and getattr(exc, "reason", "physical_hbm_reservation") == "physical_hbm_reservation")
+
+
+def deferred_persistent_restore() -> bool:
+    """DJINN_COMPUTE_PERSISTENT=deferred: COMPUTE leaves persistent state parked."""
+    return os.environ.get("DJINN_COMPUTE_PERSISTENT", "all") == "deferred"
 
 
 def _error(code, message, **details):
@@ -290,6 +296,15 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
         if empty is not None:
             # No persistent state: same result, no mover thread, guard or sync.
             progress["persistent_state"] = empty
+        elif phase == "COMPUTE" and not lean and deferred_persistent_restore():
+            # Opt-in: COMPUTE moves only the KV. The next step restores, under its
+            # own admission and before launch, exactly the states its patches name
+            # (or stages them from host for a versioned read), so a tenant that
+            # patches one layer no longer moves every layer's capture per step.
+            progress["persistent_state"] = {
+                "session_id": sid, "moved_states": 0, "moved_bytes": 0, "already_states": 0,
+                "failed_states": 0, "failures": [], "outcome": "not_moved",
+                "reason": "deferred_to_step"}
         elif not (lean and phase == "COMPUTE"):
             # This outer guard covers only the persistent mover: KV takes its own
             # guard and must never be called while this non-reentrant guard is held.
@@ -340,6 +355,31 @@ async def _transition(sid, phase, hold, ticket=None, *, kv_park="sync", server=N
                         refused = again
                         if not _capacity_refusal(again):
                             break
+                from .memory_wait import request_deadline, retry_until_deadline
+                wait_deadline = (request_deadline() if not restored and _capacity_refusal(refused)
+                                 else None)
+                if wait_deadline is not None:
+                    # Opt-in (DJINN_MEMORY_WAIT_MS): nothing more could be parked;
+                    # wait, earliest deadline first, for a release, then retry
+                    # (memory_wait). Outside every GPU guard: the restore takes its own.
+                    async def attempt():
+                        return await kv.restore_kv_from_host(
+                            sid, publication_guard=publication_guard, **ticket_kwargs)
+
+                    async def relieve(_exc):
+                        if callable(pressure):
+                            await pressure(exclude_session=sid, record=record)
+
+                    try:
+                        progress["kv_bytes"] = await retry_until_deadline(
+                            attempt, wait_deadline, first_refusal=refused,
+                            refused=_capacity_refusal, relieve=relieve)
+                        restored = True
+                        progress["memory_wait"] = True
+                        if record.get("_pressure_parked"):
+                            progress["pressure_parked"] = list(record["_pressure_parked"])
+                    except GpuReservationRejected as final:
+                        refused = final
                 if not restored:
                     # Refused before any copy: the session stays parked and its
                     # ticket stays valid; the client may retry the same COMPUTE.

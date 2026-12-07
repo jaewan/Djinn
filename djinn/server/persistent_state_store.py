@@ -206,6 +206,7 @@ class PersistentStateStore:
         self._receipt_bytes = 0
         self._export_reservations: Dict[tuple[str, int], int] = {}
         self._export_reserved_bytes = 0
+        self._borrow_restores = 0
         self._lock = threading.RLock()
         self._session_manager = session_manager
         if self._session_manager is not None:
@@ -852,6 +853,10 @@ class PersistentStateStore:
             entry.host_tensor = None
             entry.residency = Residency.RESIDENT
             entry.restores += 1
+            # An on-demand restore inside the forward (admitted at its allocation
+            # site, but a refusal there is final): counted so runs can show the
+            # pre-launch named restore leaves this path unused.
+            self._borrow_restores += 1
             self._release_host_bytes(entry.nbytes)
         self._pin_borrow_locked(entry)
         return tensor
@@ -1223,9 +1228,14 @@ class PersistentStateStore:
         self._record("park_session", session_id)
         return result
 
-    def restore_session(self, session_id: str) -> Dict[str, Any]:
-        """Move this session's parked values back to the worker device."""
-        entries = self._session_entries(session_id)
+    def restore_session(self, session_id: str, names=None) -> Dict[str, Any]:
+        """Move this session's parked values back to the worker device.
+
+        ``names`` restricts the move to those state ids (the states a step's
+        patches name, restored under the step's own admission before launch);
+        a name the session does not hold is skipped here and refused, typed,
+        by the borrow that names it."""
+        entries = self._session_entries(session_id, names)
         moved_states = 0
         moved_bytes = 0
         already_states = 0
@@ -1292,7 +1302,7 @@ class PersistentStateStore:
         self._record(op, session_id)
         return result
 
-    def get_parked_size_bytes(self, session_id: str) -> int:
+    def get_parked_size_bytes(self, session_id: str, names=None) -> int:
         """Return the exact bytes a complete restore would allocate on device.
 
         The value is sampled from the authoritative entries while holding each
@@ -1301,7 +1311,7 @@ class PersistentStateStore:
         cannot race another allocation-bearing operation.
         """
         total = 0
-        for entry in self._session_entries(session_id):
+        for entry in self._session_entries(session_id, names):
             with entry.lock:
                 if entry.residency is Residency.PARKED:
                     if entry.host_tensor is None:
@@ -1468,6 +1478,7 @@ class PersistentStateStore:
             "max_receipt_bytes": self.max_receipt_bytes,
             "export_reserved_bytes": self._export_reserved_bytes,
             "max_export_bytes": self.max_export_bytes,
+            "borrow_restores": self._borrow_restores,
         }
 
     def session_stats(self, session_id: str) -> Dict[str, int]:
@@ -2193,9 +2204,10 @@ class PersistentStateStore:
         if not ids:
             del self._session_state_ids[entry.session_id]
 
-    def _session_entries(self, session_id: str) -> list[StateEntry]:
+    def _session_entries(self, session_id: str, names=None) -> list[StateEntry]:
         with self._lock:
-            entries = [self._entries[state_id] for state_id in self._session_state_ids.get(session_id, ())]
+            entries = [self._entries[state_id] for state_id in self._session_state_ids.get(session_id, ())
+                       if names is None or state_id in names]
         # Stable order for callers that lock multiple entries.
         return sorted(entries, key=lambda entry: entry.state_id)
 

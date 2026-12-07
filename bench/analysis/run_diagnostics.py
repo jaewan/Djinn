@@ -67,6 +67,9 @@ def diagnose(run_dir, weights_gb=None):
                 "resident_gib": _g(persistent["resident_bytes"]), "parked_gib": _g(persistent["parked_bytes"]),
                 "resident_states": persistent.get("resident_states"), "parked_states": persistent.get("parked_states"),
                 "host_capacity_gib": _g(persistent.get("host_capacity_bytes"))}
+        if isinstance(persistent, dict) and "borrow_restores" in persistent:
+            out["persistent_state"]["borrow_restores"] = persistent["borrow_restores"]
+        out["memory_wait"] = pilot.get("memory_wait")
         pool = pilot.get("swap_pool") or {}
         if pool:
             out["kv_host_pool"] = {"parked_now_gib": round(pool.get("current_swapped_mb", 0) / 1024, 2),

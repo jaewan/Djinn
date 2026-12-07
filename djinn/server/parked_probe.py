@@ -142,7 +142,11 @@ async def execute_parked_probe(server, request, spec):
                 mismatch = await manager.check_park_ticket(sid, ticket)
                 if mismatch is not None:
                     raise StaleKVParkTicket(sid, mismatch)
-                return await _joined(server, request, hold, ticket)
+                # A joined turn holds the dispatch entrance: a memory wait here would
+                # block the admissions whose completion it waits for (memory_wait).
+                from .memory_wait import waiting_disabled
+                with waiting_disabled():
+                    return await _joined(server, request, hold, ticket)
             async with manager._session_operation(sid):
                 pool = get_swap_pool()
                 with hold.manager.request_publication_guard(hold):
