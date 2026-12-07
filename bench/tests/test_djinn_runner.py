@@ -78,3 +78,16 @@ def test_link_routes_client_traffic_through_the_proxy(monkeypatch):
     assert captured["link_mbps"] == 1000.0 and captured["link_latency_ms"] == 0.1
     djinn.main(["--trace", "t", "--out", "o", "--source", "/s"])
     assert captured["link_mbps"] is None
+
+
+def test_chaos_crash_picks_a_deterministic_fraction_after_k_steps():
+    from types import SimpleNamespace
+    pick = lambda frac, tid, k: djinn.DjinnRunner.crashed(
+        SimpleNamespace(config={"chaos_crash_frac": frac, "chaos_crash_after": 3}),
+        SimpleNamespace(tid=tid, index=k))
+    tids = [f"t{i:02d}" for i in range(400)]
+    chosen = [t for t in tids if pick(0.25, t, 3)]
+    assert 0.18 < len(chosen) / len(tids) < 0.32
+    assert all(not pick(0.25, t, 2) for t in tids)          # never before step k
+    assert chosen == [t for t in tids if pick(0.25, t, 9)]  # the same tenants at every later step
+    assert not any(pick(0.0, t, 9) for t in tids)

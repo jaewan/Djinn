@@ -205,6 +205,8 @@ class DjinnRunner(ReplayRunner):
                                  joined=self.config.get("step_mode", "phased") in ONE_CALL_MODES)
         if self.config.get("step_timing"):
             env["DJINN_STEP_ADMISSION_TRACE"] = "1"
+        if self.config.get("lease_timeout_s"):
+            env["DJINN_SESSION_LEASE_TIMEOUT_SECONDS"] = str(int(self.config["lease_timeout_s"]))
         # Recorded explicitly either way (both default on in the server since 7 Dec).
         env["DJINN_KV_RETAIN_CLEAN_HOST"] = "1" if self.config.get("retain_clean_host", True) else "0"
         env["DJINN_PARKED_READ_PREFETCH"] = "1" if self.config.get("parked_read_prefetch", True) else "0"
@@ -326,7 +328,20 @@ class DjinnRunner(ReplayRunner):
         return "remote worker (cuda:0)"
 
     # ---- replay interface
+    def crashed(self, unit):
+        """Chaos (H, 7 Dec): a deterministic fraction of tenants vanish after step
+        `chaos_crash_after`, sending nothing more and never closing, as a crashed client
+        would. Their later units are written 'abandoned' (not scored); the worker must
+        reclaim their state through lease expiry."""
+        frac = float(self.config.get("chaos_crash_frac") or 0.0)
+        if not frac or unit.index < int(self.config.get("chaos_crash_after", 3)):
+            return False
+        return int_seed(unit.tid, "chaos-crash") % 10_000 < frac * 10_000
+
     def on_ready(self, unit):
+        if self.crashed(unit):
+            self.complete(unit, "abandoned", self.clock(), detail="chaos: client crashed")
+            return
         coro = self._turn(unit) if unit.kind == "turn" else self._step(unit)
         asyncio.run_coroutine_threadsafe(self._guarded(unit, coro), self.loop)
 
@@ -742,6 +757,11 @@ def main(argv=None):
                          "default: not binding, the HBM reservation controller guards memory")
     ap.add_argument("--retain-clean-host", action=argparse.BooleanOptionalAction, default=True,
                     help="keep the KV host image after a restore; parking the unchanged KV then copies nothing")
+    ap.add_argument("--chaos-crash-frac", type=float, default=0.0,
+                    help="chaos: this fraction of tenants stop (no close) after --chaos-crash-after steps")
+    ap.add_argument("--chaos-crash-after", type=int, default=3)
+    ap.add_argument("--lease-timeout-s", type=int, default=None,
+                    help="worker session lease timeout (default: the harness's 900 s)")
     ap.add_argument("--share-prefixes", action=argparse.BooleanOptionalAction, default=True,
                     help="declare the trace's shared prompts (prefix_group) as public openings; no-op without them")
     ap.add_argument("--logit-digest", action="store_true",
@@ -760,7 +780,8 @@ def main(argv=None):
            "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode, "logit_digest": a.logit_digest,
            "step_timing": a.step_timing, "retain_clean_host": a.retain_clean_host,
            "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb,
-           "share_prefixes": a.share_prefixes}
+           "share_prefixes": a.share_prefixes, "chaos_crash_frac": a.chaos_crash_frac,
+           "chaos_crash_after": a.chaos_crash_after, "lease_timeout_s": a.lease_timeout_s}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:
