@@ -412,22 +412,21 @@ def last_position_head_enabled(request=None) -> bool:
 
 
 def _last_position_head(model, inputs, compact_last_logits, directives):
-    if not last_position_head_enabled():
-        return None, None
-    return _last_position_head_enabled(model, inputs, compact_last_logits, directives)
+    head, length = _last_position_head_target(model, inputs, compact_last_logits, directives)
+    return (head.register_forward_pre_hook(_slice_head_input), length) if head is not None else (None, None)
 
 
-def _last_position_head_enabled(model, inputs, compact_last_logits, directives):
-    """Install a pre-hook slicing the output head's input to the last position.
+def _last_position_head_target(model, inputs, compact_last_logits, directives):
+    """Resolve the one-row head before choosing the launch thread.
 
     Only for a plain forward whose caller asked for last-token logits, a batch
     of one sequence longer than one token, a model with an ``lm_head`` module,
-    and no activation directive on the head itself. Returns (hook or None,
+    and no activation directive on the head itself. Returns (head or None,
     original sequence length or None). The kept row is computed from the same
     final hidden state; the head's matmul runs with one row instead of L, so
     the value may differ from the full computation in the last bits.
     """
-    if not compact_last_logits:
+    if not compact_last_logits or not last_position_head_enabled():
         return None, None
     head = getattr(model, 'lm_head', None)
     ids = inputs.get('input_ids') if isinstance(inputs, dict) else None
@@ -439,13 +438,14 @@ def _last_position_head_enabled(model, inputs, compact_last_logits, directives):
     if any(str(name) == 'lm_head' or str(name).startswith('lm_head.') for name in named):
         return None, None
 
-    def last_only(_module, args):
-        hidden = args[0]
-        if torch.is_tensor(hidden) and hidden.dim() == 3 and hidden.shape[1] > 1:
-            return (hidden[:, -1:, :],) + tuple(args[1:])
-        return None
+    return head, int(ids.shape[1])
 
-    return head.register_forward_pre_hook(last_only), int(ids.shape[1])
+
+def _slice_head_input(_module, args):
+    hidden = args[0]
+    if torch.is_tensor(hidden) and hidden.dim() == 3 and hidden.shape[1] > 1:
+        return (hidden[:, -1:, :],) + tuple(args[1:])
+    return None
 
 
 class HybridExecutor:
@@ -505,7 +505,8 @@ class HybridExecutor:
                                         borrowed_read: bool = False,
                                         preserve_patch_placement: bool = False,
                                         graph_replay: bool = False,
-                                        last_position_head: bool = True) -> Union[torch.Tensor, List]:
+                                        last_position_head: bool = True,
+                                        *, graph_placement=None) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -665,13 +666,19 @@ class HybridExecutor:
                                     owner_baseline=allocator_baseline_bytes,
                                     owner_deadline=opening_handoff_deadline)
                     forward_model = window.forward
+            plain_forward = continuation_request is None and not (
+                gpu_inputs.get('_generation_params') and hasattr(gpu_model, 'generate'))
+            head = None
+            if last_position_head and plain_forward:
+                head, head_length = _last_position_head_target(
+                    forward_model, gpu_inputs, compact_last_logits, activation_directives)
             graph_key = None
-            graph_inline = False
-            if graph_replay and activation_directives and window is None and cuda_device is not None:
+            if (graph_replay and graph_placement is not None and plain_forward and head is None
+                    and activation_directives and window is None and cuda_device is not None):
                 from . import graph_replay as _graph_replay
                 if _graph_replay.enabled():
                     graph_key = _graph_replay.plan(
-                        gpu_model, prepared_inputs, gpu_inputs, activation_directives,
+                        graph_placement, gpu_model, prepared_inputs, gpu_inputs, activation_directives,
                         compact_last_logits=compact_last_logits, compact_choice_ids=compact_choice_ids)
             # A captured graph launches in about 0.2 ms of host time, so the
             # launch thread's hand-off and fence wake-up cost more than the GIL
@@ -690,7 +697,7 @@ class HybridExecutor:
                 prefill_timeline = PrefillTimeline(opening_timeline_path, session_id, int(gpu_inputs["input_ids"].shape[-1]))
             def launch():
                 nonlocal execution_output, continuation_result, prepared_output, event_recorded
-                nonlocal compact_host_lease, compact_original_length, head_length
+                nonlocal compact_host_lease, compact_original_length
                 nonlocal choice_device_scores, choice_scores_gathered, logits_d2h_bytes
                 with torch.cuda.stream(exec_stream) if exec_stream else contextlib.nullcontext():
                     exec_start = time.perf_counter()
@@ -726,12 +733,9 @@ class HybridExecutor:
                             # otherwise materialises 3.4 GiB of float32 logits
                             # that are discarded (statetenant v-* runs).
                             # last_position_head=False: the request's tier is bitwise.
-                            head_hook, head_length = (_last_position_head(
-                                forward_model, gpu_inputs, compact_last_logits, activation_directives)
-                                if last_position_head else (None, None))
+                            head_hook = head.register_forward_pre_hook(_slice_head_input) if head is not None else None
                             try:
-                                if (graph_key is not None and head_hook is None and prefill_timeline is None
-                                        and forward_model is gpu_model):
+                                if graph_key is not None:
                                     if _graph_replay.ready_for_graph(graph_key):
                                         execution_output = _graph_replay.run(
                                             gpu_model, gpu_inputs, activation_session, graph_key, exec_stream)

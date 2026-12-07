@@ -6029,8 +6029,8 @@ class DjinnServer:
         if (os.environ.get('DJINN_CPU_DECODE_COHORT', '0') != '1'
                 and os.environ.get('DJINN_CUDA_DECODE_COHORT', '0') != '1'):
             return None
-        # Batched results are within a tolerance of solo ones, not bit-identical:
-        # only tenants that opted into the tolerance tier are batched.
+        # Only tenants that opted into tolerance may run the experimental batch
+        # path. Its solo numerical and token comparisons run during qualification.
         from .hybrid_executor import request_tier
         if request_tier(request) != 'tolerance':
             return None
@@ -6925,7 +6925,7 @@ class DjinnServer:
                             reservation = admit_cold_opening(controller, reservation_kwargs, private_turn)
                         else:
                             reservation = controller.reservation(**reservation_kwargs)
-                        with model_cache.placement_lease(fingerprint, expected_model=model), \
+                        with model_cache.placement_lease(fingerprint, expected_model=model) as model_placement, \
                                 reservation as admission, \
                                 (parked.completion(executor.vmu.device) if parked is not None else nullcontext()), \
                                 (split_forward.retain_until_complete() if split_forward is not None else nullcontext()):
@@ -6965,7 +6965,7 @@ class DjinnServer:
                                        and type(executor) is HybridExecutor and v1_hold is not None
                                        and phase_alias in prefill_phases and not kv_probe
                                        and step_context == 0 and step_tokens > 1 else {}),
-                                    **({'graph_replay': True}
+                                    **({'graph_replay': True, 'graph_placement': model_placement}
                                        if os.environ.get('DJINN_GRAPH_REPLAY') == '1'
                                        and type(executor) is HybridExecutor and v1_hold is not None
                                        and phase_alias not in prefill_phases | decode_phases

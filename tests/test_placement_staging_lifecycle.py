@@ -98,6 +98,8 @@ def test_live_placement_lease_blocks_retirement_and_exact_model_is_required(rig)
 
 def test_text_placement_borrow_blocks_unregister_and_clear(monkeypatch):
     from djinn.backend.runtime.unified_vmu import TextSegment
+    import weakref
+    from djinn.server import graph_replay
     class VMU:
         device = torch.device('cpu')
         def __init__(self):
@@ -113,12 +115,24 @@ def test_text_placement_borrow_blocks_unregister_and_clear(monkeypatch):
     assert cache.worker_id != other.worker_id
     model = torch.nn.Linear(2, 2)
     assert cache.register_model('local', model)
-    with cache.placement_lease('local'):
+    key = (torch.device('cpu'), (1, 4), torch.long, (('layer', 0, (0,)),))
+    with cache.placement_lease('local') as placement:
+        _, entry = graph_replay._placement_entry(placement.record, key, True)
+        prior = weakref.ref(entry)
+        entry.graph = object()
+        assert graph_replay.captured(graph_replay._placement_entry(placement.record, key, False))
+        del entry
         for operation in (lambda: cache.unregister_model('local'), cache.clear):
             with pytest.raises(RuntimeError, match='MODEL_PLACEMENT_BUSY'):
                 operation()
     assert cache.unregister_model('local')
     assert cache.get_placement_identity('local') is None
+    assert prior() is None
+    assert cache.register_model('local', model)
+    with cache.placement_lease('local') as replacement:
+        assert graph_replay._placement_entry(replacement.record, key, False) is None
+        assert not graph_replay.captured(graph_replay._placement_entry(replacement.record, key, True))
+    cache.clear()
 
 
 def test_altered_observation_token_is_not_current_readiness(rig):

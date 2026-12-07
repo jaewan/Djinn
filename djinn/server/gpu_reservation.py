@@ -215,6 +215,11 @@ class GpuReservationController:
         with self._lock:
             return self._plan_version
 
+    def has_stateful_commitments(self) -> bool:
+        """Whether speculative private allocations could consume a stateful turn's capacity."""
+        with self._lock:
+            return bool(self._resident_sessions or self._guaranteed or self._pending_steps or self._rereserve)
+
     def workspace_bytes(self, phase: Optional[str]) -> int:
         key = self.normalize_phase(phase)
         with self._lock:
@@ -230,9 +235,10 @@ class GpuReservationController:
     def register_workspace_floor(self, name: str, floor) -> None:
         """Register ``floor(tokens, context) -> bytes or None`` for a model."""
         with self._lock:
-            if str(name) not in self._workspace_floors:
-                self._plan_version += 1
+            if self._workspace_floors.get(str(name)) is floor:
+                return
             self._workspace_floors[str(name)] = floor
+            self._plan_version += 1
 
     def workspace_floor(self, tokens: Optional[int], context: Optional[int]) -> Optional[int]:
         """Largest registered geometry floor for this shape, or None if none applies."""

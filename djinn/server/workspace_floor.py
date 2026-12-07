@@ -12,6 +12,7 @@ workspace = peak minus the KV the step allocates:
 Only defined for eager attention on Llama-style configs; returns None
 otherwise, so callers fall back to their observed high-water.
 """
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -29,23 +30,13 @@ def eager_workspace_floor_fn(model):
     config = getattr(model, "config", None)
     if config is None or getattr(config, "_attn_implementation", None) != "eager":
         return None
-    heads = getattr(config, "num_attention_heads", None)
-    kv_heads = getattr(config, "num_key_value_heads", heads)
-    hidden = getattr(config, "hidden_size", None)
-    inter = getattr(config, "intermediate_size", None)
-    vocab = getattr(config, "vocab_size", None)
-    if any(type(x) is not int or x <= 0 for x in (heads, kv_heads, hidden, inter, vocab)):
-        return None
-    if hidden % heads:
-        return None
-    width = hidden // heads
-    try:
-        dtype = next(model.parameters()).dtype
-    except (AttributeError, StopIteration, TypeError):
-        return None
-    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        return None
-    elem = torch.empty((), dtype=dtype).element_size()
+    geometry = _llama_geometry(model)
+    return _eager_floor(geometry) if geometry else None
+
+
+@lru_cache(maxsize=128)
+def _eager_floor(geometry):
+    heads, kv_heads, hidden, inter, vocab, width, elem = geometry
 
     def floor(tokens: int, context: int, batch: int = 1) -> Optional[int]:
         n, total = int(tokens), int(context) + int(tokens)
@@ -102,8 +93,11 @@ def sdpa_workspace_floor_fn(model):
     if config is None or getattr(config, "_attn_implementation", None) != "sdpa":
         return None
     geometry = _llama_geometry(model)
-    if geometry is None:
-        return None
+    return _sdpa_floor(geometry) if geometry else None
+
+
+@lru_cache(maxsize=128)
+def _sdpa_floor(geometry):
     heads, kv_heads, hidden, inter, _vocab, width, elem = geometry
 
     def floor(tokens: int, context: int, batch: int = 1) -> Optional[int]:

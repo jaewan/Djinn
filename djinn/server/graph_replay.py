@@ -1,12 +1,12 @@
 """CUDA-graph replay for repeated activation-patch forwards (study prototype).
 
 Opt-in with DJINN_GRAPH_REPLAY=1; the server additionally passes
-``graph_replay=True`` only for requests whose output KV is never used
+the current placement lease only for requests whose output KV is never used
 (no prefill/decode phase, no session KV, no probe, no borrowed or placement-
 preserving patch, no continuation).
 
-A key is (model, input shapes/dtypes, patch signature).  The first request for a
-key runs eagerly, with the ordinary ActivationSession hooks, and an observer
+A placement keys its graphs by device, input shape and dtype, and patch signature.
+The first request for a key runs eagerly with the ordinary ActivationSession hooks. An observer
 records each patched module's live activation shape.  The second request captures
 one CUDA graph of the whole forward with plain static patch hooks that perform
 the same out-of-place clone + index_put as the eager hook.  Later requests:
@@ -22,18 +22,17 @@ The returned output aliases the graph's static logits.  The caller restricts
 the path to compact last-row responses, whose only consumer is the D2H copy
 issued on the same stream before the next replay can be enqueued.
 
-Limitations (prototype): graph pools are not charged to the reservation
-controller; KV output is dropped (use_cache=False); only an all-ones (or absent)
-attention mask; patch positions must be explicit.
+The prototype uses resident FP32 GPT-2 with SDPA. A placement owns its graph
+pool until retirement. Cold capture is skipped while other turns have resident
+or pending KV. The private allocator has no hard byte cap.
 """
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import threading
-from typing import Any, Dict, Optional
-
-import logging
+import weakref
 
 import torch
 
@@ -42,24 +41,21 @@ from .activation_hooks import (ActivationDirectiveError, _normalize_positions, _
 
 logger = logging.getLogger(__name__)
 _LOCK = threading.Lock()
-_ENTRIES: Dict[tuple, "_Entry"] = {}
+_LIVE_ENTRIES = weakref.WeakSet()
 _MAX_ENTRIES = int(os.environ.get("DJINN_GRAPH_REPLAY_MAX", "64"))
 
 
-_POOLS = {}
-
-
-def _shared_pool(model):
-    """One private pool per model for all its graphs.
+def _shared_pool(pools, device):
+    """One private pool per placement and device for all its graphs.
 
     Safe for this use: each graph's outputs stay referenced by its entry, so
     the allocator never hands them to another graph, and intermediates are
     dead once a replay completes. Replays are serialized on one stream.
     """
     with _LOCK:
-        pool = _POOLS.get(id(model))
+        pool = pools.get(device)
         if pool is None:
-            pool = _POOLS[id(model)] = torch.cuda.graph_pool_handle()
+            pool = pools[device] = torch.cuda.graph_pool_handle()
         return pool
 
 
@@ -88,12 +84,11 @@ def enabled() -> bool:
 
 
 class _Entry:
-    __slots__ = ("model_ref", "seen", "shapes", "output_type", "graph", "static_ids",
+    __slots__ = ("__weakref__", "pools", "seen", "shapes", "output_type", "graph", "static_ids",
                  "static_sources", "index_tensors", "static_logits", "pool", "failed")
 
-    def __init__(self, model):
-        import weakref
-        self.model_ref = weakref.ref(model)
+    def __init__(self, pools):
+        self.pools = pools
         self.seen = 0
         self.shapes = None          # module path -> (shape, dtype, device) observed eagerly
         self.output_type = None
@@ -123,7 +118,23 @@ def _patch_signature(directives):
     return tuple(signature)
 
 
-def plan(model, prepared_inputs, gpu_inputs, directives, *, compact_last_logits, compact_choice_ids):
+def _placement_entry(record, key, allow_capture):
+    # Unregister and clear refuse while this placement's completion-safe borrow is live.
+    with _LOCK:
+        entries = record.get('activation_graphs')
+        entry = entries.get(key) if entries else None
+        if entry is None:
+            if not allow_capture or len(_LIVE_ENTRIES) >= _MAX_ENTRIES:
+                return None
+            entry = _Entry(record.setdefault('activation_graph_pools', {}))
+            record.setdefault('activation_graphs', {})[key] = entry
+            _LIVE_ENTRIES.add(entry)
+        if entry.failed or (entry.graph is None and not allow_capture):
+            return None
+        return key, entry
+
+
+def plan(placement, model, prepared_inputs, gpu_inputs, directives, *, compact_last_logits, compact_choice_ids):
     """Return the cache entry and key to use for this request, or None for the eager path."""
     if not compact_last_logits or compact_choice_ids is not None:
         return None
@@ -135,24 +146,26 @@ def plan(model, prepared_inputs, gpu_inputs, directives, *, compact_last_logits,
     ids = gpu_inputs["input_ids"]
     if not torch.is_tensor(ids) or ids.device.type != "cuda" or ids.dim() != 2:
         return None
+    from transformers import GPT2LMHeadModel
+    from .gpu_reservation import get_gpu_reservation_controller
+    from .gpu_serialization import gpu_serialization_enabled
+
+    if (type(model) is not GPT2LMHeadModel or model.training or not gpu_serialization_enabled()
+            or model.dtype != torch.float32 or model.device != ids.device
+            or model.config._attn_implementation != 'sdpa'):
+        return None
+    placement.validate()
+    record = placement.record
+    if record['model'] is not model or record['registration'] is not None:
+        return None
     mask = prepared_inputs.get("attention_mask")
     if mask is not None:
         # Host-side check: the CPU copy is what arrived on the wire.
         if not torch.is_tensor(mask) or mask.device.type != "cpu" or mask.shape != ids.shape \
                 or not bool((mask == 1).all()):
             return None
-    key = (id(model), tuple(ids.shape), ids.dtype, signature)
-    with _LOCK:
-        entry = _ENTRIES.get(key)
-        if entry is not None and entry.model_ref() is not model:
-            entry = None
-        if entry is None:
-            if len(_ENTRIES) >= _MAX_ENTRIES:
-                return None
-            entry = _ENTRIES[key] = _Entry(model)
-    if entry.failed:
-        return None
-    return key, entry
+    key = (ids.device, tuple(ids.shape), ids.dtype, signature)
+    return _placement_entry(record, key, not get_gpu_reservation_controller().has_stateful_commitments())
 
 
 @contextlib.contextmanager
@@ -314,7 +327,7 @@ def _capture(model, ids, session, key, entry, stream):
                 return _replace(output, index, patched)
             handles.append(module.register_forward_hook(hook))
         graph = torch.cuda.CUDAGraph()
-        pool = _shared_pool(model)
+        pool = _shared_pool(entry.pools, static_ids.device)
         # Capture on a private side stream, never on the exec stream. Other
         # threads keep using the exec stream during a capture: the event loop
         # frees the previous response's pinned buffer after the GPU guard is

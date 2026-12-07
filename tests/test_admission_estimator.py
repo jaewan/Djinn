@@ -28,6 +28,31 @@ def controller(model):
     return c
 
 
+def test_replacing_a_floor_invalidates_a_precomputed_plan(llama):
+    c = controller(llama)
+    initial = c.plan_version()
+    c.register_workspace_floor("m", workspace_floor_fn(llama))
+    assert c.plan_version() == initial
+    for expected in (1 << 20, 1 << 30):
+        prior = c.plan_version()
+        c.register_workspace_floor("m", lambda *_, size=expected: size)
+        assert c.plan_version() > prior
+        assert c.workspace_estimate("probe", 8, 0) == expected
+
+
+def test_pending_and_resident_turns_block_speculative_graph_capture():
+    c = GpuReservationController(safety_margin_bytes=0)
+    assert not c.has_stateful_commitments()
+    pending = c.begin_session_step("s", "prefill", 8, 8)
+    assert c.has_stateful_commitments()
+    c.abort_session_step(pending)
+    assert not c.has_stateful_commitments()
+    assert c.commit_session_step(c.begin_session_step("s", "prefill", 8, 8))
+    assert c.has_stateful_commitments()
+    c.session_released("s")
+    assert not c.has_stateful_commitments()
+
+
 def test_a_short_step_on_a_long_context_does_not_inherit_a_long_prefill_peak(llama):
     c = controller(llama)
     c.observe_workspace_shape("prefill", 7168, 0, int(5.6 * GB))       # long prefill, full logits

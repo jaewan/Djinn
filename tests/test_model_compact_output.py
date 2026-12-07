@@ -1,5 +1,7 @@
 """Eligible eager logits use compact owned storage; all other paths fall back."""
 import asyncio
+import threading
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -97,6 +99,77 @@ def test_last_position_head_is_on_by_default_and_skips_hooked_heads(monkeypatch)
     hook, length = _last_position_head(model, ids, True, None)
     assert length == 3
     hook.remove()
+
+
+def test_warm_full_head_graph_cannot_move_one_row_eager_forward_onto_loop(monkeypatch):
+    from djinn.server import completion_safe_launch, graph_replay
+
+    model, instance = tiny(), executor(monkeypatch)
+    instance.vmu.device = torch.device('cuda:0')
+    event = SimpleNamespace(record=lambda _: None, query=lambda: True)
+    monkeypatch.setattr(torch.cuda, 'Event', lambda: event)
+    monkeypatch.setattr(torch.cuda, 'current_stream', lambda: SimpleNamespace(wait_event=lambda _: None))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda _: None)
+    monkeypatch.setenv('DJINN_GRAPH_REPLAY', '1')
+    monkeypatch.setenv('DJINN_GRAPH_INLINE_LAUNCH', '1')
+    monkeypatch.setenv('DJINN_LAST_POSITION_HEAD', '1')
+    monkeypatch.setattr(completion_safe_launch, 'offloop_launch_requested', lambda *a, **k: True)
+
+    async def on_worker(launch, complete, **kwargs):
+        await asyncio.to_thread(launch)
+        complete()
+
+    monkeypatch.setattr(completion_safe_launch, 'run_completion_safe', on_worker)
+    monkeypatch.setattr(graph_replay, 'plan', lambda *a, **k: object())
+    monkeypatch.setattr(graph_replay, 'captured', lambda _: True)
+    monkeypatch.setattr(graph_replay, 'ready_for_graph', lambda _: True)
+    monkeypatch.setattr(graph_replay, 'run', lambda model, inputs, *args: model(**inputs))
+    seen = []
+    handle = model.lm_head.register_forward_hook(
+        lambda _, args, out: seen.append((threading.get_ident(), args[0].shape[1])))
+    try:
+        for one_row in (False, True):
+            _, metrics = asyncio.run(instance.execute_with_lazy_outputs(
+                model, {'input_ids': torch.tensor([[1, 2, 3]]), '_activation_directives': {'patch': []}},
+                return_lazy=False, compact_last_logits=True, graph_replay=True,
+                graph_placement=object(), last_position_head=one_row))
+            assert metrics.success
+            metrics._compact_output_lease.release()
+    finally:
+        handle.remove()
+    assert seen[0] == (threading.get_ident(), 3)
+    assert seen[1][0] != threading.get_ident() and seen[1][1] == 1
+
+
+def test_graph_planner_requires_a_current_resident_gpt2_placement(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from transformers import GPT2Config, GPT2LMHeadModel
+    from djinn.server import gpu_reservation, graph_replay
+
+    model = GPT2LMHeadModel(GPT2Config(vocab_size=32, n_embd=8, n_layer=1, n_head=2,
+                                       n_positions=16, attn_implementation='sdpa')).eval()
+    ids = FakeTensor(FakeTensorMode(), torch.empty((1, 4), dtype=torch.long, device='meta'),
+                     torch.device('cuda:0'))
+    # Only the device metadata is simulated. Planning must not allocate a CUDA graph.
+    monkeypatch.setattr(GPT2LMHeadModel, 'device', property(lambda _: ids.device))
+    monkeypatch.setenv('DJINN_SERIALIZE_GPU_EXECUTION', '1')
+    ledger = gpu_reservation.GpuReservationController()
+    monkeypatch.setattr(gpu_reservation, 'get_gpu_reservation_controller', lambda: ledger)
+    lease = SimpleNamespace(record={'model': model, 'registration': None}, validate=lambda: None)
+    def plan():
+        return graph_replay.plan(lease, model, {}, {'input_ids': ids},
+            {'patch': [{'module': 'transformer.h.0', 'positions': [0]}]},
+            compact_last_logits=True, compact_choice_ids=None)
+
+    assert plan() is not None
+    pending = ledger.begin_session_step('peer', 'prefill', 8, 8)
+    assert plan() is None
+    ledger.abort_session_step(pending)
+    lease.record['registration'] = object()
+    assert plan() is None
+    lease.record['registration'] = None
+    model.train()
+    assert plan() is None
 
 
 def test_choice_scores_are_gathered_before_host_materialization(monkeypatch):
