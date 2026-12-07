@@ -1,4 +1,6 @@
 """Single-forward KV scratch for read-only probes on the pinned Llama backend."""
+import os
+
 import torch
 from transformers import __version__ as transformers_version
 from transformers.cache_utils import Cache, DynamicCache
@@ -66,6 +68,77 @@ class HostProbeKV(ProbeKV):
         return super().scratch_bytes() + 2 * self.key_cache[0].nbytes
 
 
+class PrefetchHostProbeKV(HostProbeKV):
+    """Parked read with the next layer's prefix copy overlapped with this layer.
+
+    Two device buffers of the combined shape [B, H, prefix + suffix, D] per K
+    and V alternate between layers. At layer i the prefix of layer i + 1 is
+    copied host-to-device on a side stream into the other buffer, which the
+    compute stream finished reading at layer i - 1; layer i waits only for its
+    own copy (issued one layer earlier). The suffix is written into the tail
+    of the buffer, so the attention input is the same contiguous tensor the
+    concatenation would build, without the concatenation or a prefix
+    temporary. Opt-in: DJINN_PARKED_READ_PREFETCH=1.
+    """
+
+    def __init__(self, pairs, suffix_tokens, device):
+        super().__init__(pairs, suffix_tokens)
+        self.device = torch.device(device)
+        self.stream = None
+        self.buffers = None
+        self.ready = {}
+
+    def _issue(self, layer):
+        compute = torch.cuda.current_stream(self.device)
+        # Everything queued so far on the compute stream, including the last
+        # reader of this buffer (layer - 2), precedes the overwrite.
+        self.stream.wait_stream(compute)
+        from .copy2d import copy_2d
+        with torch.cuda.stream(self.stream):
+            for buffer, prefix in zip(self.buffers[layer % 2],
+                                      (self.key_cache[layer], self.value_cache[layer])):
+                target = buffer.narrow(-2, 0, self.prefix_length)
+                if not copy_2d(target, prefix):
+                    target.copy_(prefix, non_blocking=True)
+            event = torch.cuda.Event()
+            event.record(self.stream)
+        self.ready[layer] = event
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        if layer_idx != self.next_layer or layer_idx >= len(self.key_cache):
+            raise ValueError("parked read visited a layer out of order")
+        prefix = self.key_cache[layer_idx]
+        shape = (*prefix.shape[:2], self.suffix_tokens, prefix.shape[-1])
+        for suffix in (key_states, value_states):
+            if (suffix.shape != shape or suffix.dtype != prefix.dtype
+                    or suffix.device != self.device):
+                raise ValueError("parked read differs from its admitted geometry")
+        if self.buffers is None:
+            combined = (*shape[:2], self.prefix_length + self.suffix_tokens, shape[-1])
+            self.buffers = tuple(tuple(torch.empty(combined, dtype=prefix.dtype, device=self.device)
+                                       for _ in range(2)) for _ in range(2))
+            self.stream = torch.cuda.Stream(device=self.device)
+            # Written on the side stream: a free (even after an aborted
+            # forward) must not hand these blocks out before those copies end.
+            for pair in self.buffers:
+                for buffer in pair:
+                    buffer.record_stream(self.stream)
+            self._issue(0)
+        if layer_idx + 1 < len(self.key_cache):
+            self._issue(layer_idx + 1)
+        compute = torch.cuda.current_stream(self.device)
+        compute.wait_event(self.ready.pop(layer_idx))
+        key, value = self.buffers[layer_idx % 2]
+        key.narrow(-2, self.prefix_length, self.suffix_tokens).copy_(key_states)
+        value.narrow(-2, self.prefix_length, self.suffix_tokens).copy_(value_states)
+        self.next_layer += 1
+        return key, value
+
+    def scratch_bytes(self):
+        # Two combined K/V pairs; no prefix temporary and no concatenation.
+        return 2 * ProbeKV.scratch_bytes(self)
+
+
 def _custom_forward(module):
     # An external hook can inspect the cache returned by a layer. In that case
     # its observations include the appended KV, so use stock cache semantics.
@@ -128,5 +201,7 @@ def prepare_probe_kv(model, past, suffix_tokens, device=None, *, host_backed=Fal
     if host_backed:
         if model_device.type == "cuda" and not all(t.is_pinned() for pair in pairs for t in pair):
             return past
+        if execution_device.type == "cuda" and os.environ.get("DJINN_PARKED_READ_PREFETCH", "0") == "1":
+            return PrefetchHostProbeKV(pairs, suffix_tokens, execution_device)
         return HostProbeKV(pairs, suffix_tokens)
     return ProbeKV(pairs, suffix_tokens)
