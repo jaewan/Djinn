@@ -296,13 +296,6 @@ class DjinnRunner(ReplayRunner):
             asyncio.run_coroutine_threadsafe(self._renew_leases(float(self.config["lease_timeout_s"])), self.loop)
 
     def worker_command(self, command, env):
-        out = self.config.get("worker_profile")
-        if out:
-            # Diagnostic: sample the worker with py-spy, which launches it (ptrace_scope 1
-            # allows a parent to trace its child). taskset execs python in the same pid.
-            spy = str(Path(sys.executable).with_name("py-spy"))
-            return [spy, "record", "--native", "--threads", "--rate", "500", "--format", "raw",
-                    "--output", str(out), "--", *command]
         return command
 
     def worker_manifest(self, reply):
@@ -869,8 +862,6 @@ def main(argv=None):
                     help="declare the trace's shared prompts (prefix_group) as public openings; no-op without them")
     ap.add_argument("--shared-host-image", action="store_true",
                     help="parks of a public opening reference one shared host image (one copy, charged once)")
-    ap.add_argument("--worker-profile", default=None,
-                    help="diagnostic: run the worker under py-spy record (raw collapsed stacks) to this path")
     ap.add_argument("--logit-digest", action="store_true",
                     help="record a sha256 of each step's returned tensors (bitwise checks across modes)")
     ap.add_argument("--last-position-head", action="store_true",
@@ -889,8 +880,7 @@ def main(argv=None):
            "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb,
            "share_prefixes": a.share_prefixes, "chaos_crash_frac": a.chaos_crash_frac,
            "chaos_crash_after": a.chaos_crash_after, "lease_timeout_s": a.lease_timeout_s,
-           "public_trace": a.public_trace, "idle_placement": a.idle_placement, "worker_profile": a.worker_profile,
-           "shared_host_image": a.shared_host_image}
+           "public_trace": a.public_trace, "idle_placement": a.idle_placement, "shared_host_image": a.shared_host_image}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:
