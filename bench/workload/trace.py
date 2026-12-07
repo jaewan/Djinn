@@ -46,7 +46,10 @@ def context_ids(tenant, vocab):
     """Initial context (agents) or persistent prefix (stateful tensor tenants) as token ids."""
     n = tenant["context_tokens"]
     ids = tenant.get("context_token_ids")
-    return list(ids[:n]) if ids else synth_ids(f"{tenant['rng_seed']}-ctx", n, vocab)
+    if ids:
+        return list(ids[:n])
+    key = f"shared-{tenant['prefix_group']}" if "prefix_group" in tenant else tenant["rng_seed"]
+    return synth_ids(f"{key}-ctx", n, vocab)
 
 
 def unit_ids(tenant, unit, vocab):

@@ -225,7 +225,7 @@ class NdifStyleRunner(ReplayRunner):
         if prefix and self.prefix_cache.mode != "none":
             # The prefix's KV, kept (or recomputed and kept) by the service's cache; the hooked
             # forward then runs only the new tokens on a private copy of the cache metadata.
-            cached = self.prefix_cache.get(unit.tid, lambda: _prefill_kv(model, prefix, self.device))
+            cached = self.prefix_cache.get(cache_key(unit), lambda: _prefill_kv(model, prefix, self.device))
         handle = layers[line["hook_layer"] % len(layers)].register_forward_hook(hook)
         try:
             if cached is not None:
@@ -242,6 +242,13 @@ class NdifStyleRunner(ReplayRunner):
         finally:
             handle.remove()
         self.complete(unit, "ok", self.clock())
+
+
+def cache_key(unit):
+    """The prefix cache is keyed by content, as a KV-offloading cache (LMCache) keys it: tenants
+    that share a prompt (trace 'prefix_group') share one entry."""
+    g = unit.tenant.get("prefix_group")
+    return unit.tid if g is None else ("group", g)
 
 
 def _prefill_kv(model, prefix, device):
@@ -277,7 +284,7 @@ def _patching_step(self, unit, model, vocab, prefix, new):
     line, n = unit.line, len(new)
     layers = model.model.layers
     which = patch_layers(line, len(layers))
-    cached = (self.prefix_cache.get(unit.tid, lambda: _prefill_kv(model, prefix, self.device))
+    cached = (self.prefix_cache.get(cache_key(unit), lambda: _prefill_kv(model, prefix, self.device))
               if prefix and self.prefix_cache.mode != "none" else None)
 
     def forward(ids, hooks):

@@ -407,3 +407,37 @@ def test_a_real_unit_carries_its_digest_into_the_record():
     rec = r.record(unit, "ok", 1.0)
     assert rec["digest"] == unit.digest and len(rec["digest"]) == 32
     assert "digest" not in r.record(Unit(line, {"tenant": "t0"}, 0.0), "ok", 1.0)
+
+
+def test_shared_prefixes_one_prompt_per_group_and_one_cache_entry(tmp_path):
+    """Sharing (F, 7 Dec): tensor.shared_prefixes = G gives tenants with equal index mod G one prompt.
+    The baseline's content-keyed prefix cache computes each prompt once; Djinn's harness declares
+    each prompt as a public opening whose digest is the one the server's matcher computes."""
+    import hashlib
+
+    import torch
+    from runners.djinn.runner import public_prefix_manifest
+    from workload.trace import context_ids
+    params = {**SMALL, "tensor_fraction": 1.0,
+              "tensor": {**SMALL["tensor"], "stateful_fraction": 1.0, "shared_prefixes": 2}}
+    trace = make_trace(tmp_path, n=6, params=params, name="share.jsonl")
+    r, rows = run(trace, tmp_path / "share.out", prefix_cache="host")
+    tens = r.tenants
+    groups = {t: x["prefix_group"] for t, x in tens.items()}
+    assert sorted(set(groups.values())) == [0, 1]
+    ids = {t: tuple(context_ids(x, 1000)) for t, x in tens.items()}
+    for a in tens:
+        for b in tens:
+            assert (ids[a] == ids[b]) == (groups[a] == groups[b])
+    assert rows[-1]["prefix_cache"]["computed"] == 2
+    assert all(u["status"] == "ok" for u in rows if u.get("kind") == "step")
+    man = public_prefix_manifest(tens, lambda m: 1000)
+    assert len(man["public_openings"]) == 2
+    one = next(iter(tens.values()))
+    t = torch.tensor([list(context_ids(one, 1000))], dtype=torch.int64)
+    assert hashlib.sha256(t.numpy().astype("<i8").tobytes()).hexdigest() in {
+        row["sha256"] for row in man["public_openings"]}
+    plain = make_trace(tmp_path, n=6, params={**params, "tensor": {**params["tensor"], "shared_prefixes": 0}},
+                       name="plain.jsonl")
+    assert public_prefix_manifest(NdifStyleRunner(plain, tmp_path / "p.out", {"device": "cpu"}).tenants,
+                                  lambda m: 1000) is None

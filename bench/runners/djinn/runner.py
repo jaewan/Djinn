@@ -28,6 +28,7 @@ Usage: python -m runners.djinn.runner --trace T --out R --source SRC [--agent-mo
 """
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import queue
@@ -39,6 +40,7 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from runners.base import ReplayRunner
@@ -77,6 +79,20 @@ def raw_rpc(port, opcode, body, timeout=900):
 
 # Patched steps sent as one parked_probe call presenting the last park ticket.
 ONE_CALL_MODES = ("joined", "parked_read")
+
+
+def public_prefix_manifest(tenants, vocab_of):
+    """Sharing (F, 7 Dec): the trace's shared prompts (tenant 'prefix_group') as the operator's list of
+    public clean openings (djinn/server/public_prefix.py): tenants whose prefill is exactly one of them
+    share one resident prefix KV. None when the trace has no shared prompts."""
+    rows = {}
+    for ten in tenants.values():
+        if ten.get("prefix_group") is None or not ten.get("context_tokens"):
+            continue
+        ids = clamp_ids(context_ids(ten, vocab_of(ten["model"])), vocab_of(ten["model"]))
+        digest = hashlib.sha256(np.asarray(ids, dtype="<i8").tobytes()).hexdigest()
+        rows[(ten["model"], len(ids), digest)] = {"model": ten["model"], "tokens": len(ids), "sha256": digest}
+    return {"public_openings": list(rows.values())} if rows else None
 
 
 def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, batched=False,
@@ -191,6 +207,11 @@ class DjinnRunner(ReplayRunner):
         # Recorded explicitly either way (both default on in the server since 7 Dec).
         env["DJINN_KV_RETAIN_CLEAN_HOST"] = "1" if self.config.get("retain_clean_host", True) else "0"
         env["DJINN_PARKED_READ_PREFETCH"] = "1" if self.config.get("parked_read_prefetch", True) else "0"
+        manifest = public_prefix_manifest(self.tenants, self._vocab)
+        if manifest and self.config.get("share_prefixes", True):
+            path = self.run_dir / "public-prefixes.json"
+            path.write_text(json.dumps(manifest))
+            env["DJINN_PUBLIC_PREFIX_MANIFEST"] = str(path)
         self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
@@ -720,6 +741,8 @@ def main(argv=None):
                          "default: not binding, the HBM reservation controller guards memory")
     ap.add_argument("--retain-clean-host", action=argparse.BooleanOptionalAction, default=True,
                     help="keep the KV host image after a restore; parking the unchanged KV then copies nothing")
+    ap.add_argument("--share-prefixes", action=argparse.BooleanOptionalAction, default=True,
+                    help="declare the trace's shared prompts (prefix_group) as public openings; no-op without them")
     ap.add_argument("--logit-digest", action="store_true",
                     help="record a sha256 of each step's returned tensors (bitwise checks across modes)")
     ap.add_argument("--last-position-head", action="store_true",
@@ -735,7 +758,8 @@ def main(argv=None):
            "patch_read": a.patch_read, "compute_persistent": a.compute_persistent,
            "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode, "logit_digest": a.logit_digest,
            "step_timing": a.step_timing, "retain_clean_host": a.retain_clean_host,
-           "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb}
+           "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb,
+           "share_prefixes": a.share_prefixes}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

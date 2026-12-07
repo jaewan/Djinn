@@ -188,8 +188,13 @@ def tensor_lines(tid, cls, model, rng, rs, start, p, text):
     prefix = tp["prefix_tokens"][model] if cls.startswith("tensor_stateful") else 0
     tenant = {"kind": "tenant", "tenant": tid, "type": "tensor", "class": f"{cls}:{model}", "model": model,
               "start_s": round(start, 4), "context_tokens": prefix, "rng_seed": rs}
+    groups = int(tp.get("shared_prefixes", 0) or 0)
+    if groups and prefix:
+        # sharing (F, 7 Dec): tenants t{i} with equal i % groups start from one prompt
+        tenant["prefix_group"] = int(tid[1:]) % groups
     if text and prefix:
-        tenant["context_token_ids"] = text.take(model, f"{rs}-ctx", prefix)
+        key = f"shared-{tenant['prefix_group']}" if "prefix_group" in tenant else rs
+        tenant["context_token_ids"] = text.take(model, f"{key}-ctx", prefix)
     layers = MODELS[model]["layers"]
     lo, hi = (int(f * layers) for f in tp["hook_layer_frac"])
     caps = list(tp["capture_p"].items())
