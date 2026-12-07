@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import struct
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -56,6 +57,28 @@ async def test_advertising_worker_connection_is_reused(monkeypatch):
             assert torch.equal(value.result, torch.full((2,), float(i)))
             assert value.timings_ms["connection_reused"] is (i > 1)
         assert stats == dict(connections=1, requests=3)
+
+
+@pytest.mark.asyncio
+async def test_retiring_client_threads_close_loops_and_idle_connections(monkeypatch):
+    from djinn.frontend.core.model_loader_interceptor import _run_inline
+
+    monkeypatch.delenv("DJINN_MODEL_CONNECTION_REUSE", raising=False)
+    async with worker() as (address, stats):
+        async def exchange():
+            await request_owned_model(address, b"request")
+            loop = asyncio.get_running_loop()
+            (sockets,) = owned_response._IDLE[loop][0].values()
+            return loop, sockets[-1]
+
+        with ThreadPoolExecutor(4) as pool:
+            pairs = await asyncio.gather(*(asyncio.get_running_loop().run_in_executor(
+                pool, lambda: _run_inline(exchange())) for _ in range(8)))
+        assert stats['requests'] == 8
+        for loop, sock in pairs:
+            assert loop.is_closed()
+            assert sock.fileno() == -1
+            assert loop not in owned_response._IDLE
 
 
 @pytest.mark.asyncio

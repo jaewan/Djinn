@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import threading
+import weakref
 from collections.abc import Mapping
 from typing import Any, Optional
 
@@ -105,6 +106,21 @@ _INLINE = threading.local()
 _STEP_PHASES = frozenset({'prefill', 'decode', 'llm_prefill', 'llm_decode'})
 
 
+def _close_inline_loop(loop):
+    from ...wire.owned_response import close_idle_connections
+
+    close_idle_connections(loop)
+    loop.close()
+
+
+class _InlineLoopOwner:
+    """Let thread-local teardown close the private loop and its idle sockets."""
+
+    def __init__(self, loop):
+        self.loop = loop
+        weakref.finalize(self, _close_inline_loop, loop)
+
+
 def _inline_eligible(model, model_id, hints) -> bool:
     """Whether this invocation may run on the caller's thread (the hot path only).
 
@@ -160,9 +176,10 @@ def _run_inline(coroutine):
     are cancelled and drained so nothing half-done resumes on a later call.
     """
     import asyncio
-    loop = getattr(_INLINE, "loop", None)
-    if loop is None or loop.is_closed():
-        loop = _INLINE.loop = asyncio.new_event_loop()
+    owner = getattr(_INLINE, "owner", None)
+    if owner is None or owner.loop.is_closed():
+        owner = _INLINE.owner = _InlineLoopOwner(asyncio.new_event_loop())
+    loop = owner.loop
     outer = asyncio.events._get_running_loop()
     asyncio.events._set_running_loop(None)
     _INLINE.driving = True

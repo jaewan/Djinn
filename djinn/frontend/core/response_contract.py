@@ -47,8 +47,8 @@ oracles that compare full sequences.
 from __future__ import annotations
 
 import logging
-import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Iterator, Mapping, Optional
 
 from ...errors import DjinnError
@@ -64,8 +64,8 @@ DESCRIPTOR_ORIGINAL_LENGTH_KEY = "original_sequence_length"
 REDUCTION_LAST_TOKEN = "last_token"
 REDUCTION_FULL = "full"
 
-# Exactness tiers (user decision, 6 Dec 2026). Each names what a result is
-# guaranteed to equal; a tenant opts in per call with djinn.exactness(tier).
+# Exactness tiers (user decision, 6 Dec 2026). A tenant opts in per call
+# with djinn.exactness(tier).
 #   bitwise      - every returned tensor is bit-identical to the same forward
 #                  run eagerly and alone (full-sequence output head, then slice);
 #   observation  - what the caller observes is deterministic for the request,
@@ -73,7 +73,9 @@ REDUCTION_FULL = "full"
 #                  so it can differ from the bitwise result in the last bits.
 #                  The default when no tier is named;
 #   tolerance    - the caller also accepts batching with other tolerance-tier
-#                  tenants (values within a stated tolerance, same top-1).
+#                  tenants. The cohort qualification compares values and greedy
+#                  token IDs against solo runs. The experimental batch executor
+#                  does not check those conditions per request.
 # Exact-tier calls are never batched with other tenants.
 EXACTNESS_HINT_KEY = "exactness"
 DESCRIPTOR_EXACTNESS_KEY = "exactness_tier"
@@ -87,15 +89,8 @@ class ResponseContractError(DjinnError):
     """The worker's response did not match the contract the client requested."""
 
 
-class _State(threading.local):
-    """Per-thread, so one thread's decode loop cannot reduce another's forward."""
-
-    def __init__(self) -> None:
-        self.depth = 0
-        self.tiers = []
-
-
-_state = _State()
+_reduction = ContextVar("djinn_logits_reduction", default=None)
+_exactness = ContextVar("djinn_exactness", default=None)
 
 
 @contextmanager
@@ -117,11 +112,11 @@ def last_token_logits() -> Iterator[None]:
             reduction. A silently unreduced response would invalidate any
             measurement taken through this context.
     """
-    _state.depth += 1
+    token = _reduction.set(REDUCTION_LAST_TOKEN)
     try:
         yield
     finally:
-        _state.depth -= 1
+        _reduction.reset(token)
 
 
 @contextmanager
@@ -133,14 +128,18 @@ def exactness(tier: str) -> Iterator[None]:
     checks, on return, that the worker reports having honoured it, and raises
     :class:`ResponseContractError` otherwise; a worker refuses a bitwise call on
     a path it cannot run bitwise with a typed ``EXACTNESS_UNSUPPORTED`` error.
+
+    If experimental decode batching is enabled, ``"tolerance"`` allows a
+    batched forward. Near a tie it can select a different greedy token from
+    a solo forward.
     """
     if tier not in TIERS:
         raise ValueError(f"unknown exactness tier {tier!r}; expected one of {TIERS}")
-    _state.tiers.append(tier)
+    token = _exactness.set(tier)
     try:
         yield
     finally:
-        _state.tiers.pop()
+        _exactness.reset(token)
 
 
 def refuse_bitwise_for(api: str) -> None:
@@ -154,7 +153,7 @@ def refuse_bitwise_for(api: str) -> None:
 
 def requested_exactness() -> Optional[str]:
     """The tier to request for a forward starting now, or None (worker default)."""
-    return _state.tiers[-1] if _state.tiers else None
+    return _exactness.get()
 
 
 def verify_exactness(metrics: Any, requested: Optional[str]) -> None:
@@ -181,7 +180,7 @@ def verify_exactness(metrics: Any, requested: Optional[str]) -> None:
 
 def requested_reduction() -> Optional[str]:
     """The reduction to request for a forward starting now, or None."""
-    return REDUCTION_LAST_TOKEN if _state.depth > 0 else None
+    return _reduction.get()
 
 
 def verify_response(metrics: Any, requested: Optional[str]) -> None:

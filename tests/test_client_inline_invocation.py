@@ -1,9 +1,13 @@
 """Hot-path model invocations run on the caller's thread; everything else uses the bridge."""
 import asyncio
+import contextlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import torch
 
+import djinn
 from djinn.core import enhanced_model_manager
 from djinn.frontend.core import model_loader_interceptor as mli
 
@@ -96,7 +100,7 @@ def test_failure_cancels_leftover_tasks_and_restores_the_loop():
 
     asyncio.run(application())
     assert leftovers == ["cancelled"]
-    assert not [t for t in asyncio.all_tasks(mli._INLINE.loop) if not t.done()]
+    assert not [t for t in asyncio.all_tasks(mli._INLINE.owner.loop) if not t.done()]
 
 
 def test_nested_call_is_not_inline(manager):
@@ -104,3 +108,74 @@ def test_nested_call_is_not_inline(manager):
         return mli._inline_eligible(object(), None, None)
 
     assert mli._run_inline(invocation()) is False
+
+
+def _registered_wrapper(monkeypatch, metrics_barrier=None):
+    calls = {}
+
+    class Coordinator:
+        async def execute_remote_model(self, *, inputs, semantic_hints, **kwargs):
+            result = inputs["input_ids"]
+            calls[result.item()] = dict(semantic_hints)
+            descriptor = {"exactness_tier": semantic_hints["exactness"],
+                          "payload_reduction": semantic_hints.get("logits_reduction", "full")}
+            return result, {"output_descriptor": descriptor}
+
+    class Manager(enhanced_model_manager.EnhancedModelManager):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "_last_execution_metrics" and metrics_barrier is not None:
+                # Both responses have published diagnostics before either caller can return.
+                metrics_barrier.wait(timeout=5)
+
+    manager = Manager.__new__(Manager)
+    manager.coordinator = Coordinator()
+    manager.registered_models = {"fp": {}}
+    manager._compute_fingerprint = lambda *a, **k: ("fp", None)
+    monkeypatch.setattr(enhanced_model_manager, "_global_manager", manager)
+    monkeypatch.setenv("DJINN_CLIENT_INLINE_LOOP", "1")
+    return mli.DjinnModelWrapper(torch.nn.Identity(), "test"), calls
+
+
+def test_overlapping_task_contracts_reach_the_public_wrapper(monkeypatch):
+    wrapper, calls = _registered_wrapper(monkeypatch)
+
+    async def run():
+        first, second, first_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def compact():
+            with djinn.exactness("bitwise"), djinn.last_token_logits():
+                first.set()
+                await second.wait()
+                try:
+                    return wrapper(torch.tensor(1)).item()
+                finally:
+                    first_done.set()
+
+        async def full():
+            await first.wait()
+            with djinn.exactness("tolerance"):
+                second.set()
+                await first_done.wait()
+                return wrapper(torch.tensor(2)).item()
+
+        return await asyncio.gather(compact(), full())
+
+    assert asyncio.run(run()) == [1, 2]
+    assert calls == {1: {"exactness": "bitwise", "logits_reduction": "last_token"},
+                     2: {"exactness": "tolerance"}}
+
+
+def test_concurrent_wrappers_return_their_own_descriptors(monkeypatch):
+    wrapper, calls = _registered_wrapper(monkeypatch, threading.Barrier(2))
+
+    def invoke(number, tier):
+        reduction = djinn.last_token_logits() if number == 1 else contextlib.nullcontext()
+        with djinn.exactness(tier), reduction:
+            return wrapper(torch.tensor(number)).item()
+
+    with ThreadPoolExecutor(2) as pool:
+        compact = pool.submit(invoke, 1, "bitwise")
+        full = pool.submit(invoke, 2, "tolerance")
+        assert (compact.result(timeout=10), full.result(timeout=10)) == (1, 2)
+    assert calls[1]["exactness"] == "bitwise" and calls[2]["exactness"] == "tolerance"

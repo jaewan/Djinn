@@ -20,7 +20,9 @@ import math
 import os
 import socket
 import struct
+import threading
 import time
+import weakref
 from typing import Any
 
 from djinn.core.dtype_registry import allocate_tensor_buffer, resolve_torch_dtype
@@ -211,7 +213,8 @@ async def exchange_owned_model(loop, sock, request, *, hash_frame=False, on_requ
     return kind, bytes(error)
 
 
-_IDLE: dict = {}
+_IDLE = weakref.WeakKeyDictionary()
+_IDLE_LOCK = threading.Lock()
 _IDLE_PER_ADDRESS = 4
 
 
@@ -221,12 +224,15 @@ def _reuse_enabled():
 
 def _take_idle(loop, key):
     """An idle socket for this loop and address that is still quiet, or None."""
-    sockets = _IDLE.get((id(loop), key))
-    while sockets:
-        sock, owner = sockets.pop()
-        if owner is not loop:
-            sock.close()
-            continue
+    while True:
+        with _IDLE_LOCK:
+            pool = _IDLE.get(loop)
+            sockets = pool[0].get(key) if pool else None
+            if not sockets:
+                return None
+            sock = sockets.pop()
+            if not sockets:
+                del pool[0][key]
         try:
             data = sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
         except (BlockingIOError, InterruptedError):
@@ -236,28 +242,42 @@ def _take_idle(loop, key):
             continue
         # EOF (worker closed) or bytes nobody asked for: never reuse.
         sock.close()
-    return None
+
+
+def _close_pool(addresses):
+    for sockets in addresses.values():
+        for sock in sockets:
+            sock.close()
+    addresses.clear()
 
 
 def _return_idle(loop, key, sock):
-    for pool_key, pooled in list(_IDLE.items()):
-        if pooled and pooled[0][1].is_closed():
-            for stale, _ in pooled:
-                stale.close()
-            del _IDLE[pool_key]
-    sockets = _IDLE.setdefault((id(loop), key), [])
-    if len(sockets) >= _IDLE_PER_ADDRESS or loop.is_closed():
-        sock.close()
-        return
-    sockets.append((sock, loop))
-
-
-def close_idle_connections():
-    """Close every pooled model connection (tests, shutdown)."""
-    for sockets in _IDLE.values():
-        for sock, _ in sockets:
+    with _IDLE_LOCK:
+        if loop.is_closed():
             sock.close()
-    _IDLE.clear()
+            return
+        pool = _IDLE.get(loop)
+        if pool is None:
+            addresses = {}
+            pool = _IDLE[loop] = addresses, weakref.finalize(loop, _close_pool, addresses)
+        sockets = pool[0].setdefault(key, [])
+        if len(sockets) < _IDLE_PER_ADDRESS:
+            sockets.append(sock)
+        else:
+            sock.close()
+
+
+def close_idle_connections(loop=None):
+    """Close idle sockets for one retiring loop, or for the entire client."""
+    with _IDLE_LOCK:
+        if loop is None:
+            pools = list(_IDLE.values())
+            _IDLE.clear()
+        else:
+            pool = _IDLE.pop(loop, None)
+            pools = [pool] if pool is not None else []
+    for _, close in pools:
+        close()
 
 
 async def request_owned_model(server_address, request, *, timeout=None, hash_frame=False, on_request_sent=None):

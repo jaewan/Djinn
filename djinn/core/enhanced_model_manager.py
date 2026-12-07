@@ -238,21 +238,19 @@ class EnhancedModelManager:
                         options=options, profile_id=profile_id,
                         qos_class=qos_hints.get('qos_class'),
                         deadline_ms=qos_hints.get('deadline_ms'))
-                    self._last_execution_metrics = metrics or {}
-                    return (result, self._last_execution_metrics) if return_metrics else result
-                result, metrics = await self.coordinator.execute_remote_model(
-                    fingerprint=fingerprint,
-                    inputs=inputs,
-                    profile_id=profile_id,
-                    qos_class=qos_hints.get("qos_class"),
-                    deadline_ms=qos_hints.get("deadline_ms"),
-                    return_metrics=True,
-                    semantic_hints=semantic_payload,
-                )
-                self._last_execution_metrics = metrics or {}
-                if return_metrics:
-                    return result, self._last_execution_metrics
-                return result
+                else:
+                    result, metrics = await self.coordinator.execute_remote_model(
+                        fingerprint=fingerprint,
+                        inputs=inputs,
+                        profile_id=profile_id,
+                        qos_class=qos_hints.get("qos_class"),
+                        deadline_ms=qos_hints.get("deadline_ms"),
+                        return_metrics=True,
+                        semantic_hints=semantic_payload,
+                    )
+                metrics = metrics or {}
+                self._last_execution_metrics = metrics
+                return (result, metrics) if return_metrics else result
             except Exception as exc:
                 # BUGFIX (2026-08-08, found while investigating why absolute
                 # success rates looked worse than expected): this used to log
@@ -309,8 +307,9 @@ class EnhancedModelManager:
         if client is None:
             raise RuntimeError('no model-step session exists for this identity')
         result, metrics = await client.retry()
-        self._last_execution_metrics = metrics or {}
-        return result, self._last_execution_metrics
+        metrics = metrics or {}
+        self._last_execution_metrics = metrics
+        return result, metrics
 
     async def acknowledge_model_step_unavailable(self, session_id: str, epoch: int):
         client = self._model_step_clients.get((session_id, epoch))
