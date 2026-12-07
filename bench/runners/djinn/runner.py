@@ -182,6 +182,8 @@ class DjinnRunner(ReplayRunner):
                                  compute_persistent=self.config.get("compute_persistent", "all"),
                                  memory_wait_ms=self.config.get("memory_wait_ms", 0),
                                  joined=self.config.get("step_mode", "phased") == "joined")
+        if self.config.get("step_timing"):
+            env["DJINN_STEP_ADMISSION_TRACE"] = "1"
         self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
@@ -466,7 +468,9 @@ class DjinnRunner(ReplayRunner):
                 await self._prefill_prefix(tid, model, prefix)
                 joined = None
             elif self.phases and joined is None:
+                t0 = time.monotonic()
                 self._phase_checked(tid, "COMPUTE", await asyncio.to_thread(self._phase, tid, "COMPUTE"))
+                self._timing(unit, compute_rpc_ms=1000 * (time.monotonic() - t0))
             ids, positions = new, list(range(len(new)))   # hooks see only the new tokens
         else:
             ids = prefix + new
@@ -522,7 +526,13 @@ class DjinnRunner(ReplayRunner):
             metadata["stage_options"] = {"parked_probe": {"mode": "joined", "ticket": joined}}
         reparked = False
         try:
+            t0 = time.monotonic()
             result, metrics = await self._send_step(unit, model, inputs, metadata, wire)
+            if self.config.get("step_timing"):
+                m = metrics or {}
+                self._timing(unit, step_rpc_ms=1000 * (time.monotonic() - t0), joined=joined is not None,
+                             server_ms=m.get("timing_breakdown_ms"), admission=m.get("step_admission"),
+                             parked_probe=m.get("parked_probe"))
             for record in (metrics or {}).get("activation_captures") or []:
                 if isinstance(record, dict) and "version" in record:
                     self.capture_versions.setdefault(tid, {})[record["state_id"]] = record["version"]
@@ -554,6 +564,10 @@ class DjinnRunner(ReplayRunner):
     def tickets(self):
         """tid -> the park ticket of its last IO_WAIT or joined step."""
         return self.__dict__.setdefault("_tickets", {})
+
+    def _timing(self, unit, **fields):
+        if self.config.get("step_timing"):
+            unit.timing = {**(unit.timing or {}), **fields}
 
     def _pins_versions(self):
         return (self.config.get("patch_read", "borrow") == "transient"
@@ -676,6 +690,8 @@ def main(argv=None):
                     help="max wait for GPU memory before a capacity refusal (0: refuse at once)")
     ap.add_argument("--step-mode", default="phased", choices=["phased", "joined"],
                     help="patched probe steps as COMPUTE+probe+IO_WAIT (phased) or one joined call")
+    ap.add_argument("--step-timing", action="store_true",
+                    help="record per-step COMPUTE/step RPC times and the worker's timing and admission trace")
     ap.add_argument("--logit-digest", action="store_true",
                     help="record a sha256 of each step's returned tensors (bitwise checks across modes)")
     ap.add_argument("--last-position-head", action="store_true",
@@ -689,7 +705,8 @@ def main(argv=None):
            "persistent_host_gb": a.persistent_host_gb,
            "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall,
            "patch_read": a.patch_read, "compute_persistent": a.compute_persistent,
-           "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode, "logit_digest": a.logit_digest}
+           "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode, "logit_digest": a.logit_digest,
+           "step_timing": a.step_timing}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

@@ -56,11 +56,11 @@ def source_provenance(source):
 
 
 class Unit:
-    __slots__ = ("line", "tenant", "ready", "first", "tokens_out", "digest")
+    __slots__ = ("line", "tenant", "ready", "first", "tokens_out", "digest", "timing")
 
     def __init__(self, line, tenant, ready):
         self.line, self.tenant, self.ready = line, tenant, ready
-        self.first, self.tokens_out, self.digest = None, 0, None
+        self.first, self.tokens_out, self.digest, self.timing = None, 0, None, None
 
     @property
     def kind(self):
@@ -185,6 +185,8 @@ class ReplayRunner:
             rec["detail"] = detail
         if getattr(unit, "digest", None):
             rec["digest"] = unit.digest       # --logit-digest: bitwise identity of the step's output
+        if getattr(unit, "timing", None):
+            rec["timing"] = unit.timing       # --step-timing: where a step's time went
         return rec
 
     def run(self):
