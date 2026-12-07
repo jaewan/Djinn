@@ -25,7 +25,8 @@ async def wire_call(port, session, ids, *, phase, projection='full', epoch=1, fi
     payload = Codec.serialize_execute_request(fingerprint, {'input_ids': ids.cpu()},
         extra_metadata={'session_id': session, 'epoch': epoch, 'execution_phase': phase,
                         'use_generate': True, 'max_new_tokens': 3,
-                        'generation_response': True, 'generation_projection': projection})
+                        'generation_response': True, 'generation_projection': projection,
+                        'exactness': 'tolerance'})  # batched decode is the tolerance tier
     reader, writer = await asyncio.open_connection('127.0.0.1', port)
     try:
         writer.write(bytes([6]) + struct.pack('>Q', len(payload)) + payload)

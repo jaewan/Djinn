@@ -30,6 +30,7 @@ class _PendingStep:
     payload: bytes
     requested_reduction: Optional[str] = None
     version_only: bool = False
+    requested_exactness: Optional[str] = None
     unavailable_outcome: Optional[dict] = None
 
 
@@ -132,7 +133,8 @@ class ModelStepClient:
                 fingerprint, inputs, profile_id=profile_id, qos_class=qos_class,
                 deadline_ms=deadline_ms, extra_metadata=metadata)
             self._pending = _PendingStep(self.sequence, self.version, payload,
-                                         metadata.get('logits_reduction'), version_only)
+                                         metadata.get('logits_reduction'), version_only,
+                                         requested_exactness=metadata.get('exactness'))
             return await self._send_pending()
 
     def _route_metadata(self, metadata):
@@ -293,6 +295,11 @@ class ModelStepClient:
                 raise ModelStepClientError('worker returned an invalid version-only receipt', metrics=metrics)
             self.version, self.sequence = version, pending.sequence + 1
             self._pending = None
+            if (pending.requested_exactness == 'bitwise'
+                    and (metrics.get('output_descriptor') or {}).get('exactness_tier') != 'bitwise'):
+                # The step committed (state above is updated); its result is not certified bitwise.
+                raise ModelStepClientError('worker did not report the bitwise tier for a committed step',
+                                           code='EXACTNESS_NOT_HONOURED', metrics=metrics)
             return result, metrics
         if effect == 'not_committed':
             self.sequence = pending.sequence + 1

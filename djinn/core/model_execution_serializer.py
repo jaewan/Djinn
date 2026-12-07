@@ -219,6 +219,8 @@ class ModelExecutionSerializer:
             # hazard as above: absent here, the client's request is dropped and the
             # worker silently returns the full sequence.
             'logits_reduction': metadata.get('logits_reduction'),
+            # Exactness tier (djinn.exactness). Allowlisted for the same reason.
+            'exactness': metadata.get('exactness'),
             # Phase 3: Extract semantic hints from metadata
             'priority': metadata.get('priority'),
             'kv_cache_size_mb': metadata.get('kv_cache_size_mb'),

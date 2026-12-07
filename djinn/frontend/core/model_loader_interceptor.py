@@ -273,6 +273,7 @@ class DjinnModelWrapper(nn.Module):
         # Any enclosing djinn.last_token_logits(). Captured before the call so the
         # response is checked against what this forward actually asked for.
         reduction = response_contract.requested_reduction()
+        tier = response_contract.requested_exactness()
 
         hints = {}
         if directives:
@@ -281,6 +282,8 @@ class DjinnModelWrapper(nn.Module):
             inputs_dict.update(activation_patch.pending_values())
         if reduction:
             hints[response_contract.CONTRACT_HINT_KEY] = reduction
+        if tier:
+            hints[response_contract.EXACTNESS_HINT_KEY] = tier
 
         # Natural-path per-session KV: when this forward runs inside a stateful
         # djinn.session (session_id set) and the caller did not pin an execution
@@ -331,6 +334,7 @@ class DjinnModelWrapper(nn.Module):
         # silently unreduced (or unrequested-reduced) result changes what
         # outputs.logits means, and every check downstream would inherit that.
         response_contract.verify_response(metrics, reduction)
+        response_contract.verify_exactness(metrics, tier)
         if directives:
             activation_patch.verify_patch_reads(directives, metrics)
             # Turn the worker's capture reports into handles before returning, so

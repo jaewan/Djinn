@@ -91,7 +91,8 @@ def prepare_public(owned, monkeypatch, slots=2):
                          'use_generate': True, 'max_new_tokens': 3,
                          'inputs': {'input_ids': m.pending_token,
                                     'past_key_values': m.past_key_values},
-                         '_generation_response': 'tokens', '_v1_transport_owned': True})
+                         '_generation_response': 'tokens', '_v1_transport_owned': True,
+                         '_exactness': 'tolerance'})  # batched decode is the tolerance tier
     return h, messages
 
 

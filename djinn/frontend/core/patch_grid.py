@@ -24,10 +24,15 @@ def _owner():
 def _submit(fingerprint, input_ids, spec, owner, directives=None, *, source_ids=None):
     from ...backend.runtime.blocking_async_bridge import run_coroutine_blocking
 
+    from .response_contract import refuse_bitwise_for, requested_exactness
+
+    refuse_bitwise_for("activation grids")
     validate_grid(spec)
     if _owner() != owner:
         raise ValueError("the activation grid belongs to a different session or epoch")
     hints = dict(session_id=owner[0], epoch=owner[1], execution_phase="generic", stage=SCHEMA, patch_grid=spec)
+    if requested_exactness():
+        hints["exactness"] = requested_exactness()
     if directives is not None:
         hints["activation_directives"] = directives
     # Older model-v1 workers refuse the stage marker before executing any effects.

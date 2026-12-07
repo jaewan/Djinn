@@ -24,7 +24,8 @@ async def execute(port, fingerprint, session, ids, steps, projection, logits_pat
     payload=Codec.serialize_execute_request(fingerprint, {'input_ids':torch.tensor([ids])},
         extra_metadata=dict(session_id=session, epoch=1, execution_phase='llm_prefill',
             session_prompt='full',use_generate=True,max_new_tokens=steps,do_sample=False,
-            stop_on_eos=False,generation_response=True,generation_projection=projection))
+            stop_on_eos=False,generation_response=True,generation_projection=projection,
+            exactness='tolerance'))  # batched decode is the tolerance tier (6 Dec 2026)
     start=time.perf_counter()
     reader,writer=await asyncio.open_connection('127.0.0.1',port)
     try:

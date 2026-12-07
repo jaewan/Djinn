@@ -64,6 +64,24 @@ DESCRIPTOR_ORIGINAL_LENGTH_KEY = "original_sequence_length"
 REDUCTION_LAST_TOKEN = "last_token"
 REDUCTION_FULL = "full"
 
+# Exactness tiers (user decision, 6 Dec 2026). Each names what a result is
+# guaranteed to equal; a tenant opts in per call with djinn.exactness(tier).
+#   bitwise      - every returned tensor is bit-identical to the same forward
+#                  run eagerly and alone (full-sequence output head, then slice);
+#   observation  - what the caller observes is deterministic for the request,
+#                  but may come from a cheaper projection (one-row output head),
+#                  so it can differ from the bitwise result in the last bits.
+#                  The default when no tier is named;
+#   tolerance    - the caller also accepts batching with other tolerance-tier
+#                  tenants (values within a stated tolerance, same top-1).
+# Exact-tier calls are never batched with other tenants.
+EXACTNESS_HINT_KEY = "exactness"
+DESCRIPTOR_EXACTNESS_KEY = "exactness_tier"
+TIER_BITWISE = "bitwise"
+TIER_OBSERVATION = "observation"
+TIER_TOLERANCE = "tolerance"
+TIERS = (TIER_BITWISE, TIER_OBSERVATION, TIER_TOLERANCE)
+
 
 class ResponseContractError(DjinnError):
     """The worker's response did not match the contract the client requested."""
@@ -74,6 +92,7 @@ class _State(threading.local):
 
     def __init__(self) -> None:
         self.depth = 0
+        self.tiers = []
 
 
 _state = _State()
@@ -84,9 +103,11 @@ def last_token_logits() -> Iterator[None]:
     """Ask the worker to return only the final position's logits.
 
     Inside this context, ``outputs.logits`` has shape ``(batch, 1, vocab)`` instead
-    of ``(batch, sequence, vocab)``. The values are identical to the last row of the
-    unreduced result: the worker slices, it does not recompute, so this changes
-    what is transferred and nothing about what was computed.
+    of ``(batch, sequence, vocab)``. Under the default observation-exact tier the
+    worker may run the output head on the last position only, so the row can
+    differ from the last row of the unreduced result in the last bits. Inside
+    ``djinn.exactness("bitwise")`` the worker computes the full output and slices
+    it, so the row is bit-identical to the unreduced result's last row.
 
     Nesting is allowed and idempotent -- an inner context does not deepen the
     reduction, it just keeps it in force.
@@ -101,6 +122,61 @@ def last_token_logits() -> Iterator[None]:
         yield
     finally:
         _state.depth -= 1
+
+
+@contextmanager
+def exactness(tier: str) -> Iterator[None]:
+    """Request an exactness tier for every model call inside this context.
+
+    ``tier`` is one of ``"bitwise"``, ``"observation"`` (the default) or
+    ``"tolerance"``. The innermost context wins. For ``"bitwise"`` the client
+    checks, on return, that the worker reports having honoured it, and raises
+    :class:`ResponseContractError` otherwise; a worker refuses a bitwise call on
+    a path it cannot run bitwise with a typed ``EXACTNESS_UNSUPPORTED`` error.
+    """
+    if tier not in TIERS:
+        raise ValueError(f"unknown exactness tier {tier!r}; expected one of {TIERS}")
+    _state.tiers.append(tier)
+    try:
+        yield
+    finally:
+        _state.tiers.pop()
+
+
+def refuse_bitwise_for(api: str) -> None:
+    """Fail closed: an API that cannot carry or honour the bitwise tier raises inside
+    djinn.exactness("bitwise") instead of silently running at a weaker tier."""
+    if requested_exactness() == TIER_BITWISE:
+        raise ResponseContractError(
+            f"djinn.exactness('bitwise') is not supported by {api}; "
+            "run it outside the bitwise context or use the model's forward")
+
+
+def requested_exactness() -> Optional[str]:
+    """The tier to request for a forward starting now, or None (worker default)."""
+    return _state.tiers[-1] if _state.tiers else None
+
+
+def verify_exactness(metrics: Any, requested: Optional[str]) -> None:
+    """Raise unless a requested bitwise tier was reported as honoured.
+
+    Only the bitwise tier is checked: the weaker tiers are satisfied by any
+    result the worker may return, so there is nothing for the client to verify.
+    """
+    if requested != TIER_BITWISE:
+        return
+    descriptor: Mapping[str, Any] = {}
+    if isinstance(metrics, Mapping):
+        candidate = metrics.get("output_descriptor")
+        if isinstance(candidate, Mapping):
+            descriptor = candidate
+    honoured = descriptor.get(DESCRIPTOR_EXACTNESS_KEY)
+    if honoured != TIER_BITWISE:
+        raise ResponseContractError(
+            "djinn.exactness('bitwise') was requested but the worker reported "
+            f"{honoured!r}. The result may differ from an eager run in the last "
+            "bits; the worker may predate the exactness contract."
+        )
 
 
 def requested_reduction() -> Optional[str]:
@@ -154,4 +230,8 @@ def verify_response(metrics: Any, requested: Optional[str]) -> None:
 
 def describe_active_contract() -> dict:
     """Diagnostics: what a forward starting now would request."""
-    return {"logits_reduction": requested_reduction() or REDUCTION_FULL}
+    contract = {"logits_reduction": requested_reduction() or REDUCTION_FULL}
+    if requested_exactness():
+        # Reported only when named, so the default diagnostics stay unchanged.
+        contract["exactness"] = requested_exactness()
+    return contract

@@ -388,14 +388,26 @@ class StageExecutionResult:
     outputs: Optional[Any] = None
 
 
-def last_position_head_enabled() -> bool:
+EXACTNESS_TIERS = ('bitwise', 'observation', 'tolerance')
+
+
+def request_tier(request) -> str:
+    """The request's exactness tier; 'observation' when the client named none."""
+    tier = request.get('_exactness') if isinstance(request, dict) else None
+    return tier or 'observation'
+
+
+def last_position_head_enabled(request=None) -> bool:
     """On by default (user decision, 1 Dec 2026): last-token requests compute one logit row.
 
     Contract: a last-token response is the output head applied to the last
     position's final hidden state. It is deterministic for a given request,
     but not bit-identical to slicing a full-sequence head output (a one-row
     matmul may differ in the last bits). DJINN_LAST_POSITION_HEAD=0 restores
-    the slicing behaviour."""
+    the slicing behaviour for every request; a bitwise-tier request
+    (djinn.exactness('bitwise')) gets it for that request."""
+    if request is not None and request_tier(request) == 'bitwise':
+        return False
     return os.environ.get('DJINN_LAST_POSITION_HEAD', '1') == '1'
 
 
@@ -492,7 +504,8 @@ class HybridExecutor:
                                         opening_handoff_deadline: Optional[float] = None,
                                         borrowed_read: bool = False,
                                         preserve_patch_placement: bool = False,
-                                        graph_replay: bool = False) -> Union[torch.Tensor, List]:
+                                        graph_replay: bool = False,
+                                        last_position_head: bool = True) -> Union[torch.Tensor, List]:
         """
         Execute model with lazy output references and stream locking.
         
@@ -712,8 +725,10 @@ class HybridExecutor:
                             # position only: a 7,168-token Llama-3 prefill
                             # otherwise materialises 3.4 GiB of float32 logits
                             # that are discarded (statetenant v-* runs).
-                            head_hook, head_length = _last_position_head(
+                            # last_position_head=False: the request's tier is bitwise.
+                            head_hook, head_length = (_last_position_head(
                                 forward_model, gpu_inputs, compact_last_logits, activation_directives)
+                                if last_position_head else (None, None))
                             try:
                                 if (graph_key is not None and head_hook is None and prefill_timeline is None
                                         and forward_model is gpu_model):

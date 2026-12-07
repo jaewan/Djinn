@@ -3259,6 +3259,8 @@ class DjinnCoordinator:
         Returns:
             (model_output, metrics_dict) where output is None if wait_for_resume=False
         """
+        from ..frontend.core.response_contract import refuse_bitwise_for
+        refuse_bitwise_for("breakpoint execution")
         logger.info(
             f"Executing model {fingerprint[:8]} on remote server with breakpoint at layer {breakpoint_layer_index}..."
         )
@@ -3375,6 +3377,8 @@ class DjinnCoordinator:
         Returns:
             Model output (tensor or dict) reflecting the modified activation
         """
+        from ..frontend.core.response_contract import refuse_bitwise_for
+        refuse_bitwise_for("checkpoint resume")
         activation_info = (
             "using stored server-side activation" if use_stored_activation 
             else f"activation_shape={modified_activation.shape if modified_activation is not None else 'None'}"

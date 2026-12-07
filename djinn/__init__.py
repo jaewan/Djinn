@@ -98,6 +98,7 @@ from .frontend.core.activation_patch import (
 # response-serialization-bound, so this is the lever that matters for latency.
 from .frontend.core.response_contract import (
     ResponseContractError,
+    exactness,
     last_token_logits,
 )
 
@@ -786,6 +787,7 @@ __all__ = [
 
     # Opt-in response reductions
     'last_token_logits',             # ✅ Return only the final position's logits
+    'exactness',                     # ✅ Per-call exactness tier: bitwise / observation / tolerance
     'ResponseContractError',         # ✅ Worker did not honour the requested contract
 
     'get_runtime_state',             # ✅ Get global runtime state

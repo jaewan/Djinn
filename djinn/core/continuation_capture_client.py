@@ -69,6 +69,8 @@ class ContinuationCaptureClient:
 
     async def capture(self, fingerprint, inputs, *, cut, role, handle_only=False,
                       options=None, profile_id=None, qos_class=None, deadline_ms=None):
+        from ..frontend.core.response_contract import refuse_bitwise_for
+        refuse_bitwise_for("continuation captures")
         async with self._lock:
             if self._pending is not None:
                 raise ContinuationCaptureError('an earlier capture is unresolved; retry or acknowledge its outcome')

@@ -5166,6 +5166,11 @@ class DjinnServer:
         logits_reduction = extras.get('logits_reduction')
         if logits_reduction:
             request['_logits_reduction'] = str(logits_reduction)
+        # Exactness tier (djinn.exactness). Validated before execution, where an
+        # unknown value or an unsupported combination is refused with a type.
+        tier = extras.get('exactness')
+        if tier is not None:
+            request['_exactness'] = tier
 
     def _ensure_request_id(self, request: Dict) -> None:
         """Attach a request identifier if the client did not supply one."""
@@ -6024,6 +6029,11 @@ class DjinnServer:
         if (os.environ.get('DJINN_CPU_DECODE_COHORT', '0') != '1'
                 and os.environ.get('DJINN_CUDA_DECODE_COHORT', '0') != '1'):
             return None
+        # Batched results are within a tolerance of solo ones, not bit-identical:
+        # only tenants that opted into the tolerance tier are batched.
+        from .hybrid_executor import request_tier
+        if request_tier(request) != 'tolerance':
+            return None
         hold = request.get('_v1_hold')
         params = inputs.get('_generation_params') or {}
         if (hold is None or request.get('_execution_phase') not in (None, '', 'decode', 'llm_decode', 'prefill', 'llm_prefill')
@@ -6124,6 +6134,9 @@ class DjinnServer:
 
     async def _execute_model_impl(self, request: Dict) -> Dict:
         """Run either a normal step or the opt-in combined parked read."""
+        refusal = self._exactness_refusal(request)
+        if refusal is not None:
+            return refusal
         if '_patch_grid' in request:
             from .patch_grid import execute_grid
             return await execute_grid(self, request)
@@ -6645,7 +6658,7 @@ class DjinnServer:
                                and (kv_probe or (request.get("_model_step_record") is not None
                                    and not request.get("_activation_directives")
                                    and request.get("_logits_reduction") == "last_token"
-                                   and last_position_head_enabled()))
+                                   and last_position_head_enabled(request)))
                                and not inputs.get("_generation_params")
                                and _input_token_count(inputs) > 0)
                 if not plain_split:
@@ -6804,7 +6817,7 @@ class DjinnServer:
                             and os.environ.get('DJINN_PLAN_BEFORE_GUARD', '1') == '1'):
                         try:
                             from .hybrid_executor import last_position_head_enabled as _lph
-                            early_last = (request.get('_logits_reduction') == 'last_token' and _lph()
+                            early_last = (request.get('_logits_reduction') == 'last_token' and _lph(request)
                                           and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
                             early_version = plan_version()
                             early_plan = (early_version, early_last, _plan_step_admission(
@@ -6831,7 +6844,7 @@ class DjinnServer:
                         from .kv_append import kv_tokens as _kv_tokens
                         from .hybrid_executor import last_position_head_enabled
                         last_token_only = (request.get('_logits_reduction') == 'last_token'
-                                           and last_position_head_enabled()
+                                           and last_position_head_enabled(request)
                                            and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1')
                         if (early_plan is not None and early_plan[0] == controller.plan_version()
                                 and early_plan[1] == last_token_only
@@ -6960,6 +6973,11 @@ class DjinnServer:
                                        and not borrowed and not preserve_patch and continuation is None
                                        and public_key is None
                                        else {}),
+                                    # A bitwise-tier request keeps the compact last row (a
+                                    # slice, bit-identical) but not the one-row head.
+                                    **({'last_position_head': False}
+                                       if type(executor) is HybridExecutor
+                                       and not last_position_head_enabled(request) else {}),
                                     **({'compact_last_logits': True}
                                        if type(executor) is HybridExecutor
                                        and v1_hold is not None
@@ -7302,6 +7320,11 @@ class DjinnServer:
                 result_descriptor,
                 request.get('_logits_reduction'),
             )
+            if request.get('_exactness') is not None:
+                # Reached only through _exactness_refusal, on the ordinary
+                # forward, where the head gate honoured the named tier.
+                result_descriptor = dict(result_descriptor or {})
+                result_descriptor['exactness_tier'] = request['_exactness']
             if exact_read is not None and choice is None:
                 descriptor = result_descriptor or {}
                 vocab = getattr(getattr(model, 'config', None), 'vocab_size', None)
@@ -7322,6 +7345,8 @@ class DjinnServer:
             if choice is not None:
                 result_payload = torch.tensor([choice], dtype=torch.int64, device='cpu')
                 result_descriptor = {'payload_field': 'token_id', 'payload_reduction': 'choice'}
+                if request.get('_exactness') is not None:
+                    result_descriptor['exactness_tier'] = request['_exactness']
             vmu_stats = get_vmu().get_stats()
             
             # INSTRUMENTATION: Extract queue latency from request metadata
@@ -7756,6 +7781,39 @@ class DjinnServer:
                         return tensor_items
         
         return result
+
+    @staticmethod
+    def _exactness_refusal(request: Dict) -> Optional[Dict]:
+        """Refuse a tier the request names but this path cannot honour.
+
+        The bitwise tier is honoured only on the ordinary forward, where the
+        output head then runs on every position and a last-token reduction
+        slices the result. Paths that project or batch differently (patch
+        grids, continuations, generation, parked probes) are refused rather
+        than silently run at a weaker tier.
+        """
+        if '_exactness' not in request:
+            return None
+        from .hybrid_executor import EXACTNESS_TIERS
+        tier = request.get('_exactness')
+        if tier not in EXACTNESS_TIERS:
+            return DjinnServer._v1_error('EXACTNESS_UNSUPPORTED',
+                                    f'unknown exactness tier {tier!r}', step_executed=False)
+        if tier != 'bitwise':
+            return None
+        options = request.get('_stage_options') or {}
+        blocking = [name for name, present in (
+            ('patch_grid', '_patch_grid' in request),
+            ('continuation', request.get('_continuation') is not None),
+            ('generation', bool(request.get('use_generate') or request.get('_generation_params')
+                                or (request.get('inputs') or {}).get('_generation_params'))),
+            ('parked_probe', 'parked_probe' in options),
+        ) if present]
+        if blocking:
+            return DjinnServer._v1_error('EXACTNESS_UNSUPPORTED',
+                                    f"the bitwise tier is not supported with {', '.join(blocking)}",
+                                    step_executed=False)
+        return None
 
     @staticmethod
     def _v1_error(code: str, message: str, **fields) -> Dict:
