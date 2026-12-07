@@ -4,13 +4,8 @@ import asyncio
 from runners.h2_followup import FollowupRunner
 
 
-class FixedArrivalRunner(FollowupRunner):
-    def setup(self):
-        self.tenant_locks = {}
-        slots = self.config.get("native_prepare_slots")
-        self.native_preparations = asyncio.Semaphore(slots) if slots else None
-        super().setup()
-
+class FixedArrivals:
+    """Schedule against the offered trace clock, independent of earlier completions."""
     def schedule(self, tid, k, ready):
         if k:
             return  # all offers were enqueued when the trace started
@@ -20,6 +15,14 @@ class FixedArrivalRunner(FollowupRunner):
             if ready > self.t_end:
                 break
             super().schedule(tid, i, ready)
+
+
+class FixedArrivalRunner(FixedArrivals, FollowupRunner):
+    def setup(self):
+        self.tenant_locks = {}
+        slots = self.config.get("native_prepare_slots")
+        self.native_preparations = asyncio.Semaphore(slots) if slots else None
+        super().setup()
 
     async def _step(self, unit):
         async with self.tenant_locks.setdefault(unit.tid, asyncio.Lock()):

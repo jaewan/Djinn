@@ -312,7 +312,10 @@ def _patching_step(self, unit, model, vocab, prefix, new):
         return hook
     if line["capture"] == "clean":
         caught = {}
-        forward(new, [(i, keep(caught, i, True)) for i in which])
+        hidden = forward(new, [(i, keep(caught, i, True)) for i in which])
+        if self.config.get("exact_patch_outputs"):
+            _record_logits(unit, model, hidden)
+        del hidden
         if self.config.get("patch_mode") == "server" and str(self.device).startswith("cuda"):
             caught = {i: v.pin_memory() for i, v in caught.items()}   # B2: the service's pinned host copy
         self.client_activations[unit.tid] = caught          # the client's copy (B2: the service's)
@@ -333,12 +336,22 @@ def _patching_step(self, unit, model, vocab, prefix, new):
             return (hs,) + tuple(output[1:])
         return hook
     h = forward(new, [(i, patch(i)) for i in which])
-    model.lm_head(h[:, -1]).to("cpu")
+    if self.config.get("exact_patch_outputs"):
+        _record_logits(unit, model, h)
+    else:
+        model.lm_head(h[:, -1]).to("cpu")
     sync(self.device)
     self.complete(unit, "ok", self.clock())
 
 
 NdifStyleRunner.patching_step = _patching_step
+
+
+def _record_logits(unit, model, hidden):
+    """Match the public HF last-row FP32 result on the bounded exact-output study."""
+    import hashlib
+    row = model.lm_head(hidden[:, -1:, :]).float().detach().cpu().contiguous().numpy()
+    unit.visible = dict(sha256=hashlib.sha256(row).hexdigest(), dtype=str(row.dtype), shape=list(row.shape))
 
 
 class HostPrefix:

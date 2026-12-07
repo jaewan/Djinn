@@ -56,7 +56,7 @@ def source_provenance(source):
 
 
 class Unit:
-    __slots__ = ("line", "tenant", "ready", "first", "tokens_out", "digest", "timing")
+    __slots__ = ("line", "tenant", "ready", "first", "tokens_out", "digest", "timing", "visible")
 
     def __init__(self, line, tenant, ready):
         self.line, self.tenant, self.ready = line, tenant, ready
