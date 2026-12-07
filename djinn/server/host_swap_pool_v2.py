@@ -161,6 +161,33 @@ class SwapMapping:
     # Set by finish_managed_restore: the pool kept this image as clean, so the
     # caller must not clear cpu_data.
     retained: bool = False
+    # The worker-owned image of a public opening this mapping references instead
+    # of a private copy (SharedHostImage). Charged once, by the image.
+    shared: Optional[Any] = None
+
+
+class SharedHostImage:
+    """One immutable host copy of a public opening, referenced by every park of it.
+
+    Its tensors and host lease live while any mapping references it (refcount); the
+    opening holds only a weak reference. Exactness is by identity: a park shares the
+    image only if its KV is the very opening object the image was copied from.
+    """
+    __slots__ = ("cpu_data", "size_bytes", "data_type", "gpu_device", "prefix_layout",
+                 "host_lease", "completion_event", "__weakref__")
+
+    def __init__(self, mapping):
+        self.cpu_data = mapping.cpu_data
+        self.size_bytes = int(mapping.size_bytes)
+        self.data_type = mapping.data_type
+        self.gpu_device = mapping.gpu_device
+        self.prefix_layout = mapping.prefix_layout
+        self.host_lease = mapping.host_lease
+        self.completion_event = mapping.completion_event
+
+
+def shared_images_enabled() -> bool:
+    return os.environ.get('DJINN_KV_SHARED_HOST_IMAGE', '0') == '1'
 
 
 def _note_refusal(refusal, reason, error=None):
@@ -292,6 +319,7 @@ def _forget_image(mapping) -> None:
     would synchronize the pool's streams under the pool lock)."""
     mapping.cpu_data = None
     mapping.host_lease = None
+    mapping.shared = None
 
 
 def _kv_logical_signature(data):
@@ -740,7 +768,7 @@ class HostSwapPool:
                          deadline_probe: Optional[Any] = None, *,
                          managed: bool = False, park_token: Optional[Any] = None,
                          refusal: Optional[dict] = None, chunk_hook=None,
-                         clean_tag: Optional[Any] = None) -> int:
+                         clean_tag: Optional[Any] = None, opening: Optional[Any] = None) -> int:
         """
         Swap KV cache from GPU to pinned host memory.
 
@@ -795,6 +823,16 @@ class HostSwapPool:
         if clean_parked is not None:
             _record_transfer_metric("record_swap_success")
             return clean_parked
+        if opening is not None and (split is not None or kv_cache_gpu is not opening.cache
+                                    or not shared_images_enabled()):
+            opening = None
+        if opening is not None:
+            with self._lock:
+                shared_parked = self._park_shared_locked(
+                    session_id, opening, gpu_device, ttl_seconds, deadline_probe, managed, park_token)
+            if shared_parked is not None:
+                _record_transfer_metric("record_swap_success")
+                return shared_parked
         with self._lock:
             self._cleanup_stale_swaps()
             if session_id in self.swapped_sessions:
@@ -1094,6 +1132,13 @@ class HostSwapPool:
             mapping.completion_event = swap_event
             mapping.staging = False
             mapping.park_pending = managed  # managed parks stay pending until commit
+            if opening is not None and split is None and data_type in ('tuple', 'list', 'dynamic_cache'):
+                # The first park of this opening: its copy becomes the shared image.
+                import weakref
+                mapping.shared = SharedHostImage(mapping)
+                mapping.host_lease = None            # owned by the image now
+                opening.host_image = weakref.ref(mapping.shared)
+                self.stats['shared_images'] = self.stats.get('shared_images', 0) + 1
             self.stats["swaps_performed"] += 1
             self.stats["total_swapped_bytes"] += size_bytes
             if region is not None:
@@ -1106,8 +1151,10 @@ class HostSwapPool:
 
     def _reserved_mb(self) -> float:
         """Committed, in-flight and retained clean host images. Caller holds the lock."""
-        return (sum(m.size_bytes for m in self.swapped_sessions.values())
-                + sum(m.size_bytes for m, _ in self._clean.values())) / (1024**2)
+        mappings = [*self.swapped_sessions.values(), *(m for m, _ in self._clean.values())]
+        images = {id(m.shared): m.shared.size_bytes for m in mappings if m.shared is not None}
+        return (sum(m.size_bytes for m in mappings if m.shared is None)
+                + sum(images.values())) / (1024**2)
 
     @staticmethod
     def retain_clean_enabled() -> bool:
@@ -1173,6 +1220,30 @@ class HostSwapPool:
         self.stats['current_swapped_mb'] = self._reserved_mb()
         return int(mapping.size_bytes)
 
+    def _park_shared_locked(self, session_id, opening, gpu_device, ttl_seconds, deadline_probe,
+                            managed, park_token):
+        """Publish a park of exactly ``opening`` as a reference to its shared image.
+
+        Returns the parked (logical) size, or None to continue with a copying park.
+        """
+        ref = getattr(opening, 'host_image', None)
+        image = ref() if ref is not None else None
+        if (image is None or image.cpu_data is None or image.gpu_device != gpu_device
+                or session_id in self.swapped_sessions
+                or len(self.swapped_sessions) >= self.max_swapped_sessions):
+            return None
+        self._cleanup_stale_swaps()
+        self.swapped_sessions[session_id] = SwapMapping(
+            session_id=session_id, cpu_data=image.cpu_data, size_bytes=image.size_bytes,
+            gpu_device=gpu_device, timestamp=time.time(), data_type=image.data_type,
+            completion_event=image.completion_event, host_lease=None,
+            expires_at=self._expiry_for(ttl_seconds), deadline_probe=deadline_probe,
+            managed=managed, park_pending=managed, park_token=park_token,
+            prefix_layout=image.prefix_layout, shared=image)
+        self.stats['shared_parks'] = self.stats.get('shared_parks', 0) + 1
+        self.stats['current_swapped_mb'] = self._reserved_mb()
+        return image.size_bytes
+
     def commit_managed_park(self, session_id: str, size_bytes: int, park_token, publish,
                             park_id: Optional[str] = None) -> None:
         """Atomically publish manager state against the exact pending mapping."""
@@ -1217,6 +1288,7 @@ class HostSwapPool:
             del self.swapped_sessions[session_id]
             self.stats["current_swapped_mb"] = self._reserved_mb()
         mapping.cpu_data = None
+        mapping.shared = None
 
     def begin_managed_restore(self, session_id: str):
         """Pin the exact authoritative mapping until commit or safe abort."""
@@ -1574,6 +1646,7 @@ class HostSwapPool:
             released = int(mapping.size_bytes)
             self.stats["current_swapped_mb"] = self._reserved_mb()
         mapping.cpu_data = None
+        mapping.shared = None
         return released
     
     def release_idle_session(self, session_id: str) -> int:
@@ -1593,6 +1666,7 @@ class HostSwapPool:
             released = int(mapping.size_bytes)
             self.stats["current_swapped_mb"] = self._reserved_mb()
         mapping.cpu_data = None
+        mapping.shared = None
         return released
 
     def get_stats(self) -> Dict:

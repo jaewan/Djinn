@@ -1220,6 +1220,8 @@ class KVSessionManager:
                 extra = {'chunk_hook': chunk_hook} if chunk_hook is not None else {}
                 if clean_tag is not None:
                     extra['clean_tag'] = clean_tag
+                if getattr(sess, 'public_opening', None) is not None:
+                    extra['opening'] = sess.public_opening
                 return pool.allocate_and_swap(session_id, source, sess.gpu_id,
                     ttl_seconds=swap_ttl, deadline_probe=deadline_probe,
                     managed=True, park_token=park_token, refusal=refusal, **extra)
