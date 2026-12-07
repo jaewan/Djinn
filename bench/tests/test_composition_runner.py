@@ -322,7 +322,8 @@ def test_io_wait_retries_only_a_busy_session_and_counts_every_error(monkeypatch)
     assert r.phase_error_counts["IO_WAIT:REQUEST_LIFETIME_SESSION_BUSY"] == 1
 
 
-def test_djinn_joined_step_presents_the_park_ticket_and_pins_capture_versions(monkeypatch):
+@pytest.mark.parametrize("mode", ["joined", "parked_read"])
+def test_djinn_joined_step_presents_the_park_ticket_and_pins_capture_versions(monkeypatch, mode):
     """Admission rebuild (7 Dec): after the clean capture and its IO_WAIT, a patched step is
     one joined call (no COMPUTE, no IO_WAIT) presenting the last park ticket, with every patch
     pinned to the captured version; the reply's ticket is presented next. A failed joined step
@@ -333,7 +334,7 @@ def test_djinn_joined_step_presents_the_park_ticket_and_pins_capture_versions(mo
     from runners.djinn import runner as djinn
     calls, sent = [], []
     r = object.__new__(djinn.DjinnRunner)
-    r.config = {"probe": True, "step_mode": "joined", "patch_read": "transient", "patch_mode": "stored"}
+    r.config = {"probe": True, "step_mode": mode, "patch_read": "transient", "patch_mode": "stored"}
     r.phases, r.phase_tail, r.prefixed = True, {}, {"t0"}
     r.phase_errors, r.reprefills, r.clock = [], 0, (lambda: 0.0)
     tickets = iter([{"park_id": "p1"}, {"park_id": "p3"}])
@@ -375,7 +376,7 @@ def test_djinn_joined_step_presents_the_park_ticket_and_pins_capture_versions(mo
     calls.clear()
     asyncio.run(r._step(unit(1, "patch_clean")))
     assert calls == ["step"]                                  # one call: no COMPUTE, no IO_WAIT
-    assert sent[-1]["stage_options"] == {"parked_probe": {"mode": "joined", "ticket": {"park_id": "p1"}}}
+    assert sent[-1]["stage_options"] == {"parked_probe": {"mode": mode, "ticket": {"park_id": "p1"}}}
     assert all(p["expected_version"] == 0 for p in sent[-1]["activation_directives"]["patch"])
     assert r.tickets["t0"] == {"park_id": "p2"} and r.joined_steps == 1
     calls.clear()

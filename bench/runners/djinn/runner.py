@@ -75,6 +75,10 @@ def raw_rpc(port, opcode, body, timeout=900):
         return kind, exact(sock, length)
 
 
+# Patched steps sent as one parked_probe call presenting the last park ticket.
+ONE_CALL_MODES = ("joined", "parked_read")
+
+
 def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, batched=False,
                        last_position_head=False, text_cap_gb=16.0, hbm_margin_gb=None,
                        capture_return_max_bytes=None, persistent_host_gb=8.0, patch_read="borrow",
@@ -181,9 +185,13 @@ class DjinnRunner(ReplayRunner):
                                  patch_read=self.config.get("patch_read", "borrow"),
                                  compute_persistent=self.config.get("compute_persistent", "all"),
                                  memory_wait_ms=self.config.get("memory_wait_ms", 0),
-                                 joined=self.config.get("step_mode", "phased") == "joined")
+                                 joined=self.config.get("step_mode", "phased") in ONE_CALL_MODES)
         if self.config.get("step_timing"):
             env["DJINN_STEP_ADMISSION_TRACE"] = "1"
+        if self.config.get("retain_clean_host"):
+            env["DJINN_KV_RETAIN_CLEAN_HOST"] = "1"
+        if self.config.get("parked_read_prefetch"):
+            env["DJINN_PARKED_READ_PREFETCH"] = "1"
         self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
@@ -523,7 +531,7 @@ class DjinnRunner(ReplayRunner):
             joined = None
             self._phase_checked(tid, "COMPUTE", await asyncio.to_thread(self._phase, tid, "COMPUTE"))
         if joined is not None:
-            metadata["stage_options"] = {"parked_probe": {"mode": "joined", "ticket": joined}}
+            metadata["stage_options"] = {"parked_probe": {"mode": self.config["step_mode"], "ticket": joined}}
         reparked = False
         try:
             t0 = time.monotonic()
@@ -537,7 +545,8 @@ class DjinnRunner(ReplayRunner):
                 if isinstance(record, dict) and "version" in record:
                     self.capture_versions.setdefault(tid, {})[record["state_id"]] = record["version"]
             if joined is not None:
-                # One call restored, stepped and reparked: the reply carries the new park ticket.
+                # One call restored, stepped and reparked (joined), or read the parked KV in
+                # place (parked_read): the reply carries the current park ticket.
                 ticket = ((metrics or {}).get("parked_probe") or {}).get("ticket")
                 if ticket is not None:
                     self.tickets[tid] = ticket
@@ -571,11 +580,11 @@ class DjinnRunner(ReplayRunner):
 
     def _pins_versions(self):
         return (self.config.get("patch_read", "borrow") == "transient"
-                or self.config.get("step_mode", "phased") == "joined")
+                or self.config.get("step_mode", "phased") in ONE_CALL_MODES)
 
     def _joined_ticket(self, tid, line):
         """The park ticket a joined step presents, or None for the phased flow."""
-        if self.config.get("step_mode", "phased") != "joined" or not self.phases:
+        if self.config.get("step_mode", "phased") not in ONE_CALL_MODES or not self.phases:
             return None
         if line.get("capture") != "patch_clean" or self.config.get("patch_mode", "stored") != "stored":
             return None
@@ -688,10 +697,15 @@ def main(argv=None):
                     help="COMPUTE restores every capture (all) or only the KV (deferred: the step restores what it names)")
     ap.add_argument("--memory-wait-ms", type=int, default=0,
                     help="max wait for GPU memory before a capacity refusal (0: refuse at once)")
-    ap.add_argument("--step-mode", default="phased", choices=["phased", "joined"],
-                    help="patched probe steps as COMPUTE+probe+IO_WAIT (phased) or one joined call")
+    ap.add_argument("--step-mode", default="phased", choices=["phased", *ONE_CALL_MODES],
+                    help="patched probe steps as COMPUTE+probe+IO_WAIT (phased), one joined call "
+                         "(restore+step+repark) or one parked_read call (the KV stays parked)")
+    ap.add_argument("--parked-read-prefetch", action="store_true",
+                    help="parked_read copies the next layer's prefix during this layer's compute")
     ap.add_argument("--step-timing", action="store_true",
                     help="record per-step COMPUTE/step RPC times and the worker's timing and admission trace")
+    ap.add_argument("--retain-clean-host", action="store_true",
+                    help="keep the KV host image after a restore; parking the unchanged KV then copies nothing")
     ap.add_argument("--logit-digest", action="store_true",
                     help="record a sha256 of each step's returned tensors (bitwise checks across modes)")
     ap.add_argument("--last-position-head", action="store_true",
@@ -706,7 +720,8 @@ def main(argv=None):
            "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall,
            "patch_read": a.patch_read, "compute_persistent": a.compute_persistent,
            "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode, "logit_digest": a.logit_digest,
-           "step_timing": a.step_timing}
+           "step_timing": a.step_timing, "retain_clean_host": a.retain_clean_host,
+           "parked_read_prefetch": a.parked_read_prefetch}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

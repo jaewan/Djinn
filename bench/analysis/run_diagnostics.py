@@ -75,6 +75,9 @@ def diagnose(run_dir, weights_gb=None):
             out["kv_host_pool"] = {"parked_now_gib": round(pool.get("current_swapped_mb", 0) / 1024, 2),
                                    "parks": pool.get("swaps_performed"), "restores": pool.get("restores_performed"),
                                    "moved_gib": _g(pool.get("total_swapped_bytes"))}
+            if pool.get("clean_retained"):
+                out["kv_host_pool"].update({k: pool.get(k) for k in (
+                    "clean_retained", "clean_parks", "clean_mismatches", "clean_evictions")})
     return out
 
 
