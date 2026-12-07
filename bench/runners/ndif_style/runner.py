@@ -40,8 +40,12 @@ class NdifStyleRunner(ReplayRunner):
         mode, cap = self.config.get("prefix_cache", "none"), int(self.config.get("prefix_cache_bytes", 0) or 0)
         if mode != "none" and self.config.get("budget_bytes") and not cap:
             raise ValueError("a bounded run needs --prefix-cache-gb (0 would mean an unbounded cache)")
+        if self.config.get("djinn_source"):
+            import sys
+            sys.path.insert(0, str(self.config["djinn_source"]))
         self.prefix_cache = PrefixCache(mode, cap, self.device,
-                                        int(self.config.get("host_pool_bytes", 16 << 30)))
+                                        int(self.config.get("host_pool_bytes", 16 << 30)),
+                                        read=self.config.get("prefix_read", "restore"))
         self.history = {}  # client-side conversation token ids per agent tenant (never on the "server")
         # Emulated client<->GPU link (runners/platform/link.py), charged on the client side: upload
         # before the request joins the FIFO, download after the reply, so the link never holds the GPU.
@@ -70,6 +74,7 @@ class NdifStyleRunner(ReplayRunner):
                 "prefix_cache": self.config.get("prefix_cache", "none"),
                 "prefix_cache_bytes": self.config.get("prefix_cache_bytes"),
                 "patch_mode": self.config.get("patch_mode", "recompute"),
+                "prefix_read": self.config.get("prefix_read", "restore"),
                 "link_mbps": self.config.get("link_mbps"), "link_latency_ms": self.config.get("link_latency_ms", 0.0)}
 
     def gpu_name(self):
@@ -226,13 +231,14 @@ class NdifStyleRunner(ReplayRunner):
             # The prefix's KV, kept (or recomputed and kept) by the service's cache; the hooked
             # forward then runs only the new tokens on a private copy of the cache metadata.
             cached = self.prefix_cache.get(cache_key(unit), lambda: _prefill_kv(model, prefix, self.device))
+        # The cache is prepared before the hook is installed (as Djinn's server does): the
+        # pipelined read declines layers that carry hooks, which only edit hidden states here.
+        past = past_for(model, cached, len(new), self.device) if cached is not None else None
         handle = layers[line["hook_layer"] % len(layers)].register_forward_hook(hook)
         try:
             if cached is not None:
-                from transformers import DynamicCache
                 x = torch.tensor([new], device=self.device)
-                h = model.model(input_ids=x, past_key_values=DynamicCache.from_legacy_cache(cached),
-                                use_cache=True).last_hidden_state
+                h = model.model(input_ids=x, past_key_values=past, use_cache=True).last_hidden_state
             else:
                 x = torch.tensor([prefix + new], device=self.device)
                 h = model.model(input_ids=x, use_cache=False).last_hidden_state
@@ -288,13 +294,12 @@ def _patching_step(self, unit, model, vocab, prefix, new):
               if prefix and self.prefix_cache.mode != "none" else None)
 
     def forward(ids, hooks):
+        past = past_for(model, cached, len(ids), self.device) if cached is not None else None
         handles = [layers[i].register_forward_hook(fn) for i, fn in hooks]
         try:
             if cached is not None:
-                from transformers import DynamicCache
                 x = torch.tensor([ids], device=self.device)
-                return model.model(input_ids=x, past_key_values=DynamicCache.from_legacy_cache(cached),
-                                   use_cache=True).last_hidden_state
+                return model.model(input_ids=x, past_key_values=past, use_cache=True).last_hidden_state
             x = torch.tensor([prefix + ids], device=self.device)
             return model.model(input_ids=x, use_cache=False).last_hidden_state
         finally:
@@ -336,6 +341,28 @@ def _patching_step(self, unit, model, vocab, prefix, new):
 NdifStyleRunner.patching_step = _patching_step
 
 
+class HostPrefix:
+    """A host-tier prefix read in place (B3): wraps the pinned per-layer (key, value) pairs."""
+
+    def __init__(self, pairs):
+        self.pairs = pairs
+
+
+def past_for(model, cached, n_new, device):
+    """The past_key_values a forward over n_new tokens uses: a private DynamicCache over a
+    device-resident prefix, or, for a HostPrefix (B3), the layer-pipelined host read an
+    engineer would copy from Djinn (djinn.server.probe_kv: the next layer's prefix is copied
+    on a side stream while this layer computes; the new tokens are written in place)."""
+    from transformers import DynamicCache
+    if not isinstance(cached, HostPrefix):
+        return DynamicCache.from_legacy_cache(cached)
+    from djinn.server.probe_kv import prepare_probe_kv
+    past = prepare_probe_kv(model, cached.pairs, n_new, device=device, host_backed=True)
+    if past is cached.pairs:
+        raise RuntimeError("pipelined host prefix read unavailable for this model/backend")
+    return past
+
+
 class PrefixCache:
     """Per-tenant prefix-KV cache of the hook service (statetenant_20261130 baselines).
 
@@ -349,15 +376,17 @@ class PrefixCache:
     computed for the step but not cached.
     """
 
-    def __init__(self, mode, capacity, device, host_capacity=16 << 30):
+    def __init__(self, mode, capacity, device, host_capacity=16 << 30, read="restore"):
         if mode not in ("none", "drop", "host"):
             raise ValueError(f"unknown prefix cache mode {mode!r}")
-        self.mode, self.capacity, self.device = mode, int(capacity), device
+        if read not in ("restore", "pipelined"):
+            raise ValueError(f"unknown prefix read {read!r}")
+        self.mode, self.capacity, self.device, self.read = mode, int(capacity), device, read
         self.host_capacity = int(host_capacity)
         self.gpu = collections.OrderedDict()   # tid -> kv tuple on the device (LRU order)
         self.host = {}                          # tid -> kv tuple in pinned host memory (write-through)
         self.stats = {"hits": 0, "computed": 0, "restored": 0, "dropped": 0, "offloaded": 0,
-                      "uncached_oversize": 0}
+                      "uncached_oversize": 0, "read_in_place": 0}
 
     def _used(self):
         return sum(_kv_bytes(kv) for kv in self.gpu.values())
@@ -390,6 +419,11 @@ class PrefixCache:
             self.gpu.move_to_end(tid)
             self.stats["hits"] += 1
             return self.gpu[tid]
+        if tid in self.host and self.read == "pipelined":
+            # B3: a host hit is read in place, layer by layer, during the forward
+            # (HostPrefix), never restored whole; the device cache keeps its entries.
+            self.stats["read_in_place"] += 1
+            return HostPrefix(self.host[tid])
         if tid in self.host:
             host = self.host[tid]                       # kept: write-through, the prefix never changes
             need = _kv_bytes(host)
@@ -436,8 +470,11 @@ def main(argv=None):
     ap.add_argument("--link-mbps", type=float, default=None,
                     help="emulated client<->GPU link (runners/platform/link.py); default: none (in-process)")
     ap.add_argument("--link-latency-ms", type=float, default=0.0, help="one-way latency of the emulated link")
+    ap.add_argument("--prefix-read", default="restore", choices=["restore", "pipelined"],
+                    help="B3: read a host-tier prefix in place, layer-pipelined (Djinn's probe_kv), not restore it")
+    ap.add_argument("--djinn-source", default=None, help="Djinn source tree for --prefix-read pipelined")
     a = ap.parse_args(argv)
-    cfg = {"device": a.device, "tiny": a.tiny, "prefix_cache": a.prefix_cache, "patch_mode": a.patch_mode,
+    cfg = {"device": a.device, "prefix_read": a.prefix_read, "djinn_source": a.djinn_source, "tiny": a.tiny, "prefix_cache": a.prefix_cache, "patch_mode": a.patch_mode,
            "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall,
            "prefix_cache_bytes": int(a.prefix_cache_gb * (1 << 30)),
            "host_pool_bytes": int(a.host_pool_gb * (1 << 30))}

@@ -441,3 +441,44 @@ def test_shared_prefixes_one_prompt_per_group_and_one_cache_entry(tmp_path):
                        name="plain.jsonl")
     assert public_prefix_manifest(NdifStyleRunner(plain, tmp_path / "p.out", {"device": "cpu"}).tenants,
                                   lambda m: 1000) is None
+
+
+def test_b3_pipelined_host_prefix_read_matches_b2_restore(tmp_path):
+    """B3 = B2 + a host-tier prefix read in place, layer-pipelined (Djinn's probe_kv), instead
+    of a whole restore. With a device cache for one prefix, host hits are read in place and the
+    patched logits equal B2's, which restores, bit for bit."""
+    from pathlib import Path
+
+    import torch
+    from runners.ndif_style.runner import _kv_bytes, _prefill_kv
+    params = {**SMALL, "tensor_fraction": 1.0,
+              "tensor": {**SMALL["tensor"], "stateful_fraction": 1.0, "patching": {"span": 1}},
+              "duration_s": 3.0}
+    trace = make_trace(tmp_path, n=4, params=params, name="b3.jsonl")
+    outs, stats = {}, {}
+    for read in ("restore", "pipelined"):
+        r = NdifStyleRunner(trace, tmp_path / f"b3-{read}.jsonl",
+                            {"device": "cpu", "tiny": True, "patch_mode": "server", "prefix_cache": "host",
+                             "prefix_cache_bytes": 1, "prefix_read": read,
+                             "djinn_source": str(Path(__file__).resolve().parents[2])})
+        got, cur = {}, [None]
+        orig, step = r.setup, r.tensor_step
+
+        def setup(r=r, got=got, orig=orig, cur=cur):
+            orig()
+            model = r.models["llama3-8b"]
+            r.prefix_cache.capacity = int(_kv_bytes(_prefill_kv(model, list(range(48)), "cpu")) * 1.5)
+            model.lm_head.register_forward_hook(lambda m, a, out: got.__setitem__(cur[0], out.detach().clone()))
+
+        def tensor_step(unit, cur=cur, step=step):   # outputs keyed by (tenant, step): order varies by timing
+            cur[0] = (unit.tid, unit.index)
+            return step(unit)
+        r.setup, r.tensor_step = setup, tensor_step
+        r.run()
+        rows = [u for u in read_jsonl(tmp_path / f"b3-{read}.jsonl") if u.get("kind") == "step"]
+        assert rows and all(u["status"] in ("ok", "unfinished") for u in rows), rows
+        outs[read], stats[read] = got, dict(r.prefix_cache.stats)
+    assert stats["pipelined"]["read_in_place"] > 0 and stats["pipelined"]["restored"] == 0, stats
+    common = sorted(set(outs["restore"]) & set(outs["pipelined"]))
+    assert len(common) > 2
+    assert all(torch.equal(outs["restore"][k], outs["pipelined"][k]) for k in common)
