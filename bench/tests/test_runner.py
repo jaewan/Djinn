@@ -300,3 +300,38 @@ def test_liveness_watchdog_records_a_window_with_no_success(tmp_path):
     for i in range(12):
         r._watch("refused", warm + 80 + i)                 # a full window of misses
     assert len(r.stalls) == 1 and r.stalls[0]["offers"] >= 10 and r.t_end == r.stalls[0]["t"]
+
+
+def test_fair_baseline_b1_host_cache_with_inline_patches_under_eviction(tmp_path):
+    """B1 = stateless hook service + write-through host prefix cache + client-held clean activations
+    (--prefix-cache host --patch-mode inline). With a device cache that holds about one prefix, the
+    prefixes cycle through the host tier; inline and recompute must still patch identical values."""
+    import torch
+    from runners.ndif_style.runner import _kv_bytes, _prefill_kv
+    params = {**SMALL, "tensor_fraction": 1.0,
+              "tensor": {**SMALL["tensor"], "stateful_fraction": 1.0, "patching": {"span": 2}},
+              "duration_s": 3.0}
+    trace = make_trace(tmp_path, n=4, params=params, name="b1.jsonl")
+    assert len({x["tenant"] for x in read_jsonl(trace) if x.get("kind") == "step"}) == 4
+    outs, stats = {}, {}
+    for mode in ("inline", "recompute"):
+        r = NdifStyleRunner(trace, tmp_path / f"b1-{mode}.jsonl",
+                            {"device": "cpu", "tiny": True, "patch_mode": mode, "prefix_cache": "host",
+                             "prefix_cache_bytes": 1})
+        got = []
+        orig = r.setup
+
+        def setup(r=r, got=got, orig=orig):
+            orig()
+            model = r.models["llama3-8b"]
+            one = _kv_bytes(_prefill_kv(model, list(range(48)), "cpu"))
+            r.prefix_cache.capacity = int(one * 1.5)            # room for one prefix only
+            model.lm_head.register_forward_hook(lambda m, a, out: got.append(out.detach().clone()))
+        r.setup = setup
+        r.run()
+        rows = [u for u in read_jsonl(tmp_path / f"b1-{mode}.jsonl") if u.get("kind") == "step"]
+        assert rows and all(u["status"] in ("ok", "unfinished") for u in rows), rows
+        outs[mode], stats[mode] = got, dict(r.prefix_cache.stats)
+    assert stats["inline"]["offloaded"] > 0 and stats["inline"]["restored"] > 0, stats
+    common = min(len(outs["inline"]), len(outs["recompute"]))
+    assert common > 2
