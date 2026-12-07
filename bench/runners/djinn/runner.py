@@ -615,6 +615,9 @@ class DjinnRunner(ReplayRunner):
                 self.prefixed.discard(unit.tid)       # re-prefill once on the next step (counted)
                 self.reprefills += 1
             raise RuntimeError(f"tensor step failed: {message} {code}")
+        if self.config.get("logit_digest"):
+            from runners.base import output_digest
+            unit.digest = output_digest(_result)
         self._finish(unit, "ok", self.clock())
         return _result, metrics
 
@@ -673,6 +676,8 @@ def main(argv=None):
                     help="max wait for GPU memory before a capacity refusal (0: refuse at once)")
     ap.add_argument("--step-mode", default="phased", choices=["phased", "joined"],
                     help="patched probe steps as COMPUTE+probe+IO_WAIT (phased) or one joined call")
+    ap.add_argument("--logit-digest", action="store_true",
+                    help="record a sha256 of each step's returned tensors (bitwise checks across modes)")
     ap.add_argument("--last-position-head", action="store_true",
                     help="worker runs the output head on the last position for last-token requests")
     a = ap.parse_args(argv)
@@ -684,7 +689,7 @@ def main(argv=None):
            "persistent_host_gb": a.persistent_host_gb,
            "link_mbps": a.link_mbps, "link_latency_ms": a.link_latency_ms, "stop_on_stall": a.stop_on_stall,
            "patch_read": a.patch_read, "compute_persistent": a.compute_persistent,
-           "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode}
+           "memory_wait_ms": a.memory_wait_ms, "step_mode": a.step_mode, "logit_digest": a.logit_digest}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

@@ -183,6 +183,8 @@ class ReplayRunner:
             rec.update(first=unit.first, tokens_out=unit.tokens_out, tokens_target=unit.line["output_tokens"])
         if detail:
             rec["detail"] = detail
+        if getattr(unit, "digest", None):
+            rec["digest"] = unit.digest       # --logit-digest: bitwise identity of the step's output
         return rec
 
     def run(self):
@@ -232,3 +234,19 @@ class ReplayRunner:
                 self.write({"kind": "run_end", "system": self.system, "start": t0, "stop": stop,
                             "errors": self.errors, "stalls": getattr(self, "stalls", []), **self.memory_stats()})
                 self.teardown()
+
+
+def output_digest(result):
+    """sha256 over the step's returned tensors (sorted by key), dtype and shape included: equal
+    digests mean bitwise-equal outputs. Used to check that execution modes change no result."""
+    import hashlib
+    import torch
+    items = sorted(result.items()) if isinstance(result, dict) else [("", result)]
+    h, hashed = hashlib.sha256(), 0
+    for key, value in items:
+        if torch.is_tensor(value):
+            t = value.detach().cpu().contiguous()
+            h.update(f"{key}|{t.dtype}|{tuple(t.shape)}|".encode())
+            h.update(t.view(torch.uint8).numpy().tobytes() if t.numel() else b"")
+            hashed += 1
+    return h.hexdigest()[:32] if hashed else None     # nothing to compare: no digest, never a false match

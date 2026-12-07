@@ -374,3 +374,15 @@ def test_watchdog_flags_a_run_where_nothing_completes(tmp_path):
     r._last_completion = warm + 100                        # progress resumes: no new stall
     r._watch_idle(warm + 120)
     assert len(r.stalls) == 1
+
+
+def test_output_digest_is_bitwise_and_never_matches_an_empty_result():
+    import torch
+    from runners.base import output_digest
+    a = torch.arange(6, dtype=torch.float16).reshape(2, 3)
+    assert output_digest(a) == output_digest(a.clone())
+    b = a.clone(); b[0, 0] = torch.finfo(torch.float16).tiny        # one bit pattern changes
+    assert output_digest(a) != output_digest(b)
+    assert output_digest(a) != output_digest(a.float())             # dtype is part of identity
+    assert output_digest({"x": a, "y": a}) == output_digest({"y": a, "x": a})
+    assert output_digest({}) is None and output_digest("text") is None
