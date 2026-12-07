@@ -42,6 +42,10 @@ def diagnose(run_dir, weights_gb=None):
         "link": end.get("link"),
     }
     report_path = run_dir / "resource-report-final.json"
+    worker_path = run_dir / "resource-report-worker.json"   # written by the worker (too large for the RPC at N=128)
+    if worker_path.exists() and not ((json.loads(report_path.read_text()) or {}).get("pilot")
+                                     if report_path.exists() else None):
+        report_path = worker_path
     if report_path.exists():
         pilot = (json.loads(report_path.read_text()) or {}).get("pilot") or {}
         cfg = head.get("config", {})

@@ -37,6 +37,8 @@ LINEAGES = {
     # A: W1 + W2 on one model family (weights shareable).
     "A": {"agent_models": {"llama3-8b": 1.0}, "tensor_model": "llama3-8b"},
     # eval7b_20261201: lineage A's workload on a second architecture (MHA, 4x KV per token).
+    # longctx (7 Dec): lineage A on Llama-3.1-8B, for prefixes beyond Llama-3's 8k context.
+    "A31": {"agent_models": {"llama31-8b": 1.0}, "tensor_model": "llama31-8b"},
     "A7": {"agent_models": {"llama2-7b": 1.0}, "tensor_model": "llama2-7b"},
     # B: heterogeneous models (L1 sharing partial). A 13B member is an open decision (PAPER_PLAN 7a).
     "B": {"agent_models": {"llama3-8b": 0.5, "llama2-7b": 0.5}, "tensor_model": "tinyllama-1.1b"},

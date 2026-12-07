@@ -146,6 +146,17 @@ def install():
                            "swap_pool": pool.get_stats() if pool is not None else None,
                            "host_memory": {k: v for k, v in torch.cuda.host_memory_stats().items()
                                            if k.startswith(("allocated_bytes", "reserved_bytes"))}}
+        # At N=128 the whole report exceeds the RPC's 10 MiB metadata limit and the reply fails
+        # (final_h100 DF-128: "Metadata too large"), so the worker also writes the parts the
+        # harness reads to a file (J, 7 Dec).
+        out = os.environ.get("PILOT_RESOURCE_REPORT")
+        if out:
+            try:
+                with open(out + ".tmp", "w") as f:
+                    json.dump({k: result.get(k) for k in ("pressure_park", "pilot")}, f, indent=1, default=str)
+                os.replace(out + ".tmp", out)
+            except Exception:  # noqa: BLE001 - diagnostics must never fail a report
+                pass
         return result
 
     DjinnServer._handle_resource_report = report

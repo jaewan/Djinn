@@ -131,7 +131,8 @@ def worker_environment(source, run_dir, host_pool_gb=8.0, launch_thread=False, b
                PILOT_KV_DIGEST="0", PILOT_KV_DIGESTS=str(run_dir / "kv-digests.jsonl"),
                PILOT_WORKER_META=str(run_dir / "worker-meta.json"),
                PILOT_REQUEST_LOG=str(run_dir / "request-log.jsonl"),
-               PILOT_LOOP_LAG=str(run_dir / "worker-loop-lag.jsonl"))
+               PILOT_LOOP_LAG=str(run_dir / "worker-loop-lag.jsonl"),
+               PILOT_RESOURCE_REPORT=str(run_dir / "resource-report-worker.json"))
     if os.environ.get("HARNESS_MEMORY_SNAPSHOT") == "1":       # diagnostic runs only
         env["PILOT_MEMORY_SNAPSHOT"] = str(run_dir / "memory-snapshot.pickle")
     env.update(worker_env("model-v1"))
