@@ -215,6 +215,8 @@ class DjinnRunner(ReplayRunner):
             path = self.run_dir / "public-prefixes.json"
             path.write_text(json.dumps(manifest))
             env["DJINN_PUBLIC_PREFIX_MANIFEST"] = str(path)
+            if self.config.get("public_trace"):
+                env["PILOT_PUBLIC_TRACE"] = str(self.run_dir / "public-trace.jsonl")
         self.env_record = {k: v for k, v in env.items() if k.startswith("DJINN_")}
         cmd = ["taskset", "-c", self.config.get("worker_cpus", "8-11"), PY, "-B", str(HERE / "owner.py"),
                "--profile", "model-v1", "--worker-child", "--host", "127.0.0.1", "--port", str(self.port),
@@ -757,6 +759,8 @@ def main(argv=None):
                          "default: not binding, the HBM reservation controller guards memory")
     ap.add_argument("--retain-clean-host", action=argparse.BooleanOptionalAction, default=True,
                     help="keep the KV host image after a restore; parking the unchanged KV then copies nothing")
+    ap.add_argument("--public-trace", action="store_true",
+                    help="diagnostic: log each public-opening match/key decision (owner.py install_public_trace)")
     ap.add_argument("--chaos-crash-frac", type=float, default=0.0,
                     help="chaos: this fraction of tenants stop (no close) after --chaos-crash-after steps")
     ap.add_argument("--chaos-crash-after", type=int, default=3)
@@ -781,7 +785,8 @@ def main(argv=None):
            "step_timing": a.step_timing, "retain_clean_host": a.retain_clean_host,
            "parked_read_prefetch": a.parked_read_prefetch, "tenant_quota_gb": a.tenant_quota_gb,
            "share_prefixes": a.share_prefixes, "chaos_crash_frac": a.chaos_crash_frac,
-           "chaos_crash_after": a.chaos_crash_after, "lease_timeout_s": a.lease_timeout_s}
+           "chaos_crash_after": a.chaos_crash_after, "lease_timeout_s": a.lease_timeout_s,
+           "public_trace": a.public_trace}
     if a.budget_gb:
         cfg["budget_bytes"] = int(a.budget_gb * (1 << 30))
     if a.duration:

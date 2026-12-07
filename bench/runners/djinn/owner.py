@@ -328,6 +328,65 @@ def install_request_log():
     DjinnServer._handle_execute_model = handle_execute
 
 
+def install_public_trace():
+    """Diagnostic (share_a40 amendment 2): why a declared public opening is or is not shared.
+    PILOT_PUBLIC_TRACE=<jsonl>: one row per public_prefix.match / execution_key call with the
+    inputs each condition reads, and the public-prefix fields of each model-step reply."""
+    out = os.environ.get("PILOT_PUBLIC_TRACE")
+    if not out:
+        return
+    from djinn.server import public_prefix
+    from djinn.server.server import DjinnServer
+    lock = threading.Lock()
+
+    def log(row):
+        with lock, open(out, "a") as f:
+            f.write(json.dumps(row, default=str) + "\n")
+    match, key = public_prefix.match, public_prefix.execution_key
+
+    def traced_match(path, request):
+        result = match(path, request)
+        ids = (request.get("inputs") or {}).get("input_ids")
+        step = request.get("_model_step_record")
+        log({"fn": "match", "hit": result is not None, "fingerprint": request.get("fingerprint"),
+             "phase": request.get("_execution_phase"), "reduction": request.get("_logits_reduction"),
+             "inputs": sorted(request.get("inputs") or {}), "hold": request.get("_v1_hold") is not None,
+             "base_version": getattr(getattr(step, "identity", None), "base_version", None),
+             "session_prompt": request.get("_session_prompt", "delta"),
+             "ids": None if not torch.is_tensor(ids) else [str(ids.device), str(ids.dtype), list(ids.shape)],
+             "flags": [k for k in ("_kv_probe", "_activation_directives", "_continuation", "_capture_attempt",
+                                   "_stage", "_state_handle", "_generation_response", "use_generate",
+                                   "_session_finalize", "_stage_options") if request.get(k)]})
+        return result
+
+    def traced_key(public_id, model, device):
+        result = key(public_id, model, device)
+        if result is None:
+            from torch.nn.modules import module
+            ident = getattr(model, "_djinn_placement_identity", None)
+            log({"fn": "execution_key", "ok": False, "type": type(model).__name__, "device": device,
+                 "ident": sorted(ident) if isinstance(ident, dict) else ident,
+                 "use_cache": model.config.use_cache, "training": model.training,
+                 "global_hooks": bool(module._global_forward_hooks or module._global_forward_pre_hooks),
+                 "hooked": [n for n, m in model.named_modules()
+                            if m._forward_hooks or m._forward_pre_hooks][:5]})
+        else:
+            log({"fn": "execution_key", "ok": True})
+        return result
+    public_prefix.match, public_prefix.execution_key = traced_match, traced_key
+    original = DjinnServer._execute_model_steps
+
+    async def steps(self, request, parked=None):
+        reply = await original(self, request, parked)
+        if request.get("_execution_phase") in ("prefill", "llm_prefill"):
+            fields = reply if isinstance(reply, dict) else {}
+            log({"fn": "reply", "session": request.get("session_id"),
+                 **{k: fields.get(k) for k in ("public_prefix_hit", "public_prefix_private_fallback")},
+                 "keys": sorted(fields)[:40]})
+        return reply
+    DjinnServer._execute_model_steps = steps
+
+
 def main():
     # Tier 1: under host pressure the kernel kills this worker before other users.
     with open("/proc/self/oom_score_adj", "w") as stream:
@@ -340,6 +399,7 @@ def main():
     install_guard_log()
     install_transfer_probe()
     install_request_log()
+    install_public_trace()
     from djinn.server.server_main import main as server_main
     import loop_monitor
 
