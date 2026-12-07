@@ -15,6 +15,10 @@ class Offer:
     requires: frozenset[str] = frozenset()
     authorized: bool = True
 
+    def required_free(self, grants: int) -> int:
+        """Free bytes needed at launch to cover the peak and preserve grants after growth."""
+        return max(self.demand, grants + self.growth)
+
 
 @dataclass(frozen=True)
 class Cut:
@@ -49,10 +53,10 @@ def simulate(cut, ordered, *, notice_ns=None):
     for offer in ordered:
         if not offer.authorized or not offer.requires <= finished:
             break
+        required = offer.required_free(cut.grants)
         sam = offer.name in {"edit", "track"}
         if sam and not resident:
-            if (not cut.restore_authorized
-                    or free < cut.restore_bytes + max(cut.grants + offer.growth, offer.demand)):
+            if not cut.restore_authorized or free < cut.restore_bytes + required:
                 break
             now = max(now, offer.ready_ns)
             steps.append("restore")
@@ -60,9 +64,9 @@ def simulate(cut, ordered, *, notice_ns=None):
             moved += cut.restore_bytes
             free -= cut.restore_bytes
             resident = True
-        elif not sam and free < offer.demand:
+        elif not sam and free < required:
             if (not resident or not cut.release_authorized or not cut.reclaimable
-                    or free + cut.reclaimable < max(offer.demand, cut.grants + offer.growth)):
+                    or free + cut.reclaimable < required):
                 break
             now = max(now, offer.ready_ns if notice_ns is None else min(notice_ns, offer.ready_ns))
             steps.append("release")
@@ -70,7 +74,7 @@ def simulate(cut, ordered, *, notice_ns=None):
             moved += cut.reclaimable
             free += cut.reclaimable
             resident = False
-        if free < offer.demand or free - offer.growth < cut.grants:
+        if free < required:
             break
         now = max(now, offer.ready_ns)
         first = first or offer
@@ -83,14 +87,21 @@ def simulate(cut, ordered, *, notice_ns=None):
 
 
 def choose(cut, offers, *, joint, notice=False, upcoming_decode=None, deadline_notice=True):
+    offers = tuple(offers)
     available = tuple(offer for offer in offers if offer.authorized and offer.ready_ns <= cut.now_ns)
     feasible = [simulate(cut, order) for order in permutations(available)]
     feasible = [plan for plan in feasible if plan.first_offer is not None]
     if not feasible:
-        # A standing idle grant buys time only if a known legal decode can
-        # actually use the credit. Local notices carry the SAM idle grant;
-        # only joint callers supply a separate decode readiness notice.
-        if notice and upcoming_decode is not None and upcoming_decode.authorized:
+        # A local idle notice uses the standing decode demand. Only joint
+        # callers use its future arrival and deadline to time a release.
+        if notice and not joint and not any(offer.requires <= cut.committed for offer in available):
+            decode = next((offer for offer in offers if offer.name == "decode"), None)
+            if (decode is not None and decode.authorized and decode.requires <= cut.committed
+                    and cut.resident and cut.release_authorized and cut.reclaimable):
+                required = decode.required_free(cut.grants)
+                if cut.free < required and (not deadline_notice or cut.free + cut.reclaimable >= required):
+                    return Decision(steps=("release",))
+        if joint and notice and upcoming_decode is not None and upcoming_decode.authorized:
             trial = simulate(cut, (upcoming_decode,), notice_ns=cut.now_ns)
             if (trial.steps[:1] == ("release",) and cut.now_ns < upcoming_decode.ready_ns
                     and (trial.on_time or not deadline_notice)):

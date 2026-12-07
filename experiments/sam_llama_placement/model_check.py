@@ -17,10 +17,6 @@ def replay(cut, offers, *, joint, notice_ns, deadline_notice=True):
                       upcoming_decode=decode if joint else None, deadline_notice=deadline_notice)
         if notice:
             notice_used = True
-            if (not joint and not plan.steps and decode is not None and cut.resident
-                    and cut.reclaimable and cut.free < decode.demand
-                    and (not deadline_notice or cut.free + cut.reclaimable >= decode.demand)):
-                plan = replace(plan, steps=("release",))
         if not plan.steps:
             future = [offer.ready_ns for offer in pending.values() if offer.ready_ns > cut.now_ns]
             if not notice_used:
@@ -64,8 +60,12 @@ def compare(trial, pattern, config):
     margin = next(event["admission"]["margin_bytes"] for event in trial["actions"]
                   if "margin_bytes" in event.get("admission", {}))
     free = max(0, trial["initial_memory"]["driver_free"] - margin)
+    # Older manifests used the original zero-grant model and did not record this cut.
+    grants = trial.get("initial_grants_bytes", 0 if config.get("schema") != "sam-llama-placement/2" else None)
+    if type(grants) is not int or grants < 0:
+        raise ValueError("missing or invalid initial grant bytes")
     cut = Cut(0, free, True, config["release_bytes"], 320 * mib,
-              prediction["release"], prediction["restore"])
+              prediction["release"], prediction["restore"], grants=grants)
     exhaustive = optimum(cut, offers, notice_ns=pattern["notice_ns"])
     online = replay(cut, offers, joint=trial["arm"].endswith("-joint"), notice_ns=pattern["notice_ns"],
                     deadline_notice=profile.get("deadline_notice", False))

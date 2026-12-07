@@ -46,7 +46,7 @@ def main():
         "no-notice": dict(sam_ns=sam_at, llama_ns=decode_at, notice_ns=None),
         "early-return": dict(sam_ns=decode_at // 4, llama_ns=decode_at, notice_ns=0),
     }
-    result = dict(schema="sam-llama-placement/1", caps=[handoff["cap_bytes"] / (1 << 30),
+    result = dict(schema="sam-llama-placement/2", caps=[handoff["cap_bytes"] / (1 << 30),
                   roomy["cap_bytes"] / (1 << 30)], deadlines_ns=deadlines, predictions=predictions,
                   patterns=patterns, blocks_per_cap=20, native_workspace=calibration["native_workspace"],
                   execution_profile={"decode_workspace_bytes": calibration["native_workspace"],

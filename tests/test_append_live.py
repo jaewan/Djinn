@@ -151,6 +151,29 @@ def test_growth_split_matches_an_independent_replay(seed):
     assert max(live_after) <= predicted.peak <= max(live_after) + 2 * 8 * 2 * (4 + n + steps + 4)
 
 
+@pytest.mark.parametrize("slack", [0, 1, 3])
+@pytest.mark.parametrize("bind_first", [False, True])
+def test_shared_storage_growth_across_publications(slack, bind_first):
+    base = DynamicCache()
+    prefix = kv_append.allocate_prefix((1, 1, 4, 2), torch.float32, "cpu", slack=slack)
+    # The detached views share storage across layers without sharing the append tag.
+    base.key_cache = [prefix, prefix.detach()]
+    base.value_cache = [prefix, prefix.detach()]
+    base._seen_tokens = 4
+    if bind_first:
+        assert kv_append.lend(base)
+    initial_bytes = kv_append.resident_bytes(base)
+    split = kv_append.growth_split(base, 1)
+    first, following = kv_append.step_and_turn_after(base, 1, 2)
+    step(base, 1)
+    first_bytes = kv_append.resident_bytes(base)
+    published = _request_private_session_kv(base)
+    step(published, 2)
+    second_bytes = kv_append.resident_bytes(published)
+    assert split.persistent == first.persistent == first_bytes - initial_bytes
+    assert following.persistent == second_bytes - first_bytes
+
+
 def test_stock_copy_is_transient_and_only_new_tokens_persist(monkeypatch):
     monkeypatch.setenv(kv_append.ENV, "0")                  # stock torch.cat path
     split = kv_append.growth_split(legacy(length=2048, layers=1), 16)

@@ -138,6 +138,9 @@ OFFERS = ("edit", "track", "decode")
 def grade_trial(trial, pattern, config, sam, llama, cap):
     require(set(trial["offers"]) == set(OFFERS), "missing or extra offered work")
     require(trial["peak_reserved"] <= int(cap * (1 << 30)), "allocator exceeded cap")
+    origin = trial.get("clock_origin_ns")
+    if "clock_origin_ns" in trial or config.get("schema") == "sam-llama-placement/2":
+        require(type(origin) is int and origin >= 0, "missing or invalid trial clock origin")
     profile = config.get("execution_profile", {})
     phased_sam = profile.get("phased_sam", False) and trial["arm"].startswith("djinn-")
     frame_park = profile.get("frame_references", False) and trial["arm"].startswith("djinn-")
@@ -171,6 +174,11 @@ def grade_trial(trial, pattern, config, sam, llama, cap):
         proof = [row for row in trial["actions"] if row["event"] in {"publication", "host_publication"}
                  and row["authority"]["attempt"] == name]
         require(len(proof) == 1 and proof[0]["version"] == reply["revision"], "delivered result lacks one exact commit")
+        if origin is not None:
+            published_ns = proof[0].get("ns")
+            require(type(published_ns) is int and published_ns >= 0, "missing or invalid publication timestamp")
+            require(type(reply["sent_ns"]) is int, "invalid reply send timestamp")
+            require(published_ns <= origin + reply["sent_ns"], "publication occurs after reply send")
         authority = proof[0]["authority"]
         if incarnation is None:
             incarnation = authority["incarnation"]
