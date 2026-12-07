@@ -101,6 +101,16 @@ the device, weights, inputs and calibrated study files before timing. Set
 `DJINN_LLAMA_SNAPSHOT` for a relocated copy of the pinned Llama snapshot.
 Each GPU model needs its own calibration and reference outputs.
 
+The shared-backing study adds VGG retrieval to SAM and Llama. Its queue can
+run the local, joint and deadline-utility policies. From `bench/`, the launcher
+`experiments/backing_actions/run.sh` takes `DJINN_BACKING_BASELINE`,
+`DJINN_BACKING_MANIFEST` and `DJINN_BACKING_CORPUS` from the evidence set.
+`study --utility` selects the four-block comparison of joint scheduling
+against deadline utility. Use the same switch with
+`python -m experiments.backing_actions.grade` to check its paired blocks.
+For archived A40 runs, the original `experiments/backing_actions/frozen.json`
+is in commit `36502af` for the primary comparison and `caa88aa` for utility.
+
 ## Setting up a new GPU machine
 
 1. Install the worker environment: `pip install -e ".[server,dev]"`
