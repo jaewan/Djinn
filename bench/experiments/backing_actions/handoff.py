@@ -14,6 +14,15 @@ from experiments.sam_llama_placement.device_owner import Authority
 from experiments.sam_llama_placement.qualify import configure, memory
 
 
+class RetainedDecodeFits(AssertionError):
+    def __init__(self, adapter, destination, before, margin):
+        super().__init__("retained-state decode admitted at the tight cut")
+        self.adapter = adapter
+        self.destination = destination
+        self.before = before
+        self.margin = margin
+
+
 async def run(args):
     configure(int(args.cap * GIB), args.sam_oracle, args.llama_oracle)
     config = json.loads(args.manifest.read_text())
@@ -45,7 +54,8 @@ async def run(args):
                         refused = {field: getattr(error, field) for field in
                                    ("phase", "reason", "free_bytes", "safety_margin_bytes", "required_bytes")}
                     else:
-                        raise AssertionError("retained-state decode admitted at the tight cut")
+                        raise RetainedDecodeFits(adapter, destination, before,
+                                                 trial.owner.controller.safety_margin_bytes)
                     attempt = trial.trace[offset:]
                     assert refused["phase"] == "decode" and not any(row["event"] == "dispatch" for row in attempt)
                     placement = Placement(memory, lambda: block.host.limit_bytes - block.host.snapshot()["reserved_bytes"])

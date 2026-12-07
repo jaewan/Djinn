@@ -14,6 +14,7 @@ import torch
 from transformers import AutoTokenizer, DynamicCache
 
 from djinn.server.completion_safe_launch import completion_cleanup_allowed
+from djinn.server.gpu_reservation import GpuReservationRejected
 
 from experiments.backing_actions.contract import Backing, Move, Placement, StaleBacking
 from experiments.backing_actions.gallery import BATCH, Gallery, digest, gallery_inputs, load_encoder
@@ -223,8 +224,14 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *
         cohort = PrefixCohort(trial, prefixes)
         assert not trial.owner.controller.guaranteed("llama")
         try:
-            await gallery.seed()
-            await cohort.fill(pattern["prefixes"])
+            try:
+                await gallery.seed()
+                await cohort.fill(pattern["prefixes"])
+            except GpuReservationRejected as error:
+                if not options.get("record_setup_refusals") or not completion_cleanup_allowed():
+                    raise
+                return dict(setup_refusal=error.response(), prefixes=pattern["prefixes"],
+                            filled_prefixes=len(cohort.caches), actions=list(trial.trace), offered=0)
             initial = settle()
             controller = trial.owner.controller
             placement = Placement(memory, lambda: block.host.limit_bytes - block.host.snapshot()["reserved_bytes"])
