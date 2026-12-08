@@ -42,7 +42,7 @@ def main(folder):
         for label,a,b in (("full_score",60,150),("cold_tail",60,70),("after70",70,150),
                           ("after_common_last_capture",max(60,cutoff),150),("last_30_seconds",120,150)):
             items=[r for r in rows[1:-1] if r["step"] and a<=r["ready"]-start<b]
-            ok=[r for r in items if r["status"]=="ok"]
+            ok=[r for r in items if r["status"]=="ok" and r["end"]<=start+rows[0]["duration_s"]]
             lat=[1000*(r["end"]-r["ready"]) for r in ok]
             wire=[(r,done[r["tenant"],r["step"]]) for r in ok if (r["tenant"],r["step"]) in done]
             def samples(name):
