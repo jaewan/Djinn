@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 import base64
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from hashlib import sha256
 import json
 import os
@@ -14,6 +14,7 @@ import torch
 from transformers import AutoTokenizer, DynamicCache
 
 from djinn.server.completion_safe_launch import completion_cleanup_allowed
+from djinn.server.gpu_reservation import GpuReservationRejected
 
 from experiments.backing_actions.contract import Backing, Move, Placement, StaleBacking
 from experiments.backing_actions.gallery import BATCH, Gallery, digest, gallery_inputs, load_encoder
@@ -204,11 +205,20 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *
                        options=None, timed=nullcontext):
     adapter, mode = arm.split("-")
     options = options or {}
-    async with block.trial(adapter, workspace=11 * MIB, compact_host_staging=True, phased_sam=True,
-                           yield_track=True, resident_cache=True, yield_frame_features=True,
-                           frame_references=True, feature_cache_mode="resident",
-                           resident_mode=options.get("resident_mode"), direct_dispatch=options.get("direct", False),
-                           structured_replies=options.get("structured", False)) as trial:
+    context = block.trial(adapter, workspace=11 * MIB, compact_host_staging=True, phased_sam=True,
+                          yield_track=True, resident_cache=True, yield_frame_features=True,
+                          frame_references=True, feature_cache_mode="resident",
+                          resident_mode=options.get("resident_mode"), direct_dispatch=options.get("direct", False),
+                          structured_replies=options.get("structured", False))
+    async with AsyncExitStack() as scope:
+        try:
+            trial = await scope.enter_async_context(context)
+        except GpuReservationRejected as error:
+            if (not options.get("record_setup_refusals") or error.reason != "physical_hbm_reservation"
+                    or not completion_cleanup_allowed()):
+                raise
+            return dict(setup_refusal=error.response(), setup_stage="adapter", prefixes=pattern["prefixes"],
+                        filled_prefixes=0, actions=[], offered=0)
         if options.get("private_snapshot"):
             trial.sam.worker.private_resident_snapshot = True
         phase_workspaces = options.get("phase_workspaces", ())
@@ -223,8 +233,15 @@ async def test_pattern(block, encoder, inputs, prefixes, config, pattern, arm, *
         cohort = PrefixCohort(trial, prefixes)
         assert not trial.owner.controller.guaranteed("llama")
         try:
-            await gallery.seed()
-            await cohort.fill(pattern["prefixes"])
+            try:
+                await gallery.seed()
+                await cohort.fill(pattern["prefixes"])
+            except GpuReservationRejected as error:
+                if (not options.get("record_setup_refusals") or error.reason != "physical_hbm_reservation"
+                    or not completion_cleanup_allowed()):
+                    raise
+                return dict(setup_refusal=error.response(), setup_stage="gallery_or_cohort", prefixes=pattern["prefixes"],
+                            filled_prefixes=len(cohort.caches), actions=list(trial.trace), offered=0)
             initial = settle()
             controller = trial.owner.controller
             placement = Placement(memory, lambda: block.host.limit_bytes - block.host.snapshot()["reserved_bytes"])

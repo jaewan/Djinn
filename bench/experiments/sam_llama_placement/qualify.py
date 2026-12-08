@@ -131,6 +131,12 @@ class SamAdapter:
     def scope(self, sid):
         return self.worker.sessions[sid]["generation"]
 
+    def live_revision(self, sid):
+        session = self.worker.sessions.get(sid)
+        if session is not None and not session["closed"]:
+            return self.worker._current_revision(sid, session)
+        return None
+
     def issue_session_id(self):
         return self.worker.issue_session_id()
 

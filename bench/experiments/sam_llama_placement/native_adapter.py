@@ -161,6 +161,12 @@ class NativeSamAdapter(SamAdapter):
     def scope(self, sid):
         return self.worker.sessions[sid].scope
 
+    def live_revision(self, sid):
+        session = self.worker.sessions.get(sid)
+        if session is not None and not session.snapshot.closed:
+            return session.snapshot.revision
+        return None
+
     async def _validate_session(self, sid, revision, scope):
         session = self.worker.sessions[sid]
         with session.authority_lock:

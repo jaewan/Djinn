@@ -37,7 +37,7 @@ def references(manifest, sam_path, llama_path):
     return result
 
 
-def inspect(result, manifest, pattern, expected):
+def inspect(result, manifest, pattern, expected, *, count_blocked=False):
     outcomes = result["outcomes"]
     check(set(outcomes) == set(VERSIONS), "offer missing or unexpected")
     origin = result["origin_ns"]
@@ -52,6 +52,12 @@ def inspect(result, manifest, pattern, expected):
         offered = pattern["arrivals_ms"][name] * MS
         deadline = offered + manifest["deadline_ms"][name] * MS
         check((reply["offered_ns"], reply["deadline_ns"]) == (offered, deadline), f"{name}: timing differs from manifest")
+        if count_blocked and reply["status"] == "missing":
+            parent = {"track": "edit", "gallery-feedback": "gallery-a", "gallery-refined": "gallery-feedback"}.get(name)
+            check(parent is not None and outcomes[parent]["status"] != "ok" and "dispatch_ns" not in reply
+                  and "proof" not in reply, f"{name}: missing without a failed input dependency")
+            timely[name] = False
+            continue
         success = reply["status"] == "ok"
         check(reply["status"] != "missing", f"{name}: scheduled offer was not attempted")
         check(offered <= reply["dispatch_ns"] <= reply["delivered_ns"], f"{name}: invalid delivery timestamps")
