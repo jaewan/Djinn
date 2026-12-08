@@ -17,7 +17,9 @@ def reset_lock(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_queue_deadline_is_typed_and_does_not_steal_lock():
+@pytest.mark.parametrize("bounded", ["0", "1"])
+async def test_queue_deadline_is_typed_and_does_not_steal_lock(monkeypatch, bounded):
+    monkeypatch.setenv("DJINN_PARKED_PROBE", bounded)
     entered = asyncio.Event()
     release = asyncio.Event()
 

@@ -181,6 +181,11 @@ async def test_v1_probe_switch_preserves_guarded_patch_and_next_publication(monk
                 hooked = await request("s", [7, 8], probe=True, _activation_directives=patch)
                 assert hooked["metrics"]["probe_kv_mode"] == "stock"
         assert probe["status"] == "success", probe
+        metrics = probe["metrics"]
+        assert metrics["gpu_guard_prepare_ms"] >= 0 and metrics["gpu_guard_wait_ms"] > 0
+        assert metrics["gpu_guard_scope_ms"] > 0
+        assert metrics["gpu_guard_queue_latency_ms"] + 1e-6 >= (
+            metrics["gpu_guard_prepare_ms"] + metrics["gpu_guard_wait_ms"])
         assert probe["metrics"]["probe_kv_mode"] == "layer_scratch"
         assert probe["metrics"]["activation_reads"] == [{"state_id": "row", "version": 0}]
         assert torch.equal(_logits(probe), _logits(stock))

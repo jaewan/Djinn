@@ -6764,10 +6764,13 @@ class DjinnServer:
                 and request.get('_logits_reduction') == 'last_token'
                 and os.environ.get('DJINN_COMPACT_LAST_LOGITS', '1') == '1'))
 
+            forward_guard_metrics = None
+
             async def _run_forward():
                 nonlocal completed_kv_state, provisional_controller, provisional_step, opening, opening_hit, private_opening
-                nonlocal layer_probe
+                nonlocal layer_probe, forward_guard_metrics
                 launch_state['started'] = False
+                forward_guard_metrics = None
                 cohort = await self._try_cpu_decode_cohort(request, model, model_cache, inputs)
                 if cohort is not None:
                     return cohort
@@ -6791,12 +6794,16 @@ class DjinnServer:
                     step_trace = dict(event="step_admission", session=session_id, phase=execution_phase,
                                       tokens=_input_token_count(inputs), queue_enter=time.monotonic())
                     request['_step_admission'] = step_trace
-                wait_start = time.perf_counter()
+                wait_start = time.monotonic()
+                guard_timing = ({} if retained_probe or step_trace is not None
+                                or getattr(getattr(self, '_deployment_profile', None), 'placement_reads', False)
+                                else None)
                 queue_timeout = None
                 if request.get('_deadline_ms') is not None:
                     queue_timeout = max(0.001, float(request['_deadline_ms']) / 1000.0)
                 try:
-                    guard_options = dict(phase=execution_phase or "unknown", timeout_seconds=queue_timeout)
+                    guard_options = dict(phase=execution_phase or "unknown", timeout_seconds=queue_timeout,
+                                         timing=guard_timing)
                     if (request.get('_deadline_ms') or 0) > 0 and os.environ.get('DJINN_PARKED_PROBE') == '1':
                         guard = gpu_execution_guard(deadline=request.get('_offer_deadline'), **guard_options)
                     else:
@@ -6910,7 +6917,7 @@ class DjinnServer:
                             if exact_handoff and request.get('_kv_read') is not None:
                                 step_trace['handoff_granted'] = borrowed
                         request['_gpu_guard_queue_latency_ms'] = (
-                            time.perf_counter() - wait_start
+                            time.monotonic() - wait_start
                         ) * 1000.0
                         request['_queue_latency_ms'] = (
                             request.get('_scheduler_queue_latency_ms', 0.0)
@@ -7190,6 +7197,16 @@ class DjinnServer:
                         rejection.response(),
                         before_launch=not launch_state['started']) from rejection
                 finally:
+                    if guard_timing and 'released' in guard_timing:
+                        # The last forward attempt, on one monotonic clock.
+                        # The legacy queue metric above includes pre-queue work.
+                        queued = guard_timing['queued']
+                        acquired = guard_timing['acquired']
+                        forward_guard_metrics = {
+                            'gpu_guard_prepare_ms': (queued - wait_start) * 1000,
+                            'gpu_guard_wait_ms': (acquired - queued) * 1000,
+                            'gpu_guard_scope_ms': (guard_timing['released'] - acquired) * 1000,
+                        }
                     if step_trace is not None:
                         step_trace["guard_exit"] = time.monotonic()
                         restore_diagnostics.records.append(step_trace)
@@ -7478,6 +7495,8 @@ class DjinnServer:
                 # execution was not a session continuation at all.
                 'kv_state_action': request.get('_kv_state_action'),
             }
+            if forward_guard_metrics is not None:
+                response_metrics.update(forward_guard_metrics)
             timing_breakdown = getattr(execution_metrics, 'timing_breakdown', None)
             if kv_probe:
                 response_metrics['probe_kv_mode'] = 'host_layer_scratch' if parked is not None else 'layer_scratch' if layer_probe else 'stock'

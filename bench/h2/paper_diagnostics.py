@@ -54,6 +54,10 @@ def main(folder):
                 presend_p95_ms=quant([1000*(e["start"]-r["ready"]) for r,e in wire],.95),
                 paths=dict(Counter(str(e["metrics"].get("probe_kv_mode") or (e["metrics"].get("parked_probe") or {}).get("mode"))
                                    for _,e in wire)))
+            for interval in ("gpu_guard_prepare_ms", "gpu_guard_wait_ms", "gpu_guard_scope_ms"):
+                values = samples(interval)
+                if values:
+                    periods[label][interval] = dict(n=len(values), p50=quant(values, .5), p95=quant(values, .95))
         folder_for_case=folder/"runs"/case
         report={}
         for filename in ("resource-report-worker.json","resource-report-final.json"):
