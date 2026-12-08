@@ -178,3 +178,50 @@ async def test_trial_reclaims_only_the_protected_growth_shortfall(monkeypatch):
     assert events[:2] == [("park", 128 * 1024), ("submit", "decode")]
     assert receipt["initial_grants_bytes"] == 100 * mib
     assert [move["action"] for move in receipt["moves"]] == ["park_frames"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused_phase", ["open", "initial"])
+async def test_setup_refusal_releases_host_images_and_closes_published_revision_zero(monkeypatch, refused_phase):
+    import gc
+    import torch
+
+    closed = []
+    monkeypatch.setenv("DJINN_SERIALIZE_GPU_EXECUTION", "1")
+    monkeypatch.setattr(campaign, "settle", gc.collect)
+    block = campaign.Block.__new__(campaign.Block)
+    block.args = SimpleNamespace(inputs=None)
+    block.host = HostMemoryBudget(2 * campaign.GIB)
+    block.pin = HostMemoryBudget(2 * campaign.GIB)
+    block.pool = SimpleNamespace(swapped_sessions={})
+    block.sam_ref = {"edit_1_preview": None}
+
+    class Sam(qualify.SamAdapter):
+        def __init__(self, owner, host, pinned, inputs, hooks, **options):
+            self.image = torch.zeros(4)
+            self.lease = host.reserve("fixture", "sam_weights", self.image.nbytes)
+            self.lease.commit([self.image])
+            self.worker = SimpleNamespace(sessions={}, manager=SimpleNamespace(close=lambda: None),
+                _current_revision=lambda sid, session: 0, frames=None, features=None, server=SimpleNamespace())
+
+        def issue_session_id(self):
+            return "sam"
+
+        async def call(self, sid, attempt, op, revision, payload):
+            if attempt == refused_phase:
+                raise GpuReservationRejected(phase=f"sam_{attempt}", required_bytes=16, free_bytes=4,
+                                             safety_margin_bytes=0)
+            if op == "open":
+                self.worker.sessions[sid] = {"closed": False}
+            if op == "close":
+                closed.append(revision)
+                self.worker.sessions[sid]["closed"] = True
+            return {"status":"ok"}
+
+    monkeypatch.setattr(campaign, "SamAdapter", Sam)
+    with pytest.raises(GpuReservationRejected) as refused:
+        async with block.trial("djinn", llama=False):
+            pytest.fail("unqualified setup entered the trial")
+    assert refused.value.phase == f"sam_{refused_phase}"
+    assert closed == ([0] if refused_phase == "initial" else [])
+    assert block.host.snapshot()["reserved_bytes"] == block.pin.snapshot()["reserved_bytes"] == 0

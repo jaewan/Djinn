@@ -18,7 +18,7 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from djinn.backend.runtime.host_memory import HostMemoryBudget, get_host_memory_budget
-from djinn.server.completion_safe_launch import await_uninterruptibly
+from djinn.server.completion_safe_launch import await_uninterruptibly, completion_cleanup_allowed
 from djinn.server.gpu_reservation import GpuReservationRejected, get_gpu_reservation_controller
 from djinn.server.host_swap_pool_v2 import get_swap_pool
 from experiments.llama_phase_placement.qualify import GIB, MIB, SNAPSHOT
@@ -133,6 +133,14 @@ class Block:
                     trial.revision = 1
             settle()
             yield trial
+        except GpuReservationRejected as error:
+            if error.reason == "physical_hbm_reservation" and completion_cleanup_allowed():
+                # A refused adapter coroutine can be the last owner of its
+                # host images via traceback locals. Keep the refusal and
+                # stack locations while dropping those completed frames.
+                from traceback import clear_frames
+                clear_frames(error.__traceback__)
+            raise
         finally:
             await trial.close()
             pin_pool.release()
@@ -271,8 +279,9 @@ class Trial:
 
     async def close(self):
         if self.sam is not None:
-            if self.revision and self.sid:
-                assert (await self.sam.call(self.sid, "close", "close", self.revision, {}))["status"] == "ok"
+            revision = self.sam.live_revision(getattr(self, "sid", None))
+            if revision is not None:
+                assert (await self.sam.call(self.sid, "close", "close", revision, {}))["status"] == "ok"
             if self.arm == "djinn":
                 self.sam.worker.manager.close()
                 if self.sam.worker.frames is not None:
